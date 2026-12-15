@@ -7,7 +7,7 @@ from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, web
 
 from .analysis import history_summary
 from .browser import BrowserEngine, BrowserTransport
@@ -274,7 +274,7 @@ def create_app(
         configure(app, transport, browser)
     else:
         async def _transport_context(app: web.Application):
-            async with ClientSession(timeout=ClientTimeout(total=10)) as session:
+            async with ClientSession(timeout=ClientTimeout(total=10), cookie_jar=DummyCookieJar()) as session:
                 engine_browser = browser
                 if engine_browser is None and browser_fallback:
                     engine = BrowserEngine(data_dir / "abkit", session, host=abkit_host)

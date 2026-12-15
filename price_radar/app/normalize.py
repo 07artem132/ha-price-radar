@@ -33,6 +33,10 @@ def gtin13(value: str) -> str | None:
     return code if len(code) == 13 and code.isascii() and code.isdecimal() else None
 
 
+def without_package(title: str) -> str:
+    return _SINGLE.sub(" ", _MULTIPACK.sub(" ", title))
+
+
 def _size(title: str, value: Decimal | int | float | None, unit: str | None) -> tuple[Decimal | None, str | None]:
     if value is not None and unit in _UNITS:
         amount = Decimal(str(value))

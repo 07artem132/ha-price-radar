@@ -2,6 +2,7 @@
 
 from ..clock import Clock
 from ..http import HttpClient
+from .atb import AtbProvider
 from .avrora import AvroraProvider, ProductCodes
 from .base import Chain, Registry
 from .eva import EvaProvider
@@ -16,6 +17,7 @@ def create_registry(http: HttpClient, clock: Clock, *, product_codes: ProductCod
     return {
         **{chain: Chain(chain, name, "store", "zakaz", zakaz) for chain, name in ZAKAZ_CHAINS.items()},
         "silpo": Chain("silpo", "Сільпо", "store", "silpo", silpo, store_ready=silpo.catalog_ready),
+        "atb": Chain("atb", "АТБ", "store", "atb", AtbProvider(http, clock)),
         "avrora": Chain("avrora", "Аврора", "chain", "avrora", AvroraProvider(http, clock, product_codes)),
         "varus": Chain("varus", "Varus", "store", "varus", VarusProvider(http, clock)),
         "eva": Chain("eva", "EVA", "chain", "eva", EvaProvider(http, clock)),

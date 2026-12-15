@@ -1,4 +1,4 @@
-"""Зіставлення товарів і підбір за потребою у вибраних магазинах."""
+"""Зіставлення за EAN або назвою і підбір за потребою у вибраних магазинах."""
 
 import asyncio
 from collections.abc import Sequence
@@ -10,6 +10,7 @@ from .db import Database
 from .discovery import Discovery
 from .needs import NeedQuery
 from .normalize import gtin13
+from .product_identity import ProductIdentity, brand_dictionary, fuzzy_score
 from .providers.base import Offer, ProviderError, Store
 
 MATCH_INTERVAL = timedelta(days=7)
@@ -22,6 +23,10 @@ class Matching:
         self._discovery = discovery
         self._clock = clock
         self._names = {chain.id: chain.name for chain in discovery.registry.values()}
+        self._brand_sources = [chain.id for chain in discovery.registry.values() if chain.catalog in ("zakaz", "silpo")]
+
+    async def _brands(self):
+        return brand_dictionary(await self._db.product_brands(self._brand_sources))
 
     async def _search(self, store: Store, query: str) -> list[Offer]:
         return await self._discovery.registry[store.chain].provider.search(store, query, SEARCH_LIMIT)
@@ -34,6 +39,8 @@ class Matching:
         return await self._details(store, offer.product_id) if offer.ean is None and store.chain == "silpo" else offer
 
     async def _find(self, store: Store, ean: str, found: Sequence[Offer] = ()) -> Offer | None:
+        if store.chain == "atb":
+            return None
         for offer in found:
             if offer.ean == ean:
                 return offer
@@ -42,6 +49,30 @@ class Matching:
             if verified is not None and verified.ean == ean:
                 return verified
         return None
+
+    async def _find_fuzzy(self, store: Store, source: ProductIdentity, dictionary, found: Sequence[Offer] = (),
+                          *, previous_query: str = ""):
+        name = source.normalize(dictionary)
+        if name is None:
+            return None, None
+
+        async def best(candidates):
+            ranked = []
+            for offer in candidates:
+                if (score := fuzzy_score(source, name, offer, dictionary)) is not None:
+                    ranked.append((score, offer))
+            for score, offer in sorted(ranked, key=lambda item: (-item[0], item[1].product_id)):
+                verified = await self._verified(store, offer)
+                if verified is not None and verified is not offer:
+                    score = fuzzy_score(source, name, verified, dictionary)
+                if verified is not None and score is not None:
+                    return verified, score
+            return None, None
+
+        match = await best(found)
+        if match[0] is not None or previous_query.strip().casefold() == name.query:
+            return match
+        return await best(await self._search(store, name.query))
 
     def _report(self, store: Store, error: ProviderError | None, errors: dict) -> None:
         self._discovery.record_provider_result(store.chain, error)
@@ -105,10 +136,10 @@ class Matching:
                     break
             ean = anchor.ean if anchor is not None else None
 
-        async def match(store: Store) -> Offer | None:
+        async def exact(store: Store) -> Offer | None:
             if anchor is not None and store.chain == anchor.chain:
                 return anchor
-            if not ean or store.chain in errors or store.chain == source_chain:
+            if not ean or store.chain in errors or store.chain == source_chain or store.chain == "atb":
                 return None
             try:
                 result = await self._find(store, ean, listings.get(store.chain, ()))
@@ -118,8 +149,28 @@ class Matching:
             self._report(store, None, errors)
             return result
 
-        matches = await asyncio.gather(*(match(store) for store in stores))
+        matches = await asyncio.gather(*(exact(store) for store in stores))
         offers = [offer for offer in matches if offer is not None]
+        exemplar = anchor or next(iter(offers), None)
+        if exemplar is not None:
+            source = ProductIdentity.from_offer(exemplar)
+            targets = [store for store, match in zip(stores, matches, strict=True)
+                       if match is None and store.chain not in errors and source.allows_fuzzy(store.chain)]
+            if targets:
+                dictionary = await self._brands()
+
+                async def fuzzy(store: Store):
+                    try:
+                        match, _ = await self._find_fuzzy(store, source, dictionary,
+                                                         listings.get(store.chain, ()), previous_query=query)
+                    except ProviderError as exc:
+                        self._report(store, exc, errors)
+                        return None
+                    self._report(store, None, errors)
+                    return match
+
+                offers.extend(offer for offer in await asyncio.gather(*(fuzzy(store) for store in targets))
+                              if offer is not None)
         await self._db.remember_products(offers)
         return sorted(offers, key=lambda o: (o.unit_price is None, o.unit_price, o.price, o.product_key)), errors
 
@@ -150,23 +201,31 @@ class Matching:
         due = await self._db.due_product_matches(stores, now - MATCH_INTERVAL)
         found = {}
         errors = {}
-        for key, ean, target in due:
+        dictionary = None
+        observed_keys = {offer.product_key for offer, _ in observed}
+        for source, target in due:
             if target in errors or target in failed:
                 continue
             store = by_chain[target]
-            identity = target, ean
-            if identity not in verified:
-                try:
-                    match = await self._find(store, ean)
-                except ProviderError as exc:
-                    self._report(store, exc, errors)
-                    continue
-                self._report(store, None, errors)
-                verified[identity] = match
-                if match is not None:
-                    await self._db.remember_products([match])
-                    found[match.product_key] = match, store
-            await self._db.link_products(key, store, ean, verified[identity], self._clock.now())
+            match, score = None, None
+            try:
+                if source.ean is not None and target != "atb":
+                    identity = target, source.ean
+                    if identity not in verified:
+                        verified[identity] = await self._find(store, source.ean)
+                    match = verified[identity]
+                if match is None and source.allows_fuzzy(target):
+                    if dictionary is None:
+                        dictionary = await self._brands()
+                    match, score = await self._find_fuzzy(store, source, dictionary)
+            except ProviderError as exc:
+                self._report(store, exc, errors)
+                continue
+            self._report(store, None, errors)
+            if match is not None and match.product_key not in observed_keys and match.product_key not in found:
+                await self._db.remember_products([match])
+                found[match.product_key] = match, store
+            await self._db.link_products(source, store, match, self._clock.now(), score=score)
         await self._db.sync_watch_matches()
         if found:
             active = {key for _, key, _, _ in await self._db.active_watch_products()}
