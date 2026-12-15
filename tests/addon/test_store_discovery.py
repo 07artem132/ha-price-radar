@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from price_radar.app.http import ChallengeNotPassed, HttpResponse, ReplayTransport
+from price_radar.app.providers.zakaz import ZAKAZ_CHAINS
 
 from test_providers import FIXTURES, ROOT, replay_json
 from test_storage import expect_database, health
@@ -107,7 +108,7 @@ async def test_failed_refresh_does_not_drop_selection_and_success_can_replace_it
 ):
     responses = {CATALOG: replay_json(200, catalog)}
     client = await open_ready(open_client, postgres_dsn, ReplayTransport(responses))
-    original = await body(client, "POST", "/api/settings", json={**CENTER, "chains": []})
+    original = await body(client, "POST", "/api/settings", json={**CENTER, "chains": list(ZAKAZ_CHAINS)})
     assert {"novus", "metro"} <= set(original["missing"])
     assert {"auchan", CHAIN} <= {store["chain"] for store in original["stores"]}
 

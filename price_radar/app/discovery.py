@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -141,13 +141,31 @@ class Discovery:
                 return
             settings = await self._db.discovery_settings()
             home = settings["latitude"], settings["longitude"]
-            alternate = min(
-                ((distance_km(home, (candidate.lat, candidate.lon)), candidate.store_id)
+            alternate = await self._nearest(
+                store.chain,
+                (_Candidate(candidate, distance_km(home, (candidate.lat, candidate.lon)))
                  for candidate in await self._db.active_stores((store.chain,)) if candidate.store_id != store.store_id),
-                default=None,
+                settings["radius_km"],
             )
-            if alternate is not None and alternate[0] <= settings["radius_km"]:
-                await self._db.save_discovery(None, {store.chain: StoreSelection(alternate[1], False)}, self._clock.now())
+            if alternate is not None:
+                await self._db.save_discovery(None, {store.chain: alternate}, self._clock.now())
+
+    async def _nearest(self, chain: str, candidates: Iterable[_Candidate], radius: float) -> StoreSelection | None:
+        def order(candidate: _Candidate) -> tuple[float, str]:
+            return candidate.distance, candidate.store.store_id
+
+        eligible = (candidate for candidate in candidates if candidate.distance <= radius)
+        check = self.registry[chain].store_ready
+        if check is None:
+            nearest = min(eligible, key=order, default=None)
+            return StoreSelection(nearest.store.store_id, False) if nearest is not None else None
+        try:
+            for candidate in sorted(eligible, key=order):
+                if await check(candidate.store):
+                    return StoreSelection(candidate.store.store_id, False)
+        except ProviderError as error:
+            self.record_provider_result(chain, error)
+        return None
 
     async def stores(self, chain: str | None, *, all_stores: bool) -> dict:
         async with self._lock:
@@ -189,9 +207,7 @@ class Discovery:
             elif not reselect and previous is not None and not previous.manual and previous.store_id in options:
                 choice = previous
             else:
-                nearest = min(options.values(), key=lambda item: (item.distance, item.store.store_id), default=None)
-                choice = (StoreSelection(nearest.store.store_id, False)
-                          if nearest is not None and nearest.distance <= settings["radius_km"] else None)
+                choice = await self._nearest(key, options.values(), settings["radius_km"])
             if choice != previous:
                 updates[key] = choice
         if store_settings or updates:

@@ -1,0 +1,36 @@
+{
+  "items": [
+    {
+      "branchId": "1edb733a-577a-68b0-a28f-4ba21872bb68",
+      "cityFull": "Київ",
+      "addressFull": "вул. Лютеранська, 7/10",
+      "latitude": "50.4460440000000000",
+      "longitude": "30.5252820000000000",
+      "hasPickup": null
+    },
+    {
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+      "cityFull": "Київ",
+      "addressFull": "вул. Басейна, 6",
+      "latitude": "50.4411100000000000",
+      "longitude": "30.5208200000000000",
+      "hasPickup": true
+    },
+    {
+      "branchId": "1edb6b3e-a1b6-6e00-b76a-51de6a88d469",
+      "cityFull": "Київ",
+      "addressFull": "пл. Спортивна, 1А",
+      "latitude": "50.4387600000000000",
+      "longitude": "30.5231800000000000",
+      "hasPickup": true
+    },
+    {
+      "branchId": "1edb6b19-975d-6c30-b998-a3127616e373",
+      "cityFull": "Київ",
+      "addressFull": "вул. Білоруська, 2",
+      "latitude": "50.4621000000000000",
+      "longitude": "30.4812600000000000",
+      "hasPickup": false
+    }
+  ]
+}

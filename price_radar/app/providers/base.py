@@ -1,6 +1,6 @@
 """Контракт між каталогами мереж і застосунком."""
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -82,6 +82,7 @@ class Chain:
     price_scope: PriceScope
     catalog: str
     provider: Provider
+    store_ready: Callable[[Store], Awaitable[bool]] | None = None
 
 
 Registry = dict[str, Chain]
