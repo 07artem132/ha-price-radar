@@ -135,7 +135,7 @@ async def test_selection_skips_empty_silpo_catalog(open_client, postgres_dsn, cl
                  ("GET", ZAKAZ_ROOT): replay_json(200, zakaz)}
     client = await open_ready(open_client, postgres_dsn, ReplayTransport(responses))
     assert {"id": "silpo", "name": "Сільпо"} in await body(client, "GET", "/api/chains")
-    result = await drive(clock, body(client, "POST", "/api/settings", json={**CENTER, "chains": []}))
+    result = await drive(clock, body(client, "POST", "/api/settings", json={**CENTER, "chains": ["silpo"]}))
     assert "silpo" not in result["missing"]
     store, = [store for store in result["stores"] if store["chain"] == "silpo"]
     assert store["store_id"] == OTHER
