@@ -7,7 +7,8 @@ from base64 import b64decode
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
-from urllib.parse import quote
+from time import monotonic
+from urllib.parse import quote, urlsplit
 
 import pytest
 import voluptuous as vol
@@ -17,19 +18,21 @@ from freezegun import freeze_time
 from homeassistant import config_entries
 from homeassistant.components import persistent_notification, repairs
 from homeassistant.components.http.auth import async_sign_path
+from homeassistant.components.mcp_server.server import create_server
 from homeassistant.components.notify import BaseNotificationService
 from homeassistant.components.notify.legacy import NOTIFY_SERVICES
 from homeassistant.const import CONF_URL, STATE_UNAVAILABLE
-from homeassistant.core import callback
+from homeassistant.core import Context, callback
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.exceptions import HomeAssistantError, ServiceNotFound, ServiceValidationError
-from homeassistant.helpers import entity_registry, issue_registry
+from homeassistant.exceptions import HomeAssistantError, ServiceNotFound, ServiceValidationError, Unauthorized
+from homeassistant.helpers import entity_registry, issue_registry, llm
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from homeassistant.helpers.storage import Store
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
+from mcp.shared.memory import create_connected_server_and_client_session
 from PIL import Image
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from price_radar.app.browser import AbHost
 
@@ -59,6 +62,7 @@ class FakeAddonClient:
         self.online = True
         self.polls = 0
         self.offers = []
+        self.plans = {}
         self.store_queries = []
         self.next_watch = 2
         self.shopping = []
@@ -90,6 +94,17 @@ class FakeAddonClient:
 
     async def async_watchlist(self):
         return self.watches
+
+    async def async_search_evaluated(self, query, chains=None):
+        if not self.online:
+            raise self.error("cannot_connect")
+        found = await self.async_search(query)
+        if chains:
+            found["offers"] = [offer for offer in found["offers"] if offer["chain"] in chains]
+        return found
+
+    async def async_saved_plan(self, plan_id):
+        return self.plans[plan_id]
 
     async def async_stores(self, *, chain=None, all_stores=False):
         if chain is not None:
@@ -153,7 +168,7 @@ def installation(hass, monkeypatch, enable_custom_integrations, tmp_path):
     config = tmp_path
     monkeypatch.setattr(hass.config, "config_dir", str(config))
     integration = config / "custom_components" / DOMAIN
-    shutil.copytree(ROOT / "price_radar/integration" / DOMAIN, integration)
+    shutil.copytree(ROOT / "price_radar/integration" / DOMAIN, integration, ignore=shutil.ignore_patterns("__pycache__"))
     monkeypatch.syspath_prepend(str(config))
     import custom_components
 
@@ -854,16 +869,19 @@ async def test_cannot_connect(hass, addon):
 
 
 async def tick(hass, frozen, minutes):
-    target = dt_util.utcnow() + timedelta(minutes=minutes, seconds=1)
-    async_fire_time_changed(hass, target)
-    frozen.move_to(target)
+    frozen.tick(timedelta(minutes=minutes, seconds=1))
+    # Спочатку дати циклу подій запустити прострочені таймери HA.
+    await asyncio.sleep(0)
     await hass.async_block_till_done(wait_background_tasks=True)
 
 
 @pytest.fixture
 def frozen(hass, monkeypatch):
     monkeypatch.setattr(hass.config, "time_zone", "UTC")
-    with freeze_time("2025-01-21T00:00:00Z", real_asyncio=True) as clock:
+    real_loop_time = monotonic
+    with freeze_time("2025-01-21T00:00:00Z", real_asyncio=True) as clock, monkeypatch.context() as patch:
+        start = dt_util.utcnow()
+        patch.setattr(hass.loop, "time", lambda: real_loop_time() + (dt_util.utcnow() - start).total_seconds())
         yield clock
 
 
@@ -1300,3 +1318,196 @@ async def test_update_prompts_for_restart(hass, addon, installation):
     await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert restarts == ["restart"]
+
+
+def assistant_context(user):
+    return llm.LLMContext(
+        platform="mcp_server", context=Context(user_id=user.id), language="uk",
+        assistant="conversation", device_id=None,
+    )
+
+
+async def call_tool(api, name, **arguments):
+    return await api.async_call_tool(llm.ToolInput(tool_name=name, tool_args=arguments))
+
+
+async def test_assistant_api_lifetime_and_admin(hass, addon, hass_admin_user, hass_read_only_user):
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    api_id = f"{DOMAIN}-{entry.entry_id}"
+    assert api_id in {api.id for api in llm.async_get_apis(hass)}
+    with pytest.raises(Unauthorized):
+        await llm.async_get_api(hass, api_id, assistant_context(hass_read_only_user))
+    api = await llm.async_get_api(hass, api_id, assistant_context(hass_admin_user))
+    tools = {tool.name: tool for tool in api.tools}
+    readers = {"search_products", "compare_prices", "check_availability", "get_deals",
+               "get_price_history", "get_watchlist", "plan_pickup"}
+    writers = {"add_watch", "remove_watch", "reject_match", "create_pickup_list"}
+    assert set(tools) == readers | writers
+    for name in readers:
+        annotations = tools[name].annotations
+        assert annotations.read_only and annotations.idempotent and not annotations.destructive
+    assert all(not tools[name].annotations.read_only for name in writers)
+    assert "не оформлюй" in api.api_prompt.lower() and "не оплачуй" in api.api_prompt.lower()
+    server = await create_server(hass, api_id, assistant_context(hass_admin_user))
+    async with create_connected_server_and_client_session(server) as session:
+        exported = {tool.name: tool for tool in (await session.list_tools()).tools}
+    assert set(exported) == readers | writers
+    search = exported["search_products"]
+    assert search.annotations.readOnlyHint and "Знайти товари" in search.description
+    assert search.inputSchema["required"] == ["query"]
+    assert exported["get_watchlist"].inputSchema["properties"] == {}
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert api_id not in {api.id for api in llm.async_get_apis(hass)}
+
+
+async def test_assistant_changes_and_errors(hass, addon, hass_admin_user):
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    api = await llm.async_get_api(hass, f"{DOMAIN}-{entry.entry_id}", assistant_context(hass_admin_user))
+    invalid = await call_tool(api, "add_watch", query="Сир", product_key="silpo:1")
+    assert invalid.error and len(addon.watches) == 1
+
+    added = await call_tool(api, "add_watch", query="Сир")
+    assert not added.error
+    watch_id = added.data["changes"][0]["id"]
+    key = "silpo:42"
+    addon.watches[-1]["candidates"] = [{"product_key": key, "title": "Сирок глазурований"}]
+    rejected = await call_tool(api, "reject_match", watch_id=watch_id, product_key=key)
+    assert rejected.data["changes"][0]["title"] == "Сирок глазурований"
+    watches = await call_tool(api, "get_watchlist")
+    assert not watches.data["watches"][-1]["candidates"]
+
+    result = await call_tool(api, "remove_watch", watch_id=watch_id)
+    assert result.data["changes"][0]["title"] == "Сир"
+    assert all(watch["id"] != watch_id for watch in addon.watches)
+    addon.online = False
+    result = await call_tool(api, "search_products", query="Гречка")
+    assert result == llm.ToolResult({"message": "Add-on Цінового радара недоступний"}, error=True)
+
+
+async def test_assistant_reads_live_addon_and_signs_chart(
+    hass, installation, hass_admin_user, hass_client_no_auth, socket_enabled,
+):
+    deal, = golden("deals")["deals"]
+    offer = {**deal["offer"], "unit_price": 133.17, "evaluation": deal["evaluation"]}
+    key, store_id = offer["product_key"], offer["store_id"]
+    store = {"chain": "metro", "store_id": store_id, "name": "METRO Київ",
+             "address": "вул. Сержа Лифаря, 2А", "distance_km": 9.79, "pickup_mode": "shelf"}
+    item = {"query": "сир", "amount": 1, "unit": "pack"}
+    plan_item = {**offer, "packs": 1, "sum": 79.9, "requested": item}
+    payloads = {
+        "/health": {"api_version": 1, "database": "ok", "last_scan": None},
+        "/api/chains": [{"id": "metro", "name": "METRO"}],
+        "/api/stores": {"stores": [store], "missing": []},
+        "/api/settings": {"stores": [store], "missing": []},
+        "/api/watchlist": [],
+        "/api/deals": {"deals": [deal], "fakes": []},
+        "/api/search": {"offers": [offer], "errors": {}},
+        "/api/compare": {"offers": [offer, {**offer, "unit_price": 150.5}], "errors": {}},
+        "/api/availability": {"items": [{**offer, "stock_qty": 3}], "errors": {}},
+        "/api/history": {**offer, "scope_id": store_id, "price_scope": "store", "points": [],
+                         "ref_price": 100, "min_price_90d": 79.9, "pre_promo_min": 85},
+        "/api/plan": {"stores": [{
+            "store": {**store, "site": "https://metro.zakaz.ua", "chain_name": "METRO",
+                      "pickup_hint": "Київ, вул. Сержа Лифаря, 2А"},
+            "items": [plan_item],
+        }]},
+    }
+    queries = {
+        "/api/search": {"q": "сир", "chains": "metro", "evaluate": "true"},
+        "/api/compare": {"q": "сир"},
+        "/api/history": {"product_key": key, "store_id": store_id, "days": "30"},
+    }
+    bodies = {
+        "/api/availability": {"product_keys": [key]},
+        "/api/plan": {"items": [item], "criteria": {"max_stores": 1, "mode": "cheapest"}},
+    }
+
+    async def payload(request):
+        if request.path in queries:
+            assert dict(request.query) == queries[request.path]
+        if request.path in bodies:
+            assert await request.json() == bodies[request.path]
+        return web.json_response(payloads[request.path])
+
+    async def chart(request):
+        assert request.match_info["key"] == key
+        assert dict(request.query) == {"store_id": store_id, "days": "30"}
+        return web.Response(body=PNG, content_type="image/png")
+
+    server = web.Application()
+    for path in payloads:
+        server.router.add_route("POST" if path in bodies or path == "/api/settings" else "GET", path, payload)
+    server.router.add_get("/api/chart/{key}.png", chart)
+
+    async with TestServer(server) as endpoint:
+        await install(hass, str(endpoint.make_url("/")))
+        hass.config.external_url = "https://ha.example.test"
+        entry, = hass.config_entries.async_entries(DOMAIN)
+        api = await llm.async_get_api(hass, f"{DOMAIN}-{entry.entry_id}", assistant_context(hass_admin_user))
+
+        found, = (await call_tool(api, "search_products", query="сир", chains=["metro"])).data["offers"]
+        assert (found["price"], found["unit_price"], found["stock"], found["verdict"]) == (
+            "79.90", "133.17", "in_stock", "great",
+        )
+        assert (found["image_url"], found["product_url"], found["store_address"]) == (
+            offer["image"], offer["url"], store["address"],
+        )
+        compared = await call_tool(api, "compare_prices", query="сир")
+        assert [row["unit_price"] for row in compared.data["offers"]] == ["133.17", "150.50"]
+        available, = (await call_tool(api, "check_availability", product_keys=[key])).data["items"]
+        assert (available["stock"], available["stock_qty"], available["store_name"]) == ("in_stock", 3, store["name"])
+        assert not (await call_tool(api, "get_deals", verdict="fake")).data["deals"]
+        great, = (await call_tool(api, "get_deals", verdict="great")).data["deals"]
+        assert great["evaluation"]["reasons"] == deal["evaluation"]["reasons"]
+        pickup, = (await call_tool(api, "plan_pickup", items=[item], mode="cheapest", max_stores=1)).data["stores"]
+        assert pickup["store"]["site"] == "https://metro.zakaz.ua"
+        assert pickup["items"][0]["product_url"] == offer["url"]
+        assert pickup["items"][0]["sum"] == "79.90"
+
+        client = await hass_client_no_auth()
+        with freeze_time("2026-10-11T12:00:00Z", real_asyncio=True) as frozen:
+            history = (await call_tool(api, "get_price_history", product_key=key, store_id=store_id, days=30)).data
+            assert (history["price_scope"], history["ref_price"], history["min_price_90d"], history["pre_promo_min"]) == (
+                "store", "100.00", "79.90", "85.00",
+            )
+            url = urlsplit(history["chart_url"])
+            assert (url.scheme, url.netloc) == ("https", "ha.example.test")
+            target = f"{url.path}?{url.query}"
+            frozen.tick(timedelta(hours=23))
+            async with client.get(target) as response:
+                assert response.status == 200 and await response.read() == PNG
+            frozen.tick(timedelta(hours=2))
+            async with client.get(target) as response:
+                assert response.status == 401
+
+
+async def test_assistant_creates_pickup_list_once(hass, addon, hass_admin_user):
+    entity = await create_todo(hass, "Самовивіз")
+    await install(hass, pickup_todo_entity=entity)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    api = await llm.async_get_api(hass, f"{DOMAIN}-{entry.entry_id}", assistant_context(hass_admin_user))
+    plan_id = "01918897-9e64-7eef-a5cb-07922855ddc4"
+    addon.plans[plan_id] = {"stores": [
+        {"store": {"name": name}, "items": [{"title": title, "quantity": 2, "sum": price}
+                                           for title in titles]}
+        for name, price, titles in [("АТБ", 35, ["Гречка", "Сир", "Молоко"]),
+                                     ("Сільпо", 49.2, ["Горошок", "Картопля"])]
+    ]}
+    first, second = await asyncio.gather(
+        call_tool(api, "create_pickup_list", plan_id=plan_id),
+        call_tool(api, "create_pickup_list", plan_id=plan_id),
+    )
+    assert sorted([len(first.data["changes"]), len(second.data["changes"])]) == [0, 5]
+    empty = second if not second.data["changes"] else first
+    assert empty.data["message"] == "Усі позиції вже є в списку."
+    response = await hass.services.async_call(
+        "todo", "get_items", {}, target={"entity_id": entity}, blocking=True, return_response=True,
+    )
+    items = response[entity]["items"]
+    assert {item["summary"] for item in items} == {
+        "Гречка × 2 — АТБ, 35.00 ₴", "Сир × 2 — АТБ, 35.00 ₴", "Молоко × 2 — АТБ, 35.00 ₴",
+        "Горошок × 2 — Сільпо, 49.20 ₴", "Картопля × 2 — Сільпо, 49.20 ₴",
+    }
+    assert {item["description"] for item in items} == {f"price_radar:plan:{plan_id}"}

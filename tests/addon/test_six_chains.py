@@ -87,12 +87,14 @@ async def test_six_selected_chains_compare_and_scan_despite_atb_pause(open_clien
     assert [(row["chain"], row["price"]) for row in compared["offers"]] == [("metro", 80), ("silpo", 164)]
     stocks = await drive(clock, body(client, "POST", "/api/availability",
                                     json={"product_keys": [row["product_key"] for row in compared["offers"]]}))
-    assert stocks == {"items": [
-        {"product_key": f"metro:0{gtin}", "chain": "metro", "store_id": METRO,
-         "stock": "running_out", "stock_qty": None},
-        {"product_key": "silpo:994247", "chain": "silpo", "store_id": silpo.LOCAL,
-         "stock": "out_of_stock", "stock_qty": 0},
-    ], "errors": {}}
+    assert stocks["errors"] == {}
+    assert [(row["product_key"], row["chain"], row["store_id"], row["stock"], row["stock_qty"])
+            for row in stocks["items"]] == [
+        (f"metro:0{gtin}", "metro", METRO, "running_out", None),
+        ("silpo:994247", "silpo", silpo.LOCAL, "out_of_stock", 0),
+    ]
+    for item, offer in zip(stocks["items"], compared["offers"], strict=True):
+        assert all(item[key] == offer[key] for key in ("title", "url", "image"))
     # Ціна АТБ записана для 1262, тому для цього кроку вибираємо саме його.
     await drive(clock, body(client, "POST", "/api/settings", json={**settings, "store_overrides": {"atb": "1262"}}))
     await watch(client, clock, ATB_KEY, "молоко")
@@ -175,8 +177,11 @@ async def test_availability_keeps_price_history_and_reports_partial_failure(open
     unknown = await body(client, "POST", endpoint, json={"product_keys": ["atb:99999"]}, status=404)
     assert unknown == {"error": "product_not_found"}
     result = await drive(clock, body(client, "POST", endpoint, json={"product_keys": [avrora.KEY, ATB_KEY, avrora.KEY]}))
-    assert result["items"] == [{"product_key": avrora.KEY, "chain": "avrora", "store_id": "2771",
-                                "stock": "running_out", "stock_qty": None}]
+    item, = result["items"]
+    assert (item["product_key"], item["chain"], item["store_id"], item["stock"], item["stock_qty"]) == (
+        avrora.KEY, "avrora", "2771", "running_out", None,
+    )
+    assert all(item[key] == before[key] for key in ("title", "url", "image"))
     assert result["errors"]["atb"]["kind"] == "paused"
     status = await health(client)
     assert status["providers"] == result["errors"]

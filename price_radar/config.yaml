@@ -9,6 +9,7 @@ startup: application
 boot: auto
 discovery: [price_radar]
 homeassistant_api: true
+homeassistant: "2026.10.0"
 map:
   - type: homeassistant_config
     read_only: false

@@ -68,14 +68,29 @@ async def test_plan_refreshes_stale_price_without_writing_history(open_client, p
     stalled = asyncio.get_running_loop().create_future()
     routes[avrora.DETAIL] = stalled if times_out else avrora.response(avrora.fixture("product.html").replace(
         ">64</span>", ">50</span>"))
-    started_at = clock.now()
-    plan = await drive(clock, body(client, "POST", "/api/plan", json={"items": [{"product_key": avrora.KEY, "amount": 1}]}))
+    request = body(client, "POST", "/api/plan", json={"items": [{"product_key": avrora.KEY, "amount": 1}]})
+    if times_out:
+        async def advance_to_deadline():
+            async with asyncio.timeout(3):
+                while replay.requests.count(avrora.DETAIL) == detail_count:
+                    await asyncio.sleep(0.01)
+            # Відлік від початку планування, не до запису готового плану в БД.
+            clock.advance(timedelta(seconds=19))
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(stalled), timeout=0.01)
+            clock.advance(timedelta(seconds=1))
+
+        async with asyncio.TaskGroup() as tasks:
+            result = tasks.create_task(asyncio.wait_for(request, timeout=4))
+            tasks.create_task(advance_to_deadline())
+        plan = result.result()
+    else:
+        plan = await drive(clock, request)
     store, = plan["stores"]
     item, = store["items"]
     if times_out:
         assert replay.requests.count(avrora.DETAIL) == detail_count + 1
         assert stalled.cancelled()
-        assert timedelta(seconds=20) <= clock.now() - started_at < timedelta(seconds=21)
         assert item["price"] == 64
         stale, = plan["stale"]
         last_seen = datetime.fromisoformat(stale["last_seen"])

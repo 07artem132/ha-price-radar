@@ -140,11 +140,19 @@ async def _search(request: web.Request) -> web.Response:
     if not query:
         return web.json_response({"error": "invalid_query"}, status=400)
     chain = request.query.get("chain")
-    if chain is not None and chain not in discovery.registry:
+    chain_list = request.query.get("chains")
+    chains = chain_list.split(",") if chain_list is not None else [chain] if chain is not None else []
+    if (chain is not None and chain_list is not None) or any(value not in discovery.registry for value in chains):
         return web.json_response({"error": "invalid_chain"}, status=400)
 
-    offers, errors = await request.app[MATCHING].search(query, chain)
-    return web.json_response({"offers": [offer_payload(offer) for offer in offers], "errors": errors})
+    matching = request.app[MATCHING]
+    offers, errors = await matching.search(query, frozenset(chains))
+    payload = [offer_payload(offer) for offer in offers]
+    if offers and request.query.get("evaluate") == "true":
+        evaluated = await matching.evaluate_groups({index: [offer] for index, offer in enumerate(offers)})
+        for index, row in enumerate(payload):
+            row["evaluation"] = evaluation_payload(evaluated[index][0][1])
+    return web.json_response({"offers": payload, "errors": errors})
 
 
 async def _compare(request: web.Request) -> web.Response:
@@ -179,13 +187,13 @@ async def _availability(request: web.Request) -> web.Response:
         return web.json_response({"items": [], "errors": {}})
 
     database, discovery = request.app[DATABASE], request.app[DISCOVERY]
-    refs = await database.product_refs(keys)
+    refs = await database.products_by_key(keys)
     grouped = defaultdict(dict)
     for key in keys:
         if key not in refs:
             return web.json_response({"error": "product_not_found"}, status=404)
-        chain, ref = refs[key]
-        grouped[chain][key] = ref
+        product = refs[key]
+        grouped[product["chain"]][key] = product["product_id"]
 
     stores = await discovery.selected_stores()
     started = request.app[CLOCK].now()
@@ -211,8 +219,10 @@ async def _availability(request: web.Request) -> web.Response:
                 continue
             if stock != "unknown":
                 stocks[key] = stock, qty
+            product = refs[key]
             items[key] = json_fields({"product_key": key, "chain": store.chain, "store_id": store.store_id,
-                                      "stock": stock, "stock_qty": qty})
+                                      "stock": stock, "stock_qty": qty, "title": product["title"],
+                                      "url": product["url"], "image": product["image"]})
 
         await database.record_availability(store.store_id, stocks, started)
         discovery.record_provider_result(store.chain, error)
@@ -385,9 +395,12 @@ async def _history(request: web.Request) -> web.Response:
     if (scope_id := await _history_scope(request, chain, price_scope)) is None:
         return web.json_response({"error": "store_not_selected"}, status=404)
     today = request.app[CLOCK].today()
-    history = await request.app[DATABASE].history(product_key, scope_id, today)
+    database = request.app[DATABASE]
+    history = await database.history(product_key, scope_id, today)
+    product = (await database.products_by_key([product_key])).get(product_key)
     cutoff = today - timedelta(days=days)
     return web.json_response({"product_key": product_key, "price_scope": price_scope, "scope_id": scope_id,
+                              **({key: product[key] for key in ("title", "url", "image")} if product else {}),
                               "points": [json_fields(point) for point in history if point["day"] > cutoff],
                               **json_fields(history_summary(history, today))})
 

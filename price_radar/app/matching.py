@@ -1,7 +1,7 @@
 """Зіставлення за EAN або назвою і підбір за потребою у вибраних магазинах."""
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import timedelta
 
 from .analysis import DEFAULT_MIN_REAL_DISCOUNT, Evaluation, evaluate
@@ -92,9 +92,9 @@ class Matching:
 
         return await asyncio.gather(*(search(store) for store in stores))
 
-    async def search(self, query: str, chain: str | None) -> tuple[list[Offer], dict]:
+    async def search(self, query: str, chains: Collection[str]) -> tuple[list[Offer], dict]:
         errors = {}
-        stores = [s for s in await self._discovery.selected_stores() if chain is None or s.chain == chain]
+        stores = [s for s in await self._discovery.selected_stores() if not chains or s.chain in chains]
         groups = await self._search_selected(stores, query, errors)
         offers = [offer for group in groups for offer in group]
         await self._db.remember_products(offers)

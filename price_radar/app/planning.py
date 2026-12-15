@@ -236,7 +236,8 @@ def _item_row(position: PlanPosition, pick: _Pick, options: list[_Pick], stale: 
         notes.append(f"застарілі ціни, оновлено {offer.seen_at.isoformat()}")
     if not position.tracked:
         notes.append("додати у стеження")
-    row = {"title": offer.title, "product_key": offer.product_key, "url": offer.url, "stock": offer.stock,
+    row = {"title": offer.title, "product_key": offer.product_key, "url": offer.url, "image": offer.image,
+           "stock": offer.stock,
            "size_value": _number(offer.size_value), "size_unit": offer.size_unit, "requested": _requested(item),
            "packs": float(pick.packs), "quantity": float(pick.quantity), "available_qty": _number(offer.stock_qty),
            "price": float(offer.price), "sum": float(pick.cost), "savings": _number(savings),
