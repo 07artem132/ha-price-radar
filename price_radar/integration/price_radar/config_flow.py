@@ -9,10 +9,10 @@ from homeassistant.helpers import selector
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from yarl import URL
 
-from .client import AddonError, addon_url, async_get_client
+from .client import AddonClient, AddonError, addon_url, async_get_client
 from .const import (
-    CONF_CHAINS, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_TARGET, CONF_QUIET_HOURS,
-    CONF_RADIUS_KM, DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DOMAIN, NAME,
+    CONF_CHAINS, CONF_CITY_OVERRIDE, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_TARGET, CONF_QUIET_HOURS,
+    CONF_RADIUS_KM, CONF_STORE_OVERRIDES, DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DOMAIN, NAME,
 )
 from .notifications import default_notify_target
 
@@ -113,17 +113,184 @@ class PriceRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return PriceRadarOptionsFlow()
 
 
+_NEED = "need"
+_NEAREST = "nearest"
+
+
+def _choice(value: str, label: str) -> selector.SelectOptionDict:
+    return {"value": value, "label": label}
+
+
+def _alternatives(watch: dict) -> list[dict]:
+    return watch.get("candidates" if watch["kind"] == "need" else "matches", [])
+
+
+def _watch_choice(watch: dict) -> selector.SelectOptionDict:
+    ref = "потреба" if watch["kind"] == "need" else watch["product_key"]
+    return _choice(str(watch["id"]), f"{watch['title']} ({ref})")
+
+
 class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
-    """Дозволяє змінити параметри пошуку та сповіщень."""
+    """Керує стеженнями, магазинами й налаштуваннями."""
+
+    @property
+    def _client(self) -> AddonClient:
+        if coordinator := getattr(self.config_entry, "runtime_data", None):
+            return coordinator.client
+        return async_get_client(self.hass, self.config_entry.data[CONF_URL])
+
+    def _save_options(self, **options):
+        return self.async_create_entry(data={**self.config_entry.options, **options})
+
+    async def _refresh_watches(self):
+        if coordinator := getattr(self.config_entry, "runtime_data", None):
+            await coordinator.async_refresh()
+        return self.async_create_entry(data=None)
+
+    def _select(self, step, field, choices, *, default=vol.UNDEFINED, errors=None):
+        schema = vol.Schema({vol.Required(field, default=default): selector.SelectSelector(
+            selector.SelectSelectorConfig(options=choices, mode=selector.SelectSelectorMode.DROPDOWN),
+        )})
+        return self.async_show_form(step_id=step, data_schema=schema, errors=errors)
 
     async def async_step_init(self, user_input=None):
-        entry = self.config_entry
+        return self.async_show_menu(
+            step_id="init", menu_options=["add_watch", "remove_watch", "reject_match", "stores", "settings"],
+        )
+
+    async def async_step_settings(self, user_input=None):
         if user_input is not None:
-            return self.async_create_entry(data={**entry.options, **user_input})
+            return self._save_options(**user_input)
         try:
-            chains = await async_get_client(self.hass, entry.data[CONF_URL]).async_chains()
+            chains = await self._client.async_chains()
         except AddonError:
             return self.async_abort(reason="cannot_connect")
         return self.async_show_form(
-            step_id="init", data_schema=_settings_schema(self.hass, chains, entry.options),
+            step_id="settings", data_schema=_settings_schema(self.hass, chains, self.config_entry.options),
         )
+
+    async def async_step_add_watch(self, user_input=None):
+        errors = {}
+        if user_input is not None:
+            if query := user_input["query"].strip():
+                try:
+                    client = self._client
+                    result = await client.async_search(query)
+                    names = {chain["id"]: chain["name"] for chain in await client.async_chains()} if result["offers"] else {}
+                except AddonError:
+                    errors["base"] = "cannot_connect"
+                else:
+                    self._query = query
+                    offers = {offer["product_key"]: offer for offer in result["offers"]}
+                    self._offers = [_choice(_NEED, f"Будь-який товар: {query}")]
+                    for key, offer in offers.items():
+                        chain = names.get(offer["chain"], offer["chain"])
+                        self._offers.append(_choice(key, f"{offer['title']} — {offer['price']:.2f} ₴ ({chain})"))
+                    return await self.async_step_choose_product()
+            else:
+                errors["query"] = "invalid_query"
+        schema = vol.Schema({vol.Required("query"): selector.TextSelector()})
+        return self.async_show_form(step_id="add_watch", data_schema=schema, errors=errors)
+
+    async def async_step_choose_product(self, user_input=None):
+        errors = {}
+        if user_input is not None:
+            key = user_input["product_key"]
+            payload = {"kind": "need", "query": self._query} if key == _NEED else {"kind": "product", "product_key": key}
+            try:
+                await self._client.async_add_watch(payload)
+            except AddonError:
+                errors["base"] = "cannot_update_watch"
+            else:
+                return await self._refresh_watches()
+        return self._select("choose_product", "product_key", self._offers, errors=errors)
+
+    async def async_step_remove_watch(self, user_input=None):
+        errors = {}
+        if user_input is not None:
+            try:
+                await self._client.async_remove_watch(int(user_input["watch_id"]))
+            except AddonError:
+                errors["base"] = "cannot_update_watch"
+            else:
+                return await self._refresh_watches()
+        else:
+            try:
+                self._watches = await self._client.async_watchlist()
+            except AddonError:
+                return self.async_abort(reason="cannot_connect")
+        if not self._watches:
+            return self.async_abort(reason="no_watches")
+        return self._select("remove_watch", "watch_id", [_watch_choice(watch) for watch in self._watches], errors=errors)
+
+    async def async_step_reject_match(self, user_input=None):
+        if user_input is not None:
+            self._watch = self._with_alternatives[user_input["watch_id"]]
+            return await self.async_step_choose_match()
+        try:
+            watches = await self._client.async_watchlist()
+        except AddonError:
+            return self.async_abort(reason="cannot_connect")
+        self._with_alternatives = {str(watch["id"]): watch for watch in watches if _alternatives(watch)}
+        if not self._with_alternatives:
+            return self.async_abort(reason="no_matches")
+        return self._select("reject_match", "watch_id", [_watch_choice(watch) for watch in self._with_alternatives.values()])
+
+    async def async_step_choose_match(self, user_input=None):
+        errors = {}
+        if user_input is not None:
+            try:
+                await self._client.async_reject_match(self._watch["id"], user_input["product_key"])
+            except AddonError:
+                errors["base"] = "cannot_update_watch"
+            else:
+                return await self._refresh_watches()
+        choices = [_choice(item["product_key"], f"{item['title']} ({item['product_key']})")
+                   for item in _alternatives(self._watch)]
+        return self._select("choose_match", "product_key", choices, errors=errors)
+
+    async def async_step_stores(self, user_input=None):
+        return self.async_show_menu(step_id="stores", menu_options=["city", "store_chain"])
+
+    async def async_step_city(self, user_input=None):
+        current = self.config_entry.options.get(CONF_CITY_OVERRIDE)
+        if user_input is not None:
+            city = user_input[CONF_CITY_OVERRIDE].strip() or None
+            if city != current:
+                return self._save_options(city_override=city, store_overrides={})
+            return self.async_create_entry(data=None)
+        schema = vol.Schema({vol.Optional(CONF_CITY_OVERRIDE, default=current or ""): selector.TextSelector()})
+        return self.async_show_form(step_id="city", data_schema=schema)
+
+    async def async_step_store_chain(self, user_input=None):
+        if user_input is not None:
+            self._chain = user_input["chain"]
+            return await self.async_step_choose_store()
+        try:
+            chains = await self._client.async_chains()
+        except AddonError:
+            return self.async_abort(reason="cannot_connect")
+        return self._select("store_chain", "chain", [_choice(chain["id"], chain["name"]) for chain in chains])
+
+    async def async_step_choose_store(self, user_input=None):
+        overrides = self.config_entry.options.get(CONF_STORE_OVERRIDES, {})
+        if user_input is not None:
+            overrides = overrides.copy()
+            store = user_input["store_id"]
+            if store == _NEAREST:
+                overrides.pop(self._chain, None)
+            else:
+                overrides[self._chain] = store.removeprefix("store:")
+            return self._save_options(store_overrides=overrides)
+        try:
+            stores = (await self._client.async_stores(chain=self._chain, all_stores=True))["stores"]
+        except AddonError:
+            return self.async_abort(reason="cannot_connect")
+        choices = [_choice(_NEAREST, "Найближчий")]
+        selected = _NEAREST
+        for store in stores:
+            store_id = f"store:{store['store_id']}"
+            choices.append(_choice(store_id, f"{store['name']} — {store['address']} ({store['distance_km']:.2f} км)"))
+            if store["manual"]:
+                selected = store_id
+        return self._select("choose_store", "store_id", choices, default=selected)

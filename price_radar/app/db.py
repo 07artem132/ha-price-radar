@@ -205,13 +205,16 @@ class Database:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'discovery'") or {}
 
-    async def catalog_refreshed_at(self, catalog: str) -> datetime | None:
+    async def catalog_refreshed_at(self, catalog: str, location: str | None) -> datetime | None:
         async with self._connection() as connection:
             return await connection.fetchval(
-                "SELECT refreshed_at FROM store_catalogs WHERE catalog = $1", catalog,
+                "SELECT refreshed_at FROM store_catalogs WHERE catalog = $1 AND location IS NOT DISTINCT FROM $2",
+                catalog, location,
             )
 
-    async def refresh_catalog(self, catalog: str, chains: list[str], stores: Sequence[Store], now: datetime) -> None:
+    async def refresh_catalog(
+        self, catalog: str, chains: list[str], stores: Sequence[Store], now: datetime, location: str | None,
+    ) -> None:
         async with self._connection() as connection, connection.transaction():
             # Магазини, що зникли, лишаються в БД разом з їхніми ціновими областями.
             await connection.execute("""
@@ -234,9 +237,9 @@ class Database:
                           for s in stores),
                 )
             await connection.execute("""
-                INSERT INTO store_catalogs (catalog, refreshed_at) VALUES ($1, $2)
-                ON CONFLICT (catalog) DO UPDATE SET refreshed_at = EXCLUDED.refreshed_at
-                """, catalog, now,
+                INSERT INTO store_catalogs (catalog, refreshed_at, location) VALUES ($1, $2, $3)
+                ON CONFLICT (catalog) DO UPDATE SET refreshed_at = EXCLUDED.refreshed_at, location = EXCLUDED.location
+                """, catalog, now, location,
             )
 
     async def active_stores(self, chains: Collection[str]) -> list[Store]:
@@ -623,14 +626,15 @@ class Database:
                             SELECT FROM watch_products wp WHERE wp.watch_id = w.id
                               AND wp.product_key = w.best->>'product_key' AND wp.role <> 'excluded'
                         ) THEN w.best END AS best,
-                    CASE WHEN w.kind = 'need' THEN ARRAY(
+                    ARRAY(
                         SELECT jsonb_build_object('product_key', cp.product_key, 'title', cp.title)
                         FROM watch_products wp JOIN products cp USING (product_key)
                         JOIN store_selection cs ON cs.chain = cp.chain
                         JOIN stores sr ON (sr.chain, sr.store_id) = (cs.chain, cs.store_id) AND sr.gone_at IS NULL
-                        WHERE wp.watch_id = w.id AND wp.role = 'candidate' AND cp.chain = ANY($1::text[])
+                        WHERE wp.watch_id = w.id AND cp.chain = ANY($1::text[])
+                          AND wp.role = CASE WHEN w.kind = 'need' THEN 'candidate' ELSE 'match' END
                         ORDER BY cp.title, cp.product_key
-                    ) END AS candidates
+                    ) AS alternatives
                 FROM watches w LEFT JOIN products p USING (product_key)
                 JOIN LATERAL (
                     SELECT array_agg(DISTINCT source ORDER BY source) AS sources
@@ -645,9 +649,10 @@ class Database:
                 """, chains,
             )
         watch_fields = ("id", "kind", "title", "product_key", "sources")
-        return [({key: row[key] for key in watch_fields + (("candidates",) if row["kind"] == "need" else ())},
+        return [({**{key: row[key] for key in watch_fields},
+                  ("candidates" if row["kind"] == "need" else "matches"): row["alternatives"]},
                  row["best"] or ({key: row[key] for key in row.keys()
-                                  if key not in ("id", "kind", "sources", "best", "candidates")}
+                                  if key not in ("id", "kind", "sources", "best", "alternatives")}
                                  if row["store_id"] is not None else None)) for row in rows]
 
     async def active_watch_products(self) -> list[tuple[str, str, str, dict[int, str | None]]]:

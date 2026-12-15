@@ -40,6 +40,9 @@ class FakeAddonClient:
         self.settings = []
         self.online = True
         self.polls = 0
+        self.offers = []
+        self.store_queries = []
+        self.next_watch = 2
 
     async def async_health(self):
         # Як і HTTP-запит, опитування віддає керування перед читанням відповіді.
@@ -50,7 +53,8 @@ class FakeAddonClient:
         return self.health.copy()
 
     async def async_chains(self):
-        return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"}, {"id": "eva", "name": "EVA"}]
+        return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"},
+                {"id": "eva", "name": "EVA"}, {"id": "silpo", "name": "Сільпо"}]
 
     async def async_set_settings(self, settings):
         self.settings.append(settings)
@@ -58,8 +62,37 @@ class FakeAddonClient:
     async def async_watchlist(self):
         return self.watches
 
-    async def async_stores(self):
+    async def async_stores(self, *, chain=None, all_stores=False):
+        if chain is not None:
+            self.store_queries.append((chain, all_stores))
+            return {**self.stores, "stores": [item for item in self.stores["stores"] if item["chain"] == chain]}
         return self.stores
+
+    async def async_search(self, query, chain=None):
+        return {"offers": [offer for offer in self.offers if query.casefold() in offer["title"].casefold()], "errors": {}}
+
+    async def async_add_watch(self, payload):
+        if payload["kind"] == "product":
+            offer = next(item for item in self.offers if item["product_key"] == payload["product_key"])
+            extra = {"title": offer["title"], "matches": [], "best": offer}
+        else:
+            extra = {"title": payload["query"], "product_key": None, "candidates": [], "best": None}
+        watch = {"id": self.next_watch, "sources": ["manual"], **payload, **extra}
+        self.next_watch += 1
+        self.watches.append(watch)
+        return watch
+
+    async def async_remove_watch(self, watch_id):
+        self.watches = [watch for watch in self.watches if watch["id"] != watch_id]
+
+    async def async_reject_match(self, watch_id, product_key):
+        watch = next(item for item in self.watches if item["id"] == watch_id)
+        field = "matches" if watch["kind"] == "product" else "candidates"
+        if product_key not in {item["product_key"] for item in watch[field]}:
+            raise self.error("candidate_not_found")
+        watch[field] = [item for item in watch[field] if item["product_key"] != product_key]
+        if watch["best"] and watch["best"].get("product_key") == product_key:
+            watch["best"] = None
 
     async def async_deals(self):
         return self.deals
@@ -152,10 +185,21 @@ async def test_real_client_reads_shared_api_contract(hass, installation, socket_
         assert received == [{**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}]
 
 
+async def select_step(hass, result, **data):
+    return await hass.config_entries.options.async_configure(result["flow_id"], data)
+
+
+async def open_options(hass, step):
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    menu = await hass.config_entries.options.async_init(entry.entry_id)
+    assert menu["type"] is FlowResultType.MENU
+    return await select_step(hass, menu, next_step_id=step)
+
+
 async def test_options_send_updated_settings(hass, addon):
     await install(hass)
+    result = await open_options(hass, "settings")
     entry, = hass.config_entries.async_entries(DOMAIN)
-    result = await hass.config_entries.options.async_init(entry.entry_id)
     settings = {"radius_km": 12, "chains": ["eva"], "min_real_discount": 32}
     notify_settings = {"notify_target": "", "quiet_hours": {"start": "23:30:00", "end": "07:30:00"}}
     result = await hass.config_entries.options.async_configure(result["flow_id"], {**settings, **notify_settings})
@@ -163,6 +207,93 @@ async def test_options_send_updated_settings(hass, addon):
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert addon.settings[-1] == {**settings, "latitude": 50.4501, "longitude": 30.5234}
     assert entry.options == {**settings, **notify_settings}
+
+
+async def test_options_search_add_and_remove_watches(hass, addon):
+    registry, _ = await install(hass)
+    addon.offers = [{**addon.watches[0]["best"], "product_key": "silpo:961183", "chain": "silpo",
+                     "title": "Крупа гречана Ситий двір ядриця", "price": 109, "stock": "in_stock"}]
+
+    result = await open_options(hass, "add_watch")
+    result = await select_step(hass, result, query="   ")
+    assert result["errors"] == {"query": "invalid_query"}
+    result = await select_step(hass, result, query=" гречана ")
+    choices = result["data_schema"].schema["product_key"].config["options"]
+    assert any(option["label"].endswith("109.00 ₴ (Сільпо)") for option in choices)
+    result = await select_step(hass, result, product_key="silpo:961183")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    watch = addon.watches[-1]
+    assert (watch["kind"], watch["product_key"]) == ("product", "silpo:961183")
+    entity_id = registry.async_get_entity_id("sensor", DOMAIN, f"watch_{watch['id']}")
+    assert hass.states.get(entity_id).state == "109"
+
+    result = await open_options(hass, "add_watch")
+    result = await select_step(hass, result, query=" сир ")
+    result = await select_step(hass, result, product_key="need")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    need = addon.watches[-1]
+    assert (need["kind"], need["query"]) == ("need", "сир")
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"watch_{need['id']}")
+
+    result = await open_options(hass, "remove_watch")
+    result = await select_step(hass, result, watch_id=str(watch["id"]))
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(entity_id) is None
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"watch_{watch['id']}") is None
+    assert len(addon.settings) == 1
+
+
+@pytest.mark.parametrize(("kind", "field"), [("need", "candidates"), ("product", "matches")])
+async def test_options_reject_selected_match(hass, addon, kind, field):
+    candidate = {"product_key": "silpo:961183", "title": "Крупа гречана"}
+    addon.watches[0].update(kind=kind, **{field: [candidate]})
+    await install(hass)
+    result = await open_options(hass, "reject_match")
+    result = await select_step(hass, result, watch_id="1")
+    result = await select_step(hass, result, product_key=candidate["product_key"])
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    result = await open_options(hass, "reject_match")
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "no_matches"
+
+
+async def test_options_choose_city_store_and_nearest(hass, addon):
+    await install(hass, store_overrides={"eva": "17"})
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    addon.stores["stores"].append({**addon.stores["stores"][0], "chain": "silpo", "store_id": "42"})
+
+    result = await open_options(hass, "stores")
+    result = await select_step(hass, result, next_step_id="city")
+    result = await select_step(hass, result, city_override=" Київ ")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert {key: addon.settings[-1][key] for key in ("city_override", "store_overrides")} == {
+        "city_override": "Київ", "store_overrides": {},
+    }
+
+    for store_id, expected in (("store:42", {"silpo": "42"}), ("nearest", {})):
+        result = await open_options(hass, "stores")
+        result = await select_step(hass, result, next_step_id="store_chain")
+        result = await select_step(hass, result, chain="silpo")
+        result = await select_step(hass, result, store_id=store_id)
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert entry.options["store_overrides"] == expected
+        assert addon.settings[-1] == {
+            **SETTINGS, "latitude": 50.4501, "longitude": 30.5234,
+            "city_override": "Київ", "store_overrides": expected,
+        }
+    assert addon.store_queries == [("silpo", True), ("silpo", True)]
+
+    result = await open_options(hass, "stores")
+    result = await select_step(hass, result, next_step_id="city")
+    await select_step(hass, result, city_override="")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert addon.settings[-1]["city_override"] is None
 
 
 async def test_cannot_connect(hass, addon):

@@ -60,7 +60,9 @@ async def test_compare_and_scan_only_share_verified_products(open_client, postgr
     deals, = (await body(client, "GET", "/api/deals"))["deals"]
     assert deals["offer"]["product_key"] == NOVUS_KEY
     assert "медіан" in deals["message"]
-    assert (await body(client, "GET", "/api/watchlist"))[0]["best"]["product_key"] == NOVUS_KEY
+    watched, = await body(client, "GET", "/api/watchlist")
+    assert watched["best"]["product_key"] == NOVUS_KEY
+    assert watched["matches"] == [{"product_key": NOVUS_KEY, "title": novus["title"]}]
     history = await body(client, "GET", "/api/history", params={"product_key": NOVUS_KEY})
     assert len(history["points"]) == 1 and history["points"][0]["price"] == 80
 
@@ -76,7 +78,9 @@ async def test_compare_and_scan_only_share_verified_products(open_client, postgr
     await drive(clock, wait_for_scan(client, last))
     retained = await body(client, "GET", "/api/history", params={"product_key": NOVUS_KEY})
     assert retained["points"] == history["points"]
-    assert (await body(client, "GET", "/api/watchlist"))[0]["best"]["product_key"] == SILPO_KEY
+    watched, = await body(client, "GET", "/api/watchlist")
+    assert watched["best"]["product_key"] == SILPO_KEY
+    assert watched["matches"] == []
 
     responses[novus_search(GTIN)] = replay_json(503, {})
     partial = await drive(clock, body(client, "GET", "/api/compare", params={"product_key": SILPO_KEY}))
