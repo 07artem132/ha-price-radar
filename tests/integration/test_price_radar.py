@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 import json
 import shutil
@@ -13,6 +14,7 @@ from homeassistant.components import persistent_notification, repairs
 from homeassistant.const import CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry, issue_registry
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from homeassistant.util import dt as dt_util
@@ -34,11 +36,14 @@ class FakeAddonClient:
         self.health = {"api_version": 1, "database": "ok", "last_scan": "2025-01-20T22:30:04+00:00"}
         self.watches = golden("watchlist")
         self.stores = golden("stores")
+        self.deals = {"deals": [], "fakes": []}
         self.settings = []
         self.online = True
         self.polls = 0
 
     async def async_health(self):
+        # Як і HTTP-запит, опитування віддає керування перед читанням відповіді.
+        await asyncio.sleep(0)
         self.polls += 1
         if not self.online:
             raise self.error("cannot_connect")
@@ -55,6 +60,9 @@ class FakeAddonClient:
 
     async def async_stores(self):
         return self.stores
+
+    async def async_deals(self):
+        return self.deals
 
 
 @pytest.fixture
@@ -80,9 +88,9 @@ def addon(installation, monkeypatch):
     return fake
 
 
-async def install(hass, url=URL):
+async def install(hass, url=URL, **options):
     entry = MockConfigEntry(domain=DOMAIN, title="Ціновий радар", unique_id=DOMAIN,
-                            data={CONF_URL: url}, options=SETTINGS)
+                            data={CONF_URL: url}, options={**SETTINGS, **options})
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -117,6 +125,7 @@ async def test_real_client_reads_shared_api_contract(hass, installation, socket_
         "/health": {"api_version": 1, "database": "ok", "last_scan": "2025-01-20T22:30:04+00:00"},
         "/api/watchlist": golden("watchlist"),
         "/api/stores": golden("stores"),
+        "/api/deals": golden("deals"),
     }
     received = []
 
@@ -132,8 +141,14 @@ async def test_real_client_reads_shared_api_contract(hass, installation, socket_
         server.router.add_get(route, get_payload)
     server.router.add_post("/api/settings", post_settings)
     async with TestServer(server) as endpoint:
-        _, watch_id = await install(hass, str(endpoint.make_url("/")))
+        registry, watch_id = await install(hass, str(endpoint.make_url("/")))
         assert hass.states.get(watch_id).state == "90.0"
+        deals_id = registry.async_get_entity_id("sensor", DOMAIN, "deals")
+        state = hass.states.get(deals_id)
+        assert state.state == "1"
+        deal, = state.attributes["deals"]
+        assert deal["product_url"] == responses["/api/deals"]["deals"][0]["offer"]["url"]
+        assert deal["image_url"] == responses["/api/deals"]["deals"][0]["offer"]["image"]
         assert received == [{**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}]
 
 
@@ -142,10 +157,12 @@ async def test_options_send_updated_settings(hass, addon):
     entry, = hass.config_entries.async_entries(DOMAIN)
     result = await hass.config_entries.options.async_init(entry.entry_id)
     settings = {"radius_km": 12, "chains": ["eva"], "min_real_discount": 32}
-    result = await hass.config_entries.options.async_configure(result["flow_id"], settings)
+    notify_settings = {"notify_target": "", "quiet_hours": {"start": "23:30:00", "end": "07:30:00"}}
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {**settings, **notify_settings})
     await hass.async_block_till_done(wait_background_tasks=True)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert addon.settings[-1] == {**settings, "latitude": 50.4501, "longitude": 30.5234}
+    assert entry.options == {**settings, **notify_settings}
 
 
 async def test_cannot_connect(hass, addon):
@@ -164,9 +181,167 @@ async def tick(hass, frozen, minutes):
 
 
 @pytest.fixture
-def frozen():
+def frozen(hass, monkeypatch):
+    monkeypatch.setattr(hass.config, "time_zone", "UTC")
     with freeze_time("2025-01-21T00:00:00Z", real_asyncio=True) as clock:
         yield clock
+
+
+@pytest.fixture
+def notices(hass):
+    received = {}
+    persistent_notification.async_register_callback(hass, lambda _event, items: received.update(items))
+    return received
+
+
+def listen_to_deals(hass):
+    events = []
+
+    @callback
+    def append(event):
+        events.append(dict(event.data))
+
+    hass.bus.async_listen("price_radar_deal", append)
+    return events
+
+
+def snapshot(addon, *, deals=(), fakes=()):
+    addon.deals = {"deals": list(deals), "fakes": list(fakes)}
+    addon.health["last_scan"] = dt_util.utcnow().isoformat()
+
+
+def new_price(deal, price):
+    return {**deal, "id": f"{deal['id'].rsplit('@', 1)[0]}@{price}",
+            "offer": {**deal["offer"], "price": float(price)},
+            "message_parts": [
+                {**part, "text": part["text"].replace("79.90 ₴", f"{price} ₴")}
+                for part in deal["message_parts"]
+            ]}
+
+
+async def test_notify_entity_deduplicates_after_reload_and_renews(hass, addon, frozen, notices):
+    frozen.move_to("2025-01-21T09:00:00Z")
+    sent = []
+    hass.states.async_set("notify.rozumnii_dim", "unknown")
+    hass.services.async_register("notify", "send_message", lambda call: sent.append(dict(call.data)))
+    events = listen_to_deals(hass)
+    deal, = golden("deals")["deals"]
+    second = new_price(deal, "74.90")
+    fake = {**deal, "id": "fake", "message_parts": [{"style": "plain", "text": "нечесна знижка"}]}
+    snapshot(addon, deals=[deal, second], fakes=[fake])
+    await install(hass)
+    notice = notices["price_radar_deals"]
+    assert notice["title"] == "Ціновий радар: 2 вигідні пропозиції"
+    assert "Не ведіться" in notice["message"] and "нечесна знижка" in notice["message"]
+    assert r"**Сир 3\*200г \[x\] \| \~ \` — онлайн-ціна 79.90 ₴**" in notice["message"]
+    assert f"[Відкрити на сайті METRO]({deal['offer']['url']})" in notice["message"]
+    assert len(sent) == 1
+    assert sent[0]["entity_id"] == "notify.rozumnii_dim"
+    assert "Сир 3*200г [x] | ~ ` — онлайн-ціна 79.90 ₴" in sent[0]["message"]
+    assert "**" not in sent[0]["message"]
+    assert "нечесна знижка" not in sent[0]["message"]
+    assert sent[0]["message"].splitlines().count(deal["offer"]["url"]) == 2
+    assert len(events) == 2 and {event["id"] for event in events} == {deal["id"], second["id"]}
+    assert events[0]["evaluation"] == deal["evaluation"]
+    assert events[0]["image_url"] == deal["offer"]["image"]
+    assert events[0]["product_url"] == deal["offer"]["url"]
+
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert len(sent) == 1 and len(events) == 2
+
+    snapshot(addon)
+    await tick(hass, frozen, 30)
+    addon.online = False
+    await tick(hass, frozen, 8 * 24 * 60)
+    assert len(sent) == 1 and len(events) == 2
+    addon.online = True
+    snapshot(addon, deals=[deal])
+    await tick(hass, frozen, 30)
+    assert len(sent) == 2 and len(events) == 3
+
+
+async def test_quiet_hours_queue_survives_reload_and_batches_at_end(hass, addon, frozen, monkeypatch, notices):
+    monkeypatch.setattr(hass.config, "time_zone", "Europe/Kyiv")
+    frozen.move_to("2025-01-21T21:10:00Z")
+    sent = []
+    hass.services.async_register("notify", "signal", lambda call: sent.append(dict(call.data)))
+    events = listen_to_deals(hass)
+    deal, = golden("deals")["deals"]
+    snapshot(addon, deals=[deal])
+    await install(hass, notify_target="notify.signal")
+    assert "price_radar_deals" not in notices and sent == events == []
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    second = new_price(deal, "74.90")
+    snapshot(addon, deals=[deal, second])
+    await tick(hass, frozen, 8 * 60 + 40)
+    assert "price_radar_deals" not in notices and sent == events == []
+    await tick(hass, frozen, 30)
+    assert len(sent) == 1 and "entity_id" not in sent[0]
+    assert "79.90 ₴" in sent[0]["message"] and "74.90 ₴" in sent[0]["message"]
+    assert len(events) == 2 and {event["id"] for event in events} == {deal["id"], second["id"]}
+
+
+@pytest.mark.parametrize("legacy_error", [False, True])
+async def test_unavailable_notify_keeps_notice_and_event(hass, addon, frozen, caplog, legacy_error, notices):
+    frozen.move_to("2025-01-21T09:00:00Z")
+
+    @callback
+    def broken_service(_call):
+        raise HomeAssistantError("Служба недоступна")
+
+    if legacy_error:
+        hass.services.async_register("notify", "missing", broken_service)
+    events = listen_to_deals(hass)
+    deal, = golden("deals")["deals"]
+    snapshot(addon, deals=[deal])
+    await install(hass, notify_target="notify.missing")
+    assert "79.90 ₴" in notices["price_radar_deals"]["message"]
+    assert [event["id"] for event in events] == [deal["id"]]
+    assert "notify.missing" in caplog.text
+
+
+def test_render_plain_styled_and_markdown(installation):
+    render = importlib.import_module("custom_components.price_radar.notify_send").render
+    deal, = golden("deals")["deals"]
+    title = deal["offer"]["title"]
+    assert render(deal) == deal["message"]
+    styled = render(deal, styled=True)
+    assert r"**Сир 3\*200г \[x\] \| \~ \` — онлайн-ціна 79.90 ₴**" in styled
+    assert "\n**реально −20.1% від звичної 100.00 ₴** (заявлено −27.4%)" in styled
+    assert styled.splitlines()[-1] == deal["offer"]["url"]
+
+    # Старий знімок не видається за поличну ціну, а посилання не ламає markdown.
+    deal["message_parts"][0]["text"] = f"{title} — 79.90 ₴"
+    deal["message_parts"][-1]["href"] = "https://example.com/сир(новий)"
+    markdown = render(deal, markdown=True)
+    assert "онлайн-ціна 79.90 ₴" in markdown
+    assert "[Відкрити на сайті METRO](https://example.com/%D1%81%D0%B8%D1%80%28" in markdown
+    deal["message_parts"][-1]["href"] = "javascript:evil()"
+    assert "javascript:" not in render(deal, markdown=True)
+
+
+async def test_sensor_keeps_addon_evaluation_and_caps_deal_attributes(hass, addon, frozen):
+    evaluation = {"verdict": "normal", "flags": [], "reasons": ["звична ціна"],
+                  "ref_price": 100, "real_pct": 1, "claimed_pct": None, "history_days": 31,
+                  "min_price_90d": 80, "pre_promo_min": 95, "score": 0.36}
+    addon.watches[0]["best"]["evaluation"] = evaluation
+    deal, = golden("deals")["deals"]
+    many = [new_price(deal, f"{price}.90") for price in range(22)]
+    snapshot(addon, deals=many, fakes=many)
+    registry, watch_id = await install(hass)
+    watch = hass.states.get(watch_id)
+    assert {key: watch.attributes[key] for key in evaluation} == evaluation
+    for unique_id, attribute in (("deals", "deals"), ("fake_discounts", "fakes")):
+        state = hass.states.get(registry.async_get_entity_id("sensor", DOMAIN, unique_id))
+        assert state.state == "22"
+        listed = many[:20] if attribute == "deals" else many
+        assert [item["id"] for item in state.attributes[attribute]] == [item["id"] for item in listed]
+        assert attribute in state.state_info["unrecorded_attributes"]
 
 
 async def test_watch_survives_catalogue_and_connection_failures(hass, addon, frozen):

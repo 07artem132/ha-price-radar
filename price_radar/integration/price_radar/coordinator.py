@@ -11,7 +11,8 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .client import AddonClient, AddonError
-from .const import DEFAULT_SETTINGS, NAME
+from .const import DEFAULT_SETTINGS, NAME, PRICE_LABEL
+from .notifications import RadarNotifications
 from .repairs import RadarRepairs
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,13 +26,22 @@ class RadarData:
     health: dict
     watches: dict[int, dict]
     stores: dict[tuple[str, str], dict]
+    deals: list[dict]
+    fakes: list[dict]
+
+
+def _deal_details(deal: dict) -> dict:
+    offer = deal["offer"]
+    return {**deal, "image_url": offer.get("image"), "product_url": offer.get("url"), "price_label": PRICE_LABEL}
 
 
 class RadarCoordinator(DataUpdateCoordinator[RadarData]):
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, client: AddonClient, repairs: RadarRepairs) -> None:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, client: AddonClient,
+                 repairs: RadarRepairs, notifications: RadarNotifications) -> None:
         super().__init__(hass, _LOGGER, name=NAME, config_entry=entry, update_interval=POLL_INTERVAL, always_update=False)
         self.client = client
         self.repairs = repairs
+        self._notifications = notifications
         self._settings = {key: entry.options.get(key, default) for key, default in DEFAULT_SETTINGS.items()}
         self._settings_pending = True
         self._last_success = None
@@ -50,7 +60,9 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
                     **self._settings, "latitude": self.hass.config.latitude, "longitude": self.hass.config.longitude,
                 })
                 self._settings_pending = False
-            watches, stores = await asyncio.gather(self.client.async_watchlist(), self.client.async_stores())
+            watches, stores, snapshot = await asyncio.gather(
+                self.client.async_watchlist(), self.client.async_stores(), self.client.async_deals(),
+            )
         except AddonError as error:
             self.update_interval = RETRY_INTERVALS[self._retry]
             self._retry = min(self._retry + 1, len(RETRY_INTERVALS) - 1)
@@ -63,5 +75,8 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         self._retry = 0
         self.update_interval = POLL_INTERVAL
         self._last_success = dt_util.utcnow()
+        deals = [_deal_details(deal) for deal in snapshot["deals"]]
+        fakes = [_deal_details(fake) for fake in snapshot["fakes"]]
+        await self._notifications.async_update(health.get("last_scan"), deals, fakes)
         return RadarData(health, {watch["id"]: watch for watch in watches},
-                         {(store["chain"], store["store_id"]): store for store in stores["stores"]})
+                         {(store["chain"], store["store_id"]): store for store in stores["stores"]}, deals, fakes)

@@ -151,11 +151,11 @@ class Scheduler:
                 selected.append(best)
             for offer, evaluation in selected:
                 store = stores[(offer.chain, offer.store_id)]
-                message, parts = messages(offer, evaluation, store,
-                                          chain_name=self._discovery.registry[offer.chain].name,
+                chain_name = self._discovery.registry[offer.chain].name
+                message, parts = messages(offer, evaluation, store, chain_name=chain_name,
                                           distance_km=distance_km(home, (store.lat, store.lon)))
                 snapshots.append({"id": deal_id(offer), "watch_id": watch_id, "offer": offer_payload(offer),
-                                  "evaluation": evaluation_payload(evaluation), "habitual": False,
+                                  "evaluation": evaluation_payload(evaluation), "habitual": False, "chain_name": chain_name,
                                   "purchase": None, "message": message, "message_parts": parts})
         return snapshots, winners
 
