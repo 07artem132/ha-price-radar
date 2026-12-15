@@ -11,8 +11,6 @@ from price_radar.app.providers import create_registry
 from price_radar.app.providers.base import ProviderError
 
 from test_price_collection import scan, wait_for_scan
-from test_providers import FIXTURES as ZAKAZ_FIXTURES
-from test_providers import ROOT as ZAKAZ_ROOT
 from test_providers import replay_json, run_with_clock
 from test_store_discovery import CENTER, body, drive, health, open_ready
 
@@ -130,9 +128,7 @@ async def test_empty_catalog_is_not_a_missing_product(silpo, clock):
 
 
 async def test_selection_skips_empty_silpo_catalog(open_client, postgres_dsn, clock):
-    zakaz = json.loads((ZAKAZ_FIXTURES / "catalog.json").read_text(encoding="utf-8"))
-    responses = {**catalog(), control(LOCAL): replay_json(200, {"items": []}), control(OTHER): catalog_ready(OTHER),
-                 ("GET", ZAKAZ_ROOT): replay_json(200, zakaz)}
+    responses = {**catalog(), control(LOCAL): replay_json(200, {"items": []}), control(OTHER): catalog_ready(OTHER)}
     client = await open_ready(open_client, postgres_dsn, ReplayTransport(responses))
     assert {"id": "silpo", "name": "Сільпо"} in await body(client, "GET", "/api/chains")
     result = await drive(clock, body(client, "POST", "/api/settings", json={**CENTER, "chains": ["silpo"]}))

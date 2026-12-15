@@ -1,11 +1,15 @@
 """Місто дому й відстань до магазину, незалежні від провайдерів."""
 
+from __future__ import annotations
+
 import json
 from functools import cache
 from math import asin, cos, radians, sin, sqrt
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .providers.base import Coordinates
+if TYPE_CHECKING:
+    from .providers.base import Coordinates
 
 
 def distance_km(a: Coordinates, b: Coordinates) -> float:

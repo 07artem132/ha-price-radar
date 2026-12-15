@@ -106,7 +106,7 @@
 Залежить від: 6. Демо: `/api/search` показує ціну Varus з чинною акцією конкретного магазину, не регіональну ціну. HITL: ні.
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
-- [ ] 7b.1 S3 для Varus → `providers/varus.py`: `tms_city`/`tms_shop` (`PICKUP`, без darkhub), пошук multisearch з перечитуванням публічної конфігурації, `product_v2` з `sqpp_data_<shop>`, `special_price` лише в межах дат Europe/Kyiv, `qty`/`in_stock`; `url` з `url_path`, `image` зі `sku`/`fv_image_timestamp`, `conditional_offer` за спільним контрактом. Прибрати Varus з провайдера zakaz.ua.
+- [x] 7b.1 S3 для Varus → `providers/varus.py`: `tms_city`/`tms_shop` (`PICKUP`, без darkhub), пошук multisearch з перечитуванням публічної конфігурації, `product_v2` з `sqpp_data_<shop>`, `special_price` лише в межах дат Europe/Kyiv, `qty`/`in_stock`; `url` з `url_path`, `image` зі `sku`/`fv_image_timestamp`, `conditional_offer` за спільним контрактом. Прибрати Varus з провайдера zakaz.ua.
 
 ## 7c. Аврора → історія мережі, наявність у магазині
 
