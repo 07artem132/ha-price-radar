@@ -45,6 +45,7 @@
           "add_watch": "Add product",
           "remove_watch": "Remove watch",
           "reject_match": "Reject incorrect match",
+          "import_receipt": "Import receipt",
           "stores": "Stores",
           "settings": "Settings"
         }
@@ -68,6 +69,19 @@
       "choose_match": {
         "title": "Choose an incorrect match or candidate",
         "data": {"product_key": "Match or candidate"}
+      },
+      "import_receipt": {
+        "title": "Import receipt",
+        "description": "Paste the receipt text or a link to a public Checkbox electronic receipt.",
+        "data": {"text": "Receipt text", "url": "Checkbox link"}
+      },
+      "receipt_summary": {
+        "title": "Receipt imported",
+        "description": "Recognized items:\n\n{items}"
+      },
+      "receipt_duplicate": {
+        "title": "Receipt already imported",
+        "description": "These purchases are already recorded. Recognized items:\n\n{items}"
       },
       "stores": {
         "title": "Stores",
@@ -112,6 +126,8 @@
     "error": {
       "cannot_connect": "Could not connect to the Price Radar add-on.",
       "invalid_query": "Enter a product name or a general need.",
+      "invalid_receipt_input": "Provide either the receipt text or the Checkbox link, not both.",
+      "cannot_import_receipt": "Could not import the receipt. Check the text or Checkbox link and the add-on status.",
       "cannot_update_watch": "Could not update the watch. Try again or reopen the form."
     },
     "abort": {
@@ -153,6 +169,14 @@
       "fields": {
         "watch_id": {"name": "Watch ID", "description": "Numeric identifier of the watch."},
         "product_key": {"name": "Product key", "description": "The product_key value of the match or candidate."}
+      }
+    },
+    "import_receipt": {
+      "name": "Import receipt",
+      "description": "Imports purchases from a receipt. Provide exactly one field. Returns recognized items when a response is requested.",
+      "fields": {
+        "text": {"name": "Receipt text", "description": "Copied receipt text."},
+        "url": {"name": "Checkbox link", "description": "Link to a public Checkbox electronic receipt."}
       }
     },
     "scan_now": {"name": "Scan now", "description": "Starts an extra scan unless one is already running."}

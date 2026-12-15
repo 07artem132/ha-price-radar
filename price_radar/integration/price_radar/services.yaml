@@ -46,4 +46,15 @@ reject_match:
       selector:
         text:
 
+import_receipt:
+  fields:
+    text:
+      selector:
+        text:
+          multiline: true
+    url:
+      selector:
+        text:
+          type: url
+
 scan_now: {}

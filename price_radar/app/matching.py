@@ -12,6 +12,7 @@ from .needs import NeedQuery
 from .normalize import gtin13
 from .product_identity import ProductIdentity, brand_dictionary, fuzzy_score
 from .providers.base import Offer, ProviderError, Store
+from .purchases import Habit, PurchaseStats
 
 MATCH_INTERVAL = timedelta(days=7)
 SEARCH_LIMIT = 20
@@ -179,12 +180,16 @@ class Matching:
 
     async def refresh_needs(self, stores: Sequence[Store],
                             due: Sequence[tuple[int, str, str | None, list[str]]]) -> None:
+        today = self._clock.today()
+        purchases = await self._db.purchases_for([watch_id for watch_id, *_ in due], today)
         for watch_id, title, old_unit, rejected in due:
             errors = {}
             groups = await self._search_selected(stores, title, errors)
             if len(errors) == len(stores):
                 continue
-            unit, offers = NeedQuery(title).select((offer for group in groups for offer in group), set(rejected))
+            habit = Habit(purchases.get(watch_id, ()), today)
+            unit, offers = NeedQuery(title).select((offer for group in groups for offer in group), set(rejected),
+                                                   habitual=habit.matches)
             if unit is None and errors:
                 unit = old_unit
             # Невідповідь не означає, що кандидати магазину зникли.
@@ -234,7 +239,8 @@ class Matching:
                     await self._db.record_observation(offer, self._clock.now())
                     observed.append((offer, store))
 
-    async def evaluate_groups(self, groups: dict[int, list[Offer]]) -> dict[int, list[tuple[Offer, Evaluation]]]:
+    async def evaluate_groups(self, groups: dict[int, list[Offer]], purchases: dict[int, PurchaseStats]
+                              ) -> dict[int, list[tuple[Offer, Evaluation]]]:
         today = self._clock.today()
         settings = await self._db.discovery_settings()
         threshold = settings.get("min_real_discount", DEFAULT_MIN_REAL_DISCOUNT)
@@ -247,7 +253,7 @@ class Matching:
                 if scope not in histories:
                     histories[scope] = await self._db.history(*scope, today)
                 result = evaluate(offer, histories[scope], today=today, min_real_discount=threshold,
-                                  peers=offers, chain_names=self._names)
+                                  peers=offers, chain_names=self._names, purchase=purchases.get(group))
                 evaluated.append((offer, result))
             results[group] = evaluated
         return results

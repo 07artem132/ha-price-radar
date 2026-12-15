@@ -16,8 +16,11 @@ import asyncpg
 from .analysis import PricePoint
 from .clock import KYIV, Clock
 from .http import HostPause
+from .needs import NeedQuery
 from .product_identity import ProductIdentity
 from .providers.base import Offer, Stock, Store
+from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
+from .receipts import Receipt, ReceiptItem
 
 LOGGER = logging.getLogger(__name__)
 MIGRATIONS = Path(__file__).with_name("migrations")
@@ -387,6 +390,7 @@ class Database:
 
     async def add_need_watch(self, title: str, query_norm: str, now: datetime) -> dict:
         async with self._connection() as connection, connection.transaction():
+            await self._lock_watch_lifecycle(connection)
             watch = await connection.fetchrow("""
                 INSERT INTO watches (kind, title, query_norm, created_at)
                 VALUES ('need', $1, $2, $3)
@@ -398,6 +402,104 @@ class Database:
 
     async def _lock_watch_lifecycle(self, connection: asyncpg.Connection) -> None:
         await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('watches'))", self._schema)
+
+    async def import_receipt(self, receipt: Receipt) -> tuple[str, bool, Sequence[ReceiptItem]]:
+        now = self._clock.now()
+        today = now.astimezone(KYIV).date()
+        async with self._connection() as connection, connection.transaction():
+            await self._lock_watch_lifecycle(connection)
+            receipt_id = await connection.fetchval("""
+                INSERT INTO receipts (id, fiscal_key, hash, imported_at, store_text)
+                VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING id
+                """, receipt.id, receipt.fiscal_key, receipt.hash, now, receipt.store_text)
+            if receipt_id is None:
+                existing = await connection.fetchval("""
+                    SELECT id FROM receipts WHERE id = $1 OR fiscal_key = $2 OR hash = $3
+                    ORDER BY (id = $1) DESC, id LIMIT 1
+                    """, receipt.id, receipt.fiscal_key, receipt.hash)
+                rows = await connection.fetch("""
+                    SELECT title, qty, price, total FROM purchases WHERE receipt_id = $1 ORDER BY line_no
+                    """, existing)
+                return existing, True, [ReceiptItem(*row) for row in rows]
+
+            needs = [NeedQuery(title) for title, in await connection.fetch("""
+                SELECT title FROM watches w WHERE kind = 'need'
+                  AND (dismissed OR EXISTS (SELECT FROM watch_sources WHERE watch_id = w.id))
+                """)]
+            products = {}
+            for key, title in await connection.fetch("""
+                SELECT DISTINCT p.product_key, p.title FROM watch_products wp
+                JOIN products p USING (product_key) JOIN watches w ON w.id = wp.watch_id
+                WHERE w.kind = 'product' AND NOT w.dismissed AND wp.role <> 'excluded'
+                  AND EXISTS (SELECT FROM watch_sources WHERE watch_id = w.id)
+                ORDER BY p.product_key
+                """):
+                products.setdefault(title_key(title), key)
+
+            day = receipt.day or today
+            positions = []
+            unmatched = {}
+            for index, item in enumerate(receipt.items):
+                normalized, need = title_key(item.title), purchase_name(item.title)
+                key = products.get(normalized)
+                positions.append((receipt_id, index, day, item.title, normalized, need.normalized,
+                                  item.qty, item.price, item.total, key))
+                if key is None and need.normalized and not any(n.matches(item.title) for n in needs):
+                    unmatched[need.normalized] = need
+            await connection.executemany("""
+                INSERT INTO purchases (receipt_id, line_no, day, title, title_norm, title_key, qty, price, total, product_key)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                """, positions)
+            cutoff = today - timedelta(days=LEARNING_DAYS)
+            if unmatched and cutoff <= day <= today:
+                eligible = await connection.fetch("""
+                    SELECT title_key FROM purchases
+                    WHERE title_key = ANY($1::text[]) AND day BETWEEN $2 AND $3
+                    GROUP BY title_key HAVING count(DISTINCT receipt_id) >= 2 ORDER BY title_key
+                    """, list(unmatched), cutoff, today)
+                await connection.executemany("""
+                    WITH learned AS (
+                        INSERT INTO watches (kind, title, query_norm, created_at)
+                        VALUES ('need', $1, $2, $3)
+                        ON CONFLICT (query_norm) DO NOTHING
+                        RETURNING id
+                    )
+                    INSERT INTO watch_sources (watch_id, source, ref, added_at)
+                    SELECT id, 'receipt', $4, $3 FROM learned
+                    UNION ALL
+                    SELECT id, 'receipt', $4, $3 FROM watches WHERE query_norm = $2 AND NOT dismissed
+                    ON CONFLICT DO NOTHING
+                    """, ((unmatched[key].title, key, now, receipt_id) for key, in eligible))
+        return receipt_id, False, receipt.items
+
+    async def purchases_for(self, watch_ids: Collection[int], today: date) -> dict[int, list[Purchase]]:
+        if not watch_ids:
+            return {}
+        async with self._connection() as connection:
+            bought = [Purchase(*row) for row in await connection.fetch("""
+                SELECT title, title_norm, title_key, day, price, product_key FROM purchases WHERE day <= $1
+                """, today)]
+            if not bought:
+                return {}
+            watches = await connection.fetch("""
+                SELECT w.id, w.kind, w.title, ARRAY(
+                    SELECT p.title FROM watch_products wp JOIN products p USING (product_key)
+                    WHERE wp.watch_id = w.id AND wp.role <> 'excluded'
+                ), ARRAY(
+                    SELECT wp.product_key FROM watch_products wp
+                    WHERE wp.watch_id = w.id AND wp.role <> 'excluded'
+                )
+                FROM watches w WHERE w.id = ANY($1::bigint[]) AND NOT w.dismissed
+                """, list(watch_ids))
+        results = {}
+        for watch_id, kind, title, titles, keys in watches:
+            if kind == "need":
+                need = NeedQuery(title)
+                results[watch_id] = [row for row in bought if need.matches(row.title)]
+            else:
+                names, keys = {title_key(value) for value in titles}, set(keys)
+                results[watch_id] = [row for row in bought if row.product_key in keys or row.title_norm in names]
+        return results
 
     async def sync_shopping(self, needs: Mapping[str, str], now: datetime) -> None:
         queries = list(needs)
@@ -494,11 +596,12 @@ class Database:
                     WHERE watch_id = $1 AND product_key = $2
                     """, watch_id, key, now,
                 )
-                await connection.execute("UPDATE watches SET best = NULL WHERE id = $1", watch_id)
+                await connection.execute("UPDATE watches SET best = NULL, best_habitual = NULL WHERE id = $1", watch_id)
             return role in ("candidate", "match", "excluded")
 
     async def add_product_watch(self, product_key: str, now: datetime) -> dict | None:
         async with self._connection() as connection, connection.transaction():
+            await self._lock_watch_lifecycle(connection)
             watch = await connection.fetchrow("""
                 INSERT INTO watches (kind, title, product_key, created_at)
                 SELECT 'product', title, product_key, $2 FROM products WHERE product_key = $1
@@ -519,7 +622,7 @@ class Database:
         async with self._connection() as connection, connection.transaction():
             await self._lock_watch_lifecycle(connection)
             found = await connection.fetchval("""
-                UPDATE watches SET dismissed = true, best = NULL,
+                UPDATE watches SET dismissed = true, best = NULL, best_habitual = NULL,
                     dismissed_in_todo = (
                         SELECT true FROM watch_sources WHERE watch_id = $1 AND source = 'todo' LIMIT 1
                     )
@@ -630,23 +733,16 @@ class Database:
                 """,
             )
 
-    async def watchlist(self, chains: Collection[str]) -> list[tuple[dict, dict | None]]:
+    async def watchlist(self, chains: Collection[str]) -> list[dict]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
                 SELECT w.id, w.kind, w.title, w.product_key, source_set.sources,
                     p.chain, p.product_id, p.brand, p.size_value, p.size_unit, p.ean, p.url, p.image, p.category,
                     o.store_id, o.price, o.old_price, o.unit_price, o.unit_price_unit, o.stock, o.stock_qty,
                     o.conditional_offer, o.seen_at, o.not_found_since,
-                    CASE WHEN chosen.store_id IS NOT NULL AND ref.gone_at IS NULL
-                        AND EXISTS (
-                            SELECT FROM watch_products wp WHERE wp.watch_id = w.id
-                              AND wp.product_key = w.best->>'product_key' AND wp.role <> 'excluded'
-                        ) THEN CASE WHEN latest.product_key IS NOT NULL
-                            THEN w.best || jsonb_build_object('stock', latest.stock, 'stock_qty', latest.stock_qty)
-                            ELSE w.best END
-                    END AS best,
+                    winners.payload AS winners,
                     ARRAY(
-                        SELECT jsonb_build_object('product_key', cp.product_key, 'title', cp.title)
+                        SELECT jsonb_build_object('product_key', cp.product_key, 'title', cp.title, 'brand', cp.brand)
                         FROM watch_products wp JOIN products cp USING (product_key)
                         JOIN store_selection cs ON cs.chain = cp.chain
                         JOIN stores sr ON (sr.chain, sr.store_id) = (cs.chain, cs.store_id) AND sr.gone_at IS NULL
@@ -661,20 +757,33 @@ class Database:
                 ) source_set ON true
                 LEFT JOIN store_selection s ON s.chain = p.chain AND s.chain = ANY($1::text[])
                 LEFT JOIN offers o ON o.product_key = p.product_key AND o.store_id = s.store_id
-                LEFT JOIN store_selection chosen ON chosen.chain = w.best->>'chain'
-                    AND chosen.chain = ANY($1::text[]) AND chosen.store_id = w.best->>'store_id'
-                LEFT JOIN stores ref ON (ref.chain, ref.store_id) = (chosen.chain, chosen.store_id)
-                LEFT JOIN offers latest ON latest.product_key = w.best->>'product_key'
-                    AND latest.store_id = chosen.store_id
+                LEFT JOIN LATERAL (
+                    SELECT jsonb_object_agg(slot, payload || CASE WHEN latest.product_key IS NOT NULL
+                        THEN jsonb_build_object('stock', latest.stock, 'stock_qty', latest.stock_qty)
+                        ELSE '{}'::jsonb END) AS payload
+                    FROM (VALUES ('best', w.best), ('best_habitual', w.best_habitual)) AS outcome(slot, payload)
+                    JOIN watch_products wp ON wp.watch_id = w.id AND wp.product_key = payload->>'product_key'
+                        AND wp.role <> 'excluded'
+                    JOIN store_selection chosen ON chosen.chain = payload->>'chain'
+                        AND chosen.chain = ANY($1::text[]) AND chosen.store_id = payload->>'store_id'
+                    JOIN stores ref ON (ref.chain, ref.store_id) = (chosen.chain, chosen.store_id) AND ref.gone_at IS NULL
+                    LEFT JOIN offers latest ON latest.product_key = wp.product_key AND latest.store_id = chosen.store_id
+                ) winners ON true
                 WHERE NOT w.dismissed ORDER BY w.id
                 """, chains,
             )
         watch_fields = ("id", "kind", "title", "product_key", "sources")
-        return [({**{key: row[key] for key in watch_fields},
-                  ("candidates" if row["kind"] == "need" else "matches"): row["alternatives"]},
-                 row["best"] or ({key: row[key] for key in row.keys()
-                                  if key not in ("id", "kind", "sources", "best", "alternatives")}
-                                 if row["store_id"] is not None else None)) for row in rows]
+        result = []
+        for row in rows:
+            winners = row["winners"] or {}
+            best = winners.get("best")
+            if best is None and row["store_id"] is not None:
+                best = {key: row[key] for key in row.keys()
+                        if key not in ("id", "kind", "sources", "winners", "alternatives")}
+            result.append({**{key: row[key] for key in watch_fields}, "best": best,
+                           "best_habitual": winners.get("best_habitual"),
+                           ("candidates" if row["kind"] == "need" else "matches"): row["alternatives"]})
+        return result
 
     async def active_watch_products(self) -> list[tuple[str, str, str, dict[int, str | None]]]:
         async with self._connection() as connection:
@@ -708,16 +817,18 @@ class Database:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'last_scan'")
 
-    async def finish_scan(self, now: datetime, deals: Sequence[dict], best: Mapping[int, dict]) -> None:
+    async def finish_scan(self, now: datetime, deals: Sequence[dict], best: Mapping[int, dict],
+                          best_habitual: Mapping[int, dict]) -> None:
         by_id: dict[str, list[dict]] = {}
         for deal in deals:
             by_id.setdefault(deal["id"], []).append(deal)
         async with self._connection() as connection, connection.transaction():
             await self._lock_watch_lifecycle(connection)
             await connection.execute("""
-                UPDATE watches SET best = $1::jsonb -> id::text
-                WHERE NOT dismissed AND (best IS NOT NULL OR $1::jsonb ? id::text)
-                """, best,
+                UPDATE watches SET best = $1::jsonb -> id::text, best_habitual = $2::jsonb -> id::text
+                WHERE NOT dismissed AND (best IS NOT NULL OR best_habitual IS NOT NULL
+                      OR $1::jsonb ? id::text OR $2::jsonb ? id::text)
+                """, best, best_habitual,
             )
             if by_id:
                 await connection.executemany("""
