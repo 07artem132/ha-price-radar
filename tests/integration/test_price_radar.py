@@ -6,6 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+import voluptuous as vol
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from freezegun import freeze_time
@@ -14,7 +15,7 @@ from homeassistant.components import persistent_notification, repairs
 from homeassistant.const import CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry, issue_registry
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from homeassistant.util import dt as dt_util
@@ -150,6 +151,126 @@ async def test_real_client_reads_shared_api_contract(hass, installation, socket_
         assert deal["product_url"] == responses["/api/deals"]["deals"][0]["offer"]["url"]
         assert deal["image_url"] == responses["/api/deals"]["deals"][0]["offer"]["image"]
         assert received == [{**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}]
+
+
+async def test_automation_actions_use_addon_and_refresh_sensors(hass, installation, socket_enabled, frozen):
+    watch, = golden("watchlist")
+    key = watch["product_key"]
+    health = {"api_version": 1, "database": "ok", "last_scan": "2025-01-20T22:30:04+00:00"}
+    watches = []
+    search_result = {"offers": [golden("deals")["deals"][0]["offer"]], "errors": {"silpo": "timeout"}}
+
+    async def search(request):
+        assert dict(request.query) == {"q": "гречка & рис", "chain": "metro"}
+        return web.json_response(search_result)
+
+    async def add_watch(request):
+        assert await request.json() == {"kind": "product", "product_key": key}
+        watches.append(watch)
+        return web.json_response(watch)
+
+    async def reject_match(request):
+        assert int(request.match_info["id"]) == watch["id"]
+        assert await request.json() == {"product_key": "silpo:123"}
+        watches[0] = {**watch, "best": {**watch["best"], "price": 99.0}}
+        return web.Response(status=204)
+
+    async def remove_watch(request):
+        assert int(request.match_info["id"]) == watch["id"]
+        watches.clear()
+        return web.Response(status=204)
+
+    async def scan(request):
+        health["last_scan"] = "2025-01-21T00:02:02+00:00"
+        return web.json_response({"started": True})
+
+    async def response(request):
+        return web.json_response({
+            "/health": health,
+            "/api/watchlist": watches,
+            "/api/stores": golden("stores"),
+            "/api/settings": golden("stores"),
+            "/api/deals": {"deals": [], "fakes": []},
+        }[request.path])
+
+    server = web.Application()
+    server.add_routes([
+        web.get("/health", response), web.get("/api/watchlist", response),
+        web.get("/api/stores", response), web.get("/api/deals", response),
+        web.post("/api/settings", response), web.get("/api/search", search),
+        web.post("/api/watchlist", add_watch), web.post("/api/watchlist/{id}/reject", reject_match),
+        web.delete("/api/watchlist/{id}", remove_watch), web.post("/api/scan", scan),
+    ])
+
+    async def call(action, data=None, *, return_response=False):
+        return await hass.services.async_call(DOMAIN, action, data, blocking=True, return_response=return_response)
+
+    async with TestServer(server) as endpoint:
+        registry, watch_id = await install(hass, str(endpoint.make_url("/")))
+        assert watch_id is None
+
+        with pytest.raises(ServiceValidationError):
+            await call("search", {"query": "гречка & рис", "chain": "metro"})
+        assert await call("search", {"query": " гречка & рис ", "chain": "metro"}, return_response=True) == search_result
+
+        await call("add_watch", {"product_key": key})
+        await hass.async_block_till_done()
+        watch_id = registry.async_get_entity_id("sensor", DOMAIN, "watch_1")
+        assert hass.states.get(watch_id).state == "90.0"
+
+        await call("reject_match", {"watch_id": 1, "product_key": "silpo:123"})
+        await tick(hass, frozen, 1)
+        assert hass.states.get(watch_id).state == "99.0"
+
+        await call("remove_watch", {"watch_id": 1})
+        await tick(hass, frozen, 1)
+        assert hass.states.get(watch_id) is None
+
+        await call("scan_now")
+        await tick(hass, frozen, 31)
+        scan_id = registry.async_get_entity_id("sensor", DOMAIN, "last_scan")
+        assert hass.states.get(scan_id).state == health["last_scan"] == "2025-01-21T00:02:02+00:00"
+
+        entry, = hass.config_entries.async_entries(DOMAIN)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        with pytest.raises(ServiceValidationError) as error:
+            await call("scan_now")
+        assert error.value.translation_key == "integration_not_loaded"
+
+
+async def test_add_watch_validates_input_and_creates_need(hass, installation, socket_enabled):
+    need = {"id": 1, "kind": "need", "title": "гречка", "product_key": None, "best": None, "sources": ["manual"]}
+    watches = []
+
+    async def add_watch(request):
+        assert await request.json() == {"kind": "need", "query": "гречка"}
+        watches.append(need)
+        return web.json_response(need)
+
+    async def response(request):
+        return web.json_response({
+            "/health": {"api_version": 1, "database": "ok"},
+            "/api/watchlist": watches,
+            "/api/stores": golden("stores"),
+            "/api/settings": golden("stores"),
+            "/api/deals": {"deals": [], "fakes": []},
+        }[request.path])
+
+    server = web.Application()
+    server.add_routes([
+        web.get("/health", response), web.get("/api/watchlist", response),
+        web.get("/api/stores", response), web.get("/api/deals", response),
+        web.post("/api/settings", response), web.post("/api/watchlist", add_watch),
+    ])
+    async with TestServer(server) as endpoint:
+        registry, _ = await install(hass, str(endpoint.make_url("/")))
+        for data in ({}, {"query": "  "}, {"query": "гречка", "product_key": "metro:123"}):
+            with pytest.raises(vol.Invalid):
+                await hass.services.async_call(DOMAIN, "add_watch", data, blocking=True)
+        await hass.services.async_call(DOMAIN, "add_watch", {"query": " гречка "}, blocking=True)
+        await hass.async_block_till_done()
+        watch_id = registry.async_get_entity_id("sensor", DOMAIN, "watch_1")
+        assert hass.states.get(watch_id).name.endswith("гречка")
 
 
 async def test_options_send_updated_settings(hass, addon):
