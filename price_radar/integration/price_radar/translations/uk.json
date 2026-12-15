@@ -1,3 +1,59 @@
 {
-  "title": "Ціновий радар"
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Підключення до Цінового радара",
+        "description": "Вкажіть внутрішню адресу add-on'а Ціновий радар.",
+        "data": {"url": "URL add-on'а"}
+      },
+      "hassio_confirm": {
+        "title": "Виявлено: Ціновий радар",
+        "description": "Підключити виявлений add-on Ціновий радар?"
+      },
+      "settings": {
+        "title": "Налаштування Цінового радара",
+        "data": {"radius_km": "Радіус пошуку", "chains": "Мережі", "min_real_discount": "Мінімальна реальна знижка"},
+        "data_description": {"chains": "Залиште порожнім, щоб увімкнути всі мережі."}
+      }
+    },
+    "error": {
+      "cannot_connect": "Не вдалося підключитися до add-on'а Ціновий радар.",
+      "invalid_url": "Введіть дійсну адресу HTTP або HTTPS без облікових даних."
+    },
+    "abort": {"already_configured": "Ціновий радар уже налаштовано."}
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Налаштування Цінового радара",
+        "data": {"radius_km": "Радіус пошуку", "chains": "Мережі", "min_real_discount": "Мінімальна реальна знижка"},
+        "data_description": {"chains": "Залиште порожнім, щоб увімкнути всі мережі."}
+      }
+    },
+    "abort": {"cannot_connect": "Не вдалося підключитися до add-on'а Ціновий радар."}
+  },
+  "entity": {"sensor": {"last_scan": {"name": "Останній скан"}}},
+  "issues": {
+    "api_version_unsupported": {
+      "title": "Інтеграція Ціновий радар потребує оновлення",
+      "description": "Add-on використовує новішу версію API. Оновіть інтеграцію Ціновий радар і перезапустіть Home Assistant."
+    },
+    "addon_outdated": {
+      "title": "Add-on Ціновий радар потребує оновлення",
+      "description": "Версія API або схема бази даних несумісні з поточним add-on'ом. Оновіть add-on Ціновий радар."
+    },
+    "database_unavailable": {
+      "title": "База даних Цінового радара недоступна",
+      "description": "Перевірте, чи працює add-on PostgreSQL і чи правильно вказано `database_url` у налаштуваннях Цінового радара."
+    },
+    "restart_required": {
+      "title": "Перезапустіть Home Assistant для оновлення Цінового радара",
+      "description": "На диску є інша версія інтеграції Ціновий радар.",
+      "fix_flow": {"step": {"confirm": {
+        "title": "Перезапустити Home Assistant",
+        "description": "Підтвердьте перезапуск Home Assistant, щоб завантажити встановлену версію Цінового радара."
+      }}}
+    }
+  }
 }

@@ -1,0 +1,110 @@
+"""Виявлення add-on'а й налаштування підключення."""
+
+import voluptuous as vol
+from homeassistant import config_entries
+from homeassistant.const import CONF_URL
+from homeassistant.core import callback
+from homeassistant.helpers import selector
+from homeassistant.helpers.service_info.hassio import HassioServiceInfo
+from yarl import URL
+
+from .client import AddonError, addon_url, async_get_client
+from .const import CONF_CHAINS, CONF_MIN_REAL_DISCOUNT, CONF_RADIUS_KM, DEFAULT_SETTINGS, DOMAIN, NAME
+
+
+def _settings_schema(chains: list[dict], defaults: dict) -> vol.Schema:
+    return vol.Schema({
+        vol.Required(CONF_RADIUS_KM, default=defaults[CONF_RADIUS_KM]): selector.NumberSelector(
+            selector.NumberSelectorConfig(min=1, max=50, step=0.5, unit_of_measurement="км",
+                                          mode=selector.NumberSelectorMode.BOX)
+        ),
+        vol.Optional(CONF_CHAINS, default=defaults[CONF_CHAINS]): selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[{"value": chain["id"], "label": chain["name"]} for chain in chains], multiple=True,
+            )
+        ),
+        vol.Required(CONF_MIN_REAL_DISCOUNT, default=defaults[CONF_MIN_REAL_DISCOUNT]): selector.NumberSelector(
+            selector.NumberSelectorConfig(min=0, max=100, step=1, unit_of_measurement="%",
+                                          mode=selector.NumberSelectorMode.BOX)
+        ),
+    })
+
+
+class PriceRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+    """Налаштовує один екземпляр Цінового радара."""
+
+    VERSION = 1
+
+    async def async_step_user(self, user_input=None):
+        if self._async_current_entries():
+            return self.async_abort(reason="already_configured")
+        errors = {}
+        if user_input is not None:
+            try:
+                self._url = addon_url(user_input[CONF_URL])
+            except AddonError:
+                errors[CONF_URL] = "invalid_url"
+            else:
+                try:
+                    self._chains = await self._async_probe()
+                except AddonError:
+                    errors["base"] = "cannot_connect"
+                else:
+                    await self.async_set_unique_id(DOMAIN)
+                    self._abort_if_unique_id_configured()
+                    return await self.async_step_settings()
+        return self.async_show_form(
+            step_id="user", data_schema=vol.Schema({vol.Required(CONF_URL): str}), errors=errors,
+        )
+
+    async def async_step_hassio(self, discovery_info: HassioServiceInfo):
+        if self._async_current_entries():
+            return self.async_abort(reason="already_configured")
+        await self.async_set_unique_id(DOMAIN)
+        self._abort_if_unique_id_configured()
+        self._url = str(URL.build(scheme="http", host=discovery_info.config["host"], port=discovery_info.config["port"]))
+        self.context["title_placeholders"] = {"name": NAME}
+        return await self.async_step_hassio_confirm()
+
+    async def async_step_hassio_confirm(self, user_input=None):
+        errors = {}
+        if user_input is not None:
+            try:
+                self._chains = await self._async_probe()
+            except AddonError:
+                errors["base"] = "cannot_connect"
+            else:
+                return await self.async_step_settings()
+        return self.async_show_form(step_id="hassio_confirm", errors=errors)
+
+    async def _async_probe(self) -> list[dict]:
+        client = async_get_client(self.hass, self._url)
+        await client.async_health()
+        return await client.async_chains()
+
+    async def async_step_settings(self, user_input=None):
+        if user_input is not None:
+            self._abort_if_unique_id_configured()
+            return self.async_create_entry(title=NAME, data={CONF_URL: self._url}, options=user_input)
+        return self.async_show_form(step_id="settings", data_schema=_settings_schema(self._chains, DEFAULT_SETTINGS))
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return PriceRadarOptionsFlow()
+
+
+class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
+    """Дозволяє змінити радіус, мережі й поріг вигідності."""
+
+    async def async_step_init(self, user_input=None):
+        entry = self.config_entry
+        if user_input is not None:
+            return self.async_create_entry(data={**entry.options, **user_input})
+        try:
+            chains = await async_get_client(self.hass, entry.data[CONF_URL]).async_chains()
+        except AddonError:
+            return self.async_abort(reason="cannot_connect")
+        return self.async_show_form(
+            step_id="init", data_schema=_settings_schema(chains, {**DEFAULT_SETTINGS, **entry.options}),
+        )

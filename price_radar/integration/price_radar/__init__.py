@@ -1,0 +1,45 @@
+"""Інтеграція Цінового радара для Home Assistant."""
+
+from homeassistant.components import persistent_notification
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_URL, Platform
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.storage import Store
+from homeassistant.loader import async_get_integration
+
+from .client import async_get_client
+from .const import DOMAIN, RESTART_NOTIFICATION
+from .coordinator import RadarCoordinator
+from .repairs import RadarRepairs
+
+PLATFORMS = [Platform.SENSOR]
+type RadarConfigEntry = ConfigEntry[RadarCoordinator]
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> bool:
+    integration = await async_get_integration(hass, DOMAIN)
+    repairs = RadarRepairs(hass, entry.entry_id, integration.file_path / "manifest.json", integration.manifest["version"])
+    await repairs.async_load()
+    coordinator = RadarCoordinator(hass, entry, async_get_client(hass, entry.data[CONF_URL]), repairs)
+    entry.runtime_data = coordinator
+
+    @callback
+    def on_notification(event, notifications) -> None:
+        if event != persistent_notification.UpdateType.REMOVED and RESTART_NOTIFICATION in notifications:
+            entry.async_create_background_task(hass, repairs.async_check_restart(), "price_radar_restart_check")
+
+    entry.async_on_unload(persistent_notification.async_register_callback(hass, on_notification))
+    await coordinator.async_refresh()
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> bool:
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
+    entry.runtime_data.repairs.async_clear()
+    return True
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> None:
+    await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.database").async_remove()

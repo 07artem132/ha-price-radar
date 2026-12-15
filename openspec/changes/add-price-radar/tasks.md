@@ -48,9 +48,9 @@
 Залежить від: 1b. Демо: інтеграцію виявлено через Supervisor; сенсор стеження показує ціну. HITL: ні.
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
-- [ ] 2.1 S2 контракт API, оновлення інтеграції й Repairs → `manifest.json`, `const.py`, один `AddonClient` (`FakeAddonClient` на спільних `tests/fixtures/api/`); `/health.api_version`; прибрати `price_radar_restart` після завантаження інтеграції, `restart_required` з кнопкою перезапуску, `api_version_unsupported`/`addon_outdated` (зокрема при `schema_newer`), `database_unavailable` (понад 30 хв, час першого збою в HA Store, зникає після відновлення).
-- [ ] 2.2 S2 discovery і недоступний URL → `config_flow.py` (`user`, `hassio`, `hassio_confirm`, `settings`, `cannot_connect`), один екземпляр, радіус, мережі (порожньо = усі, включно з Авророю й EVA), `min_real_discount`; `POST /api/settings` з координатами HA. Додати ключі та переклади для налаштувань, сенсорів, помилок і Repairs.
-- [ ] 2.3 S2 тимчасового збою, зниклого товару й видалення стеження → `coordinator.py` (опитування `/health`, `/api/watchlist`, `/api/stores` і `/api/deals` з 4; 30 хв, останні дані до 6 год, ретраї 2→5→10→15 хв), `entity.py`, `sensor.py`: пристрій «Ціновий радар», `last_scan`, динамічні сенсори стеження з ціною в UAH, `last_seen` та атрибутами реалізованих можливостей.
+- [x] 2.1 S2 контракт API, оновлення інтеграції й Repairs → `manifest.json`, `const.py`, один `AddonClient` (`FakeAddonClient` на спільних `tests/fixtures/api/`); `/health.api_version`; прибрати `price_radar_restart` після завантаження інтеграції, `restart_required` з кнопкою перезапуску, `api_version_unsupported`/`addon_outdated` (зокрема при `schema_newer`), `database_unavailable` (понад 30 хв, час першого збою в HA Store, зникає після відновлення).
+- [x] 2.2 S2 discovery і недоступний URL → `config_flow.py` (`user`, `hassio`, `hassio_confirm`, `settings`, `cannot_connect`), один екземпляр, радіус, мережі (порожньо = усі, включно з Авророю й EVA), `min_real_discount`; `POST /api/settings` з координатами HA. Додати ключі та переклади для налаштувань, сенсорів, помилок і Repairs.
+- [x] 2.3 S2 тимчасового збою, зниклого товару й видалення стеження → `coordinator.py` (опитування `/health`, `/api/watchlist`, `/api/stores` і `/api/deals` з 4; 30 хв, останні дані до 6 год, ретраї 2→5→10→15 хв), `entity.py`, `sensor.py`: пристрій «Ціновий радар», `last_scan`, динамічні сенсори стеження з ціною в UAH, `last_seen` та атрибутами реалізованих можливостей.
 
 ## 3. Вердикт за власною історією і `/api/deals`
 

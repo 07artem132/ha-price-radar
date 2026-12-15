@@ -1,0 +1,112 @@
+"""Останній скан і поточні або останні відомі ціни стеження."""
+
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util.dt import parse_datetime
+
+from . import RadarConfigEntry
+from .const import DOMAIN
+from .coordinator import RadarCoordinator
+from .entity import RadarEntity
+
+_WATCH_PREFIX = "watch_"
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
+    coordinator = entry.runtime_data
+    registry = er.async_get(hass)
+    known = {
+        entity.unique_id for entity in er.async_entries_for_config_entry(registry, entry.entry_id)
+        if entity.domain == Platform.SENSOR and entity.unique_id.startswith(_WATCH_PREFIX)
+    }
+
+    @callback
+    def sync_watches() -> None:
+        if coordinator.data is None:
+            return
+        active = {_watch_id(watch_id): watch_id for watch_id in coordinator.data.watches}
+        for unique_id in known - active.keys():
+            if entity_id := registry.async_get_entity_id(Platform.SENSOR, DOMAIN, unique_id):
+                registry.async_remove(entity_id)
+        # Після запуску HA створюємо і вже зареєстровані сутності.
+        if new := active.keys() - added:
+            async_add_entities(WatchSensor(coordinator, active[unique_id]) for unique_id in new)
+        known.clear()
+        known.update(active)
+        added.clear()
+        added.update(active)
+
+    added: set[str] = set()
+    async_add_entities([LastScanSensor(coordinator)])
+    sync_watches()
+    entry.async_on_unload(coordinator.async_add_listener(sync_watches))
+
+
+def _watch_id(watch_id: int) -> str:
+    return f"{_WATCH_PREFIX}{watch_id}"
+
+
+class LastScanSensor(RadarEntity, SensorEntity):
+    _attr_unique_id = "last_scan"
+    _attr_translation_key = "last_scan"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+
+    @property
+    def native_value(self):
+        if self.coordinator.data is not None and (last_scan := self.coordinator.data.health.get("last_scan")):
+            return parse_datetime(last_scan)
+        return None
+
+    @property
+    def extra_state_attributes(self):
+        if self.coordinator.data is not None:
+            return {"providers": self.coordinator.data.health.get("providers", {})}
+        return None
+
+
+class WatchSensor(RadarEntity, SensorEntity):
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_native_unit_of_measurement = "UAH"
+
+    def __init__(self, coordinator: RadarCoordinator, watch_id: int) -> None:
+        super().__init__(coordinator)
+        self._watch_id = watch_id
+        self._attr_unique_id = _watch_id(watch_id)
+
+    @property
+    def _watch(self) -> dict:
+        return self.coordinator.data.watches.get(self._watch_id, {})
+
+    @property
+    def name(self) -> str | None:
+        return self._watch.get("title")
+
+    @property
+    def native_value(self):
+        if best := self._watch.get("best"):
+            return best["price"]
+        return None
+
+    @property
+    def entity_picture(self) -> str | None:
+        if best := self._watch.get("best"):
+            return best.get("image")
+        return None
+
+    @property
+    def extra_state_attributes(self):
+        watch = self._watch
+        if not watch:
+            return None
+        attributes = {"watch_id": self._watch_id, "sources": watch["sources"], "product_key": watch["product_key"]}
+        if best := watch.get("best"):
+            for key in ("chain", "store_id", "price_scope", "old_price", "unit_price", "unit_price_unit",
+                        "stock", "stock_qty", "conditional_offer", "last_seen", "not_found_since"):
+                attributes[key] = best.get(key)
+            attributes["product_url"] = best.get("url")
+            if store := self.coordinator.data.stores.get((best["chain"], best["store_id"])):
+                attributes.update(store_name=store["name"], store_address=store["address"], distance_km=store["distance_km"])
+        return attributes
