@@ -72,6 +72,38 @@ def test_90_day_baseline_excludes_today_and_uses_earlier_promo_windows():
     assert result.verdict == "fake"
 
 
+@pytest.mark.parametrize("days,other_price,stock,unit,expected,flag", [
+    (14, "75", "in_stock", "kg", "normal", "cheaper_elsewhere"),
+    (14, "79.20", "in_stock", "kg", "great", "cheapest_nearby"),
+    (14, "70", "out_of_stock", "kg", "great", None),
+    (14, "70", "in_stock", "l", "great", None),
+    (0, "100", "in_stock", "kg", "good", "cheapest_nearby"),
+    (0, "90", "in_stock", "kg", "normal", "cheapest_nearby"),
+    (0, "75", "in_stock", "kg", "normal", "cheaper_elsewhere"),
+])
+def test_evaluate_current_comparable_unit_prices(days, other_price, stock, unit, expected, flag):
+    offer = replace(OFFER, unit_price=Decimal(80), unit_price_unit="kg")
+    peer = replace(OFFER, chain="novus", store_id="43", unit_price=Decimal(other_price),
+                   stock=stock, unit_price_unit=unit)
+    result = evaluate(offer, history((days, 100, None)), today=TODAY, peers=[peer])
+    assert result.verdict == expected
+    assert set(result.flags) & {"cheapest_nearby", "cheaper_elsewhere"} == ({flag} if flag else set())
+    if flag == "cheaper_elsewhere":
+        assert any("novus" in reason and "₴/кг" in reason for reason in result.reasons)
+
+
+def test_short_history_compares_to_median_without_discounting_an_available_cheaper_peer():
+    offer = replace(OFFER, chain="silpo", unit_price=Decimal(60), unit_price_unit="kg", price=Decimal(60))
+    peers = [replace(offer, chain=chain, unit_price=Decimal(price))
+             for chain, price in (("novus", 80), ("metro", 82), ("auchan", 85))]
+    result = evaluate(offer, history((3, 65, None)), today=TODAY, peers=peers)
+    assert result.verdict == "good"
+    assert "short_history" in result.flags
+    assert any("82.00 ₴/кг" in reason for reason in result.reasons)
+    more = replace(peers[0], chain="megamarket", unit_price=Decimal(55))
+    assert evaluate(offer, history((3, 65, None)), today=TODAY, peers=[*peers, more]).verdict == "normal"
+
+
 def test_best_offer_prioritizes_verdict_then_unit_and_pack_price():
     out = replace(OFFER, price=Decimal(50), unit_price=Decimal(50), stock="out_of_stock")
     good = replace(OFFER, price=Decimal(65), unit_price=Decimal(65))

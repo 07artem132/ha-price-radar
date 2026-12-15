@@ -15,15 +15,16 @@ from .clock import Clock
 from .db import HISTORY_DAYS, MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery, InvalidSettings
 from .http import AiohttpTransport, HttpClient, Transport
-from .payloads import json_fields, offer_payload
+from .matching import Matching
+from .payloads import evaluation_payload, json_fields, offer_payload
 from .providers import create_registry
-from .providers.base import Offer, ProviderError, Store
 from .scheduler import Scheduler
 
 API_VERSION = 1
 PORT = 8097
 DATABASE = web.AppKey("database", Database)
 DISCOVERY = web.AppKey("discovery", Discovery)
+MATCHING = web.AppKey("matching", Matching)
 SCHEDULER = web.AppKey("scheduler", Scheduler)
 CLOCK = web.AppKey("clock", Clock)
 BROWSER = web.AppKey("browser", BrowserTransport)
@@ -113,23 +114,28 @@ async def _search(request: web.Request) -> web.Response:
     if chain is not None and chain not in discovery.registry:
         return web.json_response({"error": "invalid_chain"}, status=400)
 
-    errors = {}
-
-    async def search_store(store: Store) -> list[Offer]:
-        try:
-            found = await discovery.registry[store.chain].provider.search(store, query, 20)
-        except ProviderError as exc:
-            discovery.record_provider_result(store.chain, exc)
-            errors[store.chain] = exc.as_dict()
-            return []
-        discovery.record_provider_result(store.chain, None)
-        return found
-
-    stores = await discovery.selected_stores()
-    groups = await asyncio.gather(*(search_store(store) for store in stores if chain is None or store.chain == chain))
-    offers = [offer for group in groups for offer in group]
-    await request.app[DATABASE].remember_products(offers)
+    offers, errors = await request.app[MATCHING].search(query, chain)
     return web.json_response({"offers": [offer_payload(offer) for offer in offers], "errors": errors})
+
+
+async def _compare(request: web.Request) -> web.Response:
+    query = request.query.get("q", "").strip()
+    key = request.query.get("product_key", "")
+    if bool(query) == bool(key):
+        return web.json_response({"error": "invalid_query"}, status=400)
+    if key:
+        chain, _, ref = key.partition(":")
+        if not ref or chain not in request.app[DISCOVERY].registry:
+            return web.json_response({"error": "invalid_product_key"}, status=400)
+
+    matching = request.app[MATCHING]
+    found = await matching.compare(query=query, key=key)
+    if found is None:
+        return web.json_response({"error": "product_not_found"}, status=404)
+    offers, errors = found
+    evaluated = (await matching.evaluate_groups({0: offers}))[0] if offers else []
+    return web.json_response({"offers": [{**offer_payload(offer), "evaluation": evaluation_payload(evaluation)}
+                                         for offer, evaluation in evaluated], "errors": errors})
 
 
 async def _watchlist(request: web.Request) -> web.Response:
@@ -235,7 +241,8 @@ def create_app(
             app[BROWSER] = browser
         http = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser)
         discovery = app[DISCOVERY] = Discovery(database, clock, create_registry(http, clock))
-        app[SCHEDULER] = Scheduler(database, discovery, clock, scan_times)
+        matching = app[MATCHING] = Matching(database, discovery, clock)
+        app[SCHEDULER] = Scheduler(database, discovery, matching, clock, scan_times)
 
     if transport is not None:
         configure(app, transport, browser)
@@ -262,6 +269,7 @@ def create_app(
         web.post("/api/settings", _settings),
         web.get("/api/stores", _stores),
         web.get("/api/search", _search),
+        web.get("/api/compare", _compare),
         web.get("/api/watchlist", _watchlist),
         web.post("/api/watchlist", _add_watch),
         web.delete("/api/watchlist/{id}", _delete_watch),

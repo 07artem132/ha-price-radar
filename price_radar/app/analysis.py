@@ -1,13 +1,13 @@
 """Вердикти за історією цін у межах однієї цінової області."""
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 from statistics import median
 from typing import TypedDict
 
-from .messages import evaluation_reasons
+from .messages import comparison_reasons, evaluation_reasons
 from .providers.base import Offer
 
 DEFAULT_MIN_REAL_DISCOUNT = 15
@@ -57,8 +57,32 @@ def history_summary(history: Sequence[PricePoint], today: date) -> dict[str, Dec
             "pre_promo_min": min(before, default=None)}
 
 
+def _compare_units(offer: Offer, peers: Iterable[Offer]) -> tuple[Offer | None, Decimal | None, Decimal | None]:
+    price = offer.unit_price
+    if price is None or offer.unit_price_unit is None or offer.stock == "out_of_stock":
+        return None, None, None
+    comparable: dict[tuple[str, str], Offer] = {}
+    for peer in peers:
+        store = peer.chain, peer.store_id
+        if (store == (offer.chain, offer.store_id) or peer.stock == "out_of_stock"
+                or peer.unit_price is None or peer.unit_price_unit != offer.unit_price_unit):
+            continue
+        if store not in comparable or peer.unit_price < comparable[store].unit_price:
+            comparable[store] = peer
+    if not comparable:
+        return None, None, None
+    cheaper = min((peer for peer in comparable.values()
+                   if (price - peer.unit_price) * 100 > price
+                   and ("aurora" not in (offer.chain, peer.chain) or price - peer.unit_price > 1)),
+                  key=lambda peer: peer.unit_price, default=None)
+    typical = median(peer.unit_price for peer in comparable.values())
+    saving = (typical - price) * 100 / typical if typical else None
+    return cheaper, typical, saving
+
+
 def evaluate(offer: Offer, history: Sequence[PricePoint], *, today: date,
-             min_real_discount: int | float = DEFAULT_MIN_REAL_DISCOUNT) -> Evaluation:
+             min_real_discount: int | float = DEFAULT_MIN_REAL_DISCOUNT,
+             peers: Iterable[Offer] = (), chain_names: Mapping[str, str] | None = None) -> Evaluation:
     recent = [point for point in history if _in_window(point, today, 90)]
     prices = [point["price"] for point in recent]
     count = len(prices)
@@ -90,19 +114,30 @@ def evaluate(offer: Offer, history: Sequence[PricePoint], *, today: date,
     if lowest_now:
         flags.append("lowest_90d")
 
+    cheaper, peer_median, peer_saving = _compare_units(offer, peers)
+    if peer_median is not None:
+        flags.append("cheaper_elsewhere" if cheaper is not None else "cheapest_nearby")
+
+    threshold = Decimal(str(min_real_discount))
     verdict = "normal"
     if count >= 14 and real is not None:
         if real < 15 and "overstated_discount" in flags and any(
             flag in flags for flag in ("inflated_old_price", "price_hike_before_promo", "always_on_sale")
         ):
             verdict = "fake"
-        elif real >= Decimal(str(min_real_discount)):
+        elif real >= threshold and cheaper is None:
             verdict = "great" if lowest_now else "good"
+    elif count < 14 and cheaper is None and peer_saving is not None and peer_saving >= threshold:
+        verdict = "good"
 
-    score = min(Decimal(1), max(Decimal(0), (real or Decimal(0)) / 50))
+    saving = peer_saving if count < 14 and verdict == "good" else real
+    score = min(Decimal(1), max(Decimal(0), (saving or Decimal(0)) / 50))
     if verdict == "good" and not lowest_now:
         score *= Decimal("0.8")
     reasons = evaluation_reasons(flags, count, usual, lowest, pre_promo_min, real, claimed, old, maximum)
+    if peer_median is not None:
+        name = (chain_names or {}).get(cheaper.chain, cheaper.chain) if cheaper is not None else None
+        reasons += comparison_reasons(offer, cheaper, name, peer_median, peer_saving)
     return Evaluation(verdict, tuple(flags), reasons, score, usual, lowest, pre_promo_min, real, claimed, count)
 
 
