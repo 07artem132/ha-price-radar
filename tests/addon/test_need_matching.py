@@ -1,0 +1,112 @@
+from datetime import timedelta
+from urllib.parse import urlencode
+
+import pytest
+
+from price_radar.app.http import ReplayTransport
+from price_radar.app.needs import NeedQuery
+from test_price_collection import METRO, fixture, request, scan, wait_for_scan
+from test_providers import ROOT, replay_json
+from test_store_discovery import CENTER, LOCAL, drive, open_ready
+
+
+@pytest.mark.parametrize(("query", "title", "expected"), [
+    ("гречка", "Крупа гречана Ситий двір ядриця 1кг", True),
+    ("молоко", "Шоколад молочний 90г", False),
+    ("чай", "Чай чорний Ahmad 100 пак.", True),
+    ("чай", "Чайник електричний 1,7 л", False),
+    ("сир", "Сир твердий Гауда 45%", True),
+    ("сир", "Сирок глазурований 36г", False),
+    ("сир", "Сирний продукт 36г", False),
+    ("  М’ЯТ   ЧОРН ", "Чай з м'ятою чорний", True),
+    ("м’ят чорн", "Чай зелений з м'ятою", False),
+    ("м’ят чорн", "Чай чорний із суперм’ятою", False),
+    ("м’ята", "Чай з м'ятою чорний", False),
+])
+def test_need_words(query, title, expected):
+    assert NeedQuery(query).matches(title) is expected
+
+
+def search_route(store, query):
+    return "GET", f"{ROOT}{store}/products/search/?{urlencode({'q': query})}"
+
+
+async def test_need_limits_prices_and_keeps_rejection_scoped(open_client, postgres_dsn, clock):
+    def row(index, title, price, weight=1000):
+        # Контрфактичний асортимент на основі записаної відповіді каталогу.
+        return {**fixture("product"), "ean": f"48200000000{index:02d}", "title": title, "price": price,
+                "weight": weight, "unit": "pcs", "discount": None, "in_stock": True, "available_for_cart": True}
+
+    cheap = row(1, "Крупа гречана 0,5 кг", 1000, 500)
+    packed = row(2, "Крупа гречана 1 шт", 100, None)
+    invalid = row(3, "Крупа пшенична 1 кг", 200)
+    grams = [row(i, "Крупа гречана 1 кг", 7000 + 100 * i) for i in range(4, 9)]
+    other = row(9, "Крупа гречана 1 кг", 6900)
+    newcomer = row(10, "Крупа гречана 1 кг", 10000)
+
+    def key(item):
+        return f"metro:{item['ean']}"
+
+    searches = search_route(METRO, "гречка")
+    routes = {("GET", ROOT): replay_json(200, fixture("catalog")),
+              searches: replay_json(200, {"results": [packed, invalid, *reversed(grams), cheap]}),
+              search_route(LOCAL, "гречка"): replay_json(200, {"results": [other]}),
+              search_route(LOCAL, cheap["ean"]): replay_json(200, {"results": []})}
+    for store, items in ((METRO, [cheap, packed, invalid, *grams, newcomer]), (LOCAL, [other])):
+        routes.update({("GET", f"{ROOT}{store}/products/{item['ean']}/"): replay_json(200, {"product": item})
+                       for item in items})
+    client = await open_ready(open_client, postgres_dsn, ReplayTransport(routes), scan_times=("01:00",))
+    await drive(clock, request(client, "POST", "/api/settings", json={**CENTER, "chains": ["metro", "megamarket"],
+                "store_overrides": {"metro": METRO, "megamarket": LOCAL}}))
+    last = await wait_for_scan(client)
+    need = await request(client, "POST", "/api/watchlist", json={"kind": "need", "query": "гречка"})
+    assert need["product_key"] is None
+    assert need["sources"] == ["manual"]
+
+    async def watch(watch_id=need["id"]):
+        return next(w for w in await request(client, "GET", "/api/watchlist") if w["id"] == watch_id)
+
+    async def history(item):
+        return (await request(client, "GET", "/api/history", params={"product_key": key(item)}))["points"]
+
+    async def run_scan(since):
+        return await drive(clock, scan(client, clock, since))
+
+    async def deal_keys():
+        return {(deal["watch_id"], deal["offer"]["product_key"])
+                for deal in (await request(client, "GET", "/api/deals"))["deals"]}
+
+    last = await run_scan(last)
+    active = await watch()
+    assert {item["product_key"] for item in active["candidates"]} == {
+        key(cheap), *(key(item) for item in grams[:-1]), f"megamarket:{other['ean']}",
+    }
+    assert (active["best"]["product_key"], active["best"]["unit_price"], active["best"]["evaluation"]["verdict"]) == (
+        key(cheap), 20, "good",
+    )
+    assert await deal_keys() == {(need["id"], key(cheap))}
+    assert len(await history(cheap)) == len(await history(grams[0])) == 1
+    assert await history(packed) == await history(invalid) == await history(grams[-1]) == []
+
+    reject = f"/api/watchlist/{need['id']}/reject"
+    await request(client, "POST", reject, json={"product_key": key(newcomer)}, status=404)
+    await request(client, "POST", reject, json={"product_key": key(cheap)}, status=204)
+    assert await deal_keys() == set()
+    assert (await watch())["best"] is None
+    routes[searches] = replay_json(200, {"results": [cheap, *grams, newcomer]})
+    old_points = await history(cheap)
+    clock.advance(timedelta(hours=24))
+    last = await drive(clock, wait_for_scan(client, last))
+    assert old_points == await history(cheap)
+    assert await history(grams[-1]) == await history(newcomer) == []
+    assert (await watch())["best"]["product_key"] == f"megamarket:{other['ean']}"
+
+    explicit = await request(client, "POST", "/api/watchlist", json={"product_key": key(cheap)})
+    clock.advance(timedelta(days=7))
+    await drive(clock, wait_for_scan(client, last))
+    assert len(await history(cheap)) == 2  # Виключення потреби не вимикає окреме стеження.
+    assert len(await history(grams[-1])) == 1  # Після перегляду п’яте місце звільнилося.
+    assert key(cheap) not in {item["product_key"] for item in (await watch())["candidates"]}
+    assert (await watch(explicit["id"]))["best"]["product_key"] == key(cheap)
+    await request(client, "POST", f"/api/watchlist/{explicit['id']}/reject",
+                  json={"product_key": key(cheap)}, status=404)
