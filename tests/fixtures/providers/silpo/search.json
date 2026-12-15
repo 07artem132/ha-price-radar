@@ -1,0 +1,36 @@
+{
+  "items": [
+    {
+      "externalProductId": 834189,
+      "slug": "syr-gran-moravia-tertyi-32-z-korov-iachogo-moloka-834189",
+      "icon": "8c359885-d1a2-4229-a697-b4650d7843c2.png",
+      "title": "Сир Gran Moravia тертий 32% з коров'ячого молока",
+      "price": 214,
+      "oldPrice": null,
+      "stock": 114,
+      "displayRatio": "100г",
+      "ratio": "шт",
+      "weighted": false,
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+      "brandTitle": "Gran Moravia",
+      "specialPrices": [{"price": 139, "count": 2, "type": "from"}],
+      "sectionSlug": "vytrymani-parmezan-gauda-chedder-inshi-5011"
+    },
+    {
+      "externalProductId": 861132,
+      "slug": "syr-kraftiar-suluguni-pletinka-kopchenyi-861132",
+      "icon": "0162f1e7-9b78-4b2f-b574-6e78180c27b4.png",
+      "title": "Сир Крафтяр Сулугуні плетінка копчений",
+      "price": 399,
+      "oldPrice": 769,
+      "stock": 3.84,
+      "displayRatio": "100г",
+      "ratio": "кг",
+      "weighted": true,
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+      "brandTitle": "Крафтяр",
+      "specialPrices": [],
+      "sectionSlug": "syry-rozsilni-feta-motsarela-inshi-5006"
+    }
+  ]
+}
