@@ -15,11 +15,15 @@
         "title": "Price Radar settings",
         "data": {
           "radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount",
-          "notify_target": "Messenger"
+          "notify_target": "Messenger",
+          "todo_entity": "Shopping list",
+          "pickup_todo_entity": "Pickup list"
         },
         "data_description": {
           "chains": "Leave empty to enable all chains.",
-          "notify_target": "Choose a notify entity or action, or select — to disable the messenger."
+          "notify_target": "Choose a notify entity or action, or select — to disable the messenger.",
+          "todo_entity": "Price Radar tracks unfinished items from this list. Leave empty to disable synchronization.",
+          "pickup_todo_entity": "Leave empty to use the shopping list for pickups."
         },
         "sections": {
           "quiet_hours": {
@@ -36,14 +40,65 @@
   "options": {
     "step": {
       "init": {
+        "title": "Manage Price Radar",
+        "menu_options": {
+          "add_watch": "Add product",
+          "remove_watch": "Remove watch",
+          "reject_match": "Reject incorrect match",
+          "stores": "Stores",
+          "settings": "Settings"
+        }
+      },
+      "add_watch": {
+        "title": "Add product",
+        "data": {"query": "Search query"}
+      },
+      "choose_product": {
+        "title": "Choose a specific product or a general need",
+        "data": {"product_key": "Product or need"}
+      },
+      "remove_watch": {
+        "title": "Remove watch",
+        "data": {"watch_id": "Watch"}
+      },
+      "reject_match": {
+        "title": "Reject incorrect match",
+        "data": {"watch_id": "Watch"}
+      },
+      "choose_match": {
+        "title": "Choose an incorrect match or candidate",
+        "data": {"product_key": "Match or candidate"}
+      },
+      "stores": {
+        "title": "Stores",
+        "menu_options": {"city": "Home city", "store_chain": "Choose a store for a retail chain"}
+      },
+      "city": {
+        "title": "Home city",
+        "data": {"city_override": "City name"},
+        "description": "Leave blank to detect the city automatically. Changing the city setting clears manual store selections."
+      },
+      "store_chain": {
+        "title": "Choose a store for a retail chain",
+        "data": {"chain": "Retail chain"}
+      },
+      "choose_store": {
+        "title": "Choose a store",
+        "data": {"store_id": "Store"}
+      },
+      "settings": {
         "title": "Price Radar settings",
         "data": {
           "radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount",
-          "notify_target": "Messenger"
+          "notify_target": "Messenger",
+          "todo_entity": "Shopping list",
+          "pickup_todo_entity": "Pickup list"
         },
         "data_description": {
           "chains": "Leave empty to enable all chains.",
-          "notify_target": "Choose a notify entity or action, or select — to disable the messenger."
+          "notify_target": "Choose a notify entity or action, or select — to disable the messenger.",
+          "todo_entity": "Price Radar tracks unfinished items from this list. Leave empty to disable synchronization.",
+          "pickup_todo_entity": "Leave empty to use the shopping list for pickups."
         },
         "sections": {
           "quiet_hours": {
@@ -54,13 +109,58 @@
         }
       }
     },
-    "abort": {"cannot_connect": "Could not connect to the Price Radar add-on."}
+    "error": {
+      "cannot_connect": "Could not connect to the Price Radar add-on.",
+      "invalid_query": "Enter a product name or a general need.",
+      "cannot_update_watch": "Could not update the watch. Try again or reopen the form."
+    },
+    "abort": {
+      "cannot_connect": "Could not connect to the Price Radar add-on.",
+      "no_watches": "There are no active watches.",
+      "no_matches": "There are no watch matches or candidates to reject."
+    }
   },
   "entity": {"sensor": {
     "last_scan": {"name": "Last scan"},
     "deals": {"name": "Deals"},
     "fake_discounts": {"name": "Misleading discounts"}
   }},
+  "services": {
+    "search": {
+      "name": "Search for products",
+      "description": "Returns offers from the selected stores and errors for individual chains.",
+      "fields": {
+        "query": {"name": "Query", "description": "Product name or barcode."},
+        "chain": {"name": "Retail chain", "description": "Chain identifier. Leave empty to search all enabled chains."}
+      }
+    },
+    "add_watch": {
+      "name": "Add a watch",
+      "description": "Start tracking a specific product or a shopping need. Provide exactly one field.",
+      "fields": {
+        "product_key": {"name": "Product key", "description": "The product_key value from search results."},
+        "query": {"name": "Shopping need", "description": "Query used to find suitable products."}
+      }
+    },
+    "remove_watch": {
+      "name": "Remove a watch",
+      "description": "Stops tracking without deleting price history.",
+      "fields": {"watch_id": {"name": "Watch ID", "description": "Numeric identifier of the watch."}}
+    },
+    "reject_match": {
+      "name": "Reject a match",
+      "description": "Excludes the product from this watch only.",
+      "fields": {
+        "watch_id": {"name": "Watch ID", "description": "Numeric identifier of the watch."},
+        "product_key": {"name": "Product key", "description": "The product_key value of the match or candidate."}
+      }
+    },
+    "scan_now": {"name": "Scan now", "description": "Starts an extra scan unless one is already running."}
+  },
+  "exceptions": {
+    "integration_not_loaded": {"message": "Price Radar is not configured or the integration is not loaded."},
+    "action_failed": {"message": "The Price Radar action failed. Check the action data and the add-on status."}
+  },
   "issues": {
     "api_version_unsupported": {
       "title": "Update the Price Radar integration",

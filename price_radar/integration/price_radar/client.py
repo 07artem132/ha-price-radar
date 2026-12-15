@@ -17,12 +17,12 @@ class AddonClient:
         self._session = session
         self._url = url.rstrip("/")
 
-    async def _request(self, method: str, path: str, *, payload: dict | None = None,
-                       params: dict[str, str] | None = None, expected_status: int = 200, timeout: int = 10) -> Any:
+    async def _request(self, method: str, path: str, *, payload: dict | None = None, timeout: int = 10,
+                       params: dict[str, str] | None = None, expected_status: int = 200) -> Any:
         try:
             async with self._session.request(
-                method, self._url + path, json=payload, params=params,
-                timeout=ClientTimeout(total=timeout), allow_redirects=False,
+                method, self._url + path, json=payload, params=params, timeout=ClientTimeout(total=timeout),
+                allow_redirects=False,
             ) as response:
                 if response.status != expected_status:
                     raise AddonError(f"HTTP {response.status}")
@@ -43,14 +43,17 @@ class AddonClient:
     async def async_set_settings(self, settings: dict) -> None:
         await self._request("POST", "/api/settings", payload=settings, timeout=60)
 
-    async def async_watchlist(self) -> list[dict]:
-        return await self._request("GET", "/api/watchlist")
+    async def async_sync_shopping(self, items: list[dict[str, str | None]]) -> None:
+        await self._request("POST", "/api/shopping", payload={"items": items}, expected_status=204)
 
     async def async_search(self, query: str, chain: str | None = None) -> dict:
         params = {"q": query}
         if chain is not None:
             params["chain"] = chain
-        return await self._request("GET", "/api/search", params=params)
+        return await self._request("GET", "/api/search", params=params, timeout=60)
+
+    async def async_watchlist(self) -> list[dict]:
+        return await self._request("GET", "/api/watchlist")
 
     async def async_add_watch(self, payload: dict) -> dict:
         return await self._request("POST", "/api/watchlist", payload=payload)
@@ -61,6 +64,9 @@ class AddonClient:
     async def async_reject_match(self, watch_id: int, product_key: str) -> None:
         await self._request("POST", f"/api/watchlist/{watch_id}/reject",
                             payload={"product_key": product_key}, expected_status=204)
+
+    async def async_scan_now(self) -> None:
+        await self._request("POST", "/api/scan")
 
     async def async_stores(self, *, chain: str | None = None, all_stores: bool = False) -> dict:
         params = {}

@@ -12,9 +12,15 @@ from .const import DOMAIN, RESTART_NOTIFICATION
 from .coordinator import RadarCoordinator
 from .notifications import RadarNotifications, notification_store
 from .repairs import RadarRepairs
+from .services import async_register_services
 
 PLATFORMS = [Platform.SENSOR]
 type RadarConfigEntry = ConfigEntry[RadarCoordinator]
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    async_register_services(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> bool:

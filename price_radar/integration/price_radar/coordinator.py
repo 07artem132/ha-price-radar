@@ -11,9 +11,13 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .client import AddonClient, AddonError
-from .const import CONF_CITY_OVERRIDE, CONF_STORE_OVERRIDES, DEFAULT_SETTINGS, NAME, PRICE_LABEL
+from .const import (
+    CONF_CITY_OVERRIDE, CONF_PICKUP_TODO_ENTITY, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY,
+    DEFAULT_SETTINGS, NAME, PRICE_LABEL,
+)
 from .notifications import RadarNotifications
 from .repairs import RadarRepairs
+from .shopping import ShoppingSync
 
 _LOGGER = logging.getLogger(__name__)
 POLL_INTERVAL = timedelta(minutes=30)
@@ -42,6 +46,11 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         self.client = client
         self.repairs = repairs
         self._notifications = notifications
+        todo_entity = entry.options.get(CONF_TODO_ENTITY)
+        self.pickup_todo_entity = entry.options.get(CONF_PICKUP_TODO_ENTITY, todo_entity)
+        self._shopping = ShoppingSync(hass, client, todo_entity) if todo_entity else None
+        if self._shopping:
+            self._shopping.async_listen(entry, self.async_request_refresh)
         self._settings = {key: entry.options.get(key, default) for key, default in DEFAULT_SETTINGS.items()}
         self._settings.update(
             {key: entry.options[key] for key in (CONF_CITY_OVERRIDE, CONF_STORE_OVERRIDES) if key in entry.options},
@@ -63,6 +72,8 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
                     **self._settings, "latitude": self.hass.config.latitude, "longitude": self.hass.config.longitude,
                 })
                 self._settings_pending = False
+            if self._shopping:
+                await self._shopping.async_sync()
             watches, stores, snapshot = await asyncio.gather(
                 self.client.async_watchlist(), self.client.async_stores(), self.client.async_deals(),
             )
