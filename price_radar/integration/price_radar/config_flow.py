@@ -3,16 +3,29 @@
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_URL
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.data_entry_flow import section
 from homeassistant.helpers import selector
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from yarl import URL
 
 from .client import AddonError, addon_url, async_get_client
-from .const import CONF_CHAINS, CONF_MIN_REAL_DISCOUNT, CONF_RADIUS_KM, DEFAULT_SETTINGS, DOMAIN, NAME
+from .const import (
+    CONF_CHAINS, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_TARGET, CONF_QUIET_HOURS,
+    CONF_RADIUS_KM, DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DOMAIN, NAME,
+)
+from .notifications import default_notify_target
 
 
-def _settings_schema(chains: list[dict], defaults: dict) -> vol.Schema:
+def _settings_schema(hass: HomeAssistant, chains: list[dict], options: dict) -> vol.Schema:
+    defaults = {**DEFAULT_SETTINGS, **options}
+    target = options.get(CONF_NOTIFY_TARGET, default_notify_target(hass))
+    targets = set(hass.states.async_entity_ids("notify"))
+    targets.update(f"notify.{service}" for service in hass.services.async_services_for_domain("notify")
+                   if service != "send_message")
+    targets.add(target)
+    target_choices = [{"value": item, "label": item or "—"} for item in sorted(targets | {""})]
+    hours = {**DEFAULT_QUIET_HOURS, **options.get(CONF_QUIET_HOURS, {})}
     return vol.Schema({
         vol.Required(CONF_RADIUS_KM, default=defaults[CONF_RADIUS_KM]): selector.NumberSelector(
             selector.NumberSelectorConfig(min=1, max=50, step=0.5, unit_of_measurement="км",
@@ -27,6 +40,12 @@ def _settings_schema(chains: list[dict], defaults: dict) -> vol.Schema:
             selector.NumberSelectorConfig(min=0, max=100, step=1, unit_of_measurement="%",
                                           mode=selector.NumberSelectorMode.BOX)
         ),
+        vol.Optional(CONF_NOTIFY_TARGET, default=target): selector.SelectSelector(
+            selector.SelectSelectorConfig(options=target_choices, mode=selector.SelectSelectorMode.DROPDOWN)
+        ),
+        vol.Optional(CONF_QUIET_HOURS, default=hours): section(vol.Schema({
+            vol.Required(key, default=value): selector.TimeSelector() for key, value in hours.items()
+        })),
     })
 
 
@@ -86,7 +105,7 @@ class PriceRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             self._abort_if_unique_id_configured()
             return self.async_create_entry(title=NAME, data={CONF_URL: self._url}, options=user_input)
-        return self.async_show_form(step_id="settings", data_schema=_settings_schema(self._chains, DEFAULT_SETTINGS))
+        return self.async_show_form(step_id="settings", data_schema=_settings_schema(self.hass, self._chains, {}))
 
     @staticmethod
     @callback
@@ -95,7 +114,7 @@ class PriceRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
-    """Дозволяє змінити радіус, мережі й поріг вигідності."""
+    """Дозволяє змінити параметри пошуку та сповіщень."""
 
     async def async_step_init(self, user_input=None):
         entry = self.config_entry
@@ -106,5 +125,5 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
         except AddonError:
             return self.async_abort(reason="cannot_connect")
         return self.async_show_form(
-            step_id="init", data_schema=_settings_schema(chains, {**DEFAULT_SETTINGS, **entry.options}),
+            step_id="init", data_schema=_settings_schema(self.hass, chains, entry.options),
         )
