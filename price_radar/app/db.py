@@ -293,6 +293,19 @@ class Database:
                 """, store.chain, store.store_id, failed,
             ) or 0
 
+    async def avrora_product_code(self, product_id: str) -> str | None:
+        async with self._connection() as connection:
+            return await connection.fetchval("""
+                SELECT provider_data->>'product_code' FROM products WHERE chain = 'avrora' AND product_id = $1
+                """, product_id)
+
+    async def save_avrora_product_code(self, product_id: str, code: str) -> None:
+        async with self._connection() as connection:
+            await connection.execute("""
+                UPDATE products SET provider_data = provider_data || jsonb_build_object('product_code', $2::text)
+                WHERE chain = 'avrora' AND product_id = $1
+                """, product_id, code)
+
     async def remember_products(self, offers: Sequence[Offer]) -> None:
         if offers:
             async with self._connection() as connection:
