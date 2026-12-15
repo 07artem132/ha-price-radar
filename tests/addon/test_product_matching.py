@@ -3,7 +3,7 @@ from urllib.parse import urlencode
 
 from price_radar.app.http import ReplayTransport
 from test_price_collection import fixture as zakaz_fixture
-from test_price_collection import scan, wait_for_scan
+from test_price_collection import request, scan, wait_for_scan
 from test_providers import ROOT, replay_json
 from test_silpo import OTHER, catalog, catalog_ready, control, detail_route, fixture, search_route
 from test_store_discovery import CENTER, body, drive, open_ready
@@ -40,7 +40,7 @@ async def test_compare_and_scan_only_share_verified_products(open_client, postgr
     last = await wait_for_scan(client)
     found = await drive(clock, body(client, "GET", "/api/search", params={"q": "гречка", "chain": "silpo"}))
     assert [row["product_key"] for row in found["offers"]] == [SILPO_KEY]
-    await body(client, "POST", "/api/watchlist", json={"product_key": SILPO_KEY})
+    watch = await body(client, "POST", "/api/watchlist", json={"product_key": SILPO_KEY})
     last = await scan(client, clock, last)
     comparisons = await drive(clock, body(client, "GET", "/api/compare", params={"product_key": SILPO_KEY}))
     assert [row["product_key"] for row in comparisons["offers"]] == [SILPO_KEY]
@@ -65,8 +65,16 @@ async def test_compare_and_scan_only_share_verified_products(open_client, postgr
 
     responses[("GET", f"{ROOT}{NOVUS}/products/0{GTIN}/")] = replay_json(
         200, {"product": {**novus, "in_stock": False}})
-    await scan(client, clock, last)
+    last = await scan(client, clock, last)
     assert (await body(client, "GET", "/api/deals"))["deals"] == []
+    assert (await body(client, "GET", "/api/watchlist"))[0]["best"]["product_key"] == SILPO_KEY
+
+    await request(client, "POST", f"/api/watchlist/{watch['id']}/reject",
+                  json={"product_key": NOVUS_KEY}, status=204)
+    clock.advance(timedelta(days=7))
+    await drive(clock, wait_for_scan(client, last))
+    retained = await body(client, "GET", "/api/history", params={"product_key": NOVUS_KEY})
+    assert retained["points"] == history["points"]
     assert (await body(client, "GET", "/api/watchlist"))[0]["best"]["product_key"] == SILPO_KEY
 
     responses[novus_search(GTIN)] = replay_json(503, {})
