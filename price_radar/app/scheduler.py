@@ -14,8 +14,9 @@ from .discovery import Discovery
 from .geo import distance_km
 from .matching import Matching
 from .messages import deal_id, messages
-from .payloads import evaluation_payload, offer_payload
+from .payloads import evaluation_payload, json_fields, offer_payload
 from .providers.base import Offer, ProviderError, Stock, Store
+from .purchases import Habit, PurchaseStats, purchase_stats
 
 DEFAULT_TIMES = (time(8), time(18))
 
@@ -116,8 +117,8 @@ class Scheduler:
             now = self._clock.now()
             await self._db.prune(now)
             watches = {key: units for _, key, _, units in active}
-            snapshots, best = await self._snapshots(observed, watches) if observed else ([], {})
-            await self._db.finish_scan(now, snapshots, best)
+            snapshots, best, best_habitual = await self._snapshots(observed, watches) if observed else ([], {}, {})
+            await self._db.finish_scan(now, snapshots, best, best_habitual)
         except DatabaseUnavailable:
             return False
         finally:
@@ -125,47 +126,71 @@ class Scheduler:
         return True
 
     async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, dict[int, str | None]]
-                         ) -> tuple[list[dict], dict[int, dict]]:
+                         ) -> tuple[list[dict], dict[int, dict], dict[int, dict]]:
         settings = await self._db.discovery_settings()
         home = (settings["latitude"], settings["longitude"])
         candidates: dict[int, list[Offer]] = defaultdict(list)
         stores = {}
+        needs = set()
         for offer, store in observed:
             if (units := watches.get(offer.product_key)) is None:
                 continue
             for watch_id, unit in units.items():
                 if unit is None or (offer.unit_price is not None and offer.unit_price_unit == unit):
                     candidates[watch_id].append(offer)
+                    if unit is not None:
+                        needs.add(watch_id)
             stores[(offer.chain, offer.store_id)] = store
 
+        today = self._clock.today()
+        bought = await self._db.purchases_for(candidates.keys(), today)
+        purchases = {watch_id: stats for watch_id, rows in bought.items()
+                     if (stats := purchase_stats(rows, today)) is not None}
         snapshots = []
-        winners = {}
-        for watch_id, evaluated in (await self._confirm_deal_stock(candidates, stores)).items():
+        winners, habitual_winners = {}, {}
+
+        def winner(item):
+            offer, evaluation = item
+            return {**offer_payload(offer), "evaluation": evaluation_payload(evaluation), "not_found_since": None}
+
+        for watch_id, evaluated in (await self._confirm_deal_stock(candidates, stores, purchases)).items():
+            habit = Habit(bought.get(watch_id, ()), today) if watch_id in needs else None
+            habitual = {offer.product_key for offer, _ in evaluated
+                        if habit is not None and habit.matches(offer.title, offer.brand)}
             best = best_offer(evaluated)
             if best is not None:
-                winners[watch_id] = {**offer_payload(best[0]), "evaluation": evaluation_payload(best[1]),
-                                     "not_found_since": None}
+                winners[watch_id] = winner(best)
+                habitual_best = best_offer(item for item in evaluated if item[0].product_key in habitual)
+                if habitual_best is not None and habitual_best != best:
+                    habitual_winners[watch_id] = winner(habitual_best)
             fake = max((item for item in evaluated if item[1].verdict == "fake"),
                        key=lambda item: item[1].claimed_pct, default=None)
             selected = [fake] if fake else []
-            available = best_offer(item for item in evaluated
-                                   if item[1].verdict in ("great", "good") and item[0].stock in ("in_stock", "running_out"))
+            deals = [item for item in evaluated if item[1].verdict in ("great", "good")
+                     and item[0].stock in ("in_stock", "running_out")]
+            available = best_offer(deals)
             if available is not None:
                 selected.append(available)
+                habitual_deal = best_offer(item for item in deals if item[0].product_key in habitual)
+                if habitual_deal is not None and habitual_deal != available:
+                    selected.append(habitual_deal)
+            purchase = purchases.get(watch_id)
+            purchase_payload = json_fields(purchase) if purchase is not None else None
             for offer, evaluation in selected:
                 store = stores[(offer.chain, offer.store_id)]
                 chain_name = self._discovery.registry[offer.chain].name
                 distance = distance_km(home, (store.lat, store.lon))
-                message, parts = messages(offer, evaluation, store, chain_name=chain_name, distance_km=distance)
+                message, parts = messages(offer, evaluation, store, chain_name=chain_name,
+                                          distance_km=distance, purchase=purchase)
                 snapshots.append({"id": deal_id(offer), "watch_id": watch_id, "offer": offer_payload(offer),
-                                  "evaluation": evaluation_payload(evaluation), "habitual": False, "chain_name": chain_name,
-                                  "store_address": store.address, "distance_km": distance, "purchase": None,
-                                  "message": message, "message_parts": parts})
-        return snapshots, winners
+                                  "evaluation": evaluation_payload(evaluation), "habitual": offer.product_key in habitual,
+                                  "chain_name": chain_name, "store_address": store.address, "distance_km": distance,
+                                  "purchase": purchase_payload, "message": message, "message_parts": parts})
+        return snapshots, winners, habitual_winners
 
-    async def _confirm_deal_stock(self, candidates: dict[int, list[Offer]], stores: dict[tuple[str, str], Store]
-                                  ) -> dict[int, list[tuple[Offer, Evaluation]]]:
-        evaluated = await self._matching.evaluate_groups(candidates)
+    async def _confirm_deal_stock(self, candidates: dict[int, list[Offer]], stores: dict[tuple[str, str], Store],
+                                  purchases: dict[int, PurchaseStats]) -> dict[int, list[tuple[Offer, Evaluation]]]:
+        evaluated = await self._matching.evaluate_groups(candidates, purchases)
         checked = set()
 
         async def check(store: Store, offers: list[Offer]) -> dict[str, Stock]:
@@ -201,7 +226,7 @@ class Scheduler:
                                   if offer.product_key in resolved else offer for offer in offers]
                        for watch_id, offers in candidates.items() if any(o.product_key in resolved for o in offers)}
             candidates.update(changed)
-            evaluated.update(await self._matching.evaluate_groups(changed))
+            evaluated.update(await self._matching.evaluate_groups(changed, purchases))
 
     async def _scan_store(self, store: Store, products: list[tuple[str, str]]
                           ) -> tuple[list[tuple[Offer, Store]], str | None]:

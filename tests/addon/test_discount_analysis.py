@@ -139,6 +139,19 @@ def test_messages_explain_amounts_and_keep_structured_and_plain_content_equal():
     assert message.splitlines()[-1] == offer.url
 
 
+@pytest.mark.parametrize("price,score", [(80, ".48"), (40, "1")])
+def test_regular_purchase_raises_score_without_exceeding_one(price, score):
+    offer = replace(OFFER, price=Decimal(price))
+    purchase = {"count": 2, "average_interval_days": Decimal(14), "days_since_last": 7,
+                "average_price": Decimal(100)}
+    evaluation = evaluate(offer, history((14, 100, None)), today=TODAY, purchase=purchase)
+    assert (evaluation.verdict, evaluation.score) == ("great", Decimal(score))
+    message, parts = messages(offer, evaluation, Store("metro", "42", "METRO", "Київ", 50.4501, 30.5234),
+                              chain_name="METRO", distance_km=1, purchase=purchase)
+    assert "купуєш раз на ~14 днів" in message and "варто взяти про запас" in message
+    assert message == "".join(part["text"] for part in parts)
+
+
 @pytest.mark.parametrize("scope,price,expected", [
     ("store", "79.9", "metro:123@42@79.90"),
     ("store", "74.90", "metro:123@42@74.90"),

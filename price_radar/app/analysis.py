@@ -9,6 +9,7 @@ from typing import TypedDict
 
 from .messages import comparison_reasons, evaluation_reasons
 from .providers.base import Offer
+from .purchases import PurchaseStats, regular_interval
 
 DEFAULT_MIN_REAL_DISCOUNT = 15
 VERDICT_RANK = {"great": 0, "good": 1, "normal": 2, "fake": 3}
@@ -82,7 +83,8 @@ def _compare_units(offer: Offer, peers: Iterable[Offer]) -> tuple[Offer | None, 
 
 def evaluate(offer: Offer, history: Sequence[PricePoint], *, today: date,
              min_real_discount: int | float = DEFAULT_MIN_REAL_DISCOUNT,
-             peers: Iterable[Offer] = (), chain_names: Mapping[str, str] | None = None) -> Evaluation:
+             peers: Iterable[Offer] = (), chain_names: Mapping[str, str] | None = None,
+             purchase: PurchaseStats | None = None) -> Evaluation:
     recent = [point for point in history if _in_window(point, today, 90)]
     prices = [point["price"] for point in recent]
     count = len(prices)
@@ -134,6 +136,8 @@ def evaluate(offer: Offer, history: Sequence[PricePoint], *, today: date,
     score = min(Decimal(1), max(Decimal(0), (saving or Decimal(0)) / 50))
     if verdict == "good" and not lowest_now:
         score *= Decimal("0.8")
+    if regular_interval(purchase) is not None:
+        score = min(Decimal(1), score * Decimal("1.2"))
     reasons = evaluation_reasons(flags, count, usual, lowest, pre_promo_min, real, claimed, old, maximum)
     if peer_median is not None:
         name = (chain_names or {}).get(cheaper.chain, cheaper.chain) if cheaper is not None else None

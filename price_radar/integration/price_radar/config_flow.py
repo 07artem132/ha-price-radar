@@ -1,5 +1,7 @@
 """Виявлення add-on'а й налаштування підключення."""
 
+from string import punctuation
+
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.components.todo.const import DOMAIN as TODO_DOMAIN
@@ -127,6 +129,7 @@ class PriceRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 _NEED = "need"
 _NEAREST = "nearest"
+_RECEIPT_TITLE_ESCAPE = str.maketrans({symbol: f"\\{symbol}" for symbol in punctuation})
 
 
 def _choice(value: str, label: str) -> selector.SelectOptionDict:
@@ -154,9 +157,12 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
     def _save_options(self, **options):
         return self.async_create_entry(data={**self.config_entry.options, **options})
 
-    async def _refresh_watches(self):
+    async def _refresh_data(self):
         if coordinator := getattr(self.config_entry, "runtime_data", None):
             await coordinator.async_refresh()
+
+    async def _refresh_watches(self):
+        await self._refresh_data()
         return self.async_create_entry(data=None)
 
     def _select(self, step, field, choices, *, default=vol.UNDEFINED, errors=None):
@@ -167,7 +173,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
 
     async def async_step_init(self, user_input=None):
         return self.async_show_menu(
-            step_id="init", menu_options=["add_watch", "remove_watch", "reject_match", "stores", "settings"],
+            step_id="init",
+            menu_options=["add_watch", "remove_watch", "reject_match", "import_receipt", "stores", "settings"],
         )
 
     async def async_step_settings(self, user_input=None):
@@ -262,6 +269,42 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
         choices = [_choice(item["product_key"], f"{item['title']} ({item['product_key']})")
                    for item in _alternatives(self._watch)]
         return self._select("choose_match", "product_key", choices, errors=errors)
+
+    async def async_step_import_receipt(self, user_input=None):
+        errors = {}
+        if user_input is not None:
+            payload = {key: value for key in ("text", "url") if (value := user_input.get(key, "").strip())}
+            if len(payload) != 1:
+                errors["base"] = "invalid_receipt_input"
+            else:
+                try:
+                    result = await self._client.async_import_receipt(payload)
+                except AddonError:
+                    errors["base"] = "cannot_import_receipt"
+                else:
+                    await self._refresh_data()
+                    lines = []
+                    for item in result["items"]:
+                        title = " ".join(item["title"].splitlines()).translate(_RECEIPT_TITLE_ESCAPE)
+                        qty = str(item["qty"]).removesuffix(".0")
+                        lines.append(f"- {title} — {qty} × {item['price']:.2f} ₴ = {item['total']:.2f} ₴")
+                    return self.async_show_form(
+                        step_id="receipt_duplicate" if result["duplicate"] else "receipt_summary",
+                        data_schema=vol.Schema({}),
+                        description_placeholders={"items": "\n".join(lines)},
+                        last_step=True,
+                    )
+        schema = vol.Schema({
+            vol.Optional("text"): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
+            vol.Optional("url"): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.URL)),
+        })
+        return self.async_show_form(step_id="import_receipt", data_schema=schema, errors=errors)
+
+    async def async_step_receipt_summary(self, user_input=None):
+        return self.async_create_entry(data=None)
+
+    async def async_step_receipt_duplicate(self, user_input=None):
+        return self.async_create_entry(data=None)
 
     async def async_step_stores(self, user_input=None):
         return self.async_show_menu(step_id="stores", menu_options=["city", "store_chain"])

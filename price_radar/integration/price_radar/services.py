@@ -21,6 +21,7 @@ def async_register_services(hass: HomeAssistant) -> None:
         coordinator = entries[0].runtime_data
         client = coordinator.client
         data = call.data
+        result = None
         try:
             match call.service:
                 case "search":
@@ -36,10 +37,12 @@ def async_register_services(hass: HomeAssistant) -> None:
                     await client.async_remove_watch(data["watch_id"])
                 case "reject_match":
                     await client.async_reject_match(data["watch_id"], data["product_key"])
+                case "import_receipt":
+                    result = await client.async_import_receipt(data)
         except AddonError as error:
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="action_failed") from error
         await coordinator.async_request_refresh()
-        return None
+        return result if call.return_response else None
 
     hass.services.async_register(
         DOMAIN, "search", handle, schema=vol.Schema({vol.Required("query"): _TEXT, vol.Optional("chain"): _TEXT}),
@@ -53,4 +56,11 @@ def async_register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, "reject_match", handle, schema=vol.Schema({
         vol.Required("watch_id"): _WATCH_ID, vol.Required("product_key"): _TEXT,
     }))
+    hass.services.async_register(
+        DOMAIN, "import_receipt", handle, schema=vol.All(
+            vol.Schema({vol.Exclusive("text", "receipt"): _TEXT, vol.Exclusive("url", "receipt"): _TEXT}),
+            cv.has_at_least_one_key("text", "url"),
+        ),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
     hass.services.async_register(DOMAIN, "scan_now", handle, schema=vol.Schema({}))

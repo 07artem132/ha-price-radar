@@ -3,7 +3,7 @@
 import json
 import re
 from collections import Counter
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from pathlib import Path
 
 from .providers.base import Offer
@@ -39,7 +39,8 @@ class NeedQuery:
             for stem, excluded in self._needles
         )
 
-    def select(self, offers: Iterable[Offer], excluded: Collection[str]) -> tuple[str | None, list[Offer]]:
+    def select(self, offers: Iterable[Offer], excluded: Collection[str], *,
+               habitual: Callable[[str, str | None], bool] | None = None) -> tuple[str | None, list[Offer]]:
         eligible = {}
         for offer in offers:
             if (offer.unit_price is not None and offer.unit_price_unit is not None
@@ -56,4 +57,6 @@ class NeedQuery:
             if counts[offer.chain] < _LIMIT_PER_CHAIN:
                 selected.append(offer)
                 counts[offer.chain] += 1
+            elif habitual is not None and habitual(offer.title, offer.brand):
+                selected.append(offer)
         return unit, selected

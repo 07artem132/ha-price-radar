@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from .providers.base import Offer, Store
+from .purchases import PurchaseStats, regular_interval
 
 if TYPE_CHECKING:
     from .analysis import Evaluation
@@ -62,7 +63,7 @@ def comparison_reasons(offer: Offer, cheaper: Offer | None, name: str | None,
 
 
 def messages(offer: Offer, evaluation: "Evaluation", store: Store, *, chain_name: str,
-             distance_km: float) -> tuple[str, list[dict[str, str]]]:
+             distance_km: float, purchase: PurchaseStats | None = None) -> tuple[str, list[dict[str, str]]]:
     place = store.name if chain_name.casefold() in store.name.casefold() else f"{chain_name}, {store.name}"
     parts = [
         {"style": "bold", "text": f"{offer.title} — онлайн-ціна {_money(offer.price)}"},
@@ -77,6 +78,11 @@ def messages(offer: Offer, evaluation: "Evaluation", store: Store, *, chain_name
         parts.append({"style": "plain", "text": text})
     if evaluation.reasons:
         parts.append({"style": "plain", "text": "\n" + "; ".join(evaluation.reasons)})
+    if (interval := regular_interval(purchase)) is not None:
+        text = f"\nкупуєш раз на ~{interval} днів"
+        if evaluation.verdict == "great":
+            text += " — варто взяти про запас"
+        parts.append({"style": "plain", "text": text})
     if offer.url:
         parts.extend(({"style": "plain", "text": "\n"}, {"style": "link", "text": offer.url, "href": offer.url}))
     return "".join(part["text"] for part in parts), parts
