@@ -1,0 +1,21 @@
+{
+  "statusCode": 200,
+  "data": [
+    {
+      "name": "EVA 329",
+      "address": "ВУЛ. ХРЕЩАТИК, БУД. 20-22 П/П-С-2",
+      "latitude": "50.449577",
+      "longitude": "30.522922",
+      "url_key": "eva-329",
+      "own_delivery": true
+    },
+    {
+      "name": "EVA 305a",
+      "address": "вул. Хрещатик, буд. 32",
+      "latitude": "50.447159",
+      "longitude": "30.521803",
+      "url_key": "eva-305a",
+      "own_delivery": true
+    }
+  ]
+}

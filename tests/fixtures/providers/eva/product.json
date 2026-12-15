@@ -1,0 +1,22 @@
+{
+  "statusCode": 200,
+  "data": {
+    "product": {
+      "id": 1354171,
+      "name": "Шампунь L'Oreal Paris Elseve Glycolic Gloss Shampoo для надання блиску та пом'якшення волосся, 200 мл",
+      "brand": "L’Oreal Paris",
+      "price": 330,
+      "final_price": 247,
+      "stock": {"is_in_stock": true, "qty": 1293},
+      "image": "/1/0/1050069_1_1791195629.jpg",
+      "specifications": [{"label": "Об'єм", "unit": "мл", "value": ["200"]}],
+      "main_category": 14311,
+      "coupon": {
+        "coupon": "NYHAIR7",
+        "title": "Додаткова знижка за промокодом",
+        "discount_sign": " -7%"
+      },
+      "web_coupon": null
+    }
+  }
+}

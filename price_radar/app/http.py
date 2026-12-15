@@ -137,7 +137,7 @@ def is_challenge(response: HttpResponse) -> bool:
 
 
 def _is_pausing_response(response: HttpResponse) -> bool:
-    return response.status in (403, 429) or is_challenge(response)
+    return response.status in (403, 418, 429) or is_challenge(response)
 
 
 class HttpClient:
@@ -156,7 +156,9 @@ class HttpClient:
         await self._pauses.set(host, HostPause(until, step))
         return until
 
-    async def request(self, method: str, url: str, *, params=None, headers=None, data=None) -> HttpResponse:
+    async def request(
+        self, method: str, url: str, *, params=None, headers=None, data=None, browser_fallback: bool = True,
+    ) -> HttpResponse:
         target = URL(url).extend_query(params) if params is not None else URL(url)
         host = target.host
         if host is None:
@@ -171,7 +173,8 @@ class HttpClient:
             if pause is not None and pause.until > self._clock.now():
                 raise HostPaused(pause.until)
             browser = False
-            if self._browser is not None:
+            may_use_browser = browser_fallback and self._browser is not None
+            if may_use_browser:
                 browser_until = await self._pauses.browser_until(host)
                 browser = browser_until is not None and browser_until > self._clock.now()
             attempt = 0
@@ -193,7 +196,7 @@ class HttpClient:
                     raise HostBlocked(await self._pause(host, pause), "challenge_not_passed") from exc
                 except BrowserUnavailable as exc:
                     raise HostBlocked(None, str(exc)) from exc
-                if not browser and self._browser is not None and is_challenge(response):
+                if not browser and may_use_browser and is_challenge(response):
                     # Хост 24 год ходить через браузерний рушій, далі знову пробується звичайний HTTP.
                     await self._pauses.set_browser(host, self._clock.now() + BROWSER_TTL)
                     browser = True
