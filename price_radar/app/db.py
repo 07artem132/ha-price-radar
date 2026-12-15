@@ -7,6 +7,7 @@ from collections.abc import Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,6 +16,7 @@ import asyncpg
 from .analysis import PricePoint
 from .clock import KYIV, Clock
 from .http import HostPause
+from .product_identity import ProductIdentity
 from .providers.base import Offer, Store
 
 LOGGER = logging.getLogger(__name__)
@@ -293,6 +295,19 @@ class Database:
                 """, store.chain, store.store_id, failed,
             ) or 0
 
+    async def avrora_product_code(self, product_id: str) -> str | None:
+        async with self._connection() as connection:
+            return await connection.fetchval("""
+                SELECT provider_data->>'product_code' FROM products WHERE chain = 'avrora' AND product_id = $1
+                """, product_id)
+
+    async def save_avrora_product_code(self, product_id: str, code: str) -> None:
+        async with self._connection() as connection:
+            await connection.execute("""
+                UPDATE products SET provider_data = provider_data || jsonb_build_object('product_code', $2::text)
+                WHERE chain = 'avrora' AND product_id = $1
+                """, product_id, code)
+
     async def remember_products(self, offers: Sequence[Offer]) -> None:
         if offers:
             async with self._connection() as connection:
@@ -508,37 +523,57 @@ class Database:
             row = await connection.fetchrow("SELECT chain, product_id, ean FROM products WHERE product_key = $1", key)
         return tuple(row) if row is not None else None
 
-    async def due_product_matches(self, stores: Sequence[Store], before: datetime) -> list[tuple[str, str, str]]:
+    async def product_brands(self, chains: Sequence[str]) -> list[str]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
-                SELECT p.product_key, p.ean, s.chain
+                SELECT DISTINCT brand FROM products WHERE brand IS NOT NULL AND chain = ANY($1::text[])
+                """, chains)
+        return [row["brand"] for row in rows]
+
+    async def due_product_matches(self, stores: Sequence[Store], before: datetime) -> list[tuple[ProductIdentity, str]]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT p.product_key, p.ean, p.title, p.brand, p.size_value, p.size_unit, s.chain
                 FROM watches w JOIN products p USING (product_key)
                 CROSS JOIN unnest($1::text[], $2::text[]) s(chain, store_id)
                 LEFT JOIN product_match_checks c ON c.product_key = p.product_key AND c.chain = s.chain
-                WHERE NOT w.dismissed AND p.chain <> s.chain AND p.ean IS NOT NULL
+                WHERE NOT w.dismissed AND p.chain <> s.chain
+                  AND (p.ean IS NOT NULL OR p.chain = 'atb')
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
-                  AND (c.checked_at IS NULL OR c.checked_at <= $3 OR c.store_id <> s.store_id OR c.ean <> p.ean)
+                  AND (c.checked_at IS NULL OR c.checked_at <= $3
+                       OR c.store_id <> s.store_id OR c.ean IS DISTINCT FROM p.ean)
                 ORDER BY p.product_key, s.chain
                 """, [s.chain for s in stores], [s.store_id for s in stores], before,
             )
-        return [tuple(row) for row in rows]
+        return [(ProductIdentity(*row[:-1]), row[-1]) for row in rows]
 
-    async def link_products(self, key: str, store: Store, ean: str, match: Offer | None, now: datetime) -> None:
+    async def link_products(self, source: ProductIdentity, store: Store, match: Offer | None, now: datetime,
+                            *, score: Decimal | None = None) -> None:
         async with self._connection() as connection, connection.transaction():
             if match is not None:
-                a, b = sorted((key, match.product_key))
+                a, b = sorted((source.key, match.product_key))
+                await connection.execute("""
+                    DELETE FROM product_links
+                    WHERE method = 'fuzzy' AND (
+                        (a = $1 AND b <> $2 AND split_part(b, ':', 1) = $3) OR
+                        (b = $1 AND a <> $2 AND split_part(a, ':', 1) = $3)
+                    )
+                    """, source.key, match.product_key, store.chain,
+                )
                 await connection.execute("""
                     INSERT INTO product_links (a, b, method, score, checked_at)
-                    VALUES ($1, $2, 'ean', 1, $3)
-                    ON CONFLICT (a, b) DO UPDATE SET method = 'ean', score = 1, checked_at = EXCLUDED.checked_at
-                    """, a, b, now,
+                    VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT (a, b) DO UPDATE SET
+                        method = EXCLUDED.method, score = EXCLUDED.score, checked_at = EXCLUDED.checked_at
+                    WHERE product_links.method = 'fuzzy' OR EXCLUDED.method = 'ean'
+                    """, a, b, "ean" if score is None else "fuzzy", 1 if score is None else score, now,
                 )
             await connection.execute("""
                 INSERT INTO product_match_checks (product_key, chain, store_id, ean, checked_at)
                 VALUES ($1, $2, $3, $4, $5)
                 ON CONFLICT (product_key, chain) DO UPDATE SET store_id = EXCLUDED.store_id,
                     ean = EXCLUDED.ean, checked_at = EXCLUDED.checked_at
-                """, key, store.chain, store.store_id, ean, now,
+                """, source.key, store.chain, store.store_id, source.ean, now,
             )
 
     async def sync_watch_matches(self) -> None:
@@ -546,8 +581,10 @@ class Database:
             # Зникнення товару з магазину не спростовує збіг артикулів; зміна штрихкоду спростовує.
             await connection.execute("""
                 DELETE FROM product_links l USING products p, products q
-                WHERE l.method = 'ean' AND l.a = p.product_key AND l.b = q.product_key
-                  AND (p.ean IS NULL OR q.ean IS NULL OR p.ean <> q.ean)
+                WHERE l.a = p.product_key AND l.b = q.product_key
+                  AND ((l.method = 'ean' AND p.ean IS DISTINCT FROM q.ean)
+                       OR (l.method = 'ean' AND p.ean IS NULL)
+                       OR (l.method = 'fuzzy' AND p.ean <> q.ean))
                 """,
             )
             await connection.execute("""

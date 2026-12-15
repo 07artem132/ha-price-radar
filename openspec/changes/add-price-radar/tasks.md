@@ -98,30 +98,30 @@
 Залежить від: 6. Демо: `/api/search` показує ціни вибраного магазину АТБ, `/api/compare` — відповідник без EAN. HITL: ні.
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
-- [ ] 7a.1 S3 для АТБ → `providers/atb.py`: міста й магазини, сеанс самовивозу на магазин (`setdelivery`, перевірка `data-shopid`, помилка замість ціни онлайн-каталогу), HTML-пошук, `list-by-city?product_code=` з добовим кешем, `url` з `href`, JPEG `image`, `conditional_offer` за спільним контрактом.
-- [ ] 7a.2 Сценарії збігу без EAN і різного фасування → нормалізація брендів зі словником, збіг бренду + фасування ±2% + Жаккар ≥ 0.6; перевірити через `/api/compare`, що нижча ціна відповідника АТБ змінює вердикт Сільпо.
+- [x] 7a.1 S3 для АТБ → `providers/atb.py`: міста й магазини, сеанс самовивозу на магазин (`setdelivery`, перевірка `data-shopid`, помилка замість ціни онлайн-каталогу), HTML-пошук, `list-by-city?product_code=` з добовим кешем, `url` з `href`, JPEG або PNG `image`, `conditional_offer` за спільним контрактом.
+- [x] 7a.2 Сценарії збігу без EAN і різного фасування → нормалізація брендів зі словником, збіг бренду + фасування ±2% + Жаккар ≥ 0.6; перевірити через `/api/compare`, що нижча ціна відповідника АТБ змінює вердикт Сільпо.
 
 ## 7b. Varus → ціна вибраного магазину
 
 Залежить від: 6. Демо: `/api/search` показує ціну Varus з чинною акцією конкретного магазину, не регіональну ціну. HITL: ні.
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
-- [ ] 7b.1 S3 для Varus → `providers/varus.py`: `tms_city`/`tms_shop` (`PICKUP`, без darkhub), пошук multisearch з перечитуванням публічної конфігурації, `product_v2` з `sqpp_data_<shop>`, `special_price` лише в межах дат Europe/Kyiv, `qty`/`in_stock`; `url` з `url_path`, `image` зі `sku`/`fv_image_timestamp`, `conditional_offer` за спільним контрактом. Прибрати Varus з провайдера zakaz.ua.
+- [x] 7b.1 S3 для Varus → `providers/varus.py`: `tms_city`/`tms_shop` (`PICKUP`, без darkhub), пошук multisearch з перечитуванням публічної конфігурації, `product_v2` з `sqpp_data_<shop>`, `special_price` лише в межах дат Europe/Kyiv, `qty`/`in_stock`; `url` з `url_path`, `image` зі `sku`/`fv_image_timestamp`, `conditional_offer` за спільним контрактом. Прибрати Varus з провайдера zakaz.ua.
 
 ## 7c. Аврора → історія мережі, наявність у магазині
 
 Залежить від: 6. Демо: після зміни магазину Аврори `/api/history` показує ту саму історію мережі. HITL: ні.
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
-- [ ] 7c.1 S3 для Аврори → `providers/avrora.py`: пошук міста й магазинів у радіусі, картки товарів з ціною в цілих гривнях, `price_scope = chain`, `product_code` для `popup_get_item_in_shops` з добовим кешем; `url`/`image` з картки, `conditional_offer` за спільним контрактом.
-- [ ] 7c.2 S4 «Округлення Аврори» з літеральними Offer Varus і Аврори → для цілих гривень `cheaper_elsewhere` лише якщо різниця більша за 1% і 1 ₴. Сценарій зміни магазину перевіряє незмінність історії `scope_id = *`, але окрему наявність для кожного магазину.
+- [x] 7c.1 S3 для Аврори → `providers/avrora.py`: пошук міста й магазинів у радіусі, картки товарів з ціною в цілих гривнях, `price_scope = chain`, `product_code` для `popup_get_item_in_shops` з добовим кешем; `url`/`image` з картки, `conditional_offer` за спільним контрактом.
+- [x] 7c.2 S4 «Округлення Аврори» з літеральними Offer Varus і Аврори → для цілих гривень `cheaper_elsewhere` лише якщо різниця більша за 1% і 1 ₴. Сценарій зміни магазину перевіряє незмінність історії `scope_id = *`, але окрему наявність для кожного магазину.
 
 ## 7d. EVA → онлайн-видача
 
 Залежить від: 6. Демо: `/api/search` показує пропозицію EVA з ціною мережі й ознакою онлайн-видачі. HITL: ні.
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
-- [ ] 7d.1 S3 для EVA → `providers/eva.py`: магазини через `settlements`/`stockists`, JSON API з `Origin`/`Referer`, ключ `search.eva.ua` з перечитуванням публічної конфігурації, `price_scope = chain`, `final_price`, `stock.qty`, `shipping-info` з добовим кешем; `url`/`image` з даних товару, `conditional_offer` за спільним контрактом. На 403/418 — пауза й помилка в `/health`, без обходу перевірок.
+- [x] 7d.1 S3 для EVA → `providers/eva.py`: магазини через `settlements`/`stockists`, JSON API з `Origin`/`Referer`, ключ `search.eva.ua` з перечитуванням публічної конфігурації, `price_scope = chain`, `final_price`, `stock.qty`, `shipping-info` з добовим кешем; `url`/`image` з даних товару, `conditional_offer` за спільним контрактом. На 403/418 — пауза й помилка в `/health`, без обходу перевірок.
 
 ## 7e. Київ → шість мереж в одному скані
 

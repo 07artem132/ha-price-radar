@@ -5,6 +5,7 @@ import json
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from http.cookies import SimpleCookie
 from typing import Protocol
 
 import aiohttp
@@ -22,6 +23,7 @@ class HttpResponse:
     status: int
     body: bytes
     headers: Mapping[str, str]
+    cookies: Mapping = field(default_factory=dict)
 
     def json(self):
         return json.loads(self.body)
@@ -39,7 +41,7 @@ class AiohttpTransport:
 
     async def request(self, method, url, *, headers, data=None) -> HttpResponse:
         async with self._session.request(method, url, headers=headers, data=data, allow_redirects=False) as response:
-            return HttpResponse(response.status, await response.read(), response.headers)
+            return HttpResponse(response.status, await response.read(), response.headers, response.cookies)
 
 
 class ReplayTransport:
@@ -98,9 +100,10 @@ class MemoryPauseStore:
 
 
 class HostPaused(Exception):
-    def __init__(self, until: datetime) -> None:
+    def __init__(self, until: datetime, *, status: int | None = None) -> None:
         super().__init__(until.isoformat())
         self.until = until
+        self.status = status
 
 
 class HostBlocked(Exception):
@@ -136,7 +139,7 @@ def is_challenge(response: HttpResponse) -> bool:
 
 
 def _is_pausing_response(response: HttpResponse) -> bool:
-    return response.status in (403, 429) or is_challenge(response)
+    return response.status in (403, 418, 429) or is_challenge(response)
 
 
 class HttpClient:
@@ -155,7 +158,10 @@ class HttpClient:
         await self._pauses.set(host, HostPause(until, step))
         return until
 
-    async def request(self, method: str, url: str, *, params=None, headers=None, data=None) -> HttpResponse:
+    async def request(
+        self, method: str, url: str, *, params=None, headers=None, data=None,
+        cookies: aiohttp.CookieJar | None = None, browser_fallback: bool = True,
+    ) -> HttpResponse:
         target = URL(url).extend_query(params) if params is not None else URL(url)
         host = target.host
         if host is None:
@@ -170,7 +176,8 @@ class HttpClient:
             if pause is not None and pause.until > self._clock.now():
                 raise HostPaused(pause.until)
             browser = False
-            if self._browser is not None:
+            may_use_browser = browser_fallback and self._browser is not None
+            if may_use_browser:
                 browser_until = await self._pauses.browser_until(host)
                 browser = browser_until is not None and browser_until > self._clock.now()
             attempt = 0
@@ -181,8 +188,11 @@ class HttpClient:
                         await self._clock.sleep(delay)
                 state.last_start = self._clock.now()
                 transport = self._browser if browser else self._transport
+                request_headers = headers
+                if cookies is not None and not browser and (filtered := cookies.filter_cookies(target)):
+                    request_headers = {**headers, "Cookie": filtered.output(header="", sep=";").strip()}
                 try:
-                    response = await transport.request(method, url, headers=headers, data=data)
+                    response = await transport.request(method, url, headers=request_headers, data=data)
                 except TimeoutError:
                     attempt += 1
                     if attempt == 3:
@@ -192,13 +202,16 @@ class HttpClient:
                     raise HostBlocked(await self._pause(host, pause), "challenge_not_passed") from exc
                 except BrowserUnavailable as exc:
                     raise HostBlocked(None, str(exc)) from exc
-                if not browser and self._browser is not None and is_challenge(response):
+                if not browser and may_use_browser and is_challenge(response):
                     # Хост 24 год ходить через браузерний рушій, далі знову пробується звичайний HTTP.
                     await self._pauses.set_browser(host, self._clock.now() + BROWSER_TTL)
                     browser = True
                     continue
+                if cookies is not None and not browser:
+                    received = response.cookies or SimpleCookie(response.headers.get("Set-Cookie", ""))
+                    cookies.update_cookies(received, target)
                 if _is_pausing_response(response):
-                    raise HostPaused(await self._pause(host, pause))
+                    raise HostPaused(await self._pause(host, pause), status=response.status)
                 if pause is not None and 200 <= response.status < 300:
                     await self._pauses.clear(host)
                 attempt += 1

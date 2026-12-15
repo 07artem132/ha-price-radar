@@ -12,9 +12,9 @@ Add-on SHALL отримувати ціни з шести провайдерів 
 - zakaz.ua: `/stores/{id}/products/search/`, `/stores/{id}/products/{ean}/`; ціни в копійках, `discount.old_price`, `weight` у грамах, `unit` `pcs|kg`.
 - Сільпо: `/v1/uk/branches/{branch}/products?search=`, `/v1/uk/branches/{branch}/products/{externalProductId}` (деталі також приймають `slug`; поле `barcodes`); `price`, `oldPrice`, `displayRatio`, `weighted` (у деталях ціна за кілограм визначається за `ratio = "кг"`). Запити SHALL робитися з `branchId` вибраного магазину. Деталі з нульовим `branchId` SHALL означати, що товару немає в каталозі вибраного магазину; ціна каталогу за замовчуванням не зберігається як ціна магазину.
 - АТБ: HTML `atbmarket.com/sch?query=`; `data-productid`, `product-price__top` (ціна), `product-price__bottom` (стара ціна), одиниця з `product-price__unit`. Перед запитами SHALL встановлюватися магазин сесії так само, як це робить сайт для самовивозу: `POST /site/setdelivery` з `delivery=0`, `user_store=<id магазину>`, `cityid` і CSRF-токеном сторінки. Без вибору магазину сайт показує ціни інтернет-магазину, які на 3–5% вищі за магазинні.
-- Аврора: HTML `avrora.ua/index.php?dispatch=products.search&q=&items_per_page=48`; картки `ty-grid-list__item` з `data-product-id`, першим `href` (сторінка товару), `alt` (назва), `sec_discounted_price_<id>` (ціна в цілих гривнях), `sec_list_price_<id>` (стара ціна). Пошук не залежить від магазину; `store_id` — вибраний магазин Аврори.
+- Аврора: HTML `avrora.ua/index.php?dispatch=products.search&q=&items_per_page=48` з публічними полями форми пошуку; картки `ty-grid-list__item` з `data-product-id`, посиланням на товар, `alt` або `product-title` (назва), `sec_discounted_price_<id>` (ціна в цілих гривнях), `sec_list_price_<id>` (стара ціна). Деталі — `dispatch=products.view&product_id=`. Пошук не залежить від магазину; `store_id` — вибраний магазин Аврори.
 - Varus: id товарів з пошуку `api.multisearch.io` (`fields=id`; ключ `id` SHALL перечитуватися з конфігурації фронтенду сайту, якщо збережений ключ перестав працювати), далі `varus.ua/api/catalog/vue_storefront_catalog_2/product_v2/_search` з фільтром `id in [...]` і `_source_include`, що містить `sqpp_data_<id магазину>`. З `sqpp_data_<id магазину>`: якщо `special_price > 0` і сьогодні (Europe/Kyiv) в межах `special_price_from_date`…`special_price_to_date` (відсутня межа — без обмеження з цього боку) → `price = special_price`, `old_price = price`; інакше `price = price`, `old_price = null`. Ціни SHALL братися з даних вибраного магазину, а не з `sqpp_data_region_default`.
-- EVA: id з `search.eva.ua/?id=<ключ>&query=&lang=uk&limit=` (ключ `id` SHALL перечитуватися з конфігурації фронтенду `eva.ua`, як у Varus), деталі `api.eva.ua/v1/ua/api/products/<id>` із заголовками `Origin`/`Referer: https://eva.ua`; `price = final_price`, `old_price = price`, якщо `final_price < price`, інакше `null`; фасування з назви або характеристики «Об'єм»/«Вага». `store_id` — вибраний магазин EVA. Add-on SHALL звертатися лише до JSON API, а не до сторінок `eva.ua`, і SHALL не виконувати JavaScript-перевірки Cloudflare.
+- EVA: id з `search.eva.ua/?id=<ключ>&query=&lang=uk&limit=&fields=id&categories=0`, деталі `api.eva.ua/v1/ua/api/products/<id>` із заголовками `Origin`/`Referer: https://eva.ua`; `price = final_price`, `old_price = price`, якщо `final_price < price`, інакше `null`; фасування з назви або характеристики «Об'єм»/«Вага». `store_id` — вибраний магазин EVA; `/api/search` SHALL показувати `pickup_mode = "online_pickup"`. Add-on SHALL отримувати дані каталогу лише з JSON API. Якщо пошук відхилив ідентифікатор (401/404), add-on SHALL перечитати `multisearch.projectId` з публічної конфігурації фронтенду та повторити пошук лише з новим id. Add-on SHALL не виконувати JavaScript-перевірки Cloudflare.
 
 #### Scenario: Ціни конкретного магазину АТБ
 - **WHEN** для мережі `atb` вибрано магазин з id 1262
@@ -40,9 +40,9 @@ Add-on SHALL отримувати ціни з шести провайдерів 
 - **WHEN** `products/1354171` повертає `name` «Шампунь … 200 мл», `price: 330`, `final_price: 247`, `stock: {is_in_stock: true, qty: 1299}`
 - **THEN** Offer має `product_key = "eva:1354171"`, `price_scope = "chain"`, `price = 247.00`, `old_price = 330.00`, `stock = "in_stock"`, `size_value = 200`, `size_unit = "ml"`
 
-#### Scenario: API EVA вимагає перевірку
-- **WHEN** `api.eva.ua` відповідає 403 з `cf-mitigated: challenge`, а в браузерному рушії перевірка проходить
-- **THEN** пропозиції EVA оновлюються через браузерний транспорт, а `/health` показує для `api.eva.ua` `transport: "browser"`
+#### Scenario: API EVA відхиляє запит
+- **WHEN** `api.eva.ua` відповідає 403 (навіть з `cf-mitigated: challenge`) або 418
+- **THEN** add-on ставить хост на паузу без перемикання на браузерний транспорт, а `/health` показує паузу хоста й помилку `paused` для EVA
 
 #### Scenario: Парсинг картки Аврори
 - **WHEN** картка Аврори має `data-product-id="20907"`, `sec_discounted_price_20907` зі значенням 46 і `sec_list_price_20907` зі значенням 56
@@ -78,7 +78,7 @@ Add-on SHALL отримувати ціни з шести провайдерів 
 - АТБ: `GET /shop/shop-store/list-by-city?product_code=&city_id=` повертає лише магазини міста, де товар є. Вибраний магазин є в переліку → `in_stock`, немає → `out_of_stock`, HTTP 404 «Товар не знайдено» → `out_of_stock`. Перелік SHALL кешуватися на добу на (товар, місто).
 - Varus: `sqpp_data_<магазин>.in_stock = false` або `qty = 0` → `out_of_stock`; `qty` 1–2 → `running_out`; інакше `in_stock`.
 - EVA: `stock.is_in_stock = false` → `out_of_stock`; `qty` 1–2 → `running_out`; інакше `in_stock` (залишок інтернет-магазину, з якого товар везуть до магазину видачі).
-- Аврора: `GET index.php?dispatch=products.popup_get_item_in_shops&product_code=&city_id=` (XHR) повертає блоки «№<номер> <адреса> … В наявності | Закінчується» лише для магазинів з товаром. Вибраний магазин з «В наявності» → `in_stock`, із «Закінчується» → `running_out`, відсутній у переліку → `out_of_stock`. `product_code` береться з `"sku"` сторінки товару й зберігається з товаром; перелік кешується на добу на (товар, місто).
+- Аврора: `GET index.php?dispatch=products.popup_get_item_in_shops&product_code=&city_id=` (XHR) повертає блоки магазинів з `data-shop-number` і `data-shop-status`. Вибраний магазин з «В наявності» → `in_stock`, із «Закінчується» → `running_out`, з «Немає в наявності» або відсутній у коректному переліку → `out_of_stock`. `product_code` береться з `product_code_<id>` або `"sku"` сторінки товару й зберігається з товаром; перелік кешується на добу на (товар, місто).
 Для АТБ і Аврори, де наявність — окремий запит, скан SHALL залишати `stock = "unknown"` і запитувати наявність лише для кандидатів у вигідні пропозиції (крок наявності скану) та для позицій плану. `out_of_stock` SHALL не перетворювати ціну на відсутню: ціна й історія зберігаються, а наявність враховується лише в рекомендаціях і плануванні.
 
 #### Scenario: zakaz.ua закінчується
@@ -94,8 +94,8 @@ Add-on SHALL отримувати ціни з шести провайдерів 
 - **THEN** у тому самому скані виконується запит наявності, і пропозиція потрапляє до списку вигідних пропозицій лише якщо товар є у вибраному магазині
 
 #### Scenario: Аврора — закінчується у вибраному магазині
-- **WHEN** відповідь `popup_get_item_in_shops` для товару 106420 і міста 11401 містить блок «№2782 … Закінчується»
-- **THEN** Offer Аврори для магазину 2782 має `stock = "running_out"`
+- **WHEN** відповідь `popup_get_item_in_shops` для товару 106420 і міста 9825 (Київ) містить блок «№2771 … Закінчується»
+- **THEN** Offer Аврори для магазину 2771 має `stock = "running_out"`
 
 #### Scenario: Сільпо з нульовим залишком
 - **WHEN** товар у вибраному магазині Сільпо має `stock: 0`

@@ -1,0 +1,7 @@
+{
+  "hits": {"hits": [
+    {"_source": {"id": 139515, "city_id": "8", "lat": "50.44620184180757", "long": "30.443247890708122", "is_darkhub": "0", "short_name": "Даркстор-901", "address": "вул. Борщагівська, 154"}},
+    {"_source": {"id": 90, "city_id": "8", "lat": "50.437806", "long": "30.499864", "delivery_methods": [{"key": "PICKUP"}], "is_darkhub": "0", "short_name": "Варус-519", "address": "вул. Жилянська, 59"}},
+    {"_source": {"id": 130723, "city_id": "8", "lat": "50.4649372954671", "long": "30.515409949459695", "delivery_methods": [{"key": "PICKUP"}], "is_darkhub": "0", "short_name": "Варус-525", "address": "вул. Костянтинівська, 2А"}}
+  ]}
+}

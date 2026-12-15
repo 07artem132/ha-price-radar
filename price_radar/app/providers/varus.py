@@ -1,0 +1,277 @@
+"""Публічний каталог самовивозу Varus."""
+
+import asyncio
+import json
+import re
+from collections.abc import Sequence
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from math import isfinite
+from urllib.parse import quote
+
+from aiohttp import ClientError
+
+from ..clock import Clock
+from ..geo import distance_km
+from ..http import HostBlocked, HostPaused, HttpClient, HttpResponse
+from ..normalize import gtin13, normalize
+from .base import Coordinates, Offer, ProviderError, Stock, Store
+
+_SITE = "https://varus.ua/"
+_CATALOG = _SITE + "api/catalog/vue_storefront_catalog_2/"
+_MULTISEARCH = "https://api.multisearch.io/"
+_CONFIG = re.compile(rb'"multisearch"\s*:\s*(\{[^{}]*\})')
+_MAX_PRODUCTS = 40
+_FORMAT_ERRORS = (AttributeError, KeyError, TypeError, ValueError, InvalidOperation, OverflowError)
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError
+    return value
+
+
+def _id(value: object) -> str:
+    if type(value) is int and value > 0:
+        return str(value)
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and value[0] != "0":
+        return value
+    raise ValueError
+
+
+def _coordinates(row: dict) -> Coordinates:
+    lat, lon = float(row["lat"]), float(row["long"])
+    if not (isfinite(lat) and isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError
+    return lat, lon
+
+
+def _hits(response: HttpResponse, *, complete: bool) -> list[dict]:
+    try:
+        envelope = response.json()["hits"]
+        hits = envelope["hits"]
+        total = envelope.get("total")
+        if not isinstance(hits, list):
+            raise ValueError
+        if complete and total is not None and (total["relation"] != "eq" or total["value"] != len(hits)):
+            raise ValueError
+        rows = [hit["_source"] for hit in hits]
+        if not all(isinstance(row, dict) for row in rows):
+            raise ValueError
+        return rows
+    except _FORMAT_ERRORS as exc:
+        raise ProviderError("format_changed") from exc
+
+
+def _search_ids(response: HttpResponse) -> list[str]:
+    try:
+        groups = response.json()["results"]
+        if not isinstance(groups, list):
+            raise ValueError
+        ids: dict[str, None] = {}
+        for group in groups:
+            items = group["items"]
+            if not isinstance(items, list):
+                raise ValueError
+            for variants in items:
+                # Пошук може згрупувати варіанти одного товару в підмасив.
+                for item in variants if isinstance(variants, list) else (variants,):
+                    product_id, _, _ = _text(item["id"]).partition("_")
+                    ids[_id(product_id)] = None
+                    if len(ids) == _MAX_PRODUCTS:
+                        return list(ids)
+        return list(ids)
+    except _FORMAT_ERRORS as exc:
+        raise ProviderError("format_changed") from exc
+
+
+def _amount(value: object) -> Decimal:
+    amount = Decimal(str(value))
+    if not amount.is_finite() or amount < 0:
+        raise ValueError
+    return amount
+
+
+def _active_price(row: dict, kind: str, today: date) -> Decimal | None:
+    value = row.get(kind)
+    if value is None or not (price := _amount(value)):
+        return None
+    start, end = row.get(f"{kind}_from_date"), row.get(f"{kind}_to_date")
+    if (start and today < date.fromisoformat(start)) or (end and today > date.fromisoformat(end)):
+        return None
+    return price
+
+
+def _conditional(row: dict, today: date, weighted: bool) -> str | None:
+    labels = []
+    for kind in ("promo_price", "wholesale_price"):
+        price = _active_price(row, kind, today)
+        threshold = row.get(f"{kind}_threshold")
+        if price is None or threshold is None or not (quantity := _amount(threshold)):
+            continue
+        unit = "кг" if weighted else "шт"
+        label = f"від {quantity.normalize():f} {unit} — {price:.2f} ₴"
+        if label not in labels:
+            labels.append(label)
+    return "; ".join(labels) or None
+
+
+def _offer(store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime) -> Offer:
+    regular = _amount(local["price"])
+    special = _active_price(local, "special_price", today)
+    qty = _amount(local["qty"]) if local.get("qty") is not None else None
+    in_stock = local.get("in_stock")
+    if in_stock is not None and type(in_stock) is not bool:
+        raise ValueError
+    stock: Stock = "out_of_stock" if in_stock is False or qty == 0 else (
+        "running_out" if qty is not None and 1 <= qty <= 2 else "in_stock"
+    )
+    title, path = _text(row["name"]), _text(row["url_path"])
+    weighted = "вагов" in title.casefold()
+    item = normalize(title, special if special is not None else regular,
+                     old_price=regular if special is not None else None, weighted=weighted)
+    sku, stamp = row.get("sku"), row.get("fv_image_timestamp")
+    image = f"{_SITE}img/product/294/294/{quote(str(sku), safe='')}?t={_id(stamp)}" if sku and stamp else None
+    return Offer(
+        chain=store.chain, store_id=store.store_id, price_scope="store", product_id=product_id,
+        title=title, url=_SITE + quote(path.lstrip("/")), image=image, brand=(row.get("brand_data") or {}).get("name"),
+        price=item.price, old_price=item.old_price, size_value=item.size_value, size_unit=item.size_unit,
+        unit_price=item.unit_price, unit_price_unit=item.unit_price_unit, stock=stock, stock_qty=qty,
+        ean=gtin13(row.get("barCode") or ""), conditional_offer=_conditional(local, today, weighted), seen_at=now,
+    )
+
+
+class VarusProvider:
+    def __init__(self, http: HttpClient, clock: Clock) -> None:
+        self._http = http
+        self._clock = clock
+        self._config_lock = asyncio.Lock()
+        self._config: tuple[str, str] | None = None
+
+    async def _get(self, url: str, *, params=None) -> HttpResponse:
+        try:
+            return await self._http.request("GET", url, params=params)
+        except HostBlocked as exc:
+            raise ProviderError("blocked", until=exc.until) from exc
+        except (ClientError, OSError) as exc:
+            raise ProviderError("unavailable") from exc
+
+    async def _catalog(self, index: str, *, complete: bool = False, **params) -> list[dict]:
+        try:
+            response = await self._get(f"{_CATALOG}{index}/_search", params=params)
+        except HostPaused as exc:
+            raise ProviderError("paused", until=exc.until) from exc
+        if response.status != 200:
+            raise ProviderError("unavailable")
+        return _hits(response, complete=complete)
+
+    async def _search_config(self, rejected: tuple[str, str] | None = None) -> tuple[str, str]:
+        async with self._config_lock:
+            if self._config is not None and self._config is not rejected:
+                return self._config
+            self._config = None
+            try:
+                response = await self._get(_SITE)
+            except HostPaused as exc:
+                raise ProviderError("paused", until=exc.until) from exc
+            if response.status != 200:
+                raise ProviderError("unavailable")
+            match = _CONFIG.search(response.body)
+            if match is None:
+                raise ProviderError("format_changed")
+            try:
+                config = json.loads(match[1])
+                self._config = (_id(config["siteId"]), _text(config["apiKey"]))
+            except _FORMAT_ERRORS as exc:
+                raise ProviderError("format_changed") from exc
+            return self._config
+
+    async def _multisearch(self, query: str) -> list[str]:
+        config = await self._search_config()
+        refreshed = False
+        while True:
+            site, key = config
+            try:
+                response = await self._get(_MULTISEARCH, params={
+                    "query": query, "id": site, "key": key, "fields": "id", "limit": _MAX_PRODUCTS,
+                })
+            except HostPaused as exc:
+                if exc.status == 403:
+                    # Оновлюємо ключ на іншому хості, не повторюючи запит під час паузи.
+                    try:
+                        await self._search_config(rejected=config)
+                    except ProviderError:
+                        pass  # Первинна помилка — пауза пошуку, а не стан головної сторінки.
+                raise ProviderError("paused", until=exc.until) from exc
+            if response.status == 401 and not refreshed:
+                config = await self._search_config(rejected=config)
+                refreshed = True
+                continue
+            if response.status == 200:
+                return _search_ids(response)
+            raise ProviderError("unavailable")
+
+    async def stores(self, home: Coordinates, city: str) -> list[Store]:
+        cities = await self._catalog("tms_city", complete=True, size=100, _source_include="id,name,lat,long")
+        if not cities:
+            return []
+        try:
+            chosen = min(cities, key=lambda row: (
+                _text(row["name"]).casefold() != city.casefold(), distance_km(home, _coordinates(row)),
+            ))
+            city_id, city_name = _id(chosen["id"]), _text(chosen["name"])
+        except _FORMAT_ERRORS as exc:
+            raise ProviderError("format_changed") from exc
+        shops = await self._catalog(
+            "tms_shop", complete=True, q=f"city_id:{city_id}", size=100,
+            _source_include="id,city_id,lat,long,delivery_methods.key,is_darkhub,short_name,address",
+        )
+        stores = []
+        try:
+            for shop in shops:
+                darkhub, methods = shop["is_darkhub"], shop.get("delivery_methods", [])
+                if str(darkhub) not in ("0", "1") or not isinstance(methods, list):
+                    raise ValueError
+                if (_id(shop["city_id"]) != city_id or str(darkhub) != "0"
+                        or not any(method["key"] == "PICKUP" for method in methods)):
+                    continue
+                lat, lon = _coordinates(shop)
+                stores.append(Store("varus", _id(shop["id"]), _text(shop["short_name"]),
+                                    _text(shop["address"]), lat, lon, city_name))
+        except _FORMAT_ERRORS as exc:
+            raise ProviderError("format_changed") from exc
+        return stores
+
+    async def _products(self, store: Store, ids: list[str]) -> dict[str, Offer]:
+        field = f"sqpp_data_{_id(store.store_id)}"
+        rows = await self._catalog(
+            "product_v2", q=f"id:({' OR '.join(ids)})", size=len(ids),
+            _source_include=f"id,sku,name,url_path,brand_data.name,barCode,fv_image_timestamp,{field}",
+        )
+        offers = {}
+        today, now = self._clock.today(), self._clock.now()
+        try:
+            for row in rows:
+                product_id = _id(row["id"])
+                if field in row:
+                    offers[product_id] = _offer(store, product_id, row, row[field], today, now)
+        except _FORMAT_ERRORS as exc:
+            raise ProviderError("format_changed") from exc
+        return offers
+
+    async def search(self, store: Store, query: str, limit: int) -> list[Offer]:
+        if limit <= 0 or not (ids := await self._multisearch(query)):
+            return []
+        offers = await self._products(store, ids)
+        return [offers[product_id] for product_id in ids if product_id in offers][:limit]
+
+    async def fetch_offer(self, store: Store, product_ref: str) -> Offer | None:
+        try:
+            product_id = _id(product_ref)
+        except ValueError:
+            return None
+        return (await self._products(store, [product_id])).get(product_id)
+
+    async def availability(self, store: Store, offers: Sequence[Offer]) -> dict[str, Stock]:
+        return {offer.product_key: offer.stock for offer in offers
+                if offer.chain == store.chain and offer.store_id == store.store_id}
