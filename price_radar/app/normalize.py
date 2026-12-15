@@ -1,0 +1,73 @@
+"""Спільні одиниці виміру для фасування та ціни."""
+
+import re
+from dataclasses import dataclass
+from decimal import Decimal
+
+_AMOUNT = r"(?P<amount>[0-9]+(?:[.,][0-9]+)?)\s*(?P<unit>кг|гр|г|мл|л|шт|kg|g|ml|l|pcs)\b"
+_MULTIPACK = re.compile(r"(?<!\w)(?P<count>[0-9]+)\s*[xх×]\s*" + _AMOUNT, re.IGNORECASE)
+_SINGLE = re.compile(r"(?<![\w.,])" + _AMOUNT, re.IGNORECASE)
+_UNITS = {
+    "г": ("g", 1), "гр": ("g", 1), "g": ("g", 1), "кг": ("g", 1000), "kg": ("g", 1000),
+    "мл": ("ml", 1), "ml": ("ml", 1), "л": ("ml", 1000), "l": ("ml", 1000),
+    "шт": ("pcs", 1), "pcs": ("pcs", 1),
+}
+_PRICE_UNITS = {"g": ("kg", 1000), "ml": ("l", 1000), "pcs": ("pcs", 1)}
+_CENT = Decimal("0.01")
+
+
+@dataclass(frozen=True, slots=True)
+class Normalized:
+    price: Decimal
+    old_price: Decimal | None
+    size_value: Decimal | None
+    size_unit: str | None
+    unit_price: Decimal | None
+    unit_price_unit: str | None
+
+
+def gtin13(value: str) -> str | None:
+    code = value.strip()
+    if len(code) > 13 and not code[:-13].strip("0"):
+        code = code[-13:]
+    return code if len(code) == 13 and code.isascii() and code.isdecimal() else None
+
+
+def _size(title: str, value: Decimal | int | float | None, unit: str | None) -> tuple[Decimal | None, str | None]:
+    if value is not None and unit in _UNITS:
+        amount = Decimal(str(value))
+        if amount.is_finite() and amount > 0:
+            base, factor = _UNITS[unit]
+            return amount * factor, base
+    match = _MULTIPACK.search(title) or _SINGLE.search(title)
+    if match:
+        base, factor = _UNITS[match["unit"].lower()]
+        size = Decimal(match["amount"].replace(",", ".")) * factor * int(match.groupdict().get("count", 1))
+        if size > 0:
+            return size, base
+    return None, None
+
+
+def _per_unit(
+    price: Decimal, size_value: Decimal | None, size_unit: str | None, *, weighted: bool,
+) -> tuple[Decimal | None, str | None]:
+    if weighted:
+        return price, "kg"
+    if size_value is None or size_unit is None:
+        return None, None
+    unit, factor = _PRICE_UNITS[size_unit]
+    return (price * factor / size_value).quantize(_CENT), unit
+
+
+def normalize(
+    title: str, price: Decimal, *, old_price: Decimal | None = None,
+    size_value: Decimal | int | float | None = None, size_unit: str | None = None,
+    weighted: bool = False, price_weight_g: int = 1000,
+) -> Normalized:
+    size, unit = _size(title, size_value, size_unit)
+    if weighted and price_weight_g != 1000:
+        price = (price * 1000 / price_weight_g).quantize(_CENT)
+        if old_price is not None:
+            old_price = (old_price * 1000 / price_weight_g).quantize(_CENT)
+    unit_price, unit_price_unit = _per_unit(price, size, unit, weighted=weighted)
+    return Normalized(price, old_price, size, unit, unit_price, unit_price_unit)

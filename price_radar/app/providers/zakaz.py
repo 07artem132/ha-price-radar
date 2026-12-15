@@ -11,6 +11,7 @@ from aiohttp import ClientError
 
 from ..clock import Clock
 from ..http import HostBlocked, HostPaused, HttpClient
+from ..normalize import gtin13, normalize
 from .base import Coordinates, Offer, ProviderError, Stock, Store
 
 LOGGER = logging.getLogger(__name__)
@@ -83,17 +84,17 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     price = _money(row["price"])
     discount = row.get("discount") or {}
     old_price = _money(discount["old_price"]) if discount.get("status") is True else None
+    title = _text(row["title"])
     weight = row.get("weight")
-    size = Decimal(str(weight)) if type(weight) in (int, float) and 0 < weight < float("inf") else None
-    weighted = row.get("unit") == "kg"
+    item = normalize(title, price, old_price=old_price, weighted=row.get("unit") == "kg",
+                     size_value=weight if type(weight) in (int, float) else None, size_unit="g")
     return Offer(
         chain=store.chain, store_id=store.store_id, price_scope="store", product_id=ean,
-        ean=ean, title=_text(row["title"]), price=price, old_price=old_price, brand=row.get("brand"),
+        ean=gtin13(ean), title=title, price=item.price, old_price=item.old_price, brand=row.get("brand"),
         url=_text(row["web_url"]), image=_image(row), stock=_stock(row), seen_at=seen_at,
-        size_value=size, size_unit="g" if size is not None else None,
-        unit_price=price if weighted else price * 1000 / size if size is not None else None,
-        unit_price_unit="kg" if weighted or size is not None else None,
-        category=row.get("category"), conditional_offer=row.get("conditional_offer"),
+        size_value=item.size_value, size_unit=item.size_unit, unit_price=item.unit_price,
+        unit_price_unit=item.unit_price_unit, category=row.get("category"),
+        conditional_offer=row.get("conditional_offer"),
     )
 
 

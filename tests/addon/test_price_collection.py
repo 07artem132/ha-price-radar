@@ -1,0 +1,208 @@
+import asyncio
+import json
+from datetime import timedelta
+from urllib.parse import urlencode
+
+from price_radar.app.http import ReplayTransport
+
+from test_providers import FIXTURES, ROOT, replay_json
+from test_storage import DatabaseProxy, expect_database, expect_unavailable, health
+
+METRO = "48215633"
+OTHER = "48215610"
+MEGAMARKET = "482676003"
+
+
+def fixture(name):
+    return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+
+
+async def request(client, method, path, *, status=200, **kwargs):
+    async with client.request(method, path, **kwargs) as response:
+        assert response.status == status, await response.text()
+        return await response.json() if status != 204 else None
+
+
+async def wait_for_scan(client, since=None):
+    async with asyncio.timeout(3):
+        while not (last := (await health(client)).get("last_scan")) or last == since:
+            await asyncio.sleep(0.01)
+    return last
+
+
+class Catalogue:
+    def __init__(self):
+        self.product = fixture("product")
+        self.ean = self.product["ean"]
+        self.responses = {("GET", ROOT): replay_json(200, fixture("catalog"))}
+        self.transport = ReplayTransport(self.responses)
+        for store in (METRO, OTHER, MEGAMARKET):
+            self.responses[self.search_route(store)] = replay_json(200, {"results": [fixture("search-first")]})
+            self.offer(store, price=10000)
+
+    @staticmethod
+    def search_route(store):
+        return "GET", f"{ROOT}{store}/products/search/?{urlencode({'q': 'гречка'})}"
+
+    def detail_route(self, store):
+        return "GET", f"{ROOT}{store}/products/{self.ean}/"
+
+    def offer(self, store, *, price=10000, status=200, **fields):
+        self.responses[self.detail_route(store)] = replay_json(status, {"product": {
+            **self.product, "price": price, **fields,
+        }})
+
+    async def settings(self, client, **extra):
+        return await request(client, "POST", "/api/settings", json={
+            "latitude": 50.4501, "longitude": 30.5234, "radius_km": 10, "chains": ["metro"], **extra,
+        })
+
+    async def watch(self, client, clock, chain="metro"):
+        clock.advance(timedelta(seconds=1))
+        found = await request(client, "GET", "/api/search", params={"q": "гречка", "chain": chain})
+        offer, = found["offers"]
+        assert offer["product_key"] == f"{chain}:{self.ean}"
+        return await request(client, "POST", "/api/watchlist", json={"kind": "product", "product_key": offer["product_key"]})
+
+
+async def scan(client, clock, since):
+    clock.advance(timedelta(seconds=1))
+    assert await request(client, "POST", "/api/scan") == {"started": True}
+    return await wait_for_scan(client, since)
+
+
+async def test_search_watch_scans_and_scoped_history(open_client, postgres_dsn, clock):
+    catalog = Catalogue()
+    client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",))
+    await expect_database(client, "ok")
+    settings = await catalog.settings(client)
+    assert settings["stores"][0]["store_id"] == METRO
+    last = await wait_for_scan(client)
+    watch = await catalog.watch(client, clock)
+    assert watch["sources"] == ["manual"]
+    key = watch["product_key"]
+
+    async def history(store=METRO):
+        return await request(client, "GET", "/api/history", params={"product_key": key, "store_id": store})
+
+    assert (await history())["points"] == []  # Пошук не записує спостереження.
+    last = await scan(client, clock, last)
+    catalog.offer(METRO, price=9000, available_for_cart=False)
+    last = await scan(client, clock, last)
+    result = await history()
+    assert result == {"product_key": key, "price_scope": "store", "scope_id": METRO,
+                      "points": [{"day": "2025-01-20", "price": 90, "old_price": None}]}
+    active, = await request(client, "GET", "/api/watchlist")
+    assert (active["best"]["price"], active["best"]["stock"]) == (90, "out_of_stock")
+    last_seen = active["best"]["last_seen"]
+
+    clock.advance(timedelta(hours=16, minutes=30))  # 00:30 за Києвом, ще 20 січня за UTC.
+    catalog.offer(METRO, status=404)
+    last = await scan(client, clock, last)
+    active, = await request(client, "GET", "/api/watchlist")
+    assert active["id"] == watch["id"]
+    assert active["best"]["price"] == 90 and active["best"]["last_seen"] == last_seen
+    assert active["best"]["stock"] == "out_of_stock"
+    assert (await history())["points"] == result["points"]
+
+    catalog.offer(METRO, price=9500)
+    last = await scan(client, clock, last)
+    assert [(row["day"], row["price"]) for row in (await history())["points"]] == [
+        ("2025-01-20", 90), ("2025-01-21", 95),
+    ]
+    await catalog.settings(client, store_overrides={"metro": OTHER})
+    last = await scan(client, clock, last)
+    assert [row["price"] for row in (await history(OTHER))["points"]] == [100]
+    assert [row["price"] for row in (await history())["points"]] == [90, 95]
+
+    watch_path = f"/api/watchlist/{watch['id']}"
+    await request(client, "DELETE", watch_path, status=204)
+    assert await request(client, "GET", "/api/watchlist") == []
+    count = catalog.transport.requests.count(catalog.detail_route(OTHER))
+    clock.advance(timedelta(days=179))  # 20 січня поза вікном, 21 січня ще у вікні.
+    await wait_for_scan(client, last)
+    assert [row["price"] for row in (await history())["points"]] == [95]
+    assert catalog.transport.requests.count(catalog.detail_route(OTHER)) == count
+    restored = await request(client, "POST", "/api/watchlist", json={"product_key": key})
+    assert restored["id"] == watch["id"]
+
+
+async def test_active_scan_rejects_overlap_and_isolates_provider_failure(open_client, postgres_dsn, clock):
+    catalog = Catalogue()
+    client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("09:00",))
+    await expect_database(client, "ok")
+    await catalog.settings(client, chains=["metro", "megamarket"])
+    last = await wait_for_scan(client)
+    await catalog.watch(client, clock)
+    other = await catalog.watch(client, clock, "megamarket")
+    gate = asyncio.get_running_loop().create_future()
+    route = catalog.detail_route(METRO)
+    catalog.responses[route] = gate
+    clock.advance(timedelta(hours=1))  # Плановий скан о 09:00.
+    try:
+        async with asyncio.timeout(3):
+            while route not in catalog.transport.requests:
+                clock.advance(timedelta(seconds=1))
+                await asyncio.sleep(0.01)
+        assert await request(client, "POST", "/api/scan") == {"started": False}
+    finally:
+        if not gate.done():
+            gate.set_result(replay_json(200, {"changed": True}))
+    clock.advance(timedelta(seconds=1))
+    await wait_for_scan(client, last)
+    assert (await health(client))["providers"]["metro"] == {"kind": "format_changed"}
+    other_watch = next(w for w in await request(client, "GET", "/api/watchlist") if w["id"] == other["id"])
+    assert other_watch["best"]["price"] == 100
+
+
+async def test_changes_automatic_store_only_after_three_consecutive_failures(open_client, postgres_dsn, clock):
+    catalog = Catalogue()
+    client = await open_client(postgres_dsn, transport=catalog.transport)
+    await expect_database(client, "ok")
+    await catalog.settings(client)
+    last = await wait_for_scan(client)
+    await catalog.watch(client, clock)
+    route = catalog.detail_route(METRO)
+    failure = replay_json(200, {"changed": True})
+    catalog.responses[route] = failure
+    for _ in range(2):
+        last = await scan(client, clock, last)
+    catalog.offer(METRO, status=404)
+    last = await scan(client, clock, last)
+    assert "metro" not in (await health(client))["providers"]
+
+    catalog.responses[route] = failure
+    for expected in (METRO, METRO, "48215611"):
+        last = await scan(client, clock, last)
+        stores = await request(client, "GET", "/api/stores")
+        assert stores["stores"][0]["store_id"] == expected
+
+    await catalog.settings(client, store_overrides={"metro": METRO})
+    for _ in range(3):
+        last = await scan(client, clock, last)
+    stores = await request(client, "GET", "/api/stores")
+    assert (stores["stores"][0]["store_id"], stores["stores"][0]["manual"]) == (METRO, True)
+
+
+async def test_one_catchup_scan_after_database_reconnect(open_client, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with DatabaseProxy(postgres_dsn) as proxy:
+        proxy.available = True
+        client = await open_client(proxy.dsn, transport=catalog.transport, scan_times=("08:05", "08:10"))
+        await expect_database(client, "ok")
+        await catalog.settings(client)
+        last = await wait_for_scan(client)
+        await catalog.watch(client, clock)
+        count = len(catalog.transport.requests)
+        await proxy.disconnect()
+        clock.advance(timedelta(minutes=15))
+        await expect_unavailable(client, "/api/scan", method="POST")
+        assert len(catalog.transport.requests) == count
+
+        proxy.available = True
+        async with asyncio.timeout(3):
+            while (await health(client))["database"] != "ok":
+                clock.advance(timedelta(seconds=5))
+                await asyncio.sleep(0.01)
+        await wait_for_scan(client, last)
+        assert catalog.transport.requests[count:] == [catalog.detail_route(METRO)]

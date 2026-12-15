@@ -91,6 +91,15 @@ async def test_fetch_offer_uses_recorded_product_envelope(clock):
     offer = await provider.fetch_offer(store, detail["ean"])
     assert offer.price == Decimal("109.00")
     assert offer.old_price is None
+    assert offer.product_id == "04820086630382"
+    assert offer.ean == "4820086630382"
     assert offer.stock == "running_out"
     assert offer.url == detail["web_url"]
     assert offer.image == detail["img"]["s350x350"]
+
+    detail.update(weight=None, title="Гречка 2х500 г", available_for_cart=False)
+    responses[("GET", f"{ROOT}48215610/products/{detail['ean']}/")] = replay_json(200, {"product": detail})
+    clock.advance(timedelta(seconds=1))
+    offer = await provider.fetch_offer(store, detail["ean"])
+    assert (offer.size_value, offer.size_unit, offer.unit_price) == (1000, "g", Decimal("109.00"))
+    assert offer.stock == "out_of_stock"
