@@ -22,8 +22,15 @@
 ## Перевірки (перед кожним комітом у PR)
 - `openspec validate add-price-radar --strict`
 - `python -m compileall -q price_radar custom_components`
-- `pytest -q` — у WSL Ubuntu або CI, не на Windows (`pytest-homeassistant-custom-component` не підтримує Windows). Середовище: `uv venv -p 3.13 && uv pip install -r requirements-dev.txt`.
-- PostgreSQL для тестів: Docker Desktop (за потреби запусти його сам), `docker run -d --name pr-pg -e POSTGRES_PASSWORD=test -p 55432:5432 postgres:16-alpine`, `PRICE_RADAR_TEST_DSN=postgresql://postgres:test@localhost:55432/postgres`. Якщо локального PG немає — покладайся на CI, але PR не мерджиться без зеленого CI.
+- `pytest -q` — лише у WSL (`wsl -d Ubuntu -- bash -lc '…'`), ніколи на Windows: `pytest-homeassistant-custom-component` не підтримує Windows. Репозиторій у WSL — `/mnt/e/Аналітика цен`; віртуальне середовище — у домашній теці WSL, не на `/mnt/e`: `UV_PROJECT_ENVIRONMENT=$HOME/.venvs/price-radar`, `uv venv -p 3.13 "$UV_PROJECT_ENVIRONMENT" && uv pip install -p "$UV_PROJECT_ENVIRONMENT" -r requirements-dev.txt`. `uv` — у `~/.local/bin`, тому лише `bash -lc`.
+- PostgreSQL для тестів — у WSL без Docker і sudo: бінарники PostgreSQL 16 з pip-пакета `pgserver` (колеса лише до Python 3.12, тому окремим інструментом). Зріз 0 кладе це в `tools/test-pg.sh start|stop`:
+  ```bash
+  BIN=$(uv run -q -p 3.12 --with pgserver python -c 'import pgserver, pathlib; print(pathlib.Path(pgserver.__file__).parent / "pginstall" / "bin")')
+  D="$HOME/.cache/price-radar-pg"
+  [ -d "$D" ] || "$BIN/initdb" -D "$D" -U postgres --auth=trust -E UTF8
+  "$BIN/pg_ctl" -D "$D" -o "-p 55432 -k /tmp -c listen_addresses=localhost" -l "$D/log" -w start
+  ```
+  `PRICE_RADAR_TEST_DSN=postgresql://postgres@localhost:55432/postgres`. Docker Desktop не потрібен. Якщо локальний PG не стартує — запиши в `QUESTIONS.md` і покладайся на CI; PR без зеленого CI не мерджиться.
 - Червоний CI не мерджиться ніколи; не вимикай і не пропускай тести, щоб стало зелено.
 
 ## Git і GitHub
