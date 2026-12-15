@@ -15,6 +15,7 @@ from .const import (
     CONF_CITY_OVERRIDE, CONF_PICKUP_TODO_ENTITY, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY,
     DEFAULT_SETTINGS, NAME, PRICE_LABEL,
 )
+from .media import card_path, chart_path
 from .notifications import RadarNotifications
 from .repairs import RadarRepairs
 from .shopping import ShoppingSync
@@ -36,7 +37,14 @@ class RadarData:
 
 def _deal_details(deal: dict, stores: dict[tuple[str, str], dict]) -> dict:
     offer = deal["offer"]
-    details = {**deal, "image_url": offer.get("image"), "product_url": offer.get("url"), "price_label": PRICE_LABEL}
+    details = {
+        **deal,
+        "image_url": offer.get("image"),
+        "product_url": offer.get("url"),
+        "chart_path": chart_path(offer["product_key"], offer.get("store_id")),
+        "card_path": card_path(deal["id"]),
+        "price_label": PRICE_LABEL,
+    }
     if store := stores.get((offer["chain"], offer["store_id"])):
         details.update(store_address=store["address"], distance_km=store["distance_km"])
     return details

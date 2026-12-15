@@ -1,9 +1,12 @@
 import asyncio
 import json
 from datetime import timedelta
-from urllib.parse import urlencode
+from io import BytesIO
+from urllib.parse import quote, urlencode
 
-from price_radar.app.http import ReplayTransport
+from PIL import Image
+
+from price_radar.app.http import HttpResponse, ReplayTransport
 
 from test_providers import FIXTURES, ROOT, replay_json
 from test_storage import DatabaseProxy, expect_database, expect_unavailable, health
@@ -21,6 +24,18 @@ async def request(client, method, path, *, status=200, **kwargs):
     async with client.request(method, path, **kwargs) as response:
         assert response.status == status, await response.text()
         return await response.json() if status != 204 else None
+
+
+async def read_png(client, path, size, **kwargs):
+    async with client.get(path, **kwargs) as response:
+        assert response.status == 200
+        assert response.content_type == "image/png"
+        data = await response.read()
+    with Image.open(BytesIO(data)) as image:
+        assert image.format == "PNG"
+        assert image.size == size
+        image.verify()
+    return data
 
 
 async def wait_for_scan(client, since=None, *, clock=None):
@@ -133,9 +148,42 @@ async def test_search_watch_scans_and_scoped_history(open_client, postgres_dsn, 
     assert restored["id"] == watch["id"]
 
 
-async def test_discount_snapshot_uses_history_and_survives_restart(open_client, postgres_dsn, clock):
+async def test_chart_follows_selected_price_history_and_refreshes_after_scan(open_client, postgres_dsn, clock):
     catalog = Catalogue()
     client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",))
+    await expect_database(client, "ok")
+    await catalog.settings(client)
+    last = await wait_for_scan(client)
+    watch = await catalog.watch(client, clock)
+    path = f"/api/chart/{watch['product_key']}.png"
+    empty = {"error": "Історії цін немає"}
+    assert await request(client, "GET", path, status=404) == empty
+
+    last = await scan(client, clock, last)
+    first = await read_png(client, path, (800, 400), params={"store_id": METRO, "days": 90})
+    assert await read_png(client, path, (800, 400)) == first
+    assert await request(client, "GET", path, params={"store_id": OTHER}, status=404) == empty
+
+    catalog.offer(METRO, price=7990, discount={"status": True, "old_price": 12000})
+    await scan(client, clock, last)
+    assert await read_png(client, path, (800, 400)) != first
+    await read_png(client, path, (800, 400), params={"days": 14})
+    await read_png(client, path, (800, 400), params={"days": 180})
+    for days in ("13", "181", "невідомо"):
+        assert await request(client, "GET", path, params={"days": days}, status=400) == {"error": "invalid_days"}
+
+
+async def test_discount_snapshot_uses_history_and_survives_restart(open_client, postgres_dsn, clock, tmp_path):
+    catalog = Catalogue()
+    source = ("GET", catalog.product["img"]["s350x350"])
+    with BytesIO() as output, Image.new("RGB", (50, 50), "orange") as photo:
+        photo.save(output, "JPEG")
+        catalog.responses[source] = HttpResponse(200, output.getvalue(), {"Content-Type": "image/jpeg"})
+
+    async def start():
+        return await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",), data_dir=tmp_path)
+
+    client = await start()
     await expect_database(client, "ok")
     assert await request(client, "GET", "/api/deals") == {"deals": [], "fakes": []}
     await catalog.settings(client)
@@ -171,12 +219,19 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert "онлайн-ціна 79.90 ₴" in deal["message"]
     assert deal["chain_name"] == "МЕТРО"
     assert deal["message"].endswith(deal["offer"]["url"])
+    card_path = f"/api/deals/{quote(deal['id'], safe='')}/card.png"
+    missing = {"error": "Пропозицію не знайдено"}
+    assert await request(client, "GET", "/api/deals/unknown/card.png", status=404) == missing
+    card = await read_png(client, card_path, (800, 420))
+    assert await read_png(client, card_path, (800, 420)) == card
+    assert catalog.transport.requests.count(source) == 1
 
     await client.close()
-    client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",))
+    client = await start()
     await expect_database(client, "ok")
     assert await request(client, "GET", "/api/deals") == snapshot
     assert (await health(client))["last_scan"] == last
+    assert await read_png(client, card_path, (800, 420)) == card
 
     await catalog.settings(client, min_real_discount=30)
     last = await scan(client, clock, last)
@@ -192,6 +247,8 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     catalog.offer(METRO, status=404)
     last = await scan(client, clock, last)
     assert await request(client, "GET", "/api/deals") == empty
+    assert await read_png(client, card_path, (800, 420)) == card
+
     catalog.offer(METRO, price=9500, discount={"status": True, "old_price": 15000})
     last = await scan(client, clock, last)
     snapshot = await request(client, "GET", "/api/deals")
@@ -200,6 +257,15 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert fake["evaluation"]["verdict"] == "fake"
     assert fake["evaluation"]["real_pct"] == 5
     assert "inflated_old_price" in fake["evaluation"]["flags"]
+    await read_png(client, f"/api/deals/{quote(fake['id'], safe='')}/card.png", (800, 420))
+    await client.close()
+    for saved in (tmp_path / "cards").glob("*.png"):
+        saved.unlink()
+    clock.advance(timedelta(days=5))
+    client = await start()
+    await expect_database(client, "ok")
+    assert await read_png(client, card_path, (800, 420)) == card
+    assert catalog.transport.requests.count(source) == 1
 
     history_params = {"product_key": watch["product_key"]}
     history = await request(client, "GET", "/api/history", params=history_params)
@@ -209,6 +275,8 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert await request(client, "GET", "/api/history", params=history_params) == history
     revived = await request(client, "POST", "/api/watchlist", json=history_params)
     assert (revived["id"], revived["sources"]) == (watch["id"], ["manual"])
+    clock.advance(timedelta(days=30))
+    assert await request(client, "GET", card_path, status=404) == missing
 
 
 async def test_active_scan_rejects_overlap_and_isolates_provider_failure(open_client, postgres_dsn, clock):

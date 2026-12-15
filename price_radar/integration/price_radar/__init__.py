@@ -36,9 +36,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> boo
     integration = await async_get_integration(hass, DOMAIN)
     repairs = RadarRepairs(hass, entry.entry_id, integration.file_path / "manifest.json", integration.manifest["version"])
     await repairs.async_load()
-    notifications = RadarNotifications(hass, entry.entry_id, entry.options)
+    client = async_get_client(hass, entry.data[CONF_URL])
+    notifications = RadarNotifications(hass, entry.entry_id, entry.options, client)
     await notifications.async_load()
-    coordinator = RadarCoordinator(hass, entry, async_get_client(hass, entry.data[CONF_URL]), repairs, notifications)
+    coordinator = RadarCoordinator(hass, entry, client, repairs, notifications)
     entry.runtime_data = coordinator
 
     @callback

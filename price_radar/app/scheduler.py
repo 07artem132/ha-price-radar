@@ -155,11 +155,12 @@ class Scheduler:
             for offer, evaluation in selected:
                 store = stores[(offer.chain, offer.store_id)]
                 chain_name = self._discovery.registry[offer.chain].name
-                message, parts = messages(offer, evaluation, store, chain_name=chain_name,
-                                          distance_km=distance_km(home, (store.lat, store.lon)))
+                distance = distance_km(home, (store.lat, store.lon))
+                message, parts = messages(offer, evaluation, store, chain_name=chain_name, distance_km=distance)
                 snapshots.append({"id": deal_id(offer), "watch_id": watch_id, "offer": offer_payload(offer),
                                   "evaluation": evaluation_payload(evaluation), "habitual": False, "chain_name": chain_name,
-                                  "purchase": None, "message": message, "message_parts": parts})
+                                  "store_address": store.address, "distance_km": distance, "purchase": None,
+                                  "message": message, "message_parts": parts})
         return snapshots, winners
 
     async def _confirm_deal_stock(self, candidates: dict[int, list[Offer]], stores: dict[tuple[str, str], Store]

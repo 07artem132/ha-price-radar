@@ -3,8 +3,11 @@ import importlib
 import io
 import json
 import shutil
+from base64 import b64decode
 from datetime import timedelta
+from hashlib import sha256
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import voluptuous as vol
@@ -14,12 +17,16 @@ from freezegun import freeze_time
 from homeassistant import config_entries
 from homeassistant.components import persistent_notification, repairs
 from homeassistant.components.http.auth import async_sign_path
+from homeassistant.components.notify import BaseNotificationService
+from homeassistant.components.notify.legacy import NOTIFY_SERVICES
 from homeassistant.const import CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceNotFound, ServiceValidationError
 from homeassistant.helpers import entity_registry, issue_registry
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
+from homeassistant.helpers.storage import Store
+from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from PIL import Image
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
@@ -30,6 +37,7 @@ DOMAIN = "price_radar"
 URL = "http://local-price-radar:8097"
 ROOT = Path(__file__).resolve().parents[2]
 SETTINGS = {"radius_km": 8, "chains": [], "min_real_discount": 21}
+PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHCsAAAAASUVORK5CYII=")
 
 
 def golden(name):
@@ -51,8 +59,8 @@ class FakeAddonClient:
         self.next_watch = 2
         self.shopping = []
         self.shopping_online = True
-        self.media = []
-        self.reject_media = False
+        self.media = {}
+        self.media_reads = []
 
     async def async_health(self):
         # Як і HTTP-запит, опитування віддає керування перед читанням відповіді.
@@ -113,8 +121,10 @@ class FakeAddonClient:
         return self.deals
 
     async def async_media(self, path, content_type, *, params):
-        self.media.append((path, dict(params or {})))
-        return (404, b"") if self.reject_media else (200, tiny_png())
+        self.media_reads.append((path, dict(params or {})))
+        if path in self.media:
+            return 200, self.media[path]
+        return 404, b""
 
 
 def tiny_png():
@@ -185,7 +195,10 @@ async def test_dashboard_card_modes_in_browser(
     deal, = golden("deals")["deals"]
     deal["offer"].update(stock="running_out", image="/sample-photo.png")
     addon.watches[0]["best"]["image"] = None
-    store_id = "метро &+"
+    store_id = "метро #&+"
+    addon_chart = f"/api/chart/{quote(deal['offer']['product_key'], safe='')}.png"
+    png = tiny_png()
+    addon.media[addon_chart] = png
     deal["offer"]["store_id"] = store_id
     deal["evaluation"]["flags"].append("short_history")
     fake = {
@@ -203,6 +216,7 @@ async def test_dashboard_card_modes_in_browser(
     await hass.async_block_till_done()
     ids = ("sensor.pereimenovano", registry.async_get_entity_id("sensor", DOMAIN, "fake_discounts"), watch_id)
     states = {entity_id: hass.states.get(entity_id).as_dict() for entity_id in ids}
+    assert await async_setup_component(hass, "auth", {})
     ws = await hass_ws_client()
     client = await hass_client_no_auth()
 
@@ -213,7 +227,7 @@ async def test_dashboard_card_modes_in_browser(
         return web.FileResponse(installation / "frontend/price-radar-card.js")
 
     async def photo(request):
-        return web.Response(body=tiny_png(), content_type="image/png")
+        return web.Response(body=png, content_type="image/png")
 
     async def call_ws(request):
         await ws.send_json_auto_id(await request.json())
@@ -222,7 +236,7 @@ async def test_dashboard_card_modes_in_browser(
     async def chart(request):
         async with client.get(request.rel_url) as response:
             body = await response.read()
-            addon.reject_media = True
+            addon.media.pop(addon_chart, None)
             return web.Response(body=body, status=response.status, content_type=response.content_type,
                                 headers={"Cache-Control": "no-store"})
 
@@ -248,9 +262,7 @@ async def test_dashboard_card_modes_in_browser(
                     function=(ROOT / "tests/integration/card_scenarios.js").read_text(encoding="utf-8"),
                 )
                 assert result["value"] == []
-                assert addon.media == [
-                    ("/api/chart/metro:4820000000000.png", {"store_id": store_id, "days": "90"}),
-                ] * 2
+                assert addon.media_reads == [(addon_chart, {"store_id": store_id})] * 2
         finally:
             await browser.close()
 
@@ -351,7 +363,7 @@ async def test_todo_retries_a_snapshot_after_failed_post(hass, addon, frozen):
 
 
 async def test_real_client_reads_shared_api_and_media_contract(
-    hass, installation, hass_client_no_auth, hass_access_token,
+    hass, installation, hass_client_no_auth, hass_access_token, hass_ws_client,
 ):
     responses = {
         "/health": {"api_version": 1, "database": "ok", "last_scan": "2025-01-20T22:30:04+00:00"},
@@ -384,9 +396,14 @@ async def test_real_client_reads_shared_api_and_media_contract(
         return web.Response(body=jpeg, content_type="image/jpeg")
 
     async def get_chart(request):
-        assert request.match_info["key"] == key
-        assert dict(request.query) == {"store_id": "metro", "days": "30"}
-        return web.Response(body=b"\x89PNG\r\n\x1a\n", content_type="image/png")
+        assert request.match_info["key"] == responses["/api/deals"]["deals"][0]["offer"]["product_key"]
+        media_reads.append(dict(request.query))
+        return web.Response(body=PNG, content_type="image/png")
+
+    async def get_card(request):
+        if request.match_info["deal_id"] != deal_id:
+            return web.Response(status=404)
+        return web.Response(body=PNG, content_type="image/png")
 
     async def post_settings(request):
         received.append(await request.json())
@@ -407,6 +424,7 @@ async def test_real_client_reads_shared_api_and_media_contract(
     server.router.add_post("/api/settings", post_settings)
     server.router.add_get("/api/image/{key}", get_image)
     server.router.add_get("/api/chart/{key}.png", get_chart)
+    server.router.add_get("/api/deals/{deal_id}/card.png", get_card)
     async with TestServer(server) as endpoint:
         registry, watch_id = await install(hass, str(endpoint.make_url("/")), todo_entity=source)
         watch = hass.states.get(watch_id)
@@ -425,6 +443,8 @@ async def test_real_client_reads_shared_api_and_media_contract(
         assert deal["image_url"] == responses["/api/deals"]["deals"][0]["offer"]["image"]
         assert received == [{**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}]
 
+        assert await async_setup_component(hass, "auth", {})
+        websocket = await hass_ws_client()
         client = await hass_client_no_auth()
         path = f"/api/price_radar/media/image/{key}"
         expired = async_sign_path(hass, path, -timedelta(minutes=1))
@@ -446,11 +466,27 @@ async def test_real_client_reads_shared_api_and_media_contract(
         async with client.get(path + "-missing", headers=authorization) as response:
             assert response.status == 404
 
-        chart = f"/api/price_radar/media/chart/{key}?store_id=metro&days=30"
-        async with client.get(async_sign_path(hass, chart, timedelta(minutes=5))) as response:
+        store_id = deal["offer"]["store_id"]
+        chart_ref = quote(deal["offer"]["product_key"], safe="")
+        assert deal["chart_path"] == f"/api/price_radar/media/chart/{chart_ref}?store_id={store_id}"
+        assert deal["card_path"] == f"/api/price_radar/media/card/{quote(deal_id, safe='')}"
+        async with client.get(deal["card_path"], headers=authorization) as response:
             assert response.status == 200
             assert response.content_type == "image/png"
-            assert await response.read() == b"\x89PNG\r\n\x1a\n"
+            assert response.headers["Cache-Control"] == "private, max-age=3600"
+            assert await response.read() == PNG
+        async with client.get(deal["card_path"] + "-missing", headers=authorization) as response:
+            assert response.status == 404
+
+        await websocket.send_json({
+            "id": 1, "type": "auth/sign_path", "path": deal["chart_path"] + "&days=30", "expires": 300,
+        })
+        signed = (await websocket.receive_json())["result"]["path"]
+        async with client.get(signed) as response:
+            assert response.status == 200
+            assert response.content_type == "image/png"
+            assert await response.read() == PNG
+        assert media_reads[-1] == {"store_id": store_id, "days": "30"}
 
         result = await open_options(hass, "stores")
         result = await select_step(hass, result, next_step_id="store_chain")
@@ -798,6 +834,7 @@ async def test_notify_entity_deduplicates_after_reload_and_renews(hass, addon, f
     assert events[0]["evaluation"] == deal["evaluation"]
     assert events[0]["image_url"] == deal["offer"]["image"]
     assert events[0]["product_url"] == deal["offer"]["url"]
+    assert events[0]["card_path"] == f"/api/price_radar/media/card/{quote(deal['id'], safe='')}"
 
     entry, = hass.config_entries.async_entries(DOMAIN)
     assert await hass.config_entries.async_reload(entry.entry_id)
@@ -813,6 +850,61 @@ async def test_notify_entity_deduplicates_after_reload_and_renews(hass, addon, f
     snapshot(addon, deals=[deal])
     await tick(hass, frozen, 30)
     assert len(sent) == 2 and len(events) == 3
+
+
+async def test_persistent_media_signatures_and_assistant_url(
+    hass, addon, frozen, notices, hass_client_no_auth,
+):
+    frozen.move_to("2025-01-21T09:00:00Z")
+    hass.config.external_url = "https://ha.example.com"
+    deal, = golden("deals")["deals"]
+    deal["id"] = "metro:сир?#(1)@магазин@79.90"
+    fake = {
+        **deal,
+        "id": "fake",
+        "offer": {**deal["offer"], "product_key": "metro:сир?#(2)", "store_id": "A & B+2"},
+        "message_parts": [{"style": "plain", "text": "нечесна знижка"}],
+    }
+    snapshot(addon, deals=[deal], fakes=[fake])
+    addon.media[f"/api/deals/{quote(deal['id'], safe='')}/card.png"] = PNG
+    addon.media[f"/api/chart/{quote(fake['offer']['product_key'], safe='')}.png"] = PNG
+    registry, _ = await install(hass)
+    state = hass.states.get(registry.async_get_entity_id("sensor", DOMAIN, "fake_discounts"))
+    fake_attr, = state.attributes["fakes"]
+    chart_path = f"/api/price_radar/media/chart/{quote(fake['offer']['product_key'], safe='')}?store_id=A+%26+B%2B2"
+    assert fake_attr["chart_path"] == chart_path
+    assert fake_attr["card_path"] == "/api/price_radar/media/card/fake"
+    assert fake_attr["image_url"] == fake["offer"]["image"]
+    assert fake_attr["product_url"] == fake["offer"]["url"]
+
+    message = notices["price_radar_deals"]["message"]
+    card = message.split("![Картка пропозиції](", 1)[1].split(")", 1)[0]
+    chart = message.split("[графік ціни](", 1)[1].split(")", 1)[0]
+    assert card.startswith(f"/api/price_radar/media/card/{quote(deal['id'], safe='')}?authSig=")
+    assert chart.startswith(chart_path + "&authSig=")
+    helpers = importlib.import_module("custom_components.price_radar.media")
+    external = helpers.async_assistant_media_url(hass, chart_path + "&days=60")
+    assert external.startswith(f"https://ha.example.com{chart_path}&days=60&authSig=")
+    client = await hass_client_no_auth()
+
+    async def expect(url, status):
+        async with client.get(url) as response:
+            assert response.status == status
+            if status == 200:
+                assert await response.read() == PNG
+
+    assistant_path = external.removeprefix("https://ha.example.com")
+    for url in (card, chart, assistant_path):
+        await expect(url, 200)
+    await expect(assistant_path.replace("days=60", "days=61"), 401)
+    frozen.tick(timedelta(hours=24, seconds=1))
+    await expect(assistant_path, 401)
+    frozen.tick(timedelta(days=28))
+    await expect(card, 200)
+    await expect(chart, 200)
+    frozen.tick(timedelta(days=1))
+    await expect(card, 401)
+    await expect(chart, 401)
 
 
 async def test_quiet_hours_queue_survives_reload_and_batches_at_end(hass, addon, frozen, monkeypatch, notices):
@@ -839,6 +931,21 @@ async def test_quiet_hours_queue_survives_reload_and_batches_at_end(hass, addon,
     assert len(events) == 2 and {event["id"] for event in events} == {deal["id"], second["id"]}
 
 
+async def test_delivers_pre_media_pending_deal_when_offer_is_no_longer_visible(hass, addon, frozen, notices):
+    frozen.move_to("2025-01-21T09:00:00Z")
+    deal, = golden("deals")["deals"]
+    entry = MockConfigEntry(domain=DOMAIN, title="Ціновий радар", unique_id=DOMAIN, data={CONF_URL: URL})
+    entry.add_to_hass(hass)
+    store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.notifications")
+    await store.async_save({"deals": {"seen": {}, "pending": {deal["id"]: deal}}})
+    events = listen_to_deals(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    card_path = f"/api/price_radar/media/card/{quote(deal['id'], safe='')}"
+    assert [event["card_path"] for event in events] == [card_path]
+    assert f"![Картка пропозиції]({card_path}?authSig=" in notices["price_radar_deals"]["message"]
+
+
 @pytest.mark.parametrize("legacy_error", [False, True])
 async def test_unavailable_notify_keeps_notice_and_event(hass, addon, frozen, caplog, legacy_error, notices):
     frozen.move_to("2025-01-21T09:00:00Z")
@@ -856,6 +963,112 @@ async def test_unavailable_notify_keeps_notice_and_event(hass, addon, frozen, ca
     assert "79.90 ₴" in notices["price_radar_deals"]["message"]
     assert [event["id"] for event in events] == [deal["id"]]
     assert "notify.missing" in caplog.text
+
+
+def register_signal_entity(hass, rich_handler, *, schema=None):
+    entity = entity_registry.async_get(hass).async_get_or_create("notify", "signal_wsrpc", "group")
+    hass.states.async_set(entity.entity_id, "unknown")
+    hass.services.async_register("signal_wsrpc", "send_message", rich_handler, schema=schema)
+    return entity.entity_id
+
+
+async def test_signal_rich_message_contains_six_cards_but_all_deals(hass, addon, frozen, notices):
+    frozen.move_to("2025-01-21T09:00:00Z")
+    rich = []
+    plain = []
+    target = register_signal_entity(hass, lambda call: rich.append(dict(call.data)))
+    hass.services.async_register("notify", "send_message", lambda call: plain.append(dict(call.data)))
+    deal, = golden("deals")["deals"]
+    deals = [new_price(deal, f"{price}.90") for price in range(79, 72, -1)]
+    cards = [PNG + bytes([index]) for index in range(7)]
+    for deal, card in zip(deals, cards, strict=True):
+        addon.media[f"/api/deals/{quote(deal['id'], safe='')}/card.png"] = card
+    snapshot(addon, deals=deals)
+    await install(hass, notify_target=target)
+
+    message, = rich
+    assert message["entity_id"] == target
+    assert message["text_mode"] == "styled"
+    assert message["message_id"] == sha256("\n".join(sorted(deal["id"] for deal in deals)).encode()).hexdigest()
+    assert r"**Сир 3\*200г \[x\] \| \~ \` — онлайн-ціна 73.90 ₴**" in message["message"]
+    assert "**реально −20.1% від звичної 100.00 ₴**" in message["message"]
+    assert message["message"].splitlines().count(deal["offer"]["url"]) == 7
+    assert [(part["filename"], part["content_type"], b64decode(part["data"], validate=True))
+            for part in message["attachments"]] == [
+                (f"deal-{index}.png", "image/png", card) for index, card in enumerate(cards[:6], start=1)
+            ]
+    assert not plain
+    assert notices["price_radar_deals"]["title"] == "Ціновий радар: 7 вигідних пропозицій"
+
+
+@pytest.mark.parametrize(("failure", "retry_rich"), [
+    ("schema", False),
+    (vol.Invalid("old schema"), False),
+    (ServiceValidationError("old handler"), False),
+    (ServiceNotFound("signal_wsrpc", "send_message"), False),
+    (HomeAssistantError(translation_domain="signal_wsrpc", translation_key="attachments_unsupported"), False),
+    (ConnectionError("connection lost"), True),
+    (RuntimeError("Signal integration failed"), True),
+    (HomeAssistantError("attachments_unsupported"), True),  # Текст винятку не визначає сумісність.
+])
+async def test_signal_falls_back_by_error_type_across_cycles(hass, addon, frozen, notices, failure, retry_rich):
+    frozen.move_to("2025-01-21T09:00:00Z")
+    rich = []
+    plain = []
+
+    async def fail(call):
+        rich.append(dict(call.data))
+        raise failure
+
+    if failure == "schema":
+        def reject_attachments(data):
+            rich.append(dict(data))
+            return vol.Schema({"entity_id": str, "message": str})(data)
+
+        target = register_signal_entity(hass, fail, schema=reject_attachments)
+    else:
+        target = register_signal_entity(hass, fail)
+    hass.services.async_register("notify", "send_message", lambda call: plain.append(dict(call.data)))
+    events = listen_to_deals(hass)
+    deal, = golden("deals")["deals"]
+    snapshot(addon, deals=[deal])
+    addon.media[f"/api/deals/{quote(deal['id'], safe='')}/card.png"] = PNG
+    await install(hass, notify_target=target)
+    assert len(rich) == len(plain) == len(events) == 1
+    assert plain[0]["entity_id"] == target
+    assert plain[0]["message"] == deal["message"]
+    assert "79.90 ₴" in notices["price_radar_deals"]["message"]
+
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    second = new_price(deal, "74.90")
+    snapshot(addon, deals=[second])
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert len(rich) == 1 + retry_rich
+    assert len(plain) == len(events) == 2
+    assert "74.90 ₴" in plain[1]["message"]
+
+
+async def test_legacy_signal_is_styled_without_attachments(hass, addon, frozen):
+    frozen.move_to("2025-01-21T09:00:00Z")
+    sent = []
+
+    class LegacySignal(BaseNotificationService):
+        async def async_send_message(self, message="", **kwargs):
+            sent.append((message, kwargs["data"]))
+
+    service = LegacySignal()
+    await service.async_setup(hass, "signal", "signal")
+    await service.async_register_services()
+    hass.data.setdefault(NOTIFY_SERVICES, {})["signal_messenger"] = [service]
+
+    deal, = golden("deals")["deals"]
+    snapshot(addon, deals=[deal])
+    await install(hass, notify_target="notify.signal")
+    (message, data), = sent
+    assert r"**Сир 3\*200г \[x\] \| \~ \` — онлайн-ціна 79.90 ₴**" in message
+    assert "**реально −20.1% від звичної 100.00 ₴**" in message
+    assert data == {"text_mode": "styled"}
 
 
 def test_render_plain_styled_and_markdown(installation):
