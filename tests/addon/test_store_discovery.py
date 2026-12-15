@@ -1,9 +1,10 @@
+import asyncio
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
-from price_radar.app.http import HttpResponse, ReplayTransport
+from price_radar.app.http import ChallengeNotPassed, HttpResponse, ReplayTransport
 
 from test_providers import FIXTURES, ROOT, replay_json
 from test_storage import expect_database, health
@@ -25,10 +26,30 @@ def catalog():
     return json.loads((FIXTURES / "catalog.json").read_text(encoding="utf-8"))
 
 
-async def open_ready(open_client, dsn, transport):
-    client = await open_client(dsn, transport=transport)
+async def open_ready(open_client, dsn, transport, **kwargs):
+    client = await open_client(dsn, transport=transport, **kwargs)
     await expect_database(client, "ok")
     return client
+
+
+class FakeBrowser(ReplayTransport):
+    """Браузерний транспорт без рушія: S1 перевіряє лише рішення HttpClient і стан у БД."""
+
+    class engine:
+        @staticmethod
+        def as_dict():
+            return {"state": "ready"}
+
+
+async def drive(clock, awaitable):
+    task = asyncio.ensure_future(awaitable)
+    while not task.done():
+        await asyncio.sleep(0.01)
+        clock.advance(timedelta(milliseconds=250))
+    return await task
+
+
+CF_CHALLENGE = HttpResponse(403, b"<title>Just a moment...</title>", {"cf-mitigated": "challenge"})
 
 
 async def test_discovery_cache_manual_selection_and_restart(open_client, postgres_dsn, clock, catalog):
@@ -111,6 +132,46 @@ async def test_failed_refresh_does_not_drop_selection_and_success_can_replace_it
     assert next(store for store in result["stores"] if store["chain"] == CHAIN)["store_id"] == "48267601"
     assert CHAIN not in result["missing"]
     assert (await health(client))["host_pauses"] == {}
+
+
+async def test_challenge_host_uses_browser_for_24_hours_across_restart(open_client, postgres_dsn, clock, catalog):
+    host = "stores-api.zakaz.ua"
+    plain = ReplayTransport({CATALOG: CF_CHALLENGE})
+    # Перша відповідь через рушій — збій сервера, тож каталог не кешується й наступний запит знову піде в мережу.
+    responses = {CATALOG: replay_json(500, {})}
+    browser = FakeBrowser(responses)
+    client = await open_ready(open_client, postgres_dsn, plain, browser=browser)
+    await drive(clock, body(client, "POST", "/api/settings", json={**CENTER, "chains": [CHAIN]}))
+    current = await health(client)
+    until = datetime.fromisoformat(current["hosts"][host].pop("until"))
+    assert current["hosts"][host] == {"transport": "browser"}
+    assert timedelta(hours=23, minutes=59) < until - clock.now() <= timedelta(hours=24)
+    assert current["browser"] == {"state": "ready"}
+    assert len(plain.requests) == 1
+
+    await client.close()
+    responses[CATALOG] = replay_json(200, catalog)
+    client = await open_ready(open_client, postgres_dsn, plain, browser=browser)
+    clock.advance(timedelta(hours=1))
+    result = await drive(clock, body(client, "GET", "/api/stores"))
+    assert result["stores"][0]["store_id"] == LOCAL
+    assert len(plain.requests) == 1
+
+    clock.advance(timedelta(hours=24))
+    browser.requests.clear()
+    await drive(clock, body(client, "GET", "/api/stores"))
+    assert (len(plain.requests), browser.requests) == (2, [CATALOG])
+
+
+async def test_captcha_in_browser_blocks_provider_and_pauses_host(open_client, postgres_dsn, clock):
+    plain = ReplayTransport({CATALOG: CF_CHALLENGE})
+    browser = FakeBrowser({CATALOG: ChallengeNotPassed(ROOT)})
+    client = await open_ready(open_client, postgres_dsn, plain, browser=browser)
+    await drive(clock, body(client, "POST", "/api/settings", json={**CENTER, "chains": ["metro"]}))
+    current = await health(client)
+    pause = current["host_pauses"]["stores-api.zakaz.ua"]
+    assert current["providers"]["metro"] == {"kind": "blocked", "until": pause["until"]}
+    assert pause["step"] == 0
 
 
 async def test_host_pause_survives_restart_and_resets_after_success(open_client, postgres_dsn, clock):
