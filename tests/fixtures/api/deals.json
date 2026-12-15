@@ -1,0 +1,38 @@
+{
+  "deals": [
+    {
+      "id": "metro:4820000000000@48215633@79.90",
+      "watch_id": 1,
+      "offer": {
+        "product_key": "metro:4820000000000",
+        "title": "Сир 3*200г [x] | ~ `",
+        "chain": "metro",
+        "store_id": "48215633",
+        "price": 79.9,
+        "old_price": 110,
+        "stock": "in_stock",
+        "url": "https://metro.zakaz.ua/uk/products/4820000000000/",
+        "image": "https://img.example.com/cheese.png"
+      },
+      "evaluation": {
+        "verdict": "great",
+        "ref_price": 100,
+        "real_pct": 20.1,
+        "claimed_pct": 27.36,
+        "history_days": 14,
+        "flags": ["lowest_90d"],
+        "reasons": ["не вище попереднього мінімуму за 90 днів (100.00 ₴)"]
+      },
+      "chain_name": "METRO",
+      "message": "Сир 3*200г [x] | ~ ` — онлайн-ціна 79.90 ₴\nMETRO Kyiv Troieschyna DRIVE, Serzha Lyfaria, 2A (9.79 км)\nреально −20.1% від звичної 100.00 ₴ (заявлено −27.4%)\nне вище попереднього мінімуму за 90 днів (100.00 ₴)\nhttps://metro.zakaz.ua/uk/products/4820000000000/",
+      "message_parts": [
+        {"style": "bold", "text": "Сир 3*200г [x] | ~ ` — онлайн-ціна 79.90 ₴"},
+        {"style": "plain", "text": "\nMETRO Kyiv Troieschyna DRIVE, Serzha Lyfaria, 2A (9.79 км)"},
+        {"style": "bold", "text": "\nреально −20.1% від звичної 100.00 ₴"},
+        {"style": "plain", "text": " (заявлено −27.4%)\nне вище попереднього мінімуму за 90 днів (100.00 ₴)\n"},
+        {"style": "link", "text": "https://metro.zakaz.ua/uk/products/4820000000000/", "href": "https://metro.zakaz.ua/uk/products/4820000000000/"}
+      ]
+    }
+  ],
+  "fakes": []
+}
