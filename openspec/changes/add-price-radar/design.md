@@ -187,6 +187,8 @@ tests/  fixtures/{api,providers,receipts}/  addon/  integration/
 
 `POST /api/shopping` приймає повний знімок `{"items": [{"summary": "Молоко 2 шт", "description": null}]}` та повертає `204`. `description` необов’язковий; `items: []` означає, що невиконаних пунктів немає. Некоректний знімок повертає `400` і не змінює джерела.
 
+`POST /api/plan` приймає `{"items": [{"query": "гречка", "amount": 2, "unit": "kg"}], "criteria": {"mode": "cheapest", "max_stores": 2}}`. У кожній позиції замість `query` можна передати `product_key`; `unit` і весь блок `criteria` необов’язкові. `packs` — потрібна кількість упаковок (для вагового товару — кг), `quantity` — кількість, яку можна придбати, а `sum` — її вартість. `requested` містить `amount` і `unit`. Плата за видачу входить до `sum` магазину і `total`; штраф за додатковий магазин впливає лише на вибір, не на суму до сплати. `GET /api/plan/{plan_id}` повертає той самий збережений план упродовж семи днів, без звернень до магазинів.
+
 | Тип | Поля (основні) | Де |
 |---|---|---|
 | Store | chain, store_id, name, address, distance_km, manual, pickup_mode (`shelf`/`online_pickup`) | `/api/stores` |
@@ -195,7 +197,7 @@ tests/  fixtures/{api,providers,receipts}/  addon/  integration/
 | `Deal` | id, offer, evaluation, `watch_id`, habitual, message, message_parts[], purchase | `/api/deals` |
 | `Watch` | id, kind, title, product_key, sources[], candidates[] або matches[], best (Offer+Evaluation), best_habitual, purchase | `/api/watchlist` |
 | History | product_key, scope_id, price_scope, points[{day, price, old_price}], ref_price, min_price_90d, pre_promo_min | `/api/history` |
-| Plan | plan_id, stores[{store, items[{title, url, packs, requested, available_qty, price, sum, verdict, notes}], fee, sum}], total, savings, partial[], unavailable[], stale[] | `/api/plan` |
+| Plan | plan_id, stores[{store, items[{product_key, title, url, packs, quantity, requested, available_qty, price, sum, stock, verdict, savings, notes}], fee, sum}], total, savings, partial[], unavailable[], stale[] | `/api/plan` |
 
 `api_version` зростає при несумісній зміні; інтеграція перевіряє його в `/health` і створює Repairs (`ha-integration`). Приклади відповідей — спільні golden-фікстури `tests/fixtures/api/` для тестів add-on'а і `FakeAddonClient` інтеграції. Порт 8097 (8099 зайнятий add-on'ом ДТЕК). Без авторизації: порт доступний лише в мережі Supervisor, як у `ha-dtek-dnem` (ADR 0008).
 
@@ -206,7 +208,8 @@ tests/  fixtures/{api,providers,receipts}/  addon/  integration/
 - Два кроки: `prepare_plan_inputs(items, criteria, budget=20 s)` — оновлює Offer старші 24 год, запитує `availability()` для `stock = unknown`, бере вартість видачі EVA з `shipping-info`; що не встигло — у `stale` з часом оновлення. Далі чиста функція `plan(PlanInputs, criteria)`, де `PlanInputs` = Offer + вердикти + звичні ціни + вартість видачі + `now`.
 - Позиція: `amount` + `unit` (`pack|kg|l`); результат — `requested`, `packs`, `available_qty`. Кандидат покриває позицію, якщо `stock_qty ≥ packs` або залишок невідомий; інакше позиція в `partial`. Покриття > `max_overbuy_ratio` (1.5) × запитаного не обирається, якщо є альтернатива; інакше примітка «купуєте 9 л замість 3 л».
 - Вартість кандидата = `ceil(amount / size) × price` (вагові: `amount_kg × price`). `cheapest` — мінімальна вартість, тай-брейк ціна за одиницю. `deals_first` — найкращий вердикт (`great`, потім `good`), чия вартість ≤ мінімальна × (1 + `deals_premium_pct`, 15%), інакше як `cheapest`. `fake` завжди оцінюється лише за фактичною ціною.
-- Вибір комбінації магазинів — лексикографічно: (1) макс. повністю покритих позицій; (2) мін. Σ + `store_penalty_uah` (30 ₴) × (k−1) + плата за видачу; (3) мін. сумарна відстань; (4) id магазинів. Магазинів поруч ≤ кількості мереж (~8), тож повний перебір комбінацій ≤ `max_stores` (C(8,2)=28) дешевший і зрозуміліший за евристики.
+- Вибір комбінації магазинів — лексикографічно: повне покриття, часткове покриття, менше позицій з надлишком, більше допустимих `great` та `good` (лише `deals_first`), найменша ефективна вартість, ціна за одиницю при рівності вартості позиції, сумарна відстань, id магазинів. Допустиму націнку рахують від найнижчої ціни для тієї ж повноти й групи надлишку серед магазинів, що відповідають критеріям.
+- Ефективна вартість = сума позицій + плата за видачу + `store_penalty_uah` (30 ₴) × (k−1). Штраф не входить до `total`. Поріг безкоштовної видачі EVA перевіряється за сумою вибраних позицій, без підміни товарів для досягнення порога. Якщо умови EVA різняться, беруть найбільшу плату й найсуворіший поріг; позицію без відомих умов не включають. Магазинів поруч не більше за кількість мереж, тож перебираються всі комбінації до `max_stores`.
 - Для активних стежень використовуються активні зв’язки `watch_products`: роль `excluded` ніколи не належить до вхідних кандидатів плану.
 - Разові позиції (поза списком стеження): пошук без запису в історію, `savings = null`, підказка «додати у стеження».
 - Критерії користувача за замовчуванням: «найдешевше за кг або дуже великі знижки» = `cheapest` + підказка «про запас» для `great`; асистент може попросити `deals_first`.

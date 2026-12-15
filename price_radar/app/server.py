@@ -8,6 +8,7 @@ from contextlib import suppress
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from uuid import UUID, uuid4
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
 
@@ -21,10 +22,13 @@ from .matching import Matching
 from .media import ImageCache
 from .needs import NeedQuery
 from .payloads import evaluation_payload, json_fields, offer_payload
+from .plan_inputs import prepare_plan_inputs
+from .planning import PlanCriteria, PlanItem, plan
 from .providers import create_registry
 from .providers.base import ProviderError, Stock, Store
 from .purchases import Habit, purchase_stats
 from .receipts import checkbox_receipt_url, parse_receipt
+from .render_cache import RenderCache
 from .scheduler import Scheduler
 
 API_VERSION = 1
@@ -37,6 +41,22 @@ CLOCK = web.AppKey("clock", Clock)
 BROWSER = web.AppKey("browser", BrowserTransport)
 IMAGES = web.AppKey("images", ImageCache)
 HTTP = web.AppKey("http", HttpClient)
+RENDERS = web.AppKey("renders", RenderCache)
+
+
+async def _renders_context(app: web.Application):
+    async def prune():
+        while True:
+            await app[RENDERS].prune_cards()
+            await app[CLOCK].sleep(86400)
+
+    task = asyncio.create_task(prune())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 async def _database_context(app: web.Application):
@@ -336,32 +356,126 @@ async def _shopping(request: web.Request) -> web.Response:
     return web.Response(status=204)
 
 
+async def _history_scope(request: web.Request, chain: str, price_scope: str) -> str | None:
+    if price_scope == "chain":
+        return "*"
+    if (store_id := request.query.get("store_id")) is not None:
+        return store_id
+    selection = (await request.app[DATABASE].store_selections()).get(chain)
+    return selection.store_id if selection is not None else None
+
+
+def _history_days(request: web.Request, default: int, minimum: int) -> int:
+    try:
+        days = int(request.query.get("days", default))
+    except ValueError:
+        return 0
+    return days if minimum <= days <= HISTORY_DAYS else 0
+
+
 async def _history(request: web.Request) -> web.Response:
     product_key = request.query.get("product_key", "")
     chain, _, ref = product_key.partition(":")
-    discovery = request.app[DISCOVERY]
-    if not ref or chain not in discovery.registry:
+    registry = request.app[DISCOVERY].registry
+    if not ref or chain not in registry:
         return web.json_response({"error": "invalid_product_key"}, status=400)
-    try:
-        days = int(request.query.get("days", HISTORY_DAYS))
-    except ValueError:
-        days = 0
-    if not 1 <= days <= HISTORY_DAYS:
+    if not (days := _history_days(request, HISTORY_DAYS, 1)):
         return web.json_response({"error": "invalid_days"}, status=400)
-    database = request.app[DATABASE]
-    price_scope = discovery.registry[chain].price_scope
-    scope_id = "*" if price_scope == "chain" else request.query.get("store_id")
-    if scope_id is None:
-        selection = (await database.store_selections()).get(chain)
-        if selection is None:
-            return web.json_response({"error": "store_not_selected"}, status=404)
-        scope_id = selection.store_id
+    price_scope = registry[chain].price_scope
+    if (scope_id := await _history_scope(request, chain, price_scope)) is None:
+        return web.json_response({"error": "store_not_selected"}, status=404)
     today = request.app[CLOCK].today()
-    history = await database.history(product_key, scope_id, today)
+    history = await request.app[DATABASE].history(product_key, scope_id, today)
     cutoff = today - timedelta(days=days)
     return web.json_response({"product_key": product_key, "price_scope": price_scope, "scope_id": scope_id,
                               "points": [json_fields(point) for point in history if point["day"] > cutoff],
                               **json_fields(history_summary(history, today))})
+
+
+def _plan_number(raw: object, *, minimum: Decimal = Decimal(0), strict: bool = False) -> Decimal:
+    # JSON-числа, а не рядки, bool, NaN чи нескінченність.
+    if type(raw) not in (int, float):
+        raise ValueError("invalid_plan_number")
+    value = Decimal(str(raw))
+    if not value.is_finite() or value > Decimal("1e9") or value < minimum or (strict and value == minimum):
+        raise ValueError("invalid_plan_number")
+    return value
+
+
+def _parse_plan(data: object, discovery: Discovery) -> tuple[tuple[PlanItem, ...], PlanCriteria]:
+    if not isinstance(data, dict) or not isinstance(rows := data.get("items"), list) or not rows:
+        raise ValueError("invalid_plan_items")
+    items = []
+    for row in rows:
+        if not isinstance(row, dict) or len(row.keys() & {"query", "product_key"}) != 1:
+            raise ValueError("invalid_plan_item")
+        field = "query" if "query" in row else "product_key"
+        text = row[field]
+        if not isinstance(text, str) or not (text := text.strip()):
+            raise ValueError("invalid_plan_item")
+        if field == "product_key":
+            chain, _, ref = text.partition(":")
+            if chain not in discovery.registry or not ref:
+                raise ValueError("invalid_product_key")
+        unit = row.get("unit", "pack")
+        if unit not in ("pack", "kg", "l"):
+            raise ValueError("invalid_plan_unit")
+        items.append(PlanItem(amount=_plan_number(row.get("amount"), strict=True), unit=unit, **{field: text}))
+    raw = data.get("criteria", {})
+    if not isinstance(raw, dict) or raw.keys() - {
+        "mode", "max_stores", "chains", "max_distance_km", "store_penalty_uah", "deals_premium_pct", "max_overbuy_ratio",
+    }:
+        raise ValueError("invalid_plan_criteria")
+    defaults = PlanCriteria()
+    mode = raw.get("mode", defaults.mode)
+    max_stores = raw.get("max_stores", defaults.max_stores)
+    chains = raw.get("chains", [])
+    if (mode not in ("cheapest", "deals_first") or type(max_stores) is not int or max_stores < 1
+            or not isinstance(chains, list)
+            or any(not isinstance(chain, str) or chain not in discovery.registry for chain in chains)):
+        raise ValueError("invalid_plan_criteria")
+    distance = raw.get("max_distance_km")
+    numbers = {}
+    for field in ("store_penalty_uah", "deals_premium_pct", "max_overbuy_ratio"):
+        if field in raw:
+            numbers[field] = _plan_number(raw[field], minimum=Decimal(1) if field == "max_overbuy_ratio" else Decimal(0))
+    return tuple(items), PlanCriteria(
+        mode=mode, max_stores=min(max_stores, len(discovery.registry)), chains=frozenset(chains),
+        max_distance_km=float(_plan_number(distance)) if distance is not None else None, **numbers,
+    )
+
+
+async def _create_plan(request: web.Request) -> web.Response:
+    discovery = request.app[DISCOVERY]
+    try:
+        data = await request.json()
+    except ValueError:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    try:
+        items, criteria = _parse_plan(data, discovery)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    database = request.app[DATABASE]
+    clock = request.app[CLOCK]
+    inputs = await prepare_plan_inputs(items, criteria, database=database, discovery=discovery,
+                                       matching=request.app[MATCHING], clock=clock)
+    payload = plan(inputs, criteria)
+    plan_id = uuid4()
+    payload["plan_id"] = str(plan_id)
+    await database.save_plan(plan_id, payload, clock.now())
+    return web.json_response(payload)
+
+
+async def _saved_plan(request: web.Request) -> web.Response:
+    try:
+        plan_id = UUID(request.match_info["plan_id"])
+    except ValueError:
+        payload = None
+    else:
+        payload = await request.app[DATABASE].saved_plan(plan_id, request.app[CLOCK].now())
+    if payload is None:
+        return web.json_response({"error": "План не знайдено або він застарів"}, status=404)
+    return web.json_response(payload)
 
 
 async def _image(request: web.Request) -> web.Response:
@@ -370,6 +484,29 @@ async def _image(request: web.Request) -> web.Response:
     if photo is None:
         return web.json_response({"error": "Фото немає"}, status=404)
     return web.Response(body=photo, content_type="image/jpeg")
+
+
+async def _chart(request: web.Request) -> web.Response:
+    product_key = request.match_info["product_key"]
+    chain, _, ref = product_key.partition(":")
+    registry = request.app[DISCOVERY].registry
+    if not ref or chain not in registry:
+        return web.json_response({"error": "invalid_product_key"}, status=400)
+    if not (days := _history_days(request, 90, 14)):
+        return web.json_response({"error": "invalid_days"}, status=400)
+    scope_id = await _history_scope(request, chain, registry[chain].price_scope)
+    if scope_id is not None:
+        chart = await request.app[RENDERS].chart(product_key, scope_id, days)
+        if chart is not None:
+            return web.Response(body=chart, content_type="image/png")
+    return web.json_response({"error": "Історії цін немає"}, status=404)
+
+
+async def _deal_card(request: web.Request) -> web.Response:
+    body = await request.app[RENDERS].card(request.match_info["deal_id"], request.app[IMAGES])
+    if body is None:
+        return web.json_response({"error": "Пропозицію не знайдено"}, status=404)
+    return web.Response(body=body, content_type="image/png")
 
 
 async def _deals(request: web.Request) -> web.Response:
@@ -402,6 +539,7 @@ def create_app(
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
     database = app[DATABASE] = Database(database_url, clock, schema=schema, migrations=migrations)
+    app[RENDERS] = RenderCache(data_dir / "cards", database, clock)
 
     def configure(app: web.Application, transport: Transport, browser: BrowserTransport | None) -> None:
         if browser is not None:
@@ -430,6 +568,7 @@ def create_app(
 
         app.cleanup_ctx.append(_transport_context)
     app.cleanup_ctx.append(_database_context)
+    app.cleanup_ctx.append(_renders_context)
     app.cleanup_ctx.append(_scheduler_context)
     app.add_routes([
         web.get("/health", _health),
@@ -447,7 +586,11 @@ def create_app(
         web.delete("/api/watchlist/{id}", _delete_watch),
         web.get("/api/history", _history),
         web.get("/api/image/{product_key}", _image),
+        web.get("/api/chart/{product_key}.png", _chart),
         web.get("/api/deals", _deals),
+        web.get("/api/deals/{deal_id}/card.png", _deal_card),
+        web.post("/api/plan", _create_plan),
+        web.get("/api/plan/{plan_id}", _saved_plan),
         web.post("/api/scan", _scan),
     ])
     return app

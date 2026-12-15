@@ -8,7 +8,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .client import AddonClient
 from .const import CONF_NOTIFY_TARGET, CONF_QUIET_HOURS, DEFAULT_QUIET_HOURS, DOMAIN, NAME
+from .media import async_sign_media_path, card_path, chart_path
 from .notify_send import async_notify, render
 
 _DEFAULT_TARGET = "notify.rozumnii_dim"
@@ -40,8 +42,9 @@ def _summary_title(count: int) -> str:
 
 
 class RadarNotifications:
-    def __init__(self, hass: HomeAssistant, entry_id: str, options: dict) -> None:
+    def __init__(self, hass: HomeAssistant, entry_id: str, options: dict, client: AddonClient) -> None:
         self._hass = hass
+        self._client = client
         self._store = notification_store(hass, entry_id)
         self._target = options.get(CONF_NOTIFY_TARGET)
         hours = {**DEFAULT_QUIET_HOURS, **options.get(CONF_QUIET_HOURS, {})}
@@ -51,6 +54,14 @@ class RadarNotifications:
 
     async def async_load(self) -> None:
         self._state = await self._store.async_load() or {}
+        # У черзі тихих годин після оновлення можуть лишитися знімки без шляхів до медіа.
+        for batch in self._state.values():
+            for deal in batch["pending"].values():
+                if "card_path" not in deal:
+                    deal["card_path"] = card_path(deal["id"])
+                if "chart_path" not in deal:
+                    offer = deal["offer"]
+                    deal["chart_path"] = chart_path(offer["product_key"], offer.get("store_id"))
 
     def _quiet(self, now: datetime) -> bool:
         local = now.astimezone(ZoneInfo(self._hass.config.time_zone)).time()
@@ -91,10 +102,15 @@ class RadarNotifications:
             await self._async_deliver(batches["deals"], batches["fakes"])
 
     async def _async_deliver(self, deals: list[dict], fakes: list[dict]) -> None:
-        paragraphs = [render(deal, markdown=True) for deal in deals]
+        paragraphs = []
+        for deal in deals:
+            path = async_sign_media_path(self._hass, deal["card_path"], _KEEP_FOR)
+            paragraphs.append(f"![Картка пропозиції]({path})\n\n{render(deal, markdown=True)}")
         if fakes:
             paragraphs.append("**Не ведіться**")
-            paragraphs.extend(render(fake, markdown=True) for fake in fakes)
+            for fake in fakes:
+                path = async_sign_media_path(self._hass, fake["chart_path"], _KEEP_FOR)
+                paragraphs.append(f"{render(fake, markdown=True)}\n\n[графік ціни]({path})")
         persistent_notification.async_create(
             self._hass, "\n\n".join(paragraphs), _summary_title(len(deals)), _NOTIFICATION_ID,
         )
@@ -102,4 +118,4 @@ class RadarNotifications:
             self._hass.bus.async_fire(_DEAL_EVENT, deal)
         target = self._target if self._target is not None else default_notify_target(self._hass)
         if target and deals:
-            await async_notify(self._hass, target, deals)
+            await async_notify(self._hass, self._client, target, deals)
