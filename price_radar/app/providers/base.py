@@ -61,6 +61,7 @@ class Offer:
     category: str | None = None
     conditional_offer: str | None = None
     pickup_mode: PickupMode = "shelf"
+    weighted: bool = False
 
     @property
     def product_key(self) -> str:
@@ -89,6 +90,7 @@ class Chain:
     catalog: str
     provider: Provider
     store_ready: Callable[[Store], Awaitable[bool]] | None = None
+    local_catalog: bool = False
 
 
 Registry = dict[str, Chain]

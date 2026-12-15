@@ -86,7 +86,8 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     old_price = _money(discount["old_price"]) if discount.get("status") is True else None
     title = _text(row["title"])
     weight = row.get("weight")
-    item = normalize(title, price, old_price=old_price, weighted=row.get("unit") == "kg",
+    weighted = row.get("unit") == "kg"
+    item = normalize(title, price, old_price=old_price, weighted=weighted,
                      size_value=weight if type(weight) in (int, float) else None, size_unit="g")
     return Offer(
         chain=store.chain, store_id=store.store_id, price_scope="store", product_id=ean,
@@ -94,7 +95,7 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
         url=_text(row["web_url"]), image=_image(row), stock=_stock(row), seen_at=seen_at,
         size_value=item.size_value, size_unit=item.size_unit, unit_price=item.unit_price,
         unit_price_unit=item.unit_price_unit, category=row.get("category"),
-        conditional_offer=row.get("conditional_offer"),
+        conditional_offer=row.get("conditional_offer"), weighted=weighted,
     )
 
 

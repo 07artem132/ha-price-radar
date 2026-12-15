@@ -83,8 +83,13 @@ class AddonClient:
     async def async_scan_now(self) -> None:
         await self._request("POST", "/api/scan")
 
-    async def async_stores(self) -> dict:
-        return await self._request("GET", "/api/stores")
+    async def async_stores(self, *, chain: str | None = None, all_stores: bool = False) -> dict:
+        params = {}
+        if chain is not None:
+            params["chain"] = chain
+        if all_stores:
+            params["all"] = "true"
+        return await self._request("GET", "/api/stores", params=params or None, timeout=60 if all_stores else 10)
 
     async def async_deals(self) -> dict:
         return await self._request("GET", "/api/deals")
