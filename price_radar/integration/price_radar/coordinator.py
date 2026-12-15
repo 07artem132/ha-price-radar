@@ -35,9 +35,9 @@ class RadarData:
     fakes: list[dict]
 
 
-def _deal_details(deal: dict) -> dict:
+def _deal_details(deal: dict, stores: dict[tuple[str, str], dict]) -> dict:
     offer = deal["offer"]
-    return {
+    details = {
         **deal,
         "image_url": offer.get("image"),
         "product_url": offer.get("url"),
@@ -45,6 +45,9 @@ def _deal_details(deal: dict) -> dict:
         "card_path": card_path(deal["id"]),
         "price_label": PRICE_LABEL,
     }
+    if store := stores.get((offer["chain"], offer["store_id"])):
+        details.update(store_address=store["address"], distance_km=store["distance_km"])
+    return details
 
 
 class RadarCoordinator(DataUpdateCoordinator[RadarData]):
@@ -97,8 +100,8 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         self._retry = 0
         self.update_interval = POLL_INTERVAL
         self._last_success = dt_util.utcnow()
-        deals = [_deal_details(deal) for deal in snapshot["deals"]]
-        fakes = [_deal_details(fake) for fake in snapshot["fakes"]]
+        stores_by_id = {(store["chain"], store["store_id"]): store for store in stores["stores"]}
+        deals = [_deal_details(deal, stores_by_id) for deal in snapshot["deals"]]
+        fakes = [_deal_details(fake, stores_by_id) for fake in snapshot["fakes"]]
         await self._notifications.async_update(health.get("last_scan"), deals, fakes)
-        return RadarData(health, {watch["id"]: watch for watch in watches},
-                         {(store["chain"], store["store_id"]): store for store in stores["stores"]}, deals, fakes)
+        return RadarData(health, {watch["id"]: watch for watch in watches}, stores_by_id, deals, fakes)

@@ -7,6 +7,7 @@
     "sources": ["manual"],
     "matches": [],
     "best": {
+      "product_key": "metro:04820086630382",
       "chain": "metro",
       "store_id": "48215633",
       "price_scope": "store",

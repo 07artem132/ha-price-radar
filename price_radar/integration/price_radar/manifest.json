@@ -3,11 +3,11 @@
   "name": "Ціновий радар",
   "codeowners": ["@07artem132"],
   "config_flow": true,
-  "dependencies": ["http", "persistent_notification", "repairs"],
+  "dependencies": ["http", "frontend", "persistent_notification", "repairs"],
   "documentation": "https://github.com/07artem132/ha-price-radar",
   "integration_type": "hub",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/07artem132/ha-price-radar/issues",
   "requirements": [],
-  "version": "0.4.0"
+  "version": "0.5.0"
 }

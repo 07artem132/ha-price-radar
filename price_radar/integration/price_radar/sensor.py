@@ -11,6 +11,7 @@ from . import RadarConfigEntry
 from .const import DOMAIN, PRICE_LABEL
 from .coordinator import RadarCoordinator
 from .entity import RadarEntity
+from .media import chart_path
 
 _WATCH_PREFIX = "watch_"
 
@@ -71,29 +72,39 @@ class LastScanSensor(RadarEntity, SensorEntity):
         return None
 
 
-class DealCountSensor(RadarEntity, SensorEntity):
+class DashboardSensor(RadarEntity, SensorEntity):
+    _dashboard_kind: str
+
+    @property
+    def capability_attributes(self) -> dict:
+        # Звичайні атрибути не потрапляють до стану, коли сенсор недоступний.
+        return {**(super().capability_attributes or {}), "price_radar_kind": self._dashboard_kind}
+
+
+class DealCountSensor(DashboardSensor):
     _unrecorded_attributes = frozenset({"deals", "fakes"})
 
     def __init__(self, coordinator: RadarCoordinator, unique_id: str, attribute: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = self._attr_translation_key = unique_id
-        self._attribute = attribute
+        self._dashboard_kind = attribute
 
     @property
     def native_value(self):
         if self.coordinator.data is not None:
-            return len(getattr(self.coordinator.data, self._attribute))
+            return len(getattr(self.coordinator.data, self._dashboard_kind))
         return None
 
     @property
     def extra_state_attributes(self):
         if self.coordinator.data is not None:
-            offers = getattr(self.coordinator.data, self._attribute)
-            return {self._attribute: offers[:20] if self._attribute == "deals" else offers}
+            offers = getattr(self.coordinator.data, self._dashboard_kind)
+            return {self._dashboard_kind: offers[:20] if self._dashboard_kind == "deals" else offers}
         return None
 
 
-class WatchSensor(RadarEntity, SensorEntity):
+class WatchSensor(DashboardSensor):
+    _dashboard_kind = "watch"
     _attr_device_class = SensorDeviceClass.MONETARY
     _attr_native_unit_of_measurement = "UAH"
 
@@ -135,6 +146,8 @@ class WatchSensor(RadarEntity, SensorEntity):
                 attributes[key] = best.get(key)
             attributes["image_url"] = best.get("image")
             attributes["product_url"] = best.get("url")
+            if product_key := best.get("product_key"):
+                attributes["chart_path"] = chart_path(product_key, best["store_id"])
             attributes["price_label"] = PRICE_LABEL
             if evaluation := best.get("evaluation"):
                 for key in ("verdict", "flags", "reasons", "score", "ref_price", "min_price_90d",

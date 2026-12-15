@@ -1,6 +1,7 @@
 """Інтеграція Цінового радара для Home Assistant."""
 
-from homeassistant.components import persistent_notification
+from homeassistant.components import frontend, persistent_notification
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_URL, Platform
 from homeassistant.core import HomeAssistant, callback
@@ -17,12 +18,17 @@ from .repairs import RadarRepairs
 from .services import async_register_services
 
 PLATFORMS = [Platform.SENSOR]
+_CARD_PATH = "/price_radar_static/price-radar-card.js"
 type RadarConfigEntry = ConfigEntry[RadarCoordinator]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async_register_services(hass)
     hass.http.register_view(MediaView(hass))
+    integration = await async_get_integration(hass, DOMAIN)
+    card_file = integration.file_path / "frontend" / "price-radar-card.js"
+    await hass.http.async_register_static_paths([StaticPathConfig(_CARD_PATH, str(card_file), True)])
+    frontend.add_extra_js_url(hass, f"{_CARD_PATH}?v={integration.manifest['version']}")
     return True
 
 
