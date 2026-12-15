@@ -74,7 +74,7 @@ class AddonClient:
             params["chain"] = chain
         if all_stores:
             params["all"] = "true"
-        return await self._request("GET", "/api/stores", params=params or None)
+        return await self._request("GET", "/api/stores", params=params or None, timeout=60 if all_stores else 10)
 
     async def async_deals(self) -> dict:
         return await self._request("GET", "/api/deals")
