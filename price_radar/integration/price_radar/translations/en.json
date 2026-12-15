@@ -1,0 +1,56 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Connect to Price Radar",
+        "description": "Enter the internal address of the Price Radar add-on.",
+        "data": {"url": "Add-on URL"}
+      },
+      "hassio_confirm": {
+        "title": "Discovered: Price Radar",
+        "description": "Connect to the discovered Price Radar add-on?"
+      },
+      "settings": {
+        "title": "Price Radar settings",
+        "data": {"radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount"},
+        "data_description": {"chains": "Leave empty to enable all chains."}
+      }
+    },
+    "error": {"cannot_connect": "Could not connect to the Price Radar add-on.", "invalid_url": "Enter a valid HTTP or HTTPS URL without credentials."},
+    "abort": {"already_configured": "Price Radar is already configured."}
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Price Radar settings",
+        "data": {"radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount"},
+        "data_description": {"chains": "Leave empty to enable all chains."}
+      }
+    },
+    "abort": {"cannot_connect": "Could not connect to the Price Radar add-on."}
+  },
+  "entity": {"sensor": {"last_scan": {"name": "Last scan"}}},
+  "issues": {
+    "api_version_unsupported": {
+      "title": "Update the Price Radar integration",
+      "description": "The add-on uses a newer API version. Update the Price Radar integration and restart Home Assistant."
+    },
+    "addon_outdated": {
+      "title": "Update the Price Radar add-on",
+      "description": "The current add-on does not support the API or database schema version. Update the Price Radar add-on."
+    },
+    "database_unavailable": {
+      "title": "The Price Radar database is unavailable",
+      "description": "Check that the PostgreSQL add-on is running and that `database_url` is correct in the Price Radar add-on settings."
+    },
+    "restart_required": {
+      "title": "Restart Home Assistant to update Price Radar",
+      "description": "A different version of the Price Radar integration is installed on disk.",
+      "fix_flow": {"step": {"confirm": {
+        "title": "Restart Home Assistant",
+        "description": "Confirm the Home Assistant restart to load the installed Price Radar integration."
+      }}}
+    }
+  }
+}

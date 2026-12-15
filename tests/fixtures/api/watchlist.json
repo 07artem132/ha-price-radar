@@ -1,0 +1,23 @@
+[
+  {
+    "id": 1,
+    "kind": "product",
+    "title": "Metro Chef Buckwheat 1kg",
+    "product_key": "metro:04820086630382",
+    "sources": ["manual"],
+    "best": {
+      "chain": "metro",
+      "store_id": "48215633",
+      "price_scope": "store",
+      "url": "https://metro.zakaz.ua/en/products/krupa-metro-shef-1000g--04820086630382/",
+      "image": "https://img2.zakaz.ua/524d801bcc374850bda5838660778b4a/1685695164-s350x350.jpg",
+      "price": 90.0,
+      "old_price": null,
+      "unit_price": 90.0,
+      "unit_price_unit": "kg",
+      "stock": "out_of_stock",
+      "last_seen": "2025-01-20T06:00:03+00:00",
+      "not_found_since": "2025-01-20T22:30:04+00:00"
+    }
+  }
+]
