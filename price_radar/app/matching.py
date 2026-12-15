@@ -1,4 +1,4 @@
-"""Зіставлення товарів у вибраних магазинах за EAN або назвою."""
+"""Зіставлення за EAN або назвою і підбір за потребою у вибраних магазинах."""
 
 import asyncio
 from collections.abc import Sequence
@@ -8,6 +8,7 @@ from .analysis import DEFAULT_MIN_REAL_DISCOUNT, Evaluation, evaluate
 from .clock import Clock
 from .db import Database
 from .discovery import Discovery
+from .needs import NeedQuery
 from .normalize import gtin13
 from .product_identity import ProductIdentity, brand_dictionary, fuzzy_score
 from .providers.base import Offer, ProviderError, Store
@@ -172,6 +173,23 @@ class Matching:
                               if offer is not None)
         await self._db.remember_products(offers)
         return sorted(offers, key=lambda o: (o.unit_price is None, o.unit_price, o.price, o.product_key)), errors
+
+    async def due_needs(self) -> list[tuple[int, str, str | None, list[str]]]:
+        return await self._db.due_needs(self._clock.now() - MATCH_INTERVAL)
+
+    async def refresh_needs(self, stores: Sequence[Store],
+                            due: Sequence[tuple[int, str, str | None, list[str]]]) -> None:
+        for watch_id, title, old_unit, rejected in due:
+            errors = {}
+            groups = await self._search_selected(stores, title, errors)
+            if len(errors) == len(stores):
+                continue
+            unit, offers = NeedQuery(title).select((offer for group in groups for offer in group), set(rejected))
+            if unit is None and errors:
+                unit = old_unit
+            # Невідповідь не означає, що кандидати магазину зникли.
+            preserve = errors.keys() if unit == old_unit else ()
+            await self._db.replace_need_candidates(watch_id, unit, offers, preserve, self._clock.now())
 
     async def refresh(self, stores: Sequence[Store], observed: list[tuple[Offer, Store]],
                       failed: set[str]) -> None:

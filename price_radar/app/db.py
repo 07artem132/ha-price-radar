@@ -347,6 +347,94 @@ class Database:
             )
         return [dict(row) for row in rows]
 
+    async def _manual_watch_source(self, connection: asyncpg.Connection, watch: asyncpg.Record,
+                                   now: datetime) -> dict:
+        await connection.execute("""
+            INSERT INTO watch_sources (watch_id, source, ref, added_at)
+            VALUES ($1, 'manual', '', $2) ON CONFLICT DO NOTHING
+            """, watch["id"], now,
+        )
+        sources = await connection.fetchval("""
+            SELECT array_agg(DISTINCT source ORDER BY source) FROM watch_sources WHERE watch_id = $1
+            """, watch["id"],
+        )
+        return {**watch, "sources": sources}
+
+    async def add_need_watch(self, title: str, query_norm: str, now: datetime) -> dict:
+        async with self._connection() as connection, connection.transaction():
+            watch = await connection.fetchrow("""
+                INSERT INTO watches (kind, title, query_norm, created_at)
+                VALUES ('need', $1, $2, $3)
+                ON CONFLICT (query_norm) DO UPDATE SET dismissed = false
+                RETURNING id, kind, title, product_key
+                """, title, query_norm, now,
+            )
+            return await self._manual_watch_source(connection, watch, now)
+
+    async def due_needs(self, before: datetime) -> list[tuple[int, str, str | None, list[str]]]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT w.id, w.title, w.candidate_unit, ARRAY(
+                    SELECT wp.product_key FROM watch_products wp WHERE wp.watch_id = w.id AND wp.role = 'excluded'
+                )
+                FROM watches w
+                WHERE w.kind = 'need' AND NOT w.dismissed
+                  AND (w.candidates_checked_at IS NULL OR w.candidates_checked_at <= $1)
+                  AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
+                ORDER BY w.id
+                """, before,
+            )
+        return [tuple(row) for row in rows]
+
+    async def replace_need_candidates(self, watch_id: int, unit: str | None, offers: Sequence[Offer],
+                                      preserve_chains: Collection[str], now: datetime) -> None:
+        async with self._connection() as connection, connection.transaction():
+            updated = await connection.fetchval("""
+                UPDATE watches SET candidates_checked_at = $3, candidate_unit = $2
+                WHERE id = $1 AND NOT dismissed RETURNING id
+                """, watch_id, unit, now,
+            )
+            if updated is None:
+                return
+            keys = [offer.product_key for offer in offers]
+            await connection.execute("""
+                DELETE FROM watch_products wp USING products p
+                WHERE wp.watch_id = $1 AND wp.role = 'candidate' AND wp.product_key = p.product_key
+                  AND NOT (wp.product_key = ANY($2::text[]) OR p.chain = ANY($3::text[]))
+                """, watch_id, keys, preserve_chains,
+            )
+            if offers:
+                await connection.executemany(_PRODUCT_UPSERT,
+                                             (_product_values(offer, now, complete=False) for offer in offers))
+                await connection.execute("""
+                    INSERT INTO watch_products (watch_id, product_key, role, refreshed_at)
+                    SELECT $1, key, 'candidate', $3 FROM unnest($2::text[]) AS key
+                    ON CONFLICT (watch_id, product_key) DO UPDATE SET refreshed_at = EXCLUDED.refreshed_at
+                    WHERE watch_products.role = 'candidate'
+                    """, watch_id, keys, now,
+                )
+
+    async def reject_watch_match(self, watch_id: int, key: str, now: datetime) -> bool:
+        async with self._connection() as connection, connection.transaction():
+            active = await connection.fetchval("""
+                SELECT id FROM watches WHERE id = $1 AND NOT dismissed FOR UPDATE
+                """, watch_id,
+            )
+            if active is None:
+                return False
+            role = await connection.fetchval("""
+                SELECT role FROM watch_products WHERE watch_id = $1 AND product_key = $2
+                """, watch_id, key,
+            )
+            if role in ("candidate", "match"):
+                await connection.execute("""
+                    UPDATE watch_products SET role = 'excluded', refreshed_at = $3
+                    WHERE watch_id = $1 AND product_key = $2
+                    """, watch_id, key, now,
+                )
+                await connection.execute("UPDATE watches SET best = NULL WHERE id = $1", watch_id)
+            return role in ("candidate", "match", "excluded")
+
     async def add_product_watch(self, product_key: str, now: datetime) -> dict | None:
         async with self._connection() as connection, connection.transaction():
             watch = await connection.fetchrow("""
@@ -359,20 +447,11 @@ class Database:
             if watch is None:
                 return None
             await connection.execute("""
-                INSERT INTO watch_sources (watch_id, source, ref, added_at)
-                VALUES ($1, 'manual', '', $2) ON CONFLICT DO NOTHING
-                """, watch["id"], now,
-            )
-            await connection.execute("""
                 INSERT INTO watch_products (watch_id, product_key, role, refreshed_at)
                 VALUES ($1, $2, 'self', $3) ON CONFLICT (watch_id, product_key) DO NOTHING
                 """, watch["id"], product_key, now,
             )
-            sources = await connection.fetchval("""
-                SELECT array_agg(DISTINCT source ORDER BY source) FROM watch_sources WHERE watch_id = $1
-                """, watch["id"],
-            )
-        return {**watch, "sources": sources}
+            return await self._manual_watch_source(connection, watch, now)
 
     async def dismiss_watch(self, watch_id: int) -> bool:
         async with self._connection() as connection, connection.transaction():
@@ -488,8 +567,16 @@ class Database:
                         AND EXISTS (
                             SELECT FROM watch_products wp WHERE wp.watch_id = w.id
                               AND wp.product_key = w.best->>'product_key' AND wp.role <> 'excluded'
-                        ) THEN w.best END AS best
-                FROM watches w JOIN products p USING (product_key)
+                        ) THEN w.best END AS best,
+                    CASE WHEN w.kind = 'need' THEN ARRAY(
+                        SELECT jsonb_build_object('product_key', cp.product_key, 'title', cp.title)
+                        FROM watch_products wp JOIN products cp USING (product_key)
+                        JOIN store_selection cs ON cs.chain = cp.chain
+                        JOIN stores sr ON (sr.chain, sr.store_id) = (cs.chain, cs.store_id) AND sr.gone_at IS NULL
+                        WHERE wp.watch_id = w.id AND wp.role = 'candidate' AND cp.chain = ANY($1::text[])
+                        ORDER BY cp.title, cp.product_key
+                    ) END AS candidates
+                FROM watches w LEFT JOIN products p USING (product_key)
                 JOIN LATERAL (
                     SELECT array_agg(DISTINCT source ORDER BY source) AS sources
                     FROM watch_sources WHERE watch_id = w.id HAVING count(*) > 0
@@ -503,14 +590,16 @@ class Database:
                 """, chains,
             )
         watch_fields = ("id", "kind", "title", "product_key", "sources")
-        return [({key: row[key] for key in watch_fields},
-                 row["best"] or ({key: row[key] for key in row.keys() if key not in ("id", "kind", "sources", "best")}
+        return [({key: row[key] for key in watch_fields + (("candidates",) if row["kind"] == "need" else ())},
+                 row["best"] or ({key: row[key] for key in row.keys()
+                                  if key not in ("id", "kind", "sources", "best", "candidates")}
                                  if row["store_id"] is not None else None)) for row in rows]
 
-    async def active_watch_products(self) -> list[tuple[str, str, str, list[int]]]:
+    async def active_watch_products(self) -> list[tuple[str, str, str, dict[int, str | None]]]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
-                SELECT p.chain, p.product_key, p.product_id, array_agg(w.id ORDER BY w.id)
+                SELECT p.chain, p.product_key, p.product_id,
+                    array_agg(w.id ORDER BY w.id), array_agg(w.candidate_unit ORDER BY w.id)
                 FROM watch_products wp JOIN products p USING (product_key) JOIN watches w ON w.id = wp.watch_id
                 WHERE wp.role <> 'excluded' AND NOT w.dismissed
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
@@ -518,7 +607,7 @@ class Database:
                 ORDER BY p.chain, p.product_key
                 """,
             )
-        return [tuple(row) for row in rows]
+        return [(chain, key, ref, dict(zip(ids, units, strict=True))) for chain, key, ref, ids, units in rows]
 
     async def last_scan(self) -> str | None:
         async with self._connection() as connection:
@@ -558,6 +647,10 @@ class Database:
                     AND wp.product_key = d.deal#>>'{offer,product_key}'
                 WHERE s.scan_at = (SELECT (value#>>'{}')::timestamptz FROM settings WHERE key = 'last_scan')
                   AND s.last_seen >= $1 AND NOT w.dismissed AND wp.role <> 'excluded'
+                  AND NOT EXISTS (
+                      SELECT FROM watch_products rejected WHERE rejected.watch_id = w.id
+                        AND rejected.role = 'excluded' AND rejected.refreshed_at > s.scan_at
+                  )
                   AND (SELECT value->'chains' FROM settings WHERE key = 'discovery') ? (deal#>>'{offer,chain}')
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
                 ORDER BY (deal#>>'{evaluation,score}')::numeric DESC, s.deal_id, w.id

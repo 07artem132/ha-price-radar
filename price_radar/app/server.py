@@ -16,6 +16,7 @@ from .db import HISTORY_DAYS, MIGRATIONS, Database, DatabaseUnavailable, Postgre
 from .discovery import Discovery, InvalidSettings
 from .http import AiohttpTransport, HttpClient, Transport
 from .matching import Matching
+from .needs import NeedQuery
 from .payloads import evaluation_payload, json_fields, offer_payload
 from .providers import create_registry
 from .scheduler import Scheduler
@@ -156,21 +157,46 @@ async def _add_watch(request: web.Request) -> web.Response:
         data = await request.json()
     except ValueError:
         return web.json_response({"error": "invalid_json"}, status=400)
-    if (not isinstance(data, dict) or data.get("kind", "product") != "product"
-            or not isinstance(data.get("product_key"), str) or not data["product_key"]):
+    if not isinstance(data, dict):
         return web.json_response({"error": "invalid_watch"}, status=400)
-    watch = await request.app[DATABASE].add_product_watch(data["product_key"], request.app[CLOCK].now())
+    kind = data.get("kind", "product")
+    database, now = request.app[DATABASE], request.app[CLOCK].now()
+    if kind == "need" and isinstance(query := data.get("query"), str):
+        need = NeedQuery(query)
+        if need.normalized:
+            return web.json_response(await database.add_need_watch(need.title, need.normalized, now))
+    if kind != "product" or not isinstance(key := data.get("product_key"), str) or not key:
+        return web.json_response({"error": "invalid_watch"}, status=400)
+    watch = await database.add_product_watch(key, now)
     if watch is None:
         return web.json_response({"error": "product_not_found"}, status=404)
     return web.json_response(watch)
 
 
-async def _delete_watch(request: web.Request) -> web.Response:
+def _watch_id(request: web.Request) -> int | None:
     try:
         watch_id = int(request.match_info["id"])
     except ValueError:
+        return None
+    return watch_id if 0 < watch_id < 2**63 else None
+
+
+async def _reject_watch_match(request: web.Request) -> web.Response:
+    if (watch_id := _watch_id(request)) is None:
         return web.json_response({"error": "invalid_watch_id"}, status=400)
-    if not 0 < watch_id < 2**63:
+    try:
+        data = await request.json()
+    except ValueError:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    if not isinstance(data, dict) or not isinstance(key := data.get("product_key"), str) or not key:
+        return web.json_response({"error": "invalid_product_key"}, status=400)
+    if not await request.app[DATABASE].reject_watch_match(watch_id, key, request.app[CLOCK].now()):
+        return web.json_response({"error": "candidate_not_found"}, status=404)
+    return web.Response(status=204)
+
+
+async def _delete_watch(request: web.Request) -> web.Response:
+    if (watch_id := _watch_id(request)) is None:
         return web.json_response({"error": "invalid_watch_id"}, status=400)
     if not await request.app[DATABASE].dismiss_watch(watch_id):
         return web.json_response({"error": "watch_not_found"}, status=404)
@@ -272,6 +298,7 @@ def create_app(
         web.get("/api/compare", _compare),
         web.get("/api/watchlist", _watchlist),
         web.post("/api/watchlist", _add_watch),
+        web.post("/api/watchlist/{id}/reject", _reject_watch_match),
         web.delete("/api/watchlist/{id}", _delete_watch),
         web.get("/api/history", _history),
         web.get("/api/deals", _deals),
