@@ -3,7 +3,7 @@ from datetime import timedelta
 
 import pytest
 
-from price_radar.app.http import ReplayTransport
+from price_radar.app.http import HttpResponse, ReplayTransport
 
 from test_providers import FIXTURES, ROOT, replay_json
 from test_storage import expect_database, health
@@ -68,6 +68,12 @@ async def test_discovery_cache_manual_selection_and_restart(open_client, postgre
     restored = await body(client, "POST", "/api/settings", json={"store_overrides": {}, "city_override": None})
     assert restored["city"] == "Київ"
     assert restored["stores"][0] == store
+
+    wider = await body(client, "POST", "/api/settings", json={"radius_km": 10, "chains": ["metro"]})
+    metro, = wider["stores"]
+    assert metro["store_id"] == "48215633"
+    assert metro["distance_km"] == pytest.approx(9.809, abs=0.001)
+    assert wider["missing"] == []
     assert replay.requests == []
 
 
@@ -108,7 +114,7 @@ async def test_failed_refresh_does_not_drop_selection_and_success_can_replace_it
 
 
 async def test_host_pause_survives_restart_and_resets_after_success(open_client, postgres_dsn, clock):
-    responses = {CATALOG: replay_json(403, {})}
+    responses = {CATALOG: HttpResponse(503, b"", {"cf-mitigated": "challenge"})}
     transport = ReplayTransport(responses)
     client = await open_ready(open_client, postgres_dsn, transport)
     host = "stores-api.zakaz.ua"
@@ -124,6 +130,7 @@ async def test_host_pause_survives_restart_and_resets_after_success(open_client,
         client = await open_ready(open_client, postgres_dsn, transport)
         await body(client, "GET", "/api/stores")
         assert transport.requests == []
+        responses[CATALOG] = replay_json(403, {})
         clock.advance(timedelta(hours=hours))
 
     responses[CATALOG] = replay_json(200, [])
