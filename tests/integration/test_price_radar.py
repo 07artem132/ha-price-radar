@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestServer
 from freezegun import freeze_time
 from homeassistant import config_entries
 from homeassistant.components import persistent_notification, repairs
+from homeassistant.components.http.auth import async_sign_path
 from homeassistant.const import CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResultType
@@ -120,7 +121,9 @@ async def test_discovery_and_settings(hass, addon, source):
     assert duplicate["reason"] == "already_configured"
 
 
-async def test_real_client_reads_shared_api_contract(hass, installation, socket_enabled):
+async def test_real_client_reads_shared_api_and_media_contract(
+    hass, installation, hass_client_no_auth, hass_access_token,
+):
     responses = {
         "/health": {"api_version": 1, "database": "ok", "last_scan": "2025-01-20T22:30:04+00:00"},
         "/api/watchlist": golden("watchlist"),
@@ -128,9 +131,24 @@ async def test_real_client_reads_shared_api_contract(hass, installation, socket_
         "/api/deals": golden("deals"),
     }
     received = []
+    media_reads = []
+    key = responses["/api/watchlist"][0]["product_key"]
+    deal_id = responses["/api/deals"]["deals"][0]["id"]
+    jpeg = b"\xff\xd8\xff\xd9"
 
     async def get_payload(request):
         return web.json_response(responses[request.path])
+
+    async def get_image(request):
+        media_reads.append(dict(request.query))
+        if request.match_info["key"] != key:
+            return web.json_response({"error": "Фото немає"}, status=404)
+        return web.Response(body=jpeg, content_type="image/jpeg")
+
+    async def get_chart(request):
+        assert request.match_info["key"] == key
+        assert dict(request.query) == {"store_id": "metro", "days": "30"}
+        return web.Response(body=b"\x89PNG\r\n\x1a\n", content_type="image/png")
 
     async def post_settings(request):
         received.append(await request.json())
@@ -140,9 +158,15 @@ async def test_real_client_reads_shared_api_contract(hass, installation, socket_
     for route in responses:
         server.router.add_get(route, get_payload)
     server.router.add_post("/api/settings", post_settings)
+    server.router.add_get("/api/image/{key}", get_image)
+    server.router.add_get("/api/chart/{key}.png", get_chart)
     async with TestServer(server) as endpoint:
         registry, watch_id = await install(hass, str(endpoint.make_url("/")))
-        assert hass.states.get(watch_id).state == "90.0"
+        watch = hass.states.get(watch_id)
+        expected = responses["/api/watchlist"][0]["best"]
+        assert watch.state == "90.0"
+        assert watch.attributes["entity_picture"] == watch.attributes["image_url"] == expected["image"]
+        assert watch.attributes["product_url"] == expected["url"]
         deals_id = registry.async_get_entity_id("sensor", DOMAIN, "deals")
         state = hass.states.get(deals_id)
         assert state.state == "1"
@@ -150,6 +174,33 @@ async def test_real_client_reads_shared_api_contract(hass, installation, socket_
         assert deal["product_url"] == responses["/api/deals"]["deals"][0]["offer"]["url"]
         assert deal["image_url"] == responses["/api/deals"]["deals"][0]["offer"]["image"]
         assert received == [{**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}]
+
+        client = await hass_client_no_auth()
+        path = f"/api/price_radar/media/image/{key}"
+        expired = async_sign_path(hass, path, -timedelta(minutes=1))
+        for denied in (path, expired, f"/api/price_radar/media/card/{deal_id}"):
+            async with client.get(denied) as response:
+                assert response.status == 401
+        assert media_reads == []
+
+        signed = async_sign_path(hass, path, timedelta(minutes=5))
+        authorization = {"Authorization": f"Bearer {hass_access_token}"}
+        for url, headers in ((signed, {}), (path, authorization)):
+            async with client.get(url, headers=headers) as response:
+                assert response.status == 200
+                assert response.content_type == "image/jpeg"
+                assert response.headers["Cache-Control"] == "private, max-age=3600"
+                assert await response.read() == jpeg
+        assert media_reads == [{}, {}]  # Підпис і токен залишаються в HA.
+
+        async with client.get(path + "-missing", headers=authorization) as response:
+            assert response.status == 404
+
+        chart = f"/api/price_radar/media/chart/{key}?store_id=metro&days=30"
+        async with client.get(async_sign_path(hass, chart, timedelta(minutes=5))) as response:
+            assert response.status == 200
+            assert response.content_type == "image/png"
+            assert await response.read() == b"\x89PNG\r\n\x1a\n"
 
 
 async def test_options_send_updated_settings(hass, addon):

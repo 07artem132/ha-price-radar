@@ -5,16 +5,23 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_URL, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
 
 from .client import async_get_client
 from .const import DOMAIN, RESTART_NOTIFICATION
 from .coordinator import RadarCoordinator
+from .media_view import MediaView
 from .notifications import RadarNotifications, notification_store
 from .repairs import RadarRepairs
 
 PLATFORMS = [Platform.SENSOR]
 type RadarConfigEntry = ConfigEntry[RadarCoordinator]
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    hass.http.register_view(MediaView(hass))
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> bool:
