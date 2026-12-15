@@ -1,13 +1,17 @@
 from datetime import timedelta
+from decimal import Decimal
 from urllib.parse import urlencode
 
 import pytest
 
 from price_radar.app.http import ReplayTransport
 from price_radar.app.needs import NeedQuery
+from price_radar.app.providers.base import Offer
+from price_radar.app.server import DATABASE
 from test_media import NO_PHOTO, photo, png
 from test_price_collection import METRO, fixture, request, scan, wait_for_scan
 from test_providers import ROOT, replay_json
+from test_receipt_import import receipt
 from test_store_discovery import CENTER, LOCAL, drive, open_ready
 
 
@@ -30,6 +34,64 @@ def test_need_words(query, title, expected):
 
 def search_route(store, query):
     return "GET", f"{ROOT}{store}/products/search/?{urlencode({'q': query})}"
+
+
+async def test_habitual_candidate_beyond_top_five_keeps_its_own_deal(open_client, postgres_dsn, clock):
+    # Пошук містить шість кандидатів; згодом у звичного змінюється ціна на сторінці товару.
+    search_items = [{**fixture("product"), "ean": f"48200000000{i:02d}", "title": f"Молоко {brand} 1 л",
+                     "price": 8000 + i * 100, "weight": 1000, "unit": "pcs", "brand": brand,
+                     "discount": None, "in_stock": True, "available_for_cart": True}
+                    for i, brand in enumerate(("Еталон", "Друге", "Третє", "Четверте", "П’яте", "Галичина"))]
+    regular = search_items[-1]
+    routes = {("GET", ROOT): replay_json(200, fixture("catalog")),
+              search_route(METRO, "молоко"): replay_json(200, {"results": search_items})}
+    for item in search_items:
+        ref = item["ean"]
+        details = {**item, "price": 8050} if item is regular else item
+        routes["GET", f"{ROOT}{METRO}/products/{ref}/"] = replay_json(200, {"product": details})
+    client = await open_ready(open_client, postgres_dsn, ReplayTransport(routes), scan_times=("01:00",))
+    await drive(clock, request(client, "POST", "/api/settings", json={
+        **CENTER, "chains": ["metro"], "store_overrides": {"metro": METRO},
+    }))
+    last = await wait_for_scan(client)
+    watch = await request(client, "POST", "/api/watchlist", json={"kind": "need", "query": "молоко"})
+    today = clock.today()
+    for number, day in enumerate((today - timedelta(days=14), today), start=1):
+        await request(client, "POST", "/api/receipts", json={
+            "text": receipt(day, number, "Молоко пастеризоване Галичина 950 мл 90.00 А"),
+        })
+
+    database = client.server.app[DATABASE]
+    for day in range(1, 15):
+        seen = clock.now() - timedelta(days=day)
+        for item in (search_items[0], regular):
+            price = Decimal(75 if item is regular and day == 2 else 100)
+            offer = Offer("metro", METRO, "store", item["ean"], item["title"], price,
+                          "", "in_stock", seen, brand=item["brand"])
+            await database.record_observation(offer, seen)
+
+    await drive(clock, scan(client, clock, last))
+    active, = await request(client, "GET", "/api/watchlist")
+    cheapest_key = f"metro:{search_items[0]['ean']}"
+    usual_key = f"metro:{regular['ean']}"
+    assert len(active["candidates"]) == 6
+    assert [item["product_key"] for item in active["candidates"] if item.get("habitual")] == [usual_key]
+    assert active["best"]["product_key"] == cheapest_key
+    assert active["best_habitual"]["product_key"] == usual_key
+
+    deals = (await request(client, "GET", "/api/deals"))["deals"]
+    assert [(d["offer"]["product_key"], d["habitual"], d["evaluation"]["verdict"]) for d in deals] == [
+        (cheapest_key, False, "great"), (usual_key, True, "good"),
+    ]
+    assert deals[0]["evaluation"]["score"] == .48
+    assert "купуєш раз на ~14 днів — варто взяти про запас" in deals[0]["message"]
+    assert "варто взяти про запас" not in deals[1]["message"]
+    assert deals[1]["purchase"] == active["purchase"]
+
+    await request(client, "POST", f"/api/watchlist/{watch['id']}/reject", json={"product_key": usual_key}, status=204)
+    active, = await request(client, "GET", "/api/watchlist")
+    assert active["best_habitual"] is None
+    assert usual_key not in {item["product_key"] for item in active["candidates"]}
 
 
 async def test_need_limits_prices_and_keeps_rejection_scoped(open_client, postgres_dsn, clock, tmp_path):

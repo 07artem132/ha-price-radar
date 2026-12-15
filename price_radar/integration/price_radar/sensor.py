@@ -138,7 +138,8 @@ class WatchSensor(DashboardSensor):
         watch = self._watch
         if not watch:
             return None
-        attributes = {"watch_id": self._watch_id, "sources": watch["sources"], "product_key": watch["product_key"]}
+        attributes = {"watch_id": self._watch_id, "sources": watch["sources"], "product_key": watch["product_key"],
+                      "purchase": watch.get("purchase")}
         if best := watch.get("best"):
             for key in ("chain", "store_id", "price_scope", "old_price", "unit_price", "unit_price_unit",
                         "stock", "stock_qty", "conditional_offer", "last_seen", "not_found_since"):

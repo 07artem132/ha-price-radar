@@ -10,14 +10,14 @@ from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
 
 from .analysis import history_summary
 from .browser import BrowserEngine, BrowserTransport
 from .clock import Clock
 from .db import HISTORY_DAYS, MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery, InvalidSettings
-from .http import AiohttpTransport, HttpClient, Transport
+from .http import AiohttpTransport, HostBlocked, HostPaused, HttpClient, Transport
 from .matching import Matching
 from .media import ImageCache
 from .needs import NeedQuery
@@ -26,6 +26,8 @@ from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria, PlanItem, plan
 from .providers import create_registry
 from .providers.base import ProviderError, Stock, Store
+from .purchases import Habit, purchase_stats
+from .receipts import checkbox_receipt_url, parse_receipt
 from .render_cache import RenderCache
 from .scheduler import Scheduler
 
@@ -38,6 +40,7 @@ SCHEDULER = web.AppKey("scheduler", Scheduler)
 CLOCK = web.AppKey("clock", Clock)
 BROWSER = web.AppKey("browser", BrowserTransport)
 IMAGES = web.AppKey("images", ImageCache)
+HTTP = web.AppKey("http", HttpClient)
 RENDERS = web.AppKey("renders", RenderCache)
 
 
@@ -222,15 +225,61 @@ async def _availability(request: web.Request) -> web.Response:
 
 async def _watchlist(request: web.Request) -> web.Response:
     discovery = request.app[DISCOVERY]
-    rows = await request.app[DATABASE].watchlist(await discovery.enabled_chains())
-    result = []
-    for watch, best in rows:
-        if best is not None:
-            best = json_fields(best)
-            best["price_scope"] = discovery.registry[best["chain"]].price_scope
-            best["last_seen"] = best["seen_at"]
-        result.append({**watch, "best": best})
-    return web.json_response(result)
+    database, today = request.app[DATABASE], request.app[CLOCK].today()
+    rows = await database.watchlist(await discovery.enabled_chains())
+    purchases = await database.purchases_for([row["id"] for row in rows], today)
+    for watch in rows:
+        bought = purchases.get(watch["id"], ())
+        stats = purchase_stats(bought, today)
+        watch["purchase"] = json_fields(stats) if stats is not None else None
+        if watch["kind"] == "need":
+            habit = Habit(bought, today)
+            for candidate in watch["candidates"]:
+                if habit.matches(candidate["title"], candidate.pop("brand")):
+                    candidate["habitual"] = True
+            selected = watch["best_habitual"]
+            if selected is not None and not habit.matches(selected["title"], selected["brand"]):
+                watch["best_habitual"] = None
+        else:
+            for match in watch["matches"]:
+                match.pop("brand")
+        for slot in ("best", "best_habitual"):
+            if watch[slot] is not None:
+                best = watch[slot] = json_fields(watch[slot])
+                best["price_scope"] = discovery.registry[best["chain"]].price_scope
+                best["last_seen"] = best["seen_at"]
+    return web.json_response(rows)
+
+
+async def _import_receipt(request: web.Request) -> web.Response:
+    try:
+        data = await request.json()
+    except ValueError:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    if (not isinstance(data, dict) or set(data) not in ({"text"}, {"url"})
+            or not isinstance(value := next(iter(data.values())), str) or not value.strip()):
+        return web.json_response({"error": "invalid_receipt"}, status=400)
+    if "url" in data:
+        try:
+            url = checkbox_receipt_url(value.strip())
+        except ValueError:
+            return web.json_response({"error": "invalid_receipt_url"}, status=400)
+        try:
+            response = await request.app[HTTP].request("GET", url, browser_fallback=False)
+            if response.status != 200:
+                return web.json_response({"error": "receipt_unavailable"}, status=502)
+            value = response.body.decode("utf-8-sig")
+        except (ClientError, HostBlocked, HostPaused, OSError, UnicodeDecodeError):
+            return web.json_response({"error": "receipt_unavailable"}, status=502)
+    receipt = parse_receipt(value)
+    if not receipt.items:
+        return web.json_response({"error": "no_receipt_items", "unparsed": receipt.unparsed}, status=400)
+    receipt_id, duplicate, items = await request.app[DATABASE].import_receipt(receipt)
+    return web.json_response({
+        "id": receipt_id, "duplicate": duplicate, "unparsed": receipt.unparsed,
+        "items": [json_fields({"title": item.title, "qty": item.qty, "price": item.price, "total": item.total})
+                  for item in items],
+    })
 
 
 async def _add_watch(request: web.Request) -> web.Response:
@@ -495,7 +544,7 @@ def create_app(
     def configure(app: web.Application, transport: Transport, browser: BrowserTransport | None) -> None:
         if browser is not None:
             app[BROWSER] = browser
-        http = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser)
+        http = app[HTTP] = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser)
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
         discovery = app[DISCOVERY] = Discovery(database, clock, create_registry(http, clock, product_codes=database))
         matching = app[MATCHING] = Matching(database, discovery, clock)
@@ -533,6 +582,7 @@ def create_app(
         web.post("/api/watchlist", _add_watch),
         web.post("/api/watchlist/{id}/reject", _reject_watch_match),
         web.post("/api/shopping", _shopping),
+        web.post("/api/receipts", _import_receipt),
         web.delete("/api/watchlist/{id}", _delete_watch),
         web.get("/api/history", _history),
         web.get("/api/image/{product_key}", _image),

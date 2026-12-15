@@ -37,6 +37,10 @@ DOMAIN = "price_radar"
 URL = "http://local-price-radar:8097"
 ROOT = Path(__file__).resolve().parents[2]
 SETTINGS = {"radius_km": 8, "chains": [], "min_real_discount": 21}
+RECEIPT_URL = "https://check.checkbox.ua/00000000-0000-4000-8000-000000000091"
+RECEIPT_TEXT = "Крупа гречана 500 г\n2 x 38.00 = 76.00 А"
+RECEIPT_ITEM = {"title": "Крупа гречана 500 г", "qty": 2, "price": 38.0, "total": 76.0}
+PURCHASE = {"count": 1, "average_interval_days": None, "days_since_last": 0, "average_price": 38.0}
 PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHCsAAAAASUVORK5CYII=")
 
 
@@ -59,6 +63,8 @@ class FakeAddonClient:
         self.next_watch = 2
         self.shopping = []
         self.shopping_online = True
+        self.receipts = []
+        self.receipt_error = None
         self.media = {}
         self.media_reads = []
 
@@ -116,6 +122,15 @@ class FakeAddonClient:
         watch[field] = [item for item in watch[field] if item["product_key"] != product_key]
         if watch["best"] and watch["best"].get("product_key") == product_key:
             watch["best"] = None
+
+    async def async_import_receipt(self, payload):
+        if self.receipt_error:
+            raise self.error(self.receipt_error)
+        duplicate = bool(self.receipts)
+        self.receipts.append(payload)
+        if not duplicate:
+            self.watches = [{**watch, "purchase": PURCHASE} for watch in self.watches]
+        return {"id": "synthetic-receipt", "duplicate": duplicate, "items": [RECEIPT_ITEM], "unparsed": []}
 
     async def async_deals(self):
         return self.deals
@@ -513,6 +528,75 @@ async def open_options(hass, step):
     menu = await hass.config_entries.options.async_init(entry.entry_id)
     assert menu["type"] is FlowResultType.MENU
     return await select_step(hass, menu, next_step_id=step)
+
+
+async def test_receipt_options_show_items_and_refresh_purchase_attributes(hass, addon):
+    addon.watches[0] = {**addon.watches[0], "best": None, "purchase": None}
+    _, watch_id = await install(hass)
+    assert hass.states.get(watch_id).attributes["purchase"] is None
+
+    form = await open_options(hass, "import_receipt")
+    for invalid in ({}, {"text": " \n "}, {"text": RECEIPT_TEXT, "url": RECEIPT_URL}):
+        form = await select_step(hass, form, **invalid)
+        assert form["errors"] == {"base": "invalid_receipt_input"}
+    assert addon.receipts == []
+
+    addon.receipt_error = "HTTP 502"
+    form = await select_step(hass, form, url=RECEIPT_URL)
+    assert form["errors"] == {"base": "cannot_import_receipt"}
+    assert hass.states.get(watch_id).attributes["purchase"] is None
+
+    addon.receipt_error = None
+    summary = await select_step(hass, form, url=f" {RECEIPT_URL} ")
+    assert summary["type"] is FlowResultType.FORM
+    assert summary["step_id"] == "receipt_summary"
+    assert "Крупа гречана 500 г — 2 × 38.00 ₴ = 76.00 ₴" in summary["description_placeholders"]["items"]
+    assert hass.states.get(watch_id).attributes["purchase"] == PURCHASE
+    assert (await select_step(hass, summary))["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.receipts == [{"url": RECEIPT_URL}]
+
+    later_purchase = {**PURCHASE, "days_since_last": 2}
+    addon.watches = [{**watch, "purchase": later_purchase} for watch in addon.watches]
+    form = await open_options(hass, "import_receipt")
+    summary = await select_step(hass, form, url=RECEIPT_URL)
+    assert summary["step_id"] == "receipt_duplicate"
+    assert summary["description_placeholders"]["items"] == "- Крупа гречана 500 г — 2 × 38.00 ₴ = 76.00 ₴"
+    assert hass.states.get(watch_id).attributes["purchase"] == later_purchase
+    assert (await select_step(hass, summary))["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.receipts == [{"url": RECEIPT_URL}, {"url": RECEIPT_URL}]
+    assert len(addon.settings) == 1
+
+
+async def test_receipt_service_returns_optional_response_and_refreshes(hass, addon, frozen):
+    _, watch_id = await install(hass)
+
+    async def call(payload, *, respond=False):
+        return await hass.services.async_call(
+            DOMAIN, "import_receipt", payload, blocking=True, return_response=respond,
+        )
+
+    for invalid in ({}, {"url": " \t "}, {"text": RECEIPT_TEXT, "url": RECEIPT_URL}):
+        with pytest.raises(vol.Invalid):
+            await call(invalid)
+    assert addon.receipts == []
+
+    addon.receipt_error = "HTTP 400"
+    with pytest.raises(HomeAssistantError) as error:
+        await call({"text": RECEIPT_TEXT})
+    assert error.value.translation_key == "action_failed"
+
+    addon.receipt_error = None
+    assert await call({"url": f" {RECEIPT_URL} "}, respond=True) == {
+        "id": "synthetic-receipt", "duplicate": False, "items": [RECEIPT_ITEM], "unparsed": [],
+    }
+    assert hass.states.get(watch_id).attributes["purchase"] == PURCHASE
+
+    later_purchase = {**PURCHASE, "days_since_last": 2}
+    addon.watches = [{**watch, "purchase": later_purchase} for watch in addon.watches]
+    assert await call({"text": f" {RECEIPT_TEXT} "}) is None
+    await tick(hass, frozen, 1)
+    assert hass.states.get(watch_id).attributes["purchase"] == later_purchase
+    assert addon.receipts == [{"url": RECEIPT_URL}, {"text": RECEIPT_TEXT}]
 
 
 async def test_automation_actions_use_addon_and_refresh_sensors(hass, installation, socket_enabled, frozen):
