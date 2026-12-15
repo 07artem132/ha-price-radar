@@ -4,7 +4,7 @@
 
 ## Джерела істини (читати перед першою задачею)
 1. `openspec/changes/add-price-radar/proposal.md` — що й навіщо.
-2. `openspec/changes/add-price-radar/design.md` — як (D1–D21); D21 — правила тестування.
+2. `openspec/changes/add-price-radar/design.md` — як (D1–D22); D21 — правила тестування, D22 — браузерний транспорт ABKit.
 3. `openspec/changes/add-price-radar/specs/*/spec.md` — поведінка (вимоги SHALL + сценарії). Сценарій = тест.
 4. `openspec/changes/add-price-radar/tasks.md` — зрізи, залежності, порядок.
 5. Глосарій і ADR: до зрізу 0 — `openspec/changes/add-price-radar/glossary.md` і `adr/`; після — `GLOSSARY.md` і `docs/adr/`.
@@ -37,7 +37,11 @@
 - Репозиторій `07artem132/ha-price-radar`, гілка за замовчуванням `main`.
 - Один зріз = одна гілка `impl/<зріз>` (напр. `impl/0`, `impl/7c`) = один PR у `main`.
 - Коміти — Conventional Commits українською, тема ≤ 50 символів (`feat(addon): пошук zakaz.ua`, `test: сценарії історії цін`).
-- PR мерджить агент сам (merge commit), коли CI зелений і всі задачі зрізу, крім HITL, виконано. Force-push у `main` заборонено.
+- PR заповнюється за шаблоном `.github/pull_request_template.md`: зріз, закриті задачі, сценарії spec, записи в `QUESTIONS.md`, зміни плану, результати перевірок.
+- PR мерджить агент сам, без ревʼю, коли всі задачі зрізу, крім HITL, виконано і перевірка `ci-ok` зелена: `gh pr merge --merge --auto --delete-branch`. Лише merge commit; squash і rebase вимкнено в репозиторії.
+- Перед злиттям гілка має містити свіжий `main`: `git fetch && git merge origin/main` у гілці зрізу (не rebase, без force-push), конфлікти розвʼязати, дочекатися нового зеленого `ci-ok`. Два PR, зелені окремо, не мерджаться без повторного прогону на свіжому `main`.
+- Нестабільний CI: один перезапуск `gh run rerun --failed`. Якщо знову червоно — це баг: виправ у цьому PR або запиши «Блокує» в `QUESTIONS.md`; позначати тест `skip`/`xfail`, щоб змерджити, заборонено.
+- `main` захищено (після зрізу 0, задача 0.9): лише через PR, обовʼязкова `ci-ok` на актуальній гілці, без force-push і видалення, правила діють і для адміністраторів. Не вимикати захист і не обходити його.
 - Версія add-on'а та інтеграції — SemVer; `CHANGELOG.md` — по рядку на зріз.
 
 ## Межі (без винятків)
