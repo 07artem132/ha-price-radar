@@ -1,7 +1,8 @@
 from datetime import timedelta
 from urllib.parse import urlencode
 
-from price_radar.app.http import ReplayTransport
+from price_radar.app.http import HttpResponse, ReplayTransport
+from test_atb import FIXTURES as ATB_FIXTURES, replay as atb_replay, search_url as atb_search_url
 from test_price_collection import fixture as zakaz_fixture
 from test_price_collection import scan, wait_for_scan
 from test_providers import ROOT, replay_json
@@ -73,3 +74,56 @@ async def test_compare_and_scan_only_share_verified_products(open_client, postgr
     partial = await drive(clock, body(client, "GET", "/api/compare", params={"product_key": SILPO_KEY}))
     assert [row["product_key"] for row in partial["offers"]] == [SILPO_KEY]
     assert partial["errors"] == {"novus": {"kind": "unavailable"}}
+
+
+async def test_atb_without_ean_matches_compatible_packs_and_changes_verdict(open_client, postgres_dsn, clock):
+    _, _, responses, _ = atb_replay(clock)
+    silpo = {**fixture("product-other"), "title": "Молоко Галичина 2,5% 950г", "brandTitle": None,
+             "price": 50, "displayRatio": "950г"}
+    listing = {key: value for key, value in silpo.items() if key != "barcodes"}
+    responses.update({**catalog(), control(OTHER): catalog_ready(OTHER),
+                      search_route(OTHER, "молоко", 20): replay_json(200, {"items": [listing]}),
+                      detail_route(OTHER, 961183): replay_json(200, silpo)})
+    # Контрфактичні товари у форматі записаної картки АТБ.
+    card = (ATB_FIXTURES / "search.html").read_text(encoding="utf-8")
+    card = card.replace("Ічня", "Галичина").replace(
+        "Молоко 300г Галичина згущене з цукром та какао",
+        "Молоко 950 г Галичина ультрапастеризоване 2,5%",
+    )
+    route = "GET", atb_search_url("молоко галичина")
+
+    def atb_offer(price, size="950 г"):
+        html = card.replace("69.50", price).replace("950 г", size)
+        responses[route] = HttpResponse(200, html.encode(), {})
+        responses[("GET", atb_search_url("97606"))] = responses[route]
+
+    atb_offer("70.00")
+    transport = ReplayTransport(responses)
+    client = await open_ready(open_client, postgres_dsn, transport, scan_times=("01:00",))
+    await drive(clock, body(client, "POST", "/api/settings", json={**CENTER, "chains": ["silpo", "atb"],
+        "radius_km": 15, "store_overrides": {"silpo": OTHER, "atb": "1262"}}))
+    last = await wait_for_scan(client)
+    found = await drive(clock, body(client, "GET", "/api/search", params={"q": "молоко", "chain": "silpo"}))
+    assert [row["product_key"] for row in found["offers"]] == [SILPO_KEY]
+
+    async def compared():
+        return (await drive(clock, body(client, "GET", "/api/compare",
+                                       params={"product_key": SILPO_KEY})))["offers"]
+
+    baseline = await compared()
+    assert [row["product_key"] for row in baseline] == [SILPO_KEY, "atb:97606"]
+    assert baseline[0]["evaluation"]["verdict"] == "good"
+
+    atb_offer("35.00", "1,5 кг")
+    assert [row["product_key"] for row in await compared()] == [SILPO_KEY]
+
+    atb_offer("35.00", "960 г")
+    cheap, same = await compared()
+    assert [cheap["product_key"], same["product_key"]] == ["atb:97606", SILPO_KEY]
+    assert same["evaluation"]["verdict"] == "normal"
+    assert "cheaper_elsewhere" in same["evaluation"]["flags"]
+
+    await body(client, "POST", "/api/watchlist", json={"product_key": SILPO_KEY})
+    await scan(client, clock, last)
+    watched, = await body(client, "GET", "/api/watchlist")
+    assert watched["best"]["product_key"] == "atb:97606"

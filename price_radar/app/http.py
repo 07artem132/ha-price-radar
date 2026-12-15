@@ -5,6 +5,7 @@ import json
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from http.cookies import SimpleCookie
 from typing import Protocol
 
 import aiohttp
@@ -22,6 +23,7 @@ class HttpResponse:
     status: int
     body: bytes
     headers: Mapping[str, str]
+    cookies: Mapping = field(default_factory=dict)
 
     def json(self):
         return json.loads(self.body)
@@ -39,7 +41,7 @@ class AiohttpTransport:
 
     async def request(self, method, url, *, headers, data=None) -> HttpResponse:
         async with self._session.request(method, url, headers=headers, data=data, allow_redirects=False) as response:
-            return HttpResponse(response.status, await response.read(), response.headers)
+            return HttpResponse(response.status, await response.read(), response.headers, response.cookies)
 
 
 class ReplayTransport:
@@ -155,7 +157,8 @@ class HttpClient:
         await self._pauses.set(host, HostPause(until, step))
         return until
 
-    async def request(self, method: str, url: str, *, params=None, headers=None, data=None) -> HttpResponse:
+    async def request(self, method: str, url: str, *, params=None, headers=None, data=None,
+                      cookies: aiohttp.CookieJar | None = None) -> HttpResponse:
         target = URL(url).extend_query(params) if params is not None else URL(url)
         host = target.host
         if host is None:
@@ -181,8 +184,11 @@ class HttpClient:
                         await self._clock.sleep(delay)
                 state.last_start = self._clock.now()
                 transport = self._browser if browser else self._transport
+                request_headers = headers
+                if cookies is not None and not browser and (filtered := cookies.filter_cookies(target)):
+                    request_headers = {**headers, "Cookie": filtered.output(header="", sep=";").strip()}
                 try:
-                    response = await transport.request(method, url, headers=headers, data=data)
+                    response = await transport.request(method, url, headers=request_headers, data=data)
                 except TimeoutError:
                     attempt += 1
                     if attempt == 3:
@@ -197,6 +203,9 @@ class HttpClient:
                     await self._pauses.set_browser(host, self._clock.now() + BROWSER_TTL)
                     browser = True
                     continue
+                if cookies is not None and not browser:
+                    received = response.cookies or SimpleCookie(response.headers.get("Set-Cookie", ""))
+                    cookies.update_cookies(received, target)
                 if _is_pausing_response(response):
                     raise HostPaused(await self._pause(host, pause))
                 if pause is not None and 200 <= response.status < 300:

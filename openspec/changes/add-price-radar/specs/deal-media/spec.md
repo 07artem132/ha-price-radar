@@ -4,7 +4,7 @@
 Кожен Offer SHALL мати `url` (сторінка товару на сайті мережі) і `image` (публічна адреса фото товару), якщо джерело їх дає:
 - zakaz.ua: `url = web_url`, `image = img.s350x350` (якщо немає — найбільший доступний розмір ≤ `s1350x1350`);
 - Сільпо: `url = https://silpo.ua/product/<slug>`, `image = https://images.silpo.ua/products/300x300/<icon>`;
-- АТБ: `url = https://www.atbmarket.com` + `href` картки (`/product/<slug>`), `image` — JPEG-адреса фото з картки (`src.zakaz.atbmarket.com/cache/photos/…jpg`), а не WebP-варіант;
+- АТБ: `url = https://www.atbmarket.com` + `href` картки (`/product/<slug>`), `image` — JPEG або PNG з `img src` картки (`src.zakaz.atbmarket.com/cache/photos/…`), а не WebP-варіант з `source`;
 - Аврора: `url` — перший `href` картки (`https://avrora.ua/<slug>/`), `image` — адреса `images.avrora.ua/images/thumbnails/…` з картки;
 - Varus: `url = https://varus.ua/<url_path>`, `image = https://varus.ua/img/product/294/294/<sku>?t=<fv_image_timestamp>` (WebP; кеш фото зберігає JPEG);
 - EVA: `url = https://eva.ua/ua/pr<id>/`, `image = https://pwa-api.eva.ua/img/300/300/resize<image>` (поле `image` товару, наприклад `/1/0/1050069_1_1791195629.jpg`).

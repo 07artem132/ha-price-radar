@@ -2,6 +2,7 @@
 
 from ..clock import Clock
 from ..http import HttpClient
+from .atb import AtbProvider
 from .base import Chain, Registry
 from .silpo import SilpoProvider
 from .zakaz import ZAKAZ_CHAINS, ZakazProvider
@@ -13,4 +14,5 @@ def create_registry(http: HttpClient, clock: Clock) -> Registry:
     return {
         **{chain: Chain(chain, name, "store", "zakaz", zakaz) for chain, name in ZAKAZ_CHAINS.items()},
         "silpo": Chain("silpo", "Сільпо", "store", "silpo", silpo, store_ready=silpo.catalog_ready),
+        "atb": Chain("atb", "АТБ", "store", "atb", AtbProvider(http, clock)),
     }
