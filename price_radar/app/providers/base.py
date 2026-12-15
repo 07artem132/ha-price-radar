@@ -89,6 +89,7 @@ class Chain:
     catalog: str
     provider: Provider
     store_ready: Callable[[Store], Awaitable[bool]] | None = None
+    local_catalog: bool = False
 
 
 Registry = dict[str, Chain]

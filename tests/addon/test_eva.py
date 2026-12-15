@@ -43,6 +43,19 @@ def provider(clock, responses, *, browser=None):
     return create_registry(http, clock)["eva"].provider, transport
 
 
+async def test_eva_city_override_refreshes_catalog_before_ttl(open_client, postgres_dsn, clock):
+    other_city = ("GET", str(URL(f"{API}/checkout/settlements/Дніпро")))
+    transport = ReplayTransport({**locations(), other_city: replay_json(200, {"statusCode": 200, "data": []})})
+    client = await open_ready(open_client, postgres_dsn, transport)
+    initial = await drive(clock, body(client, "POST", "/api/settings", json={**CENTER, "chains": ["eva"]}))
+    assert initial["stores"][0]["store_id"] == STORE.store_id
+    changed = await drive(clock, body(client, "POST", "/api/settings", json={"city_override": "Дніпро"}))
+    assert changed["stores"] == [] and changed["missing"] == ["eva"]
+    assert (await body(client, "GET", "/api/stores?chain=eva&all=true"))["stores"] == []
+    restored = await drive(clock, body(client, "POST", "/api/settings", json={"city_override": None}))
+    assert restored == initial
+
+
 async def test_eva_store_offer_and_shipping_contract(clock):
     responses = {**locations(), search("шампунь", 1): replay_json(200, fixture("search")),
                  ("GET", PRODUCT): replay_json(200, fixture("product")),
