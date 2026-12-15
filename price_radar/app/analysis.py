@@ -73,7 +73,7 @@ def _compare_units(offer: Offer, peers: Iterable[Offer]) -> tuple[Offer | None, 
         return None, None, None
     cheaper = min((peer for peer in comparable.values()
                    if (price - peer.unit_price) * 100 > price
-                   and ("aurora" not in (offer.chain, peer.chain) or price - peer.unit_price > 1)),
+                   and ("avrora" not in (offer.chain, peer.chain) or price - peer.unit_price > 1)),
                   key=lambda peer: peer.unit_price, default=None)
     typical = median(peer.unit_price for peer in comparable.values())
     saving = (typical - price) * 100 / typical if typical else None

@@ -98,9 +98,10 @@ class MemoryPauseStore:
 
 
 class HostPaused(Exception):
-    def __init__(self, until: datetime) -> None:
+    def __init__(self, until: datetime, *, status: int | None = None) -> None:
         super().__init__(until.isoformat())
         self.until = until
+        self.status = status
 
 
 class HostBlocked(Exception):
@@ -201,7 +202,7 @@ class HttpClient:
                     browser = True
                     continue
                 if _is_pausing_response(response):
-                    raise HostPaused(await self._pause(host, pause))
+                    raise HostPaused(await self._pause(host, pause), status=response.status)
                 if pause is not None and 200 <= response.status < 300:
                     await self._pauses.clear(host)
                 attempt += 1
