@@ -151,7 +151,7 @@
 Залежить від: 2, 8b. Демо: пункт «сир» у todo протягом хвилини стає потребою. HITL: ні.
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
-- [ ] 8c.1 S2 синхронізації змін → `todo_entity`, `todo.get_items` (`needs_action`, `description`), хеш переліку, debounce і `POST /api/shopping` лише після зміни, обробка маркера плану; `pickup_todo_entity` з типовим значенням `todo_entity`. Додати поля налаштувань і переклади.
+- [x] 8c.1 S2 синхронізації змін → `todo_entity`, `todo.get_items` (`needs_action`, `description`), хеш переліку, debounce і `POST /api/shopping` лише після зміни, обробка маркера плану; `pickup_todo_entity` з типовим значенням `todo_entity`. Додати поля налаштувань і переклади.
 
 ## 8d. Керування через options flow
 

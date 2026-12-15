@@ -41,6 +41,8 @@ class FakeAddonClient:
         self.settings = []
         self.online = True
         self.polls = 0
+        self.shopping = []
+        self.shopping_online = True
 
     async def async_health(self):
         # Як і HTTP-запит, опитування віддає керування перед читанням відповіді.
@@ -55,6 +57,11 @@ class FakeAddonClient:
 
     async def async_set_settings(self, settings):
         self.settings.append(settings)
+
+    async def async_sync_shopping(self, items):
+        if not self.shopping_online:
+            raise self.error("cannot_connect")
+        self.shopping.append(items)
 
     async def async_watchlist(self):
         return self.watches
@@ -102,6 +109,7 @@ async def install(hass, url=URL, **options):
 
 @pytest.mark.parametrize("source", [config_entries.SOURCE_USER, config_entries.SOURCE_HASSIO])
 async def test_discovery_and_settings(hass, addon, source):
+    todo_source = await create_todo(hass, "Покупки")
     info = (HassioServiceInfo({"host": "local-price-radar", "port": 8097}, "Ціновий радар", "local_price_radar", "example")
             if source == config_entries.SOURCE_HASSIO else None)
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": source}, data=info)
@@ -112,13 +120,86 @@ async def test_discovery_and_settings(hass, addon, source):
         assert result["step_id"] == "user"
         result = await hass.config_entries.flow.async_configure(result["flow_id"], {CONF_URL: URL})
     assert result["step_id"] == "settings"
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], SETTINGS)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {**SETTINGS, "todo_entity": todo_source})
     await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert addon.settings == [{**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}]
+    assert addon.shopping == [[]]
     duplicate = await hass.config_entries.flow.async_init(DOMAIN, context={"source": source}, data=info)
     assert duplicate["type"] is FlowResultType.ABORT
     assert duplicate["reason"] == "already_configured"
+
+
+async def create_todo(hass, title):
+    Path(hass.config.path(".storage")).mkdir(exist_ok=True)
+    result = await hass.config_entries.flow.async_init(
+        "local_todo", context={"source": config_entries.SOURCE_USER}, data={"todo_list_name": title},
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    entity_id = entity_registry.async_get(hass).async_get_entity_id("todo", "local_todo", result["result"].entry_id)
+    assert entity_id is not None
+    return entity_id
+
+
+async def todo_action(hass, entity_id, action, **fields):
+    await hass.services.async_call("todo", action, fields, target={"entity_id": entity_id}, blocking=True)
+
+
+async def test_todo_batches_changes_and_ignores_pickup_items(hass, addon, frozen):
+    source = await create_todo(hass, "Покупки")
+    pickup = await create_todo(hass, "Самовивіз")
+    await install(hass, todo_entity=source, pickup_todo_entity=pickup)
+    assert addon.shopping == [[]]
+
+    await todo_action(hass, source, "add_item", item="Сир", description="Для сніданку")
+    await todo_action(hass, source, "add_item", item="Молоко 2 шт")
+    await todo_action(hass, source, "add_item", item="Гречка × 2 — Сільпо",
+                      description="Самовивіз\nprice_radar:plan:abc123")
+    assert addon.shopping == [[]]
+    await tick(hass, frozen, 0.5)
+    assert addon.shopping == [[], [
+        {"summary": "Молоко 2 шт", "description": None},
+        {"summary": "Сир", "description": "Для сніданку"},
+    ]]
+
+    await todo_action(hass, pickup, "add_item", item="Не зі списку покупок")
+    await todo_action(hass, source, "update_item", item="Гречка × 2 — Сільпо", rename="Гречка × 3 — Сільпо")
+    await tick(hass, frozen, 0.5)
+    assert len(addon.shopping) == 2
+
+    # Перейменування не змінює лічильник невиконаних пунктів у стані todo.
+    await todo_action(hass, source, "update_item", item="Сир", rename="Твердий сир", description="На бутерброди")
+    await tick(hass, frozen, 0.5)
+    assert addon.shopping[-1] == [
+        {"summary": "Молоко 2 шт", "description": None},
+        {"summary": "Твердий сир", "description": "На бутерброди"},
+    ]
+
+    await todo_action(hass, source, "update_item", item="Молоко 2 шт", status="completed")
+    await todo_action(hass, source, "remove_item", item="Твердий сир")
+    await tick(hass, frozen, 0.5)
+    assert addon.shopping[-1] == []
+    assert len(addon.shopping) == 4
+
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    await todo_action(hass, source, "add_item", item="Хліб")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await tick(hass, frozen, 0.5)
+    assert len(addon.shopping) == 4
+
+
+async def test_todo_retries_a_snapshot_after_failed_post(hass, addon, frozen):
+    source = await create_todo(hass, "Покупки")
+    await install(hass, todo_entity=source)
+    addon.shopping_online = False
+    await todo_action(hass, source, "add_item", item="Сир")
+    await tick(hass, frozen, 0.5)
+    assert addon.shopping == [[]]
+
+    addon.shopping_online = True
+    await tick(hass, frozen, 2)
+    assert addon.shopping == [[], [{"summary": "Сир", "description": None}]]
 
 
 async def test_real_client_reads_shared_api_contract(hass, installation, socket_enabled):
@@ -137,13 +218,23 @@ async def test_real_client_reads_shared_api_contract(hass, installation, socket_
         received.append(await request.json())
         return web.json_response(responses["/api/stores"])
 
+    shopping = []
+
+    async def post_shopping(request):
+        shopping.append(await request.json())
+        return web.Response(status=204)
+
+    source = await create_todo(hass, "Покупки")
+    await todo_action(hass, source, "add_item", item="Гречка", description="Крупа")
     server = web.Application()
+    server.router.add_post("/api/shopping", post_shopping)
     for route in responses:
         server.router.add_get(route, get_payload)
     server.router.add_post("/api/settings", post_settings)
     async with TestServer(server) as endpoint:
-        registry, watch_id = await install(hass, str(endpoint.make_url("/")))
+        registry, watch_id = await install(hass, str(endpoint.make_url("/")), todo_entity=source)
         assert hass.states.get(watch_id).state == "90.0"
+        assert shopping == [{"items": [{"summary": "Гречка", "description": "Крупа"}]}]
         deals_id = registry.async_get_entity_id("sensor", DOMAIN, "deals")
         state = hass.states.get(deals_id)
         assert state.state == "1"
@@ -284,6 +375,34 @@ async def test_options_send_updated_settings(hass, addon):
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert addon.settings[-1] == {**settings, "latitude": 50.4501, "longitude": 30.5234}
     assert entry.options == {**settings, **notify_settings}
+
+
+async def test_options_choose_a_todo_source_and_default_pickup_list(hass, addon):
+    source = await create_todo(hass, "Покупки")
+    pickup = await create_todo(hass, "Самовивіз")
+    await install(hass)
+    assert addon.shopping == []
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(result["flow_id"], {**SETTINGS, "todo_entity": source})
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.options["todo_entity"] == source
+    assert entry.runtime_data.pickup_todo_entity == source
+    assert addon.settings[-1] == {**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(result["flow_id"], {
+        **SETTINGS, "todo_entity": source, "pickup_todo_entity": pickup,
+    })
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.runtime_data.pickup_todo_entity == pickup
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(result["flow_id"], SETTINGS)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert "todo_entity" not in entry.options
+    assert "pickup_todo_entity" not in entry.options
+    assert entry.runtime_data.pickup_todo_entity is None
 
 
 async def test_cannot_connect(hass, addon):

@@ -43,6 +43,9 @@ class AddonClient:
     async def async_set_settings(self, settings: dict) -> None:
         await self._request("POST", "/api/settings", payload=settings, timeout=60)
 
+    async def async_sync_shopping(self, items: list[dict[str, str | None]]) -> None:
+        await self._request("POST", "/api/shopping", payload={"items": items}, expected_status=204)
+
     async def async_search(self, query: str, chain: str | None = None) -> dict:
         params = {"q": query}
         if chain is not None:

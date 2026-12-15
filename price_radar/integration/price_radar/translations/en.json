@@ -15,11 +15,15 @@
         "title": "Price Radar settings",
         "data": {
           "radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount",
-          "notify_target": "Messenger"
+          "notify_target": "Messenger",
+          "todo_entity": "Shopping list",
+          "pickup_todo_entity": "Pickup list"
         },
         "data_description": {
           "chains": "Leave empty to enable all chains.",
-          "notify_target": "Choose a notify entity or action, or select — to disable the messenger."
+          "notify_target": "Choose a notify entity or action, or select — to disable the messenger.",
+          "todo_entity": "Price Radar tracks unfinished items from this list. Leave empty to disable synchronization.",
+          "pickup_todo_entity": "Leave empty to use the shopping list for pickups."
         },
         "sections": {
           "quiet_hours": {
@@ -39,11 +43,15 @@
         "title": "Price Radar settings",
         "data": {
           "radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount",
-          "notify_target": "Messenger"
+          "notify_target": "Messenger",
+          "todo_entity": "Shopping list",
+          "pickup_todo_entity": "Pickup list"
         },
         "data_description": {
           "chains": "Leave empty to enable all chains.",
-          "notify_target": "Choose a notify entity or action, or select — to disable the messenger."
+          "notify_target": "Choose a notify entity or action, or select — to disable the messenger.",
+          "todo_entity": "Price Radar tracks unfinished items from this list. Leave empty to disable synchronization.",
+          "pickup_todo_entity": "Leave empty to use the shopping list for pickups."
         },
         "sections": {
           "quiet_hours": {
