@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import asyncpg
 
@@ -17,7 +18,7 @@ from .analysis import PricePoint
 from .clock import KYIV, Clock
 from .http import HostPause
 from .product_identity import ProductIdentity
-from .providers.base import Offer, Stock, Store
+from .providers.base import Offer, PriceScope, Stock, Store
 
 LOGGER = logging.getLogger(__name__)
 MIGRATIONS = Path(__file__).with_name("migrations")
@@ -26,6 +27,7 @@ COMMAND_TIMEOUT = 15
 ACQUIRE_TIMEOUT = 3
 HISTORY_DAYS = 180
 DEAL_RETENTION = timedelta(days=30)
+PLAN_RETENTION = timedelta(days=7)
 CONNECTION_ERRORS = (OSError, TimeoutError, asyncpg.PostgresConnectionError,
                      asyncpg.CannotConnectNowError, asyncpg.InvalidAuthorizationSpecificationError)
 
@@ -321,17 +323,17 @@ class Database:
             await connection.execute("""
                 INSERT INTO offers (
                     product_key, store_id, price, old_price, unit_price, unit_price_unit,
-                    stock, stock_qty, conditional_offer, seen_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    stock, stock_qty, conditional_offer, seen_at, weighted
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 ON CONFLICT (product_key, store_id) DO UPDATE SET price = EXCLUDED.price,
                     old_price = EXCLUDED.old_price, unit_price = EXCLUDED.unit_price,
                     unit_price_unit = EXCLUDED.unit_price_unit, stock = EXCLUDED.stock,
                     stock_qty = EXCLUDED.stock_qty, conditional_offer = EXCLUDED.conditional_offer,
-                    seen_at = EXCLUDED.seen_at, not_found_since = NULL
+                    seen_at = EXCLUDED.seen_at, weighted = EXCLUDED.weighted, not_found_since = NULL
                 WHERE offers.seen_at <= EXCLUDED.seen_at
                   AND (offers.not_found_since IS NULL OR offers.not_found_since <= EXCLUDED.seen_at)
                 """, offer.product_key, offer.store_id, offer.price, offer.old_price, offer.unit_price,
-                offer.unit_price_unit, offer.stock, offer.stock_qty, offer.conditional_offer, now,
+                offer.unit_price_unit, offer.stock, offer.stock_qty, offer.conditional_offer, now, offer.weighted,
             )
             await connection.execute("""
                 INSERT INTO prices (product_key, scope_id, day, price, old_price, seen_at)
@@ -685,6 +687,67 @@ class Database:
             )
         return [(chain, key, ref, dict(zip(ids, units, strict=True))) for chain, key, ref, ids, units in rows]
 
+    async def plan_watch_keys(self, queries: Sequence[str], keys: Sequence[str]) -> dict[tuple[str, str], tuple[str, ...]]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                WITH active AS (
+                    SELECT id, query_norm, product_key FROM watches w WHERE NOT dismissed
+                    AND EXISTS (SELECT FROM watch_sources s WHERE s.watch_id = w.id)
+                )
+                SELECT 'query' AS kind, a.query_norm AS ref,
+                       ARRAY(SELECT wp.product_key FROM watch_products wp
+                             WHERE wp.watch_id = a.id AND wp.role <> 'excluded' ORDER BY wp.product_key) AS keys
+                FROM active a WHERE a.query_norm = ANY($1::text[])
+                UNION ALL
+                SELECT 'product_key', a.product_key,
+                       ARRAY(SELECT wp.product_key FROM watch_products wp
+                             WHERE wp.watch_id = a.id AND wp.role <> 'excluded' ORDER BY wp.product_key)
+                FROM active a WHERE a.product_key = ANY($2::text[])
+                UNION ALL
+                SELECT DISTINCT 'product_key', wp.product_key, ARRAY[wp.product_key]
+                FROM watch_products wp JOIN active a ON a.id = wp.watch_id
+                WHERE wp.product_key = ANY($2::text[]) AND wp.role <> 'excluded'
+                  AND NOT EXISTS (SELECT FROM active source WHERE source.product_key = wp.product_key)
+                """, queries, keys,
+            )
+        return {(kind, ref): tuple(found) for kind, ref, found in rows}
+
+    async def plan_offers(self, keys: Sequence[str], stores: Sequence[Store],
+                          scopes: Mapping[str, PriceScope]) -> dict[tuple[str, str, str], Offer]:
+        if not keys or not stores:
+            return {}
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT p.product_key, p.chain, p.product_id, p.title, p.brand, p.size_value, p.size_unit,
+                       p.ean, p.url, p.image, p.category,
+                       s.store_id, s.price_scope, s.pickup_mode, o.price, o.old_price, o.unit_price, o.unit_price_unit,
+                       CASE WHEN o.store_id = s.store_id THEN o.stock ELSE 'unknown' END AS stock,
+                       CASE WHEN o.store_id = s.store_id THEN o.stock_qty END AS stock_qty,
+                       o.conditional_offer, o.seen_at, o.weighted
+                FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) s(chain, store_id, price_scope, pickup_mode)
+                JOIN products p ON p.chain = s.chain
+                CROSS JOIN LATERAL (
+                    SELECT o.* FROM offers o
+                    WHERE o.product_key = p.product_key AND (o.store_id = s.store_id OR s.price_scope = 'chain')
+                    ORDER BY (o.store_id = s.store_id) DESC, o.seen_at DESC, o.store_id LIMIT 1
+                ) o
+                WHERE p.product_key = ANY($1::text[]) AND o.not_found_since IS NULL
+                """, keys, [s.chain for s in stores], [s.store_id for s in stores],
+                [scopes[s.chain] for s in stores], [s.pickup_mode for s in stores],
+            )
+        return {(row["chain"], row["store_id"], row["product_key"]):
+                Offer(**{name: row[name] for name in row.keys() if name != "product_key"}) for row in rows}
+
+    async def save_plan(self, plan_id: UUID, payload: dict, now: datetime) -> None:
+        async with self._connection() as connection:
+            await connection.execute("INSERT INTO plans (plan_id, payload, created_at) VALUES ($1, $2, $3)",
+                                     plan_id, payload, now)
+
+    async def saved_plan(self, plan_id: UUID, now: datetime) -> dict | None:
+        async with self._connection() as connection:
+            return await connection.fetchval("SELECT payload FROM plans WHERE plan_id = $1 AND created_at > $2",
+                                             plan_id, now - PLAN_RETENTION)
+
     async def last_scan(self) -> str | None:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'last_scan'")
@@ -742,6 +805,7 @@ class Database:
         async with self._connection() as connection, connection.transaction():
             await connection.execute("DELETE FROM prices WHERE day <= $1", oldest_day)
             await connection.execute("DELETE FROM deal_snapshots WHERE last_seen < $1", now - DEAL_RETENTION)
+            await connection.execute("DELETE FROM plans WHERE created_at <= $1", now - PLAN_RETENTION)
             await connection.execute("""
                 DELETE FROM products p WHERE last_seen < $1
                   AND NOT EXISTS (SELECT FROM watches w WHERE w.product_key = p.product_key)

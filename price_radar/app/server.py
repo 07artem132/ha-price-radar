@@ -8,6 +8,7 @@ from contextlib import suppress
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from uuid import UUID, uuid4
 
 from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, web
 
@@ -20,6 +21,8 @@ from .http import AiohttpTransport, HttpClient, Transport
 from .matching import Matching
 from .needs import NeedQuery
 from .payloads import evaluation_payload, json_fields, offer_payload
+from .plan_inputs import prepare_plan_inputs
+from .planning import PlanCriteria, PlanItem, plan
 from .providers import create_registry
 from .providers.base import ProviderError, Stock, Store
 from .scheduler import Scheduler
@@ -313,6 +316,92 @@ async def _history(request: web.Request) -> web.Response:
                               **json_fields(history_summary(history, today))})
 
 
+def _plan_number(raw: object, *, minimum: Decimal = Decimal(0), strict: bool = False) -> Decimal:
+    # JSON-числа, а не рядки, bool, NaN чи нескінченність.
+    if type(raw) not in (int, float):
+        raise ValueError("invalid_plan_number")
+    value = Decimal(str(raw))
+    if not value.is_finite() or value > Decimal("1e9") or value < minimum or (strict and value == minimum):
+        raise ValueError("invalid_plan_number")
+    return value
+
+
+def _parse_plan(data: object, discovery: Discovery) -> tuple[tuple[PlanItem, ...], PlanCriteria]:
+    if not isinstance(data, dict) or not isinstance(rows := data.get("items"), list) or not rows:
+        raise ValueError("invalid_plan_items")
+    items = []
+    for row in rows:
+        if not isinstance(row, dict) or len(row.keys() & {"query", "product_key"}) != 1:
+            raise ValueError("invalid_plan_item")
+        field = "query" if "query" in row else "product_key"
+        text = row[field]
+        if not isinstance(text, str) or not (text := text.strip()):
+            raise ValueError("invalid_plan_item")
+        if field == "product_key":
+            chain, _, ref = text.partition(":")
+            if chain not in discovery.registry or not ref:
+                raise ValueError("invalid_product_key")
+        unit = row.get("unit", "pack")
+        if unit not in ("pack", "kg", "l"):
+            raise ValueError("invalid_plan_unit")
+        items.append(PlanItem(amount=_plan_number(row.get("amount"), strict=True), unit=unit, **{field: text}))
+    raw = data.get("criteria", {})
+    if not isinstance(raw, dict) or raw.keys() - {
+        "mode", "max_stores", "chains", "max_distance_km", "store_penalty_uah", "deals_premium_pct", "max_overbuy_ratio",
+    }:
+        raise ValueError("invalid_plan_criteria")
+    defaults = PlanCriteria()
+    mode = raw.get("mode", defaults.mode)
+    max_stores = raw.get("max_stores", defaults.max_stores)
+    chains = raw.get("chains", [])
+    if (mode not in ("cheapest", "deals_first") or type(max_stores) is not int or max_stores < 1
+            or not isinstance(chains, list)
+            or any(not isinstance(chain, str) or chain not in discovery.registry for chain in chains)):
+        raise ValueError("invalid_plan_criteria")
+    distance = raw.get("max_distance_km")
+    numbers = {}
+    for field in ("store_penalty_uah", "deals_premium_pct", "max_overbuy_ratio"):
+        if field in raw:
+            numbers[field] = _plan_number(raw[field], minimum=Decimal(1) if field == "max_overbuy_ratio" else Decimal(0))
+    return tuple(items), PlanCriteria(
+        mode=mode, max_stores=min(max_stores, len(discovery.registry)), chains=frozenset(chains),
+        max_distance_km=float(_plan_number(distance)) if distance is not None else None, **numbers,
+    )
+
+
+async def _create_plan(request: web.Request) -> web.Response:
+    discovery = request.app[DISCOVERY]
+    try:
+        data = await request.json()
+    except ValueError:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    try:
+        items, criteria = _parse_plan(data, discovery)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    database = request.app[DATABASE]
+    clock = request.app[CLOCK]
+    inputs = await prepare_plan_inputs(items, criteria, database=database, discovery=discovery,
+                                       matching=request.app[MATCHING], clock=clock)
+    payload = plan(inputs, criteria)
+    plan_id = uuid4()
+    payload["plan_id"] = str(plan_id)
+    await database.save_plan(plan_id, payload, clock.now())
+    return web.json_response(payload)
+
+
+async def _saved_plan(request: web.Request) -> web.Response:
+    try:
+        plan_id = UUID(request.match_info["plan_id"])
+    except ValueError:
+        payload = None
+    else:
+        payload = await request.app[DATABASE].saved_plan(plan_id, request.app[CLOCK].now())
+    if payload is None:
+        return web.json_response({"error": "План не знайдено або він застарів"}, status=404)
+    return web.json_response(payload)
+
+
 async def _deals(request: web.Request) -> web.Response:
     deals, fakes = [], []
     for entry in await request.app[DATABASE].latest_deals():
@@ -386,6 +475,8 @@ def create_app(
         web.delete("/api/watchlist/{id}", _delete_watch),
         web.get("/api/history", _history),
         web.get("/api/deals", _deals),
+        web.post("/api/plan", _create_plan),
+        web.get("/api/plan/{plan_id}", _saved_plan),
         web.post("/api/scan", _scan),
     ])
     return app

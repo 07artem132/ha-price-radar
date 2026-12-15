@@ -1,0 +1,296 @@
+"""Збір цін, залишків і умов видачі перед чистим розрахунком плану."""
+
+import asyncio
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from itertools import chain
+from urllib.parse import urlsplit
+
+from .analysis import Evaluation
+from .clock import Clock
+from .db import Database
+from .discovery import Discovery
+from .geo import distance_km
+from .matching import SEARCH_LIMIT, Matching
+from .needs import NeedQuery
+from .normalize import gtin13
+from .planning import PlanCandidate, PlanCriteria, PlanInputs, PlanItem, PlanPosition, PlanStore
+from .providers.base import Offer, Provider, ProviderError, Store
+from .providers.eva import EvaProvider, PickupTerms
+
+_PRICE_AGE = timedelta(hours=24)
+_PROVIDER_FAILURES = (ProviderError, TimeoutError)
+
+
+@dataclass(slots=True)
+class _Shop:
+    store: Store
+    distance_km: float
+    offers: dict[str, Offer] = field(default_factory=dict)
+    searches: dict[str, dict[str, Offer]] = field(default_factory=dict)
+    terms: dict[str, PickupTerms | None] = field(default_factory=dict)
+
+    def pickup_known(self, offer: Offer) -> bool:
+        return self.store.chain != "eva" or self.terms.get(offer.product_key) is not None
+
+    def plan_store(self) -> PlanStore | None:
+        offers = (offer for offer in chain(self.offers.values(), chain.from_iterable(
+            found.values() for found in self.searches.values()
+        )) if self.pickup_known(offer))
+        first = next(offers, None)
+        if first is None:
+            return None
+        url = urlsplit(first.url)
+        site = f"{url.scheme}://{url.netloc}"
+        if self.store.chain != "eva":
+            return PlanStore(self.store, self.distance_km, site)
+
+        # Для одного тарифу магазину не занижуємо плату, якщо товари мають різні умови.
+        paid_terms = {term for offer in chain((first,), offers) if offer.stock != "out_of_stock"
+                      and (term := self.terms[offer.product_key]) is not None and term.fee > 0}
+        if not paid_terms:
+            return PlanStore(self.store, self.distance_km, site)
+        free_from = None if any(term.free_from is None for term in paid_terms) else max(
+            term.free_from for term in paid_terms if term.free_from is not None
+        )
+        return PlanStore(self.store, self.distance_km, site, max(term.fee for term in paid_terms), free_from)
+
+
+async def _confirm_stock(provider: Provider, store: Store, offer: Offer) -> Offer:
+    if offer.stock == "unknown":
+        try:
+            stock = (await provider.availability(store, [offer])).get(offer.product_key)
+        except _PROVIDER_FAILURES:
+            return offer
+        if stock is not None and stock != "unknown":
+            return replace(offer, stock=stock)
+    return offer
+
+
+async def _pickup(provider: Provider, shop: _Shop, offer: Offer) -> None:
+    if isinstance(provider, EvaProvider) and offer.stock != "out_of_stock" and offer.product_key not in shop.terms:
+        try:
+            shop.terms[offer.product_key] = await provider.pickup_terms(shop.store, offer.product_id)
+        except _PROVIDER_FAILURES:
+            shop.terms[offer.product_key] = None
+
+
+async def _search(provider: Provider, store: Store, need: NeedQuery, found: dict[str, Offer]) -> None:
+    if need.title.isdecimal():
+        ean = gtin13(need.title)
+        if ean is None:
+            return
+        offers = await provider.search(store, ean, SEARCH_LIMIT)
+        for offer in offers:
+            if offer.ean is None and store.chain == "silpo":
+                try:
+                    detail = await provider.fetch_offer(store, offer.product_id)
+                except _PROVIDER_FAILURES:
+                    continue
+                if detail is None:
+                    continue
+                offer = detail
+            if offer.ean == ean:
+                found.setdefault(offer.product_key, offer)
+        return
+    for offer in await provider.search(store, need.title, SEARCH_LIMIT):
+        if need.matches(offer.title):
+            found.setdefault(offer.product_key, offer)
+
+
+async def _refresh_prices(shop: _Shop, provider: Provider, keys: dict[str, None], started: datetime,
+                          changed: asyncio.Event) -> None:
+    for key in keys:
+        offer = shop.offers.get(key)
+        if offer is None or started - offer.seen_at > _PRICE_AGE:
+            if offer is not None:
+                # Умови видачі потрібні також для кешованої ціни, якщо запит нової не встигне.
+                await _pickup(provider, shop, offer)
+            try:
+                offer = await provider.fetch_offer(shop.store, key.partition(":")[2])
+                if offer is not None and offer.product_key != key:
+                    raise ProviderError("format_changed")
+            except _PROVIDER_FAILURES:
+                offer = shop.offers.get(key)
+            if offer is None:
+                if shop.offers.pop(key, None) is not None:
+                    changed.set()
+                continue
+            shop.offers[key] = offer
+            changed.set()
+        offer = await _confirm_stock(provider, shop.store, offer)
+        shop.offers[key] = offer
+        await _pickup(provider, shop, offer)
+        changed.set()
+
+
+async def _search_shop(shop: _Shop, provider: Provider, searches: dict[str, NeedQuery]) -> None:
+    for query, need in searches.items():
+        found: dict[str, Offer] = {}
+        shop.searches[query] = found
+        try:
+            await _search(provider, shop.store, need, found)
+        except _PROVIDER_FAILURES:
+            continue
+        for key, offer in found.items():
+            found[key] = offer = await _confirm_stock(provider, shop.store, offer)
+            await _pickup(provider, shop, offer)
+
+
+def _known_offers(shops: list[_Shop]) -> dict[str, list[Offer]]:
+    offers = defaultdict(list)
+    for shop in shops:
+        for key, offer in shop.offers.items():
+            if shop.pickup_known(offer):
+                offers[key].append(offer)
+    return offers
+
+
+async def prepare_plan_inputs(
+    items: tuple[PlanItem, ...], criteria: PlanCriteria, *, database: Database,
+    discovery: Discovery, matching: Matching, clock: Clock, budget: float = 20,
+) -> PlanInputs:
+    started = clock.now()
+    if not items:
+        return PlanInputs(started, (), ())
+    shops: list[_Shop] = []
+    tracked: dict[int, tuple[str, ...]] = {}
+    evaluated: dict[int, dict[tuple[str, str], tuple[Offer, Evaluation]]] = {}
+
+    async def evaluate(groups: dict[int, list[Offer]]) -> None:
+        if groups:
+            for index, group in (await matching.evaluate_groups(groups)).items():
+                evaluated[index] = {(offer.store_id, offer.product_key): (offer, result) for offer, result in group}
+
+    def tracked_groups() -> dict[int, list[Offer]]:
+        offers = _known_offers(shops)
+        return {index: [offer for key in keys for offer in offers.get(key, ())] for index, keys in tracked.items()}
+
+    async def collect() -> None:
+        settings = await database.discovery_settings()
+        if not settings:
+            return
+        chains = [chain for chain in settings["chains"] or discovery.registry
+                  if not criteria.chains or chain in criteria.chains]
+        home = settings["latitude"], settings["longitude"]
+        for store in await database.selected_stores(chains):
+            distance = distance_km(home, (store.lat, store.lon))
+            if criteria.max_distance_km is None or distance <= criteria.max_distance_km:
+                shops.append(_Shop(store, distance))
+
+        watches = await database.plan_watch_keys(tuple(needs), tuple(keys))
+        requested = defaultdict(dict)
+        searches = {}
+        for index, (kind, value) in enumerate(selectors):
+            selector = kind, value
+            if selector in watches:
+                tracked[index] = watches[selector]
+                product_keys = tracked[index]
+            elif kind == "query":
+                searches[value] = needs[value]
+                continue
+            else:
+                product_keys = (value,)
+            for key in product_keys:
+                requested[key.partition(":")[0]][key] = None
+        stores = [shop.store for shop in shops]
+        scopes = {store.chain: discovery.registry[store.chain].price_scope for store in stores}
+        wanted = tuple(key for chain in scopes for key in requested[chain])
+        if wanted:
+            cached = await database.plan_offers(wanted, stores, scopes)
+            for shop in shops:
+                chain, store_id = shop.store.chain, shop.store.store_id
+                for key in requested[chain]:
+                    if (offer := cached.get((chain, store_id, key))) is not None:
+                        shop.offers[key] = offer
+
+        changed = asyncio.Event()
+        changed.set()
+        refreshed = False
+
+        async def refresh_one(shop: _Shop, shop_keys: dict[str, None]) -> None:
+            provider = discovery.registry[shop.store.chain].provider
+            if shop_keys:
+                await _refresh_prices(shop, provider, shop_keys, started, changed)
+            await _search_shop(shop, provider, searches)
+
+        async def refresh() -> None:
+            nonlocal refreshed
+            async with asyncio.TaskGroup() as group:
+                for shop in shops:
+                    shop_keys = requested[shop.store.chain]
+                    if shop_keys or searches:
+                        group.create_task(refresh_one(shop, shop_keys))
+            refreshed = True
+            changed.set()
+
+        async def evaluate_available() -> None:
+            if not tracked:
+                return
+            previous = {}
+            # Не чекаємо повільної мережі, щоб оцінити вже доступні пропозиції.
+            while True:
+                await changed.wait()
+                changed.clear()
+                groups = tracked_groups()
+                await evaluate({index: offers for index, offers in groups.items()
+                                if offers and offers != previous.get(index)})
+                previous = groups
+                if refreshed and not changed.is_set():
+                    return
+
+        work = (asyncio.create_task(evaluate_available()), asyncio.create_task(refresh()))
+        try:
+            await asyncio.gather(*work)
+        finally:
+            for task in work:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*work, return_exceptions=True)
+
+    needs: dict[str, NeedQuery] = {}
+    keys: dict[str, None] = {}
+    selectors: list[tuple[str, str]] = []
+    for item in items:
+        if item.product_key is not None:
+            keys[item.product_key] = None
+            selectors.append(("product_key", item.product_key))
+        else:
+            need = NeedQuery(item.query or "")
+            needs.setdefault(need.normalized, need)
+            selectors.append(("query", need.normalized))
+
+    deadline = asyncio.create_task(clock.sleep(budget))
+    work = asyncio.create_task(collect())
+    try:
+        done, _ = await asyncio.wait((deadline, work), return_when=asyncio.FIRST_COMPLETED)
+        if work in done:
+            work.result()
+        else:
+            deadline.result()
+    finally:
+        for task in (deadline, work):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(deadline, work, return_exceptions=True)
+
+    offers_by_key = _known_offers(shops)
+    positions = []
+    for index, (item, (kind, value)) in enumerate(zip(items, selectors, strict=True)):
+        is_tracked = index in tracked
+        if is_tracked or kind == "product_key":
+            offers = (offer for key in tracked.get(index, (value,)) for offer in offers_by_key.get(key, ()))
+        else:
+            offers = (offer for shop in shops for offer in shop.searches.get(value, {}).values()
+                      if shop.pickup_known(offer))
+        candidates = []
+        for offer in offers:
+            previous = evaluated.get(index, {}).get((offer.store_id, offer.product_key))
+            if previous is not None and previous[0] == offer:
+                result = previous[1]
+                candidates.append(PlanCandidate(offer, result.verdict, result.ref_price))
+            else:
+                candidates.append(PlanCandidate(offer))
+        positions.append(PlanPosition(item, tuple(candidates), is_tracked))
+    return PlanInputs(clock.now(), tuple(positions), tuple(store for shop in shops if (store := shop.plan_store()) is not None))
