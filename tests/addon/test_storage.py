@@ -189,45 +189,51 @@ async def test_missing_create_privilege(open_client, postgres_dsn, caplog):
 
 @pytest.fixture
 def migration_dir(tmp_path):
-    shutil.copy(MIGRATIONS / "0001_init.sql", tmp_path)
-    return tmp_path
+    versions = []
+    for path in MIGRATIONS.glob("*.sql"):
+        shutil.copy(path, tmp_path)
+        versions.append(int(path.name[:4]))
+    return tmp_path, max(versions)
 
 
 async def test_failed_migration_rolls_back_entire_file(open_client, postgres_dsn, migration_dir):
-    (migration_dir / "0002_probe.sql").write_text("CREATE TABLE previous_step (id int);")
-    migration = migration_dir / "0003_probe.sql"
+    directory, latest = migration_dir
+    (directory / f"{latest + 1:04}_probe.sql").write_text("CREATE TABLE previous_step (id int);")
+    migration = directory / f"{latest + 2:04}_probe.sql"
     migration.write_text("CREATE TABLE rollback_probe (id int); SELECT 1 / 0;")
-    client = await open_client(postgres_dsn, migrations=migration_dir)
-    await expect_database(client, "migration_failed", version=2)
+    client = await open_client(postgres_dsn, migrations=directory)
+    await expect_database(client, "migration_failed", version=latest + 1)
     await expect_unavailable(client, "/api/scan", method="POST")
     await client.close()
 
     # Створення тієї самої таблиці пройде лише якщо невдала міграція відкочена.
     migration.write_text("CREATE TABLE rollback_probe (id int);")
-    recovered = await open_client(postgres_dsn, migrations=migration_dir)
-    await expect_database(recovered, "ok", version=3)
+    recovered = await open_client(postgres_dsn, migrations=directory)
+    await expect_database(recovered, "ok", version=latest + 2)
 
 
 async def test_newer_schema_prevents_writes_and_scan(open_client, postgres_dsn, migration_dir):
-    (migration_dir / "0002_new.sql").write_text("INSERT INTO settings VALUES ('retained', 'true');")
-    newer = await open_client(postgres_dsn, migrations=migration_dir)
-    await expect_database(newer, "ok", version=2)
+    directory, latest = migration_dir
+    migration = directory / f"{latest + 1:04}_new.sql"
+    migration.write_text("INSERT INTO settings VALUES ('retained', 'true');")
+    newer = await open_client(postgres_dsn, migrations=directory)
+    await expect_database(newer, "ok", version=latest + 1)
     await newer.close()
 
-    (migration_dir / "0002_new.sql").unlink()
-    older = await open_client(postgres_dsn, migrations=migration_dir)
-    await expect_database(older, "schema_newer", version=2)
+    migration.unlink()
+    older = await open_client(postgres_dsn, migrations=directory)
+    await expect_database(older, "schema_newer", version=latest + 1)
     await expect_unavailable(older, "/api/scan", method="POST")
     await expect_unavailable(older, "/api/watchlist")
     await older.close()
 
-    (migration_dir / "0002_new.sql").write_text("SELECT 1;")
-    (migration_dir / "0003_verify.sql").write_text("""
+    migration.write_text("SELECT 1;")
+    (directory / f"{latest + 2:04}_verify.sql").write_text("""
         DO $$ BEGIN
           IF NOT EXISTS (SELECT FROM settings WHERE key = 'retained' AND value = 'true') THEN
             RAISE EXCEPTION 'Налаштування не збережене';
           END IF;
         END $$;
     """)
-    recovered = await open_client(postgres_dsn, migrations=migration_dir)
-    await expect_database(recovered, "ok", version=3)
+    recovered = await open_client(postgres_dsn, migrations=directory)
+    await expect_database(recovered, "ok", version=latest + 2)

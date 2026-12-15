@@ -1,0 +1,173 @@
+"""Вибір магазинів і кеш останнього успішного переліку."""
+
+import asyncio
+from collections import defaultdict
+from collections.abc import Collection
+from dataclasses import dataclass
+from datetime import timedelta
+
+from .clock import Clock
+from .db import Database, StoreSelection
+from .geo import distance_km, home_city
+from .providers.base import Chain, Coordinates, ProviderError, Registry, Store
+
+CATALOG_TTL = timedelta(hours=24)
+
+
+class InvalidSettings(ValueError):
+    pass
+
+
+def _settings(current: dict, update: object, registry: Registry) -> tuple[dict, dict[str, str] | None]:
+    if not isinstance(update, dict):
+        raise InvalidSettings("invalid_settings")
+    settings = {"radius_km": 5, "chains": [], "city_override": None, **current}
+    for key in ("latitude", "longitude", "radius_km", "chains", "city_override"):
+        if key in update:
+            settings[key] = update[key]
+    for key, bound in (("latitude", 90), ("longitude", 180)):
+        value = settings.get(key)
+        if type(value) not in (int, float) or not -bound <= value <= bound:
+            raise InvalidSettings("invalid_coordinates")
+    radius = settings["radius_km"]
+    if type(radius) not in (int, float) or not 1 <= radius <= 50:
+        raise InvalidSettings("invalid_radius")
+    chains = settings["chains"]
+    if not isinstance(chains, list) or any(not isinstance(chain, str) or chain not in registry for chain in chains):
+        raise InvalidSettings("invalid_chains")
+    settings["chains"] = list(dict.fromkeys(chains))
+    city = settings["city_override"]
+    if city is not None:
+        if not isinstance(city, str):
+            raise InvalidSettings("invalid_city")
+        settings["city_override"] = city.strip() or None
+    overrides = update.get("store_overrides")
+    if "store_overrides" in update and (
+        not isinstance(overrides, dict) or any(
+            chain not in registry or not isinstance(store_id, str) or not store_id
+            for chain, store_id in overrides.items()
+        )
+    ):
+        raise InvalidSettings("invalid_store_overrides")
+    return settings, overrides
+
+
+@dataclass(frozen=True, slots=True)
+class _Candidate:
+    store: Store
+    distance: float
+
+    def response(self, manual: bool) -> dict:
+        return {
+            "chain": self.store.chain, "store_id": self.store.store_id, "name": self.store.name,
+            "address": self.store.address, "distance_km": round(self.distance, 3),
+            "manual": manual, "pickup_mode": self.store.pickup_mode,
+        }
+
+
+class Discovery:
+    def __init__(self, database: Database, clock: Clock, registry: Registry) -> None:
+        self._db = database
+        self._clock = clock
+        self.registry = registry
+        self._lock = asyncio.Lock()
+        self._catalogs: dict[str, list[Chain]] = defaultdict(list)
+        for chain in registry.values():
+            self._catalogs[chain.catalog].append(chain)
+        self._errors: dict[str, ProviderError] = {}
+
+    @property
+    def errors(self) -> dict[str, dict[str, str]]:
+        return {chain: error.as_dict() for chain, error in self._errors.items()}
+
+    async def _refresh(self, chains: Collection[str], home: Coordinates, city: str) -> None:
+        catalogs = dict.fromkeys(self.registry[chain].catalog for chain in chains)
+        await asyncio.gather(*(self._refresh_catalog(catalog, home, city) for catalog in catalogs))
+
+    async def _refresh_catalog(self, catalog: str, home: Coordinates, city: str) -> None:
+        refreshed = await self._db.catalog_refreshed_at(catalog)
+        if refreshed is not None and self._clock.now() - refreshed < CATALOG_TTL:
+            return
+        group = self._catalogs[catalog]
+        chains = [chain.id for chain in group]
+        try:
+            stores = await group[0].provider.stores(home, city)
+        except ProviderError as error:
+            self._errors.update(dict.fromkeys(chains, error))
+            return
+        await self._db.refresh_catalog(catalog, chains, stores, self._clock.now())
+        for chain in chains:
+            self._errors.pop(chain, None)
+
+    async def update(self, update: object) -> dict:
+        async with self._lock:
+            previous = await self._db.discovery_settings()
+            settings, overrides = _settings(previous, update, self.registry)
+            reselect = any(previous.get(key) != settings[key] for key in ("latitude", "longitude", "radius_km"))
+            return await self._select(settings, store_settings=settings != previous, overrides=overrides,
+                                      reselect=reselect)
+
+    async def stores(self, chain: str | None, *, all_stores: bool) -> dict:
+        async with self._lock:
+            settings = await self._db.discovery_settings()
+            if not settings:
+                return {"stores": [], "missing": []}
+            return await self._select(settings, chain=chain, all_stores=all_stores)
+
+    async def _select(
+        self, settings: dict, *, chain: str | None = None, all_stores: bool = False,
+        store_settings: bool = False, overrides: dict[str, str] | None = None, reselect: bool = False,
+    ) -> dict:
+        home = settings["latitude"], settings["longitude"]
+        city = home_city(home, settings["city_override"])
+        enabled = settings["chains"] or list(self.registry)
+        visible = [chain] if chain is not None else enabled
+        consider = set(enabled) | set(visible) | (overrides.keys() if overrides is not None else set())
+        await self._refresh(consider, home, city)
+        candidates: dict[str, dict[str, _Candidate]] = defaultdict(dict)
+        for store in await self._db.active_stores(consider):
+            candidates[store.chain][store.store_id] = _Candidate(store, distance_km(home, (store.lat, store.lon)))
+        selections = await self._db.store_selections()
+        if overrides is not None and any(store_id not in candidates[key] for key, store_id in overrides.items()):
+            raise InvalidSettings("invalid_store_overrides")
+
+        updates: dict[str, StoreSelection | None] = {}
+        reconcile = enabled if overrides is None else selections.keys() | overrides.keys() | set(enabled)
+        for key in reconcile:
+            previous = selections.get(key)
+            options = candidates[key]
+            manual_id = (overrides.get(key) if overrides is not None else
+                         previous.store_id if previous is not None and previous.manual else None)
+            if manual_id in options:
+                choice = StoreSelection(manual_id, True)
+            elif key not in enabled:
+                if previous is not None and previous.manual:
+                    updates[key] = None
+                continue
+            elif not reselect and previous is not None and not previous.manual and previous.store_id in options:
+                choice = previous
+            else:
+                nearest = min(options.values(), key=lambda item: (item.distance, item.store.store_id), default=None)
+                choice = (StoreSelection(nearest.store.store_id, False)
+                          if nearest is not None and nearest.distance <= settings["radius_km"] else None)
+            if choice != previous:
+                updates[key] = choice
+        if store_settings or updates:
+            await self._db.save_discovery(settings if store_settings else None, updates, self._clock.now())
+            selections.update(updates)
+
+        result = []
+        missing = []
+        enabled = set(enabled)
+        for key in visible:
+            choice = selections.get(key)
+            options = candidates[key]
+            if all_stores:
+                result.extend(item.response(bool(choice and choice.manual and choice.store_id == item.store.store_id))
+                              for item in sorted(options.values(), key=lambda item: (item.distance, item.store.store_id)))
+            elif key in enabled:
+                if choice is None:
+                    missing.append(key)
+                else:
+                    result.append(options[choice.store_id].response(choice.manual))
+        return {"city": city, "stores": result, "missing": missing}
