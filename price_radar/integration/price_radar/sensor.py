@@ -11,6 +11,7 @@ from . import RadarConfigEntry
 from .const import DOMAIN, PRICE_LABEL
 from .coordinator import RadarCoordinator
 from .entity import RadarEntity
+from .media import chart_path
 
 _WATCH_PREFIX = "watch_"
 
@@ -144,6 +145,8 @@ class WatchSensor(DashboardSensor):
                 attributes[key] = best.get(key)
             attributes["image_url"] = best.get("image")
             attributes["product_url"] = best.get("url")
+            if product_key := best.get("product_key"):
+                attributes["chart_path"] = chart_path(product_key, best["store_id"])
             attributes["price_label"] = PRICE_LABEL
             if evaluation := best.get("evaluation"):
                 for key in ("verdict", "flags", "reasons", "score", "ref_price", "min_price_90d",

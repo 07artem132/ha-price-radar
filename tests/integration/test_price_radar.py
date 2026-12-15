@@ -194,11 +194,13 @@ async def test_dashboard_card_modes_in_browser(
 ):
     deal, = golden("deals")["deals"]
     deal["offer"].update(stock="running_out", image="/sample-photo.png")
-    addon.watches[0]["best"]["image"] = None
+    watched = addon.watches[0]["best"]
+    watched.update(product_key="metro:another-match", image=None, url=None)
+    watched_chart = f"/api/chart/{quote(watched['product_key'], safe='')}.png"
     store_id = "метро #&+"
     addon_chart = f"/api/chart/{quote(deal['offer']['product_key'], safe='')}.png"
     png = tiny_png()
-    addon.media[addon_chart] = png
+    addon.media.update({addon_chart: png, watched_chart: png})
     deal["offer"]["store_id"] = store_id
     deal["evaluation"]["flags"].append("short_history")
     fake = {
@@ -208,7 +210,7 @@ async def test_dashboard_card_modes_in_browser(
     addon.deals = {"deals": [deal, {**deal, "id": "second"}], "fakes": [deal, fake]}
     addon.stores["stores"].append({
         "chain": "metro", "store_id": store_id, "name": "METRO Київ",
-        "address": "вул. Сержа Лифаря, 2А", "distance_km": 9.79,
+        "address": "вул. Сержа Лифаря, 2А", "distance_km": 9.79, "manual": False, "pickup_mode": "shelf",
     })
     registry, watch_id = await install(hass)
     deals_id = registry.async_get_entity_id("sensor", DOMAIN, "deals")
@@ -262,7 +264,11 @@ async def test_dashboard_card_modes_in_browser(
                     function=(ROOT / "tests/integration/card_scenarios.js").read_text(encoding="utf-8"),
                 )
                 assert result["value"] == []
-                assert addon.media_reads == [(addon_chart, {"store_id": store_id})] * 2
+                assert addon.media_reads == [
+                    (addon_chart, {"store_id": store_id}),
+                    (addon_chart, {"store_id": store_id, "days": "90"}),
+                    (watched_chart, {"store_id": watched["store_id"]}),
+                ]
         finally:
             await browser.close()
 
@@ -374,7 +380,7 @@ async def test_real_client_reads_shared_api_and_media_contract(
     }
     responses["/api/stores"]["stores"].append({
         "chain": "metro", "store_id": "48215633", "name": "METRO Київ",
-        "address": "вул. Сержа Лифаря, 2А", "distance_km": 9.79,
+        "address": "вул. Сержа Лифаря, 2А", "distance_km": 9.79, "manual": False, "pickup_mode": "shelf",
     })
     received = []
     farther_store = {**responses["/api/stores"]["stores"][0], "store_id": "48267601", "distance_km": 8.5}
@@ -386,7 +392,8 @@ async def test_real_client_reads_shared_api_and_media_contract(
     async def get_payload(request):
         payload = responses[request.path]
         if request.path == "/api/stores" and dict(request.query) == {"chain": "megamarket", "all": "true"}:
-            payload = {**payload, "stores": [*payload["stores"], farther_store]}
+            stores = [store for store in payload["stores"] if store["chain"] == "megamarket"]
+            payload = {**payload, "stores": [*stores, farther_store]}
         return web.json_response(payload)
 
     async def get_image(request):

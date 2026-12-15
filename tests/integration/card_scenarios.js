@@ -35,6 +35,18 @@ async (states) => {
     observer.observe(root, { subtree: true, childList: true, characterData: true });
     check();
   });
+  const loadedChart = async () => {
+    const image = () => root.querySelector('img[alt="Графік ціни"]');
+    await waitFor(() => image() || text().includes("Графік недоступний"));
+    const chart = image();
+    if (chart && !chart.complete) {
+      await new Promise((resolve) => {
+        chart.addEventListener("load", resolve, { once: true });
+        chart.addEventListener("error", resolve, { once: true });
+      });
+    }
+    return chart?.naturalWidth > 0;
+  };
   expect(root.querySelectorAll("article").length === 1, "Ліміт кількості товарів не діє");
   for (const fragment of ["Мої пропозиції", "Сир 3*200г", "онлайн-ціна", "закінчується", "мало історії",
     "79,90", "реально −20,1%", "заявлено −27,36%", "звична ціна 100,00", "Дуже вигідно",
@@ -56,16 +68,7 @@ async (states) => {
   if (!path) return [...errors, "Пропозиція зі спостереженням не має chart_path"];
   await new Promise((resolve) => row.addEventListener("toggle", resolve, { once: true }));
   if (commands.length === 0) return [...errors, "Відкриття рядка не запитало підпис"];
-  await waitFor(() => root.querySelector('img[alt="Графік ціни"]') || text().includes("Графік недоступний"));
-  const chart = root.querySelector('img[alt="Графік ціни"]');
-  if (!chart) return [...errors, "Підписаний графік не з’явився"];
-  if (!chart.complete) {
-    await new Promise((resolve) => {
-      chart.addEventListener("load", resolve, { once: true });
-      chart.addEventListener("error", resolve, { once: true });
-    });
-  }
-  expect(chart.naturalWidth > 0, "Захищений маршрут не віддав графік з підписом");
+  expect(await loadedChart(), "Захищений маршрут не віддав графік з підписом");
   expect(commands[0].type === "auth/sign_path" && commands[0].path === path && commands[0].expires === 300,
     "Картка запитала неправильний шлях або строк дії підпису");
   card.hass = { callWS, states: { ...states, "sensor.other": { state: "1", attributes: {} } } };
@@ -78,10 +81,15 @@ async (states) => {
   if (disabledRow.open) await new Promise((resolve) => disabledRow.addEventListener("toggle", resolve, { once: true }));
   expect(commands.length === 1, "Картка запросила підпис для вимкненого графіка");
 
+  // Змінюємо URL, щоб WebKit не перевикористав уже декодоване зображення.
+  const changedDeals = dealState.attributes.deals.map((deal) => ({ ...deal, chart_path: `${deal.chart_path}&days=90` }));
+  card.hass = { callWS, states: {
+    ...states, [dealState.entity_id]: { ...dealState, attributes: { ...dealState.attributes, deals: changedDeals } },
+  } };
   card.setConfig({ mode: "deals", max_items: 1 });
   const retryRow = root.querySelector("details");
   if (!retryRow.open) retryRow.querySelector("summary").click();
-  await waitFor(() => text().includes("Графік недоступний"));
+  expect(!(await loadedChart()) && text().includes("Графік недоступний"), "Збій графіка не позначено");
   expect(retryRow.querySelector("a")?.target === "_blank", "Збій графіка забрав посилання на товар");
 
   card.setConfig({ mode: "fakes" });
@@ -91,6 +99,10 @@ async (states) => {
 
   card.setConfig({ mode: "watch" });
   expect(root.querySelectorAll("article").length === 1 && text().includes("90,00"), "Втрачено товар зі списку стеження");
+  const watchSummary = root.querySelector("summary");
+  if (!watchSummary) return [...errors, "Стеження з графіком не розгортається без посилання"];
+  watchSummary.click();
+  expect(await loadedChart(), "Стеження не показує графік поточної пропозиції");
 
   card.setConfig({ mode: "deals" });
   card.hass = { states: { [dealState.entity_id]: { ...dealState, state: "0", attributes: { ...dealState.attributes, deals: [] } } } };

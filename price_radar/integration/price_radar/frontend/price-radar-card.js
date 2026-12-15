@@ -1,4 +1,5 @@
 const TAG = "price-radar-card";
+const CHART_ROOT = "/api/price_radar/media/chart/";
 const DEFAULTS = { mode: "deals", max_items: 6, show_chart: true, title: "Ціновий радар" };
 const MODES = {
   deals: { label: "Вигідні пропозиції", empty: "Вигідних пропозицій немає" },
@@ -40,6 +41,8 @@ const STYLE = `
   .fake ha-icon { color: var(--error-color); }
   .reasons { margin: 0; padding: 0 16px 12px 36px; overflow-wrap: anywhere; }
   .details { display: grid; gap: 8px; padding: 0 16px 12px; overflow-wrap: anywhere; }
+  .chart { min-width: 0; }
+  .chart img { display: block; width: 100%; height: auto; }
   a { color: var(--link-text-color, var(--primary-color)); }
 `;
 
@@ -140,10 +143,42 @@ function rowSummary(row, element) {
   return chain;
 }
 
-function renderRow(row, mode, expanded) {
+function lazyChart(details, path, callWS) {
+  const chart = node("div", null, "chart");
+  chart.setAttribute("aria-live", "polite");
+  const unavailable = () => { chart.textContent = "Графік недоступний"; };
+  let pending = false;
+  details.addEventListener("toggle", async () => {
+    if (!details.open || pending || chart.querySelector("img")) return;
+    pending = true;
+    try {
+      const { path: signed } = await callWS({ type: "auth/sign_path", path, expires: 300 });
+      if (!details.isConnected || !details.open) return;
+      // HA декодує шлях і запит у відповіді. Беремо лише підпис, не змінюючи URL.
+      const signature = signed?.match(/[?&]authSig=([A-Za-z0-9_.-]+)$/)?.[1];
+      if (!signature) {
+        unavailable();
+        return;
+      }
+      const img = node("img");
+      img.alt = "Графік ціни";
+      img.addEventListener("error", unavailable, { once: true });
+      img.src = `${path}${path.includes("?") ? "&" : "?"}authSig=${signature}`;
+      chart.replaceChildren(img);
+    } catch {
+      if (details.isConnected && details.open) unavailable();
+    } finally {
+      pending = false;
+    }
+  });
+  return chart;
+}
+
+function renderRow(row, mode, expanded, callWS) {
   const article = node("article");
   const url = webUrl(row.product_url);
-  if (url) {
+  const chartPath = callWS && row.chart_path?.startsWith(CHART_ROOT) ? row.chart_path : null;
+  if (url || chartPath) {
     const details = node("details");
     details.dataset.row = row.id;
     details.open = expanded.has(details.dataset.row);
@@ -151,11 +186,14 @@ function renderRow(row, mode, expanded) {
     const chain = rowSummary(row, summary);
     summary.append(icon("mdi:chevron-down"));
     const body = node("div", null, "details");
-    const link = node("a", chain ? `Відкрити на сайті ${chain}` : "Відкрити на сайті");
-    link.href = url;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    body.append(link);
+    if (chartPath) body.append(lazyChart(details, chartPath, callWS));
+    if (url) {
+      const link = node("a", chain ? `Відкрити на сайті ${chain}` : "Відкрити на сайті");
+      link.href = url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      body.append(link);
+    }
     details.append(summary, body);
     article.append(details);
   } else {
@@ -223,7 +261,7 @@ class PriceRadarCard extends HTMLElement {
 
   _render() {
     if (!this._config || !this._hass) return;
-    const { mode, max_items: maxItems } = this._config;
+    const { mode, max_items: maxItems, show_chart: showChart } = this._config;
     const selection = [];
     let available = false;
     for (const state of Object.values(this._hass.states)) {
@@ -250,7 +288,8 @@ class PriceRadarCard extends HTMLElement {
         .slice(0, maxItems).map(offerRow);
     }
     const expanded = new Set(Array.from(this._content.querySelectorAll("details[open]"), (detail) => detail.dataset.row));
-    this._content.replaceChildren(...(rows.length ? rows.map((row) => renderRow(row, mode, expanded)) :
+    const callWS = showChart ? (command) => this._hass.callWS(command) : null;
+    this._content.replaceChildren(...(rows.length ? rows.map((row) => renderRow(row, mode, expanded, callWS)) :
       [node("p", MODES[mode].empty, "message")]));
   }
 }
