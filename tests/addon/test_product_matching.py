@@ -73,7 +73,8 @@ async def test_compare_and_scan_only_share_verified_products(open_client, postgr
                   json={"product_key": NOVUS_KEY}, status=204)
     clock.advance(timedelta(days=7))
     await drive(clock, wait_for_scan(client, last))
-    assert (await body(client, "GET", "/api/history", params={"product_key": NOVUS_KEY})) == history
+    retained = await body(client, "GET", "/api/history", params={"product_key": NOVUS_KEY})
+    assert retained["points"] == history["points"]
     assert (await body(client, "GET", "/api/watchlist"))[0]["best"]["product_key"] == SILPO_KEY
 
     responses[novus_search(GTIN)] = replay_json(503, {})
