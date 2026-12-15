@@ -250,6 +250,13 @@ class Database:
             )
         return {host: HostPause(until, step) for host, until, step in rows}
 
+    async def browser_hosts(self) -> dict[str, datetime]:
+        async with self._connection() as connection:
+            rows = await connection.fetch(
+                "SELECT host, browser_until FROM host_pauses WHERE browser_until > $1", self._clock.now(),
+            )
+        return dict(rows)
+
 
 class PostgresPauseStore:
     def __init__(self, database: Database) -> None:
@@ -257,7 +264,9 @@ class PostgresPauseStore:
 
     async def get(self, host: str) -> HostPause | None:
         async with self._database._connection() as connection:
-            row = await connection.fetchrow("SELECT until, step FROM host_pauses WHERE host = $1", host)
+            row = await connection.fetchrow(
+                "SELECT until, step FROM host_pauses WHERE host = $1 AND until IS NOT NULL", host,
+            )
         return HostPause(*row.values()) if row is not None else None
 
     async def set(self, host: str, pause: HostPause) -> None:
@@ -270,4 +279,16 @@ class PostgresPauseStore:
 
     async def clear(self, host: str) -> None:
         async with self._database._connection() as connection:
-            await connection.execute("DELETE FROM host_pauses WHERE host = $1", host)
+            await connection.execute("UPDATE host_pauses SET until = NULL, step = 0 WHERE host = $1", host)
+
+    async def browser_until(self, host: str) -> datetime | None:
+        async with self._database._connection() as connection:
+            return await connection.fetchval("SELECT browser_until FROM host_pauses WHERE host = $1", host)
+
+    async def set_browser(self, host: str, until: datetime) -> None:
+        async with self._database._connection() as connection:
+            await connection.execute("""
+                INSERT INTO host_pauses (host, step, browser_until) VALUES ($1, 0, $2)
+                ON CONFLICT (host) DO UPDATE SET browser_until = EXCLUDED.browser_until
+                """, host, until,
+            )

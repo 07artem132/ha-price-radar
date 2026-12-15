@@ -2,6 +2,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 import asyncpg
@@ -29,6 +30,12 @@ def postgres_dsn() -> str:
 @pytest.fixture
 def old_postgres_dsn() -> str:
     return _test_dsn("PRICE_RADAR_TEST_OLD_DSN")
+
+
+@pytest.fixture
+def abkit_host() -> Path:
+    # Справжній ABHost (linux-x86_64): шлях друкує tools/fetch-abkit.sh.
+    return Path(_test_dsn("PRICE_RADAR_ABKIT_HOST"))
 
 
 @pytest_asyncio.fixture
