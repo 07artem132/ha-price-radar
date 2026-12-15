@@ -69,6 +69,42 @@
     "deals": {"name": "Deals"},
     "fake_discounts": {"name": "Misleading discounts"}
   }},
+  "services": {
+    "search": {
+      "name": "Search for products",
+      "description": "Returns offers from the selected stores and errors for individual chains.",
+      "fields": {
+        "query": {"name": "Query", "description": "Product name or barcode."},
+        "chain": {"name": "Retail chain", "description": "Chain identifier. Leave empty to search all enabled chains."}
+      }
+    },
+    "add_watch": {
+      "name": "Add a watch",
+      "description": "Start tracking a specific product or a shopping need. Provide exactly one field.",
+      "fields": {
+        "product_key": {"name": "Product key", "description": "The product_key value from search results."},
+        "query": {"name": "Shopping need", "description": "Query used to find suitable products."}
+      }
+    },
+    "remove_watch": {
+      "name": "Remove a watch",
+      "description": "Stops tracking without deleting price history.",
+      "fields": {"watch_id": {"name": "Watch ID", "description": "Numeric identifier of the watch."}}
+    },
+    "reject_match": {
+      "name": "Reject a match",
+      "description": "Excludes the product from this watch only.",
+      "fields": {
+        "watch_id": {"name": "Watch ID", "description": "Numeric identifier of the watch."},
+        "product_key": {"name": "Product key", "description": "The product_key value of the match or candidate."}
+      }
+    },
+    "scan_now": {"name": "Scan now", "description": "Starts an extra scan unless one is already running."}
+  },
+  "exceptions": {
+    "integration_not_loaded": {"message": "Price Radar is not configured or the integration is not loaded."},
+    "action_failed": {"message": "The Price Radar action failed. Check the action data and the add-on status."}
+  },
   "issues": {
     "api_version_unsupported": {
       "title": "Update the Price Radar integration",
