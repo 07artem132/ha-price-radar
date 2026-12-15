@@ -136,6 +136,8 @@ async def test_atb_without_ean_matches_compatible_packs_and_changes_verdict(open
     assert "cheaper_elsewhere" in same["evaluation"]["flags"]
 
     await body(client, "POST", "/api/watchlist", json={"product_key": SILPO_KEY})
-    await scan(client, clock, last)
+    assert await body(client, "POST", "/api/scan") == {"started": True}
+    await wait_for_scan(client, last, clock=clock)
     watched, = await body(client, "GET", "/api/watchlist")
     assert watched["best"]["product_key"] == "atb:97606"
+    assert watched["best"]["stock"] == "in_stock"

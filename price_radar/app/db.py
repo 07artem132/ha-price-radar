@@ -17,7 +17,7 @@ from .analysis import PricePoint
 from .clock import KYIV, Clock
 from .http import HostPause
 from .product_identity import ProductIdentity
-from .providers.base import Offer, Store
+from .providers.base import Offer, Stock, Store
 
 LOGGER = logging.getLogger(__name__)
 MIGRATIONS = Path(__file__).with_name("migrations")
@@ -345,6 +345,15 @@ class Database:
                 """, offer.product_key, scope_id, day, offer.price, offer.old_price, now,
             )
 
+    async def record_availability(self, store_id: str, stocks: Mapping[str, tuple[Stock, Decimal | None]],
+                                  started: datetime) -> None:
+        if stocks:
+            async with self._connection() as connection:
+                await connection.executemany("""
+                    UPDATE offers SET stock = $3, stock_qty = $4
+                    WHERE product_key = $1 AND store_id = $2 AND seen_at <= $5 AND not_found_since IS NULL
+                    """, ((key, store_id, stock, qty, started) for key, (stock, qty) in stocks.items()))
+
     async def mark_not_found(self, product_key: str, store_id: str, now: datetime) -> None:
         async with self._connection() as connection:
             await connection.execute("""
@@ -526,6 +535,13 @@ class Database:
             row = await connection.fetchrow("SELECT chain, product_id, ean FROM products WHERE product_key = $1", key)
         return tuple(row) if row is not None else None
 
+    async def product_refs(self, keys: Sequence[str]) -> dict[str, tuple[str, str]]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT product_key, chain, product_id FROM products WHERE product_key = ANY($1::text[])
+                """, keys)
+        return {key: (chain, ref) for key, chain, ref in rows}
+
     async def product_brands(self, chains: Sequence[str]) -> list[str]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
@@ -625,7 +641,10 @@ class Database:
                         AND EXISTS (
                             SELECT FROM watch_products wp WHERE wp.watch_id = w.id
                               AND wp.product_key = w.best->>'product_key' AND wp.role <> 'excluded'
-                        ) THEN w.best END AS best,
+                        ) THEN CASE WHEN latest.product_key IS NOT NULL
+                            THEN w.best || jsonb_build_object('stock', latest.stock, 'stock_qty', latest.stock_qty)
+                            ELSE w.best END
+                    END AS best,
                     ARRAY(
                         SELECT jsonb_build_object('product_key', cp.product_key, 'title', cp.title)
                         FROM watch_products wp JOIN products cp USING (product_key)
@@ -645,6 +664,8 @@ class Database:
                 LEFT JOIN store_selection chosen ON chosen.chain = w.best->>'chain'
                     AND chosen.chain = ANY($1::text[]) AND chosen.store_id = w.best->>'store_id'
                 LEFT JOIN stores ref ON (ref.chain, ref.store_id) = (chosen.chain, chosen.store_id)
+                LEFT JOIN offers latest ON latest.product_key = w.best->>'product_key'
+                    AND latest.store_id = chosen.store_id
                 WHERE NOT w.dismissed ORDER BY w.id
                 """, chains,
             )
