@@ -3,8 +3,10 @@
 import asyncio
 import logging
 import os
+from collections import defaultdict
 from contextlib import suppress
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, web
@@ -19,6 +21,7 @@ from .matching import Matching
 from .needs import NeedQuery
 from .payloads import evaluation_payload, json_fields, offer_payload
 from .providers import create_registry
+from .providers.base import ProviderError, Stock, Store
 from .scheduler import Scheduler
 
 API_VERSION = 1
@@ -137,6 +140,62 @@ async def _compare(request: web.Request) -> web.Response:
     evaluated = (await matching.evaluate_groups({0: offers}))[0] if offers else []
     return web.json_response({"offers": [{**offer_payload(offer), "evaluation": evaluation_payload(evaluation)}
                                          for offer, evaluation in evaluated], "errors": errors})
+
+
+async def _availability(request: web.Request) -> web.Response:
+    try:
+        data = await request.json()
+    except ValueError:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    if (not isinstance(data, dict) or not isinstance(keys := data.get("product_keys"), list)
+            or any(not isinstance(key, str) or not (parts := key.partition(":"))[0] or not parts[2] for key in keys)):
+        return web.json_response({"error": "invalid_product_keys"}, status=400)
+    if not keys:
+        return web.json_response({"items": [], "errors": {}})
+
+    database, discovery = request.app[DATABASE], request.app[DISCOVERY]
+    refs = await database.product_refs(keys)
+    grouped = defaultdict(dict)
+    for key in keys:
+        if key not in refs:
+            return web.json_response({"error": "product_not_found"}, status=404)
+        chain, ref = refs[key]
+        grouped[chain][key] = ref
+
+    stores = await discovery.selected_stores()
+    started = request.app[CLOCK].now()
+    items, errors = {}, {}
+
+    async def check(store: Store, products: dict[str, str]) -> None:
+        provider = discovery.registry[store.chain].provider
+        error = None
+        stocks: dict[str, tuple[Stock, Decimal | None]] = {}
+        for key, ref in products.items():
+            try:
+                offer = await provider.fetch_offer(store, ref)
+                if offer is None:
+                    stock, qty = "out_of_stock", None
+                elif offer.stock == "unknown":
+                    stock, qty = (await provider.availability(store, [offer])).get(key, "unknown"), None
+                else:
+                    stock, qty = offer.stock, offer.stock_qty
+            except ProviderError as exc:
+                error = exc
+                if exc.kind in ("blocked", "paused"):
+                    break
+                continue
+            if stock != "unknown":
+                stocks[key] = stock, qty
+            items[key] = json_fields({"product_key": key, "chain": store.chain, "store_id": store.store_id,
+                                      "stock": stock, "stock_qty": qty})
+
+        await database.record_availability(store.store_id, stocks, started)
+        discovery.record_provider_result(store.chain, error)
+        if error is not None:
+            errors[store.chain] = error.as_dict()
+
+    await asyncio.gather(*(check(store, grouped[store.chain]) for store in stores if store.chain in grouped))
+    return web.json_response({"items": [items[key] for key in dict.fromkeys(keys) if key in items], "errors": errors})
 
 
 async def _watchlist(request: web.Request) -> web.Response:
@@ -319,6 +378,7 @@ def create_app(
         web.get("/api/stores", _stores),
         web.get("/api/search", _search),
         web.get("/api/compare", _compare),
+        web.post("/api/availability", _availability),
         web.get("/api/watchlist", _watchlist),
         web.post("/api/watchlist", _add_watch),
         web.post("/api/watchlist/{id}/reject", _reject_watch_match),
