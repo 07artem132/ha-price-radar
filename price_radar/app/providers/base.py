@@ -64,6 +64,10 @@ class Offer:
     def product_key(self) -> str:
         return f"{self.chain}:{self.product_id}"
 
+    @property
+    def scope_id(self) -> str:
+        return self.store_id if self.price_scope == "store" else "*"
+
 
 class Provider(Protocol):
     async def stores(self, home: Coordinates, city: str) -> list[Store]: ...

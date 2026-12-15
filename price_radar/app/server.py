@@ -4,18 +4,18 @@ import asyncio
 import logging
 import os
 from contextlib import suppress
-from dataclasses import fields
-from datetime import date
-from decimal import Decimal
+from datetime import timedelta
 from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, web
 
+from .analysis import history_summary
 from .browser import BrowserEngine, BrowserTransport
 from .clock import Clock
 from .db import HISTORY_DAYS, MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery, InvalidSettings
 from .http import AiohttpTransport, HttpClient, Transport
+from .payloads import json_fields, offer_payload
 from .providers import create_registry
 from .providers.base import Offer, ProviderError, Store
 from .scheduler import Scheduler
@@ -51,24 +51,6 @@ async def _scheduler_context(app: web.Application):
                 await task
         finally:
             await scheduler.close()
-
-
-def _json_value(value):
-    if isinstance(value, Decimal):
-        return float(value)
-    if isinstance(value, date):
-        return value.isoformat()
-    return value
-
-
-def _json_fields(payload: dict) -> dict:
-    return {key: _json_value(value) for key, value in payload.items()}
-
-
-def _offer_payload(offer: Offer) -> dict:
-    payload = {field.name: _json_value(getattr(offer, field.name)) for field in fields(offer)}
-    payload.update(product_key=offer.product_key, last_seen=payload["seen_at"])
-    return payload
 
 
 async def _health(request: web.Request) -> web.Response:
@@ -147,7 +129,7 @@ async def _search(request: web.Request) -> web.Response:
     groups = await asyncio.gather(*(search_store(store) for store in stores if chain is None or store.chain == chain))
     offers = [offer for group in groups for offer in group]
     await request.app[DATABASE].remember_products(offers)
-    return web.json_response({"offers": [_offer_payload(offer) for offer in offers], "errors": errors})
+    return web.json_response({"offers": [offer_payload(offer) for offer in offers], "errors": errors})
 
 
 async def _watchlist(request: web.Request) -> web.Response:
@@ -156,7 +138,7 @@ async def _watchlist(request: web.Request) -> web.Response:
     result = []
     for watch, best in rows:
         if best is not None:
-            best = _json_fields(best)
+            best = json_fields(best)
             best["price_scope"] = discovery.registry[best["chain"]].price_scope
             best["last_seen"] = best["seen_at"]
         result.append({**watch, "best": best})
@@ -209,9 +191,19 @@ async def _history(request: web.Request) -> web.Response:
         if selection is None:
             return web.json_response({"error": "store_not_selected"}, status=404)
         scope_id = selection.store_id
-    points = await database.history(product_key, scope_id, request.app[CLOCK].today(), days)
+    today = request.app[CLOCK].today()
+    history = await database.history(product_key, scope_id, today)
+    cutoff = today - timedelta(days=days)
     return web.json_response({"product_key": product_key, "price_scope": price_scope, "scope_id": scope_id,
-                              "points": [_json_fields(point) for point in points]})
+                              "points": [json_fields(point) for point in history if point["day"] > cutoff],
+                              **json_fields(history_summary(history, today))})
+
+
+async def _deals(request: web.Request) -> web.Response:
+    deals, fakes = [], []
+    for entry in await request.app[DATABASE].latest_deals():
+        (fakes if entry["evaluation"]["verdict"] == "fake" else deals).append(entry)
+    return web.json_response({"deals": deals, "fakes": fakes})
 
 
 async def _scan(request: web.Request) -> web.Response:
@@ -274,6 +266,7 @@ def create_app(
         web.post("/api/watchlist", _add_watch),
         web.delete("/api/watchlist/{id}", _delete_watch),
         web.get("/api/history", _history),
+        web.get("/api/deals", _deals),
         web.post("/api/scan", _scan),
     ])
     return app

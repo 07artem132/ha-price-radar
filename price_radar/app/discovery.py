@@ -6,6 +6,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 
+from .analysis import DEFAULT_MIN_REAL_DISCOUNT
 from .clock import Clock
 from .db import Database, StoreSelection
 from .geo import distance_km, home_city
@@ -21,7 +22,8 @@ class InvalidSettings(ValueError):
 def _settings(current: dict, update: object, registry: Registry) -> tuple[dict, dict[str, str] | None]:
     if not isinstance(update, dict):
         raise InvalidSettings("invalid_settings")
-    settings = {"radius_km": 5, "chains": [], "city_override": None, "min_real_discount": 15, **current}
+    settings = {"radius_km": 5, "chains": [], "city_override": None,
+                "min_real_discount": DEFAULT_MIN_REAL_DISCOUNT, **current}
     for key in ("latitude", "longitude", "radius_km", "chains", "city_override", "min_real_discount"):
         if key in update:
             settings[key] = update[key]
