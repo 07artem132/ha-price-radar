@@ -12,7 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from freezegun import freeze_time
 from homeassistant import config_entries
-from homeassistant.components import frontend, persistent_notification, repairs
+from homeassistant.components import persistent_notification, repairs
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.const import CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import callback
@@ -157,13 +157,21 @@ async def install(hass, url=URL, **options):
     return registry, watch_id
 
 
-async def test_dashboard_card_module_loads_without_manual_resource(hass, addon, installation, hass_client_no_auth):
+async def test_dashboard_card_module_loads_without_manual_resource(
+    hass, addon, installation, hass_client_no_auth, hass_storage,
+):
+    hass_storage["onboarding"] = {
+        "version": 4, "minor_version": 1, "key": "onboarding",
+        "data": {"done": ["user", "core_config", "integration", "analytics"]},
+    }
     await install(hass)
     version = json.loads((installation / "manifest.json").read_text(encoding="utf-8"))["version"]
     path = f"/price_radar_static/price-radar-card.js?v={version}"
-    assert path in hass.data[frontend.DATA_EXTRA_MODULE_URL].urls
 
     client = await hass_client_no_auth()
+    async with client.get("/") as response:
+        assert response.status == 200
+        assert path in await response.text()
     async with client.get(path) as response:
         assert response.status == 200
         assert response.content_type in {"text/javascript", "application/javascript"}
