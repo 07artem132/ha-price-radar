@@ -10,6 +10,7 @@ from homeassistant.loader import async_get_integration
 from .client import async_get_client
 from .const import DOMAIN, RESTART_NOTIFICATION
 from .coordinator import RadarCoordinator
+from .notifications import RadarNotifications, notification_store
 from .repairs import RadarRepairs
 
 PLATFORMS = [Platform.SENSOR]
@@ -20,7 +21,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> boo
     integration = await async_get_integration(hass, DOMAIN)
     repairs = RadarRepairs(hass, entry.entry_id, integration.file_path / "manifest.json", integration.manifest["version"])
     await repairs.async_load()
-    coordinator = RadarCoordinator(hass, entry, async_get_client(hass, entry.data[CONF_URL]), repairs)
+    notifications = RadarNotifications(hass, entry.entry_id, entry.options)
+    await notifications.async_load()
+    coordinator = RadarCoordinator(hass, entry, async_get_client(hass, entry.data[CONF_URL]), repairs, notifications)
     entry.runtime_data = coordinator
 
     @callback
@@ -43,3 +46,4 @@ async def async_unload_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> bo
 
 async def async_remove_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> None:
     await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.database").async_remove()
+    await notification_store(hass, entry.entry_id).async_remove()

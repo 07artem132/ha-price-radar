@@ -47,6 +47,9 @@ class AddonClient:
     async def async_stores(self) -> dict:
         return await self._request("GET", "/api/stores")
 
+    async def async_deals(self) -> dict:
+        return await self._request("GET", "/api/deals")
+
 
 def async_get_client(hass: HomeAssistant, url: str) -> AddonClient:
     return AddonClient(async_get_clientsession(hass), url)

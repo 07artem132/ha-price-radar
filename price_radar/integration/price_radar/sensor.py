@@ -8,7 +8,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.dt import parse_datetime
 
 from . import RadarConfigEntry
-from .const import DOMAIN
+from .const import DOMAIN, PRICE_LABEL
 from .coordinator import RadarCoordinator
 from .entity import RadarEntity
 
@@ -40,7 +40,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry, async_
         added.update(active)
 
     added: set[str] = set()
-    async_add_entities([LastScanSensor(coordinator)])
+    async_add_entities([
+        LastScanSensor(coordinator),
+        DealCountSensor(coordinator, "deals", "deals"),
+        DealCountSensor(coordinator, "fake_discounts", "fakes"),
+    ])
     sync_watches()
     entry.async_on_unload(coordinator.async_add_listener(sync_watches))
 
@@ -64,6 +68,28 @@ class LastScanSensor(RadarEntity, SensorEntity):
     def extra_state_attributes(self):
         if self.coordinator.data is not None:
             return {"providers": self.coordinator.data.health.get("providers", {})}
+        return None
+
+
+class DealCountSensor(RadarEntity, SensorEntity):
+    _unrecorded_attributes = frozenset({"deals", "fakes"})
+
+    def __init__(self, coordinator: RadarCoordinator, unique_id: str, attribute: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = self._attr_translation_key = unique_id
+        self._attribute = attribute
+
+    @property
+    def native_value(self):
+        if self.coordinator.data is not None:
+            return len(getattr(self.coordinator.data, self._attribute))
+        return None
+
+    @property
+    def extra_state_attributes(self):
+        if self.coordinator.data is not None:
+            offers = getattr(self.coordinator.data, self._attribute)
+            return {self._attribute: offers[:20] if self._attribute == "deals" else offers}
         return None
 
 
@@ -107,6 +133,11 @@ class WatchSensor(RadarEntity, SensorEntity):
                         "stock", "stock_qty", "conditional_offer", "last_seen", "not_found_since"):
                 attributes[key] = best.get(key)
             attributes["product_url"] = best.get("url")
+            attributes["price_label"] = PRICE_LABEL
+            if evaluation := best.get("evaluation"):
+                for key in ("verdict", "flags", "reasons", "score", "ref_price", "min_price_90d",
+                            "pre_promo_min", "real_pct", "claimed_pct", "history_days"):
+                    attributes[key] = evaluation.get(key)
             if store := self.coordinator.data.stores.get((best["chain"], best["store_id"])):
                 attributes.update(store_name=store["name"], store_address=store["address"], distance_km=store["distance_km"])
         return attributes
