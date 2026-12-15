@@ -97,6 +97,7 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
         price=item.price, old_price=item.old_price, brand=row.get("brandTitle"), ean=ean,
         stock="in_stock" if stock_qty else "out_of_stock", stock_qty=stock_qty, seen_at=seen_at,
         size_value=item.size_value, size_unit=item.size_unit, unit_price=item.unit_price,
+        weighted=weighted,
         unit_price_unit=item.unit_price_unit, category=row.get("sectionSlug"), conditional_offer=_conditional_offer(row),
         url=f"https://silpo.ua/product/{slug}",
         image=f"https://images.silpo.ua/products/300x300/{quote(icon, safe='')}" if icon else None,
