@@ -180,7 +180,7 @@ tests/  fixtures/{api,providers,receipts}/  addon/  integration/
 | Evaluation | verdict, flags[], reasons[], score, ref_price, min_price_90d, pre_promo_min, real_pct, claimed_pct, history_days | вкладено в `Offer` або `Deal` |
 | `Deal` | id, offer, evaluation, `watch_id`, habitual, message, message_parts[], purchase | `/api/deals` |
 | `Watch` | id, kind, title, product_key, sources[], best (Offer+Evaluation), best_habitual, purchase | `/api/watchlist` |
-| History | product_key, scope_id, price_scope, points[{day, price, old_price, stock}], ref_price, min_price_90d, pre_promo_min | `/api/history` |
+| History | product_key, scope_id, price_scope, points[{day, price, old_price}], ref_price, min_price_90d, pre_promo_min | `/api/history` |
 | Plan | plan_id, stores[{store, items[{title, url, packs, requested, available_qty, price, sum, verdict, notes}], fee, sum}], total, savings, partial[], unavailable[], stale[] | `/api/plan` |
 
 `api_version` зростає при несумісній зміні; інтеграція перевіряє його в `/health` і створює Repairs (`ha-integration`). Приклади відповідей — спільні golden-фікстури `tests/fixtures/api/` для тестів add-on'а і `FakeAddonClient` інтеграції. Порт 8097 (8099 зайнятий add-on'ом ДТЕК). Без авторизації: порт доступний лише в мережі Supervisor, як у `ha-dtek-dnem` (ADR 0008).

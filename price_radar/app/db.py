@@ -6,21 +6,22 @@ import logging
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import asyncpg
 
-from .clock import Clock
+from .clock import KYIV, Clock
 from .http import HostPause
-from .providers.base import Store
+from .providers.base import Offer, Store
 
 LOGGER = logging.getLogger(__name__)
 MIGRATIONS = Path(__file__).with_name("migrations")
 CONNECT_TIMEOUT = 5
 COMMAND_TIMEOUT = 15
 ACQUIRE_TIMEOUT = 3
+HISTORY_DAYS = 180
 CONNECTION_ERRORS = (OSError, TimeoutError, asyncpg.PostgresConnectionError,
                      asyncpg.CannotConnectNowError, asyncpg.InvalidAuthorizationSpecificationError)
 
@@ -41,6 +42,26 @@ class StoreSelection:
     manual: bool
 
 
+_PRODUCT_UPSERT = """
+    INSERT INTO products (
+        chain, product_id, title, title_norm, norm_version, brand, ean, size_value, size_unit,
+        url, image, category, last_seen
+    ) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12)
+    ON CONFLICT (product_key) DO UPDATE SET
+        title = EXCLUDED.title, title_norm = EXCLUDED.title_norm, norm_version = EXCLUDED.norm_version,
+        brand = EXCLUDED.brand, ean = EXCLUDED.ean, size_value = EXCLUDED.size_value,
+        size_unit = EXCLUDED.size_unit, url = EXCLUDED.url, image = EXCLUDED.image,
+        category = EXCLUDED.category, last_seen = EXCLUDED.last_seen
+    WHERE products.last_seen <= EXCLUDED.last_seen
+"""
+
+
+def _product_values(offer: Offer, now: datetime) -> tuple:
+    return (offer.chain, offer.product_id, offer.title, " ".join(offer.title.casefold().split()),
+            offer.brand, offer.ean, offer.size_value, offer.size_unit, offer.url, offer.image,
+            offer.category, now)
+
+
 class Database:
     def __init__(
         self, dsn: str, clock: Clock, *, schema: str = "price_radar", migrations: Path = MIGRATIONS,
@@ -55,6 +76,7 @@ class Database:
         ):
             raise ValueError("Міграції PostgreSQL мають утворювати послідовність від 0001")
         self._reconnect = asyncio.Event()
+        self._ready = asyncio.Event()
         self._pool: asyncpg.Pool | None = None
         self.state = "unavailable"
         self.schema_version = 0
@@ -110,6 +132,7 @@ class Database:
         try:
             if await self._migrate(self._pool):
                 self.state = "ok"
+                self._ready.set()
         except CONNECTION_ERRORS:
             self._mark_unavailable()
         except (asyncpg.PostgresError, UnicodeError):
@@ -118,6 +141,7 @@ class Database:
 
     def _mark_unavailable(self) -> None:
         self.state = "unavailable"
+        self._ready.clear()
         self._reconnect.set()
         LOGGER.warning("PostgreSQL недоступний. Перевірте з'єднання з базою даних.")
 
@@ -141,6 +165,9 @@ class Database:
                 delay = min(2 * delay, 60)
         finally:
             self._close_pool()
+
+    async def wait_ready(self) -> None:
+        await self._ready.wait()
 
     async def check_ready(self) -> bool:
         """Перевіряє живе з'єднання, зокрема перед запуском скану."""
@@ -242,6 +269,174 @@ class Database:
                     """, ((chain, choice.store_id, choice.manual, now)
                           for chain, choice in selections.items() if choice is not None),
                 )
+
+    async def selected_stores(self, chains: Collection[str]) -> list[Store]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT s.chain, s.store_id, s.name, s.address, s.lat, s.lon, s.city, s.pickup_mode
+                FROM store_selection ss JOIN stores s USING (chain, store_id)
+                WHERE s.chain = ANY($1::text[]) AND s.gone_at IS NULL
+                ORDER BY s.chain
+                """, chains,
+            )
+        return [Store(*row.values()) for row in rows]
+
+    async def report_store_scan(self, store: Store, *, failed: bool) -> int:
+        async with self._connection() as connection:
+            return await connection.fetchval("""
+                UPDATE store_selection SET fail_streak = CASE WHEN $3 THEN fail_streak + 1 ELSE 0 END
+                WHERE chain = $1 AND store_id = $2
+                RETURNING fail_streak
+                """, store.chain, store.store_id, failed,
+            ) or 0
+
+    async def remember_products(self, offers: Sequence[Offer]) -> None:
+        if offers:
+            async with self._connection() as connection:
+                await connection.executemany(_PRODUCT_UPSERT, (_product_values(o, o.seen_at) for o in offers))
+
+    async def record_observation(self, offer: Offer, now: datetime) -> None:
+        scope_id = offer.store_id if offer.price_scope == "store" else "*"
+        day = now.astimezone(KYIV).date()
+        async with self._connection() as connection, connection.transaction():
+            await connection.execute(_PRODUCT_UPSERT, *_product_values(offer, now))
+            await connection.execute("""
+                INSERT INTO offers (
+                    product_key, store_id, price, old_price, unit_price, unit_price_unit,
+                    stock, stock_qty, conditional_offer, seen_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                ON CONFLICT (product_key, store_id) DO UPDATE SET price = EXCLUDED.price,
+                    old_price = EXCLUDED.old_price, unit_price = EXCLUDED.unit_price,
+                    unit_price_unit = EXCLUDED.unit_price_unit, stock = EXCLUDED.stock,
+                    stock_qty = EXCLUDED.stock_qty, conditional_offer = EXCLUDED.conditional_offer,
+                    seen_at = EXCLUDED.seen_at, not_found_since = NULL
+                WHERE offers.seen_at <= EXCLUDED.seen_at
+                  AND (offers.not_found_since IS NULL OR offers.not_found_since <= EXCLUDED.seen_at)
+                """, offer.product_key, offer.store_id, offer.price, offer.old_price, offer.unit_price,
+                offer.unit_price_unit, offer.stock, offer.stock_qty, offer.conditional_offer, now,
+            )
+            await connection.execute("""
+                INSERT INTO prices (product_key, scope_id, day, price, old_price, seen_at)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (product_key, scope_id, day) DO UPDATE SET
+                    price = EXCLUDED.price, old_price = EXCLUDED.old_price, seen_at = EXCLUDED.seen_at
+                WHERE prices.seen_at <= EXCLUDED.seen_at
+                """, offer.product_key, scope_id, day, offer.price, offer.old_price, now,
+            )
+
+    async def mark_not_found(self, product_key: str, store_id: str, now: datetime) -> None:
+        async with self._connection() as connection:
+            await connection.execute("""
+                UPDATE offers SET not_found_since = COALESCE(not_found_since, $3),
+                    stock = 'out_of_stock', stock_qty = NULL
+                WHERE product_key = $1 AND store_id = $2 AND seen_at <= $3
+                """, product_key, store_id, now,
+            )
+
+    async def history(self, product_key: str, scope_id: str, today: date, days: int = HISTORY_DAYS) -> list[dict]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT day, price, old_price FROM prices
+                WHERE product_key = $1 AND scope_id = $2 AND day > $3 AND day <= $4 ORDER BY day
+                """, product_key, scope_id, today - timedelta(days=days), today,
+            )
+        return [dict(row) for row in rows]
+
+    async def add_product_watch(self, product_key: str, now: datetime) -> dict | None:
+        async with self._connection() as connection, connection.transaction():
+            watch = await connection.fetchrow("""
+                INSERT INTO watches (kind, title, product_key, created_at)
+                SELECT 'product', title, product_key, $2 FROM products WHERE product_key = $1
+                ON CONFLICT (product_key) DO UPDATE SET dismissed = false
+                RETURNING id, kind, title, product_key
+                """, product_key, now,
+            )
+            if watch is None:
+                return None
+            await connection.execute("""
+                INSERT INTO watch_sources (watch_id, source, ref, added_at)
+                VALUES ($1, 'manual', '', $2) ON CONFLICT DO NOTHING
+                """, watch["id"], now,
+            )
+            await connection.execute("""
+                INSERT INTO watch_products (watch_id, product_key, role, refreshed_at)
+                VALUES ($1, $2, 'self', $3) ON CONFLICT (watch_id, product_key) DO NOTHING
+                """, watch["id"], product_key, now,
+            )
+            sources = await connection.fetchval("""
+                SELECT array_agg(DISTINCT source ORDER BY source) FROM watch_sources WHERE watch_id = $1
+                """, watch["id"],
+            )
+        return {**watch, "sources": sources}
+
+    async def dismiss_watch(self, watch_id: int) -> bool:
+        async with self._connection() as connection, connection.transaction():
+            found = await connection.fetchval("""
+                UPDATE watches SET dismissed = true WHERE id = $1 AND NOT dismissed RETURNING id
+                """, watch_id,
+            )
+            if found is not None:
+                await connection.execute("DELETE FROM watch_sources WHERE watch_id = $1", watch_id)
+        return found is not None
+
+    async def watchlist(self, chains: Collection[str]) -> list[tuple[dict, dict | None]]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT w.id, w.kind, w.title, w.product_key, source_set.sources,
+                    p.chain, p.product_id, p.brand, p.size_value, p.size_unit, p.ean, p.url, p.image, p.category,
+                    o.store_id, o.price, o.old_price, o.unit_price, o.unit_price_unit, o.stock, o.stock_qty,
+                    o.conditional_offer, o.seen_at, o.not_found_since
+                FROM watches w JOIN products p USING (product_key)
+                JOIN LATERAL (
+                    SELECT array_agg(DISTINCT source ORDER BY source) AS sources
+                    FROM watch_sources WHERE watch_id = w.id HAVING count(*) > 0
+                ) source_set ON true
+                LEFT JOIN store_selection s ON s.chain = p.chain AND s.chain = ANY($1::text[])
+                LEFT JOIN offers o ON o.product_key = p.product_key AND o.store_id = s.store_id
+                WHERE NOT w.dismissed ORDER BY w.id
+                """, chains,
+            )
+        watch_fields = ("id", "kind", "title", "product_key", "sources")
+        return [({key: row[key] for key in watch_fields},
+                 {key: row[key] for key in row.keys() if key not in ("id", "kind", "sources")}
+                 if row["store_id"] is not None else None) for row in rows]
+
+    async def active_watch_products(self) -> list[tuple[str, str, str]]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT DISTINCT p.chain, p.product_key, p.product_id
+                FROM watch_products wp JOIN products p USING (product_key) JOIN watches w ON w.id = wp.watch_id
+                WHERE wp.role <> 'excluded' AND NOT w.dismissed
+                  AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
+                ORDER BY p.chain, p.product_key
+                """,
+            )
+        return [tuple(row) for row in rows]
+
+    async def last_scan(self) -> str | None:
+        async with self._connection() as connection:
+            return await connection.fetchval("SELECT value FROM settings WHERE key = 'last_scan'")
+
+    async def finish_scan(self, now: datetime) -> None:
+        async with self._connection() as connection:
+            await connection.execute("""
+                INSERT INTO settings (key, value) VALUES ('last_scan', $1)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                """, now.isoformat(),
+            )
+
+    async def prune(self, now: datetime) -> None:
+        retention = timedelta(days=HISTORY_DAYS)
+        cutoff = now - retention
+        oldest_day = now.astimezone(KYIV).date() - retention
+        async with self._connection() as connection, connection.transaction():
+            await connection.execute("DELETE FROM prices WHERE day <= $1", oldest_day)
+            await connection.execute("""
+                DELETE FROM products p WHERE last_seen < $1
+                  AND NOT EXISTS (SELECT FROM watches w WHERE w.product_key = p.product_key)
+                  AND NOT EXISTS (SELECT FROM watch_products wp WHERE wp.product_key = p.product_key)
+                """, cutoff,
+            )
 
     async def active_host_pauses(self) -> dict[str, HostPause]:
         async with self._connection() as connection:

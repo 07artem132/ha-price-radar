@@ -99,13 +99,52 @@ class Discovery:
         for chain in chains:
             self._errors.pop(chain, None)
 
-    async def update(self, update: object) -> dict:
+    async def update(self, update: object) -> tuple[dict, bool]:
         async with self._lock:
             previous = await self._db.discovery_settings()
             settings, overrides = _settings(previous, update, self.registry)
             reselect = any(previous.get(key) != settings[key] for key in ("latitude", "longitude", "radius_km"))
-            return await self._select(settings, store_settings=settings != previous, overrides=overrides,
-                                      reselect=reselect)
+            result = await self._select(settings, store_settings=settings != previous, overrides=overrides,
+                                        reselect=reselect)
+            return result, not previous
+
+    def record_provider_result(self, chain: str, error: ProviderError | None) -> None:
+        if error is None:
+            self._errors.pop(chain, None)
+        else:
+            self._errors[chain] = error
+
+    async def enabled_chains(self) -> Collection[str]:
+        settings = await self._db.discovery_settings()
+        return (settings["chains"] or self.registry.keys()) if settings else ()
+
+    async def selected_stores(self, *, refresh: bool = False) -> list[Store]:
+        async with self._lock:
+            settings = await self._db.discovery_settings()
+            if not settings:
+                return []
+            if refresh:
+                await self._select(settings)
+            return await self._db.selected_stores(settings["chains"] or self.registry.keys())
+
+    async def report_scan(self, store: Store, error: ProviderError | None, *, failed: bool) -> None:
+        self.record_provider_result(store.chain, error)
+        async with self._lock:
+            streak = await self._db.report_store_scan(store, failed=failed)
+            if streak < 3:
+                return
+            choice = (await self._db.store_selections()).get(store.chain)
+            if choice is None or choice.manual or choice.store_id != store.store_id:
+                return
+            settings = await self._db.discovery_settings()
+            home = settings["latitude"], settings["longitude"]
+            alternate = min(
+                ((distance_km(home, (candidate.lat, candidate.lon)), candidate.store_id)
+                 for candidate in await self._db.active_stores((store.chain,)) if candidate.store_id != store.store_id),
+                default=None,
+            )
+            if alternate is not None and alternate[0] <= settings["radius_km"]:
+                await self._db.save_discovery(None, {store.chain: StoreSelection(alternate[1], False)}, self._clock.now())
 
     async def stores(self, chain: str | None, *, all_stores: bool) -> dict:
         async with self._lock:
