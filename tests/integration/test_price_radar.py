@@ -11,7 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from freezegun import freeze_time
 from homeassistant import config_entries
-from homeassistant.components import persistent_notification, repairs
+from homeassistant.components import frontend, persistent_notification, repairs
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.const import CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import callback
@@ -21,6 +21,8 @@ from homeassistant.helpers import entity_registry, issue_registry
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
+
+from price_radar.app.browser import AbHost
 
 DOMAIN = "price_radar"
 URL = "http://local-price-radar:8097"
@@ -106,6 +108,69 @@ async def install(hass, url=URL, **options):
     registry = entity_registry.async_get(hass)
     watch_id = registry.async_get_entity_id("sensor", DOMAIN, "watch_1")
     return registry, watch_id
+
+
+async def test_dashboard_card_module_loads_without_manual_resource(hass, addon, installation, hass_client_no_auth):
+    await install(hass)
+    version = json.loads((installation / "manifest.json").read_text(encoding="utf-8"))["version"]
+    path = f"/price_radar_static/price-radar-card.js?v={version}"
+    assert path in hass.data[frontend.DATA_EXTRA_MODULE_URL].urls
+
+    client = await hass_client_no_auth()
+    async with client.get(path) as response:
+        assert response.status == 200
+        assert response.content_type in {"text/javascript", "application/javascript"}
+        assert "price-radar-card" in await response.text()
+
+
+@pytest.mark.browser
+async def test_dashboard_card_modes_in_browser(hass, addon, installation, abkit_host, tmp_path, socket_enabled):
+    deal, = golden("deals")["deals"]
+    deal["offer"]["stock"] = "running_out"
+    deal["evaluation"]["flags"].append("short_history")
+    fake = {
+        **deal, "id": "fake", "offer": {**deal["offer"], "title": "Оманлива ціна", "image": None},
+        "evaluation": {**deal["evaluation"], "verdict": "fake", "reasons": ["Ціна не знижувалась"]},
+    }
+    addon.deals = {"deals": [deal, {**deal, "id": "second"}], "fakes": [deal, fake]}
+    addon.stores["stores"].append({
+        "chain": "metro", "store_id": "48215633", "name": "METRO Київ",
+        "address": "вул. Сержа Лифаря, 2А", "distance_km": 9.79,
+    })
+    registry, watch_id = await install(hass)
+    deals_id = registry.async_get_entity_id("sensor", DOMAIN, "deals")
+    registry.async_update_entity(deals_id, new_entity_id="sensor.pereimenovano")
+    await hass.async_block_till_done()
+    ids = ("sensor.pereimenovano", registry.async_get_entity_id("sensor", DOMAIN, "fake_discounts"), watch_id)
+    states = {entity_id: hass.states.get(entity_id).as_dict() for entity_id in ids}
+
+    async def page(request):
+        return web.Response(text='<script type="module" src="/card.js"></script>', content_type="text/html")
+
+    async def module(request):
+        return web.FileResponse(installation / "frontend/price-radar-card.js")
+
+    site = web.Application()
+    site.router.add_get("/", page)
+    site.router.add_get("/card.js", module)
+    async with TestServer(site) as server:
+        browser = await AbHost.start(abkit_host, tmp_path / "profile")
+        try:
+            async with asyncio.timeout(8):
+                block = (await browser.call("open", url=str(server.make_url("/"))))["block"]
+                after = 0
+                while True:
+                    events = await browser.call("events", block=block, after=after, wait=True)
+                    if any(event["type"] == "loaded" for event in events["events"]):
+                        break
+                    after = events["next"]
+                result = await browser.call(
+                    "eval", block=block, world="page", args=[json.loads(json.dumps(states, default=str))],
+                    function=(ROOT / "tests/integration/card_scenarios.js").read_text(encoding="utf-8"),
+                )
+                assert result["value"] == []
+        finally:
+            await browser.close()
 
 
 @pytest.mark.parametrize("source", [config_entries.SOURCE_USER, config_entries.SOURCE_HASSIO])
@@ -212,6 +277,10 @@ async def test_real_client_reads_shared_api_and_media_contract(
         "/api/stores": golden("stores"),
         "/api/deals": golden("deals"),
     }
+    responses["/api/stores"]["stores"].append({
+        "chain": "metro", "store_id": "48215633", "name": "METRO Київ",
+        "address": "вул. Сержа Лифаря, 2А", "distance_km": 9.79,
+    })
     received = []
     media_reads = []
     key = responses["/api/watchlist"][0]["product_key"]
@@ -262,7 +331,9 @@ async def test_real_client_reads_shared_api_and_media_contract(
         deals_id = registry.async_get_entity_id("sensor", DOMAIN, "deals")
         state = hass.states.get(deals_id)
         assert state.state == "1"
+        assert state.attributes["price_radar_kind"] == "deals"
         deal, = state.attributes["deals"]
+        assert (deal["store_address"], deal["distance_km"]) == ("вул. Сержа Лифаря, 2А", 9.79)
         assert deal["product_url"] == responses["/api/deals"]["deals"][0]["offer"]["url"]
         assert deal["image_url"] == responses["/api/deals"]["deals"][0]["offer"]["image"]
         assert received == [{**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}]
@@ -657,7 +728,9 @@ async def test_watch_survives_catalogue_and_connection_failures(hass, addon, fro
         assert hass.states.get(watch_id).state == "90.0"
 
     await tick(hass, frozen, 360)
-    assert hass.states.get(watch_id).state == STATE_UNAVAILABLE
+    unavailable_watch = hass.states.get(watch_id)
+    assert unavailable_watch.state == STATE_UNAVAILABLE
+    assert unavailable_watch.attributes["price_radar_kind"] == "watch"
     addon.online = True
     await tick(hass, frozen, 15)
     assert hass.states.get(watch_id).state == "90.0"
