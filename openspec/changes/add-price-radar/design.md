@@ -1,6 +1,6 @@
 ## Context
 
-Проєкт з нуля (порожній репозиторій). Цільове середовище — Home Assistant OS/Supervised з add-on'ами (`amd64`: HA автора працює на x86; `aarch64`/Raspberry Pi не підтримується і не тестується). Шаблон структури й конвенцій — репозиторій автора `07artem132/ha-dtek-dnem`: add-on на aiohttp віддає JSON, а сам кладе інтеграцію в `/config/custom_components`, публікує Supervisor discovery і просить перезапуск через persistent notification + Repairs.
+Проєкт з нуля (порожній репозиторій). Цільове середовище — Home Assistant OS/Supervised з add-on'ами (`amd64`: HA автора працює на x86; `aarch64`/Raspberry Pi — follow-up окремою зміною, тому код не має залежати від архітектури). Шаблон структури й конвенцій — репозиторій автора `07artem132/ha-dtek-dnem`: add-on на aiohttp віддає JSON, а сам кладе інтеграцію в `/config/custom_components`, публікує Supervisor discovery і просить перезапуск через persistent notification + Repairs.
 
 Перевірені (2026-12-15) джерела даних, усі без авторизації:
 
@@ -259,7 +259,7 @@ tests/  fixtures/{api,providers,receipts}/  addon/  integration/
 - Запит: блок відкриває головну сторінку сайту мережі (`origin` з реєстру мереж, напр. `https://eva.ua/`), чекає події `loaded` і зникнення сторінки перевірки (до 30 с), потім виконує сам запит через `eval` у світі `isolated`: `fetch(url, {credentials: "include"})` → `{status, headers, body}`. HTML-сторінки (АТБ, Аврора) читаються через `goto` + `resource`. Жодних скриптів у світі сторінки, `identity` і підробки ознак — сторінка бачить звичайне вікно.
 - Перевірка не зникла за 30 с, або на сторінці капча, що вимагає людини (reCAPTCHA, інтерактивний Turnstile) → `ProviderError(blocked)` і пауза хоста за звичайними правилами; капчі не розв'язуються.
 - Ті самі ліміти: 1 одночасний запит і ≥ 1 с між запитами на хост, ті самі паузи.
-- Рушій: закріплена версія ABKit (`linux-musl-x86_64` — образ add-on'а на Alpine, `amd64`) із SHA-256 у коді. Завантажується з `build.stencil.so` у `/data/abkit/<version>` при першій перевірці, а не в образ (≈160 МБ архіву); невдале завантаження → `blocked` з причиною в `/health`. Опція `browser_fallback` (за замовчуванням `true`) вимикає транспорт повністю.
+- Рушій: закріплена версія ABKit (`linux-musl-x86_64` — образ add-on'а на Alpine, `amd64`) із SHA-256 у коді; збірка обирається за `platform.machine()` з таблиці «архітектура → назва збірки, SHA-256», щоб follow-up `aarch64` додав лише рядок. Завантажується з `build.stencil.so` у `/data/abkit/<version>` при першій перевірці, а не в образ (≈160 МБ архіву); невдале завантаження → `blocked` з причиною в `/health`. Опція `browser_fallback` (за замовчуванням `true`) вимикає транспорт повністю.
 - `/health` показує для кожного хоста `transport: http|browser` і стан рушія (`absent|downloading|ready|failed`).
 - Тести: S3-контракт `BrowserTransport` проти локального `aiohttp`-сервера, що імітує перевірку (без cookie — 403 `cf-mitigated: challenge` і сторінка, що JS-ом ставить cookie й перезавантажується; з cookie — JSON). Справжній `ABHost` (`linux-x86_64` у WSL/CI, кешується); такі тести мають маркер `browser`, у CI вони обов'язкові.
 
