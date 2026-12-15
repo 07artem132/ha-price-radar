@@ -1,0 +1,22 @@
+{
+  "hits": {"hits": [
+    {"_source": {
+      "id": 70349, "name": "Гречка Екород зелена органічна 400 г", "sku": "2519458",
+      "url_path": "grechka-ekorod-zelena-organichna-400-g", "brand_data": {"name": "Екород"}, "fv_image_timestamp": 1780262835,
+      "sqpp_data_130723": {"qty": 0, "in_stock": false, "price": 113, "special_price": 48.9, "special_price_from_date": "2026-02-17", "special_price_to_date": "2026-12-31"},
+      "sqpp_data_region_default": {"price": 113, "in_stock": true, "special_price": 0}
+    }},
+    {"_source": {
+      "id": 69607, "name": "Крупа Екород Гречка пропарена органічна 400 г", "sku": "2519459", "barCode": "4820153600164",
+      "url_path": "krupa-ekorod-grechka-400g", "brand_data": {"name": "Екород"}, "fv_image_timestamp": 1660225204,
+      "sqpp_data_130723": {"qty": 0, "in_stock": false, "price": 113, "special_price": 46.1, "special_price_from_date": "2026-02-17", "special_price_to_date": "2026-12-31"},
+      "sqpp_data_region_default": {"price": 113, "in_stock": true, "special_price": 0}
+    }},
+    {"_source": {
+      "id": 27900, "name": "Крупа Вигода гречана 900 г", "sku": "2498863",
+      "url_path": "krupa-grechana-vigoda-900g", "brand_data": {"name": "Вигода"}, "fv_image_timestamp": 1779470469,
+      "sqpp_data_130723": {"qty": 145, "in_stock": true, "price": 94.3, "special_price": 0, "special_price_from_date": null, "special_price_to_date": null},
+      "sqpp_data_region_default": {"price": 88.1, "in_stock": true}
+    }}
+  ]}
+}
