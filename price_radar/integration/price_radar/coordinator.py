@@ -11,7 +11,10 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .client import AddonClient, AddonError
-from .const import CONF_PICKUP_TODO_ENTITY, CONF_TODO_ENTITY, DEFAULT_SETTINGS, NAME, PRICE_LABEL
+from .const import (
+    CONF_CITY_OVERRIDE, CONF_PICKUP_TODO_ENTITY, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY,
+    DEFAULT_SETTINGS, NAME, PRICE_LABEL,
+)
 from .notifications import RadarNotifications
 from .repairs import RadarRepairs
 from .shopping import ShoppingSync
@@ -49,6 +52,9 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         if self._shopping:
             self._shopping.async_listen(entry, self.async_request_refresh)
         self._settings = {key: entry.options.get(key, default) for key, default in DEFAULT_SETTINGS.items()}
+        self._settings.update(
+            {key: entry.options[key] for key in (CONF_CITY_OVERRIDE, CONF_STORE_OVERRIDES) if key in entry.options},
+        )
         self._settings_pending = True
         self._last_success = None
         self._retry = 0
