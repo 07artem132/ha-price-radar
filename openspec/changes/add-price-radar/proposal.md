@@ -37,6 +37,7 @@
 | БД | PostgreSQL ≥ 14 через `database_url`; рекомендовано add-on PostgreSQL у тому самому HA. Підтримується окремий сервер; `asyncpg`, міграції лише вперед |
 | API add-on'а | без автентифікації, доступ лише з LAN або мережі Supervisor, без публікації в інтернет (ADR 0008) |
 | Тестування | S1 — HTTP API зі справжнім PostgreSQL, один наскрізний сценарій на домен; S2 — інтеграція HA; S3 — контракт провайдера; S4 — табличні сценарії специфікацій для чистих функцій (`evaluate`, `plan`, `normalize`, парсер чеків, `messages`, `next_run`) |
+| Захист сайтів | автоматизуємо лише те, що користувач робить у браузері: на браузерну перевірку (Cloudflare/WAF) — браузерний рушій ABKit з тими самими лімітами; капчі, що вимагають людини, не розв'язуються (ADR 0003) |
 | Онлайн-ціна vs полиця | ручна перевірка перед підключенням другої мережі |
 
 ## User Stories
@@ -76,6 +77,7 @@
 33. Як учасник Signal-групи, я хочу бачити фейкові знижки в постійному повідомленні HA, а не в Signal, щоб мати пояснення під рукою, не засмічуючи групу. (`deal-notifications`)
 34. Як покупець, я хочу повторно імпортувати той самий чек без дублювання покупок, щоб статистика витрат і частоти покупок залишалася правильною. (`purchase-tracking`)
 35. Як автор автоматизацій, я хочу імпортувати чек через `price_radar.import_receipt`, щоб передавати нові чеки в радар без ручного відкриття налаштувань HA. (`ha-integration`, `purchase-tracking`)
+36. Як покупець, я хочу бачити ціни мережі, навіть якщо її сайт показує браузерну перевірку Cloudflare, щоб радар не втрачав мережу, ціни якої я бачу у своєму браузері. (`price-collection`)
 
 ## Out of Scope
 
@@ -83,7 +85,7 @@
 - Доставка додому; плата за видачу онлайн-замовлення EVA враховується.
 - Кілька адрес дому.
 - Вхід в акаунти мереж і зберігання облікових даних; «Мої покупки» Сільпо.
-- Автоматичне завантаження чеків ДПС (reCAPTCHA) та будь-який обхід капч/WAF (ADR 0003).
+- Автоматичне завантаження чеків ДПС (reCAPTCHA) і розв'язування будь-яких капч, що вимагають людини (ADR 0003).
 - Перегляд категорій і «усі знижки міста» — лише товари користувача.
 - Англійський переклад — лише `uk` у першій версії.
 - Веб-UI add-on'а (ingress).
@@ -110,7 +112,7 @@
 ## Impact
 
 - Новий код: `price_radar/` (add-on: `app/`, `config.yaml`, `Dockerfile`, `run.sh`), `price_radar/integration/price_radar/` (інтеграція), `tests/`, `.github/workflows/ci.yml`, `repository.yaml`, `README.md`, `GLOSSARY.md` і `docs/adr/` (глосарій і ADR перенесені з цієї зміни).
-- Зовнішні залежності (неофіційні публічні API, можуть змінитися без попередження): `stores-api.zakaz.ua`, `sf-ecom-api.silpo.ua`, HTML `www.atbmarket.com`, HTML/XHR `avrora.ua`, каталог `varus.ua/api/catalog` і пошук `api.multisearch.io`, JSON API `api.eva.ua` і пошук `search.eva.ua`, `api.checkbox.ua` (тексти е-чеків). Python-залежності add-on'а — `aiohttp`, `asyncpg` і `pillow` з apk (+ шрифт з кирилицею, `tzdata`). Потрібен сервер PostgreSQL ≥ 14 (напр. add-on PostgreSQL у тому ж HA). Фото товарів — з CDN мереж.
+- Зовнішні залежності (неофіційні публічні API, можуть змінитися без попередження): `stores-api.zakaz.ua`, `sf-ecom-api.silpo.ua`, HTML `www.atbmarket.com`, HTML/XHR `avrora.ua`, каталог `varus.ua/api/catalog` і пошук `api.multisearch.io`, JSON API `api.eva.ua` і пошук `search.eva.ua`, `api.checkbox.ua` (тексти е-чеків). Python-залежності add-on'а — `aiohttp`, `asyncpg` і `pillow` з apk (+ шрифт з кирилицею, `tzdata`). Браузерний рушій ABKit (`stencil-hq/abkit`, LGPL/BSD) — завантажується з `build.stencil.so` у `/data` лише при першій браузерній перевірці (≈160 МБ). Потрібен сервер PostgreSQL ≥ 14 (напр. add-on PostgreSQL у тому ж HA). Фото товарів — з CDN мереж.
 - Суміжні репозиторії користувача (окремі зміни, Price Radar працює й без них): `07artem132/ha-signal-wsrpc` і `SignalCliNet.WsRpcServer` + його add-on.
 - Home Assistant: доступ add-on'а до `/homeassistant` (встановлення інтеграції), Supervisor discovery; інтеграція читає `hass.config` координати і `todo.get_items`, викликає `persistent_notification`, `notify.*` і `todo.add_item`, реєструє LLM API (`homeassistant.helpers.llm`); для MCP-клієнтів потрібна увімкнена інтеграція «Model Context Protocol» і доступ до HA ззовні (Nabu Casa або reverse proxy).
 - Графік ціни в HA та інструментах асистента показує від 14 до 180 днів історії.

@@ -6,7 +6,7 @@
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
 - [ ] 0.1 `repository.yaml`, `.gitignore` і README за зразком `ha-dtek-dnem`: встановлення, принципи, статус, розділ «База даних» (рекомендований add-on PostgreSQL у тому ж HA, PostgreSQL ≥ 14, база й роль з `CREATE`, `database_url`, TLS для віддаленого сервера, резервні копії та відновлення).
-- [ ] 0.2 `price_radar/config.yaml`: slug `price_radar`, порт 8097 лише у внутрішній мережі, `discovery: [price_radar]`, `homeassistant_config` rw, опції `install_integration`, `database_url` (`password`), `scan_times`, `log_level`; українські підписи в `translations/uk.yaml`.
+- [ ] 0.2 `price_radar/config.yaml`: slug `price_radar`, порт 8097 лише у внутрішній мережі, `discovery: [price_radar]`, `homeassistant_config` rw, опції `install_integration`, `database_url` (`password`), `scan_times`, `browser_fallback` (`true`), `log_level`; українські підписи в `translations/uk.yaml`.
 - [ ] 0.3 Сценарій оновлення add-on’а → `Dockerfile` з `python3 py3-aiohttp py3-asyncpg py3-pillow font-dejavu tzdata` без pip (наявність `py3-asyncpg` для aarch64/amd64 у гілці Alpine базового образу); `run.sh` копіює інтеграцію за `install_integration` лише коли файли відрізняються, публікує discovery, створює `price_radar_restart` з посиланням на перезапуск HA й запускає `python3 -m app.server`.
 - [ ] 0.4 Перенести `glossary.md` → кореневий `GLOSSARY.md`, `adr/` → `docs/adr/`, оновити посилання. Додати каркас `strings.json` і `translations/uk.json` інтеграції HA; ключі й українські переклади кожного потоку, помилки, сервісу, сутності й Repairs додавати в його зрізі.
 - [ ] 0.5 `.github/workflows/ci.yml`: `pytest -q tests`, `python -m compileall -q price_radar`; матриця `postgres:14` і `postgres:17`, `PRICE_RADAR_TEST_DSN` обов’язковий у CI; `tzdata` в залежностях розробки для `Europe/Kyiv`, зокрема у Windows.
@@ -21,7 +21,16 @@
 
 - [ ] 1a.1 S3 для каталогу zakaz.ua → `providers/base.py` (спільний контракт `stores/search/fetch_offer/availability`, Offer, `ProviderError(kind)`, реєстр) і `providers/zakaz.py`: магазини з `address.coords` та `retail_chain`. S3 для кожної мережі перевіряє відмінність порожньої відповіді від збою, `url`, відсутнє `image → null` і `conditional_offer`: умовна ціна не підміняє одиничну `price`/`old_price`.
 - [ ] 1a.2 S1 `store-discovery` для zakaz.ua: вибір у радіусі з `distance_km`, відсутня мережа, кеш від 24 год, ручне перевизначення і перезапуск → `app/geo.py` (гаверсинус, `data/ua_cities.json`, `city_override` незалежно від провайдерів), `0002_catalog_prices.sql` (`stores`, `store_selection`, `host_pauses`), `/api/settings` з `store_overrides`, `/api/stores?chain=&all=true`, `/api/chains` (порожній `chains` означає всі підтримувані мережі). Вихід магазину з переліку не видаляє історію; джерело ручного вибору — `store_selection`.
-- [ ] 1a.3 Сценарії стійкості → `HttpClient`: один запит на хост одночасно, ≥1 с між запитами, User-Agent, до двох повторів на 5xx/таймаут, паузи на 403/429 (1→2→4→6 год, скидання кроку після першого успіху), збереження пауз через PostgreSQL `PauseStore`, помилки провайдерів і паузи в `/health`; жодного обходу захисту.
+- [ ] 1a.3 Сценарії стійкості → `HttpClient`: один запит на хост одночасно, ≥1 с між запитами, User-Agent, до двох повторів на 5xx/таймаут, паузи на 403/429 (1→2→4→6 год, скидання кроку після першого успіху), збереження пауз через PostgreSQL `PauseStore`, помилки провайдерів і паузи в `/health`; браузерна перевірка обробляється в зрізі 1c, до нього — пауза.
+
+## 1c. Браузерний транспорт ABKit
+
+Залежить від: 1a. Демо: локальний сервер з імітацією перевірки Cloudflare віддає JSON через `HttpClient`, а `/health` показує `transport: "browser"` і стан рушія. HITL: ні (на Pi — у 14.2).
+Порядок: сценарії spec → червоні тести → мінімальна реалізація
+
+- [ ] 1c.1 S3 `BrowserTransport` (маркер `browser`, справжній `ABHost` `linux-x86_64`, кеш рушія в CI й у WSL) проти локального `aiohttp`-сервера: перевірка проходить (cookie від JS) → дані; перевірка не зникає 30 с → `blocked`; `ABHost` завершився посеред скану → помилка, наступний запит стартує новий процес → `app/browser.py`: клієнт протоколу ABHost (кадри LE-довжина + JSON, `hello` з перевіркою `revision`, `open`/`events`/`eval` у світі `isolated`/`resource`/`close`), профіль `/data/abkit-profile`, процес лише на час скану (D22).
+- [ ] 1c.2 Сценарії `price-collection` «Перевірка Cloudflare проходить у браузері», «Капча вимагає людини», «Браузерний транспорт вимкнено» → `HttpClient.is_challenge`, `transport = browser` на 24 год у `host_pauses` (міграція зрізу), ті самі ліміти й паузи, `browser_fallback`.
+- [ ] 1c.3 Завантаження рушія: закріплена версія ABKit і SHA-256 для `linux-musl-arm64`/`linux-musl-x86_64` у коді, завантаження в `/data/abkit/<version>` при першій перевірці, неправильний SHA-256 або збій мережі → `blocked` з причиною, стан `absent|downloading|ready|failed` у `/health`; README — розділ «Сайти з перевіркою браузера».
 
 ## 1b. Пошук → стеження → скан → історія
 
@@ -216,4 +225,4 @@
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
 - [ ] 14.1 Звести в README встановлення, налаштування, статус підтримуваних мереж, перевірки полиці, обмеження й інструкції з резервного копіювання та відновлення за результатами 14.2.
-- [ ] 14.2 Живий smoke-тест у реальному HA: discovery, options flow, сенсори, `import_receipt`, повідомлення в `notify.rozumnii_dim`; створити бекап HA з PostgreSQL add-on під час роботи, відновити в окремому середовищі й перевірити консистентність налаштувань, історії та чеків через API. Якщо консистентність не підтверджено, у README рекомендувати `pg_dump` і відновлення з нього.
+- [ ] 14.2 Живий smoke-тест у реальному HA: discovery, options flow, сенсори, `import_receipt`, повідомлення в `notify.rozumnii_dim`; завантаження ABKit і скан через браузерний транспорт на Pi (aarch64) з виміром RAM і часу; створити бекап HA з PostgreSQL add-on під час роботи, відновити в окремому середовищі й перевірити консистентність налаштувань, історії та чеків через API. Якщо консистентність не підтверджено, у README рекомендувати `pg_dump` і відновлення з нього.
