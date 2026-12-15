@@ -1,0 +1,7 @@
+{
+  "hits": {"hits": [{"_source": {
+    "id": 24779, "name": "Мінеральна вода Моршинська природна слабогазована 1,5 л", "sku": "145337", "barCode": "4820017000253",
+    "url_path": "voda-slabogazovana-morshinska-1-5l-ukraina", "brand_data": {"name": "Моршинська"}, "fv_image_timestamp": 1680616412,
+    "sqpp_data_130723": {"qty": 190, "in_stock": true, "price": 30.9, "special_price": 0, "promo_price": 0.1, "promo_price_threshold": 5, "promo_price_from_date": null, "promo_price_to_date": "2026-12-21"}
+  }}]}
+}

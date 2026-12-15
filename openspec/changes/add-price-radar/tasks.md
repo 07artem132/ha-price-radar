@@ -106,15 +106,15 @@
 Залежить від: 6. Демо: `/api/search` показує ціну Varus з чинною акцією конкретного магазину, не регіональну ціну. HITL: ні.
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
-- [ ] 7b.1 S3 для Varus → `providers/varus.py`: `tms_city`/`tms_shop` (`PICKUP`, без darkhub), пошук multisearch з перечитуванням публічної конфігурації, `product_v2` з `sqpp_data_<shop>`, `special_price` лише в межах дат Europe/Kyiv, `qty`/`in_stock`; `url` з `url_path`, `image` зі `sku`/`fv_image_timestamp`, `conditional_offer` за спільним контрактом. Прибрати Varus з провайдера zakaz.ua.
+- [x] 7b.1 S3 для Varus → `providers/varus.py`: `tms_city`/`tms_shop` (`PICKUP`, без darkhub), пошук multisearch з перечитуванням публічної конфігурації, `product_v2` з `sqpp_data_<shop>`, `special_price` лише в межах дат Europe/Kyiv, `qty`/`in_stock`; `url` з `url_path`, `image` зі `sku`/`fv_image_timestamp`, `conditional_offer` за спільним контрактом. Прибрати Varus з провайдера zakaz.ua.
 
 ## 7c. Аврора → історія мережі, наявність у магазині
 
 Залежить від: 6. Демо: після зміни магазину Аврори `/api/history` показує ту саму історію мережі. HITL: ні.
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
-- [ ] 7c.1 S3 для Аврори → `providers/avrora.py`: пошук міста й магазинів у радіусі, картки товарів з ціною в цілих гривнях, `price_scope = chain`, `product_code` для `popup_get_item_in_shops` з добовим кешем; `url`/`image` з картки, `conditional_offer` за спільним контрактом.
-- [ ] 7c.2 S4 «Округлення Аврори» з літеральними Offer Varus і Аврори → для цілих гривень `cheaper_elsewhere` лише якщо різниця більша за 1% і 1 ₴. Сценарій зміни магазину перевіряє незмінність історії `scope_id = *`, але окрему наявність для кожного магазину.
+- [x] 7c.1 S3 для Аврори → `providers/avrora.py`: пошук міста й магазинів у радіусі, картки товарів з ціною в цілих гривнях, `price_scope = chain`, `product_code` для `popup_get_item_in_shops` з добовим кешем; `url`/`image` з картки, `conditional_offer` за спільним контрактом.
+- [x] 7c.2 S4 «Округлення Аврори» з літеральними Offer Varus і Аврори → для цілих гривень `cheaper_elsewhere` лише якщо різниця більша за 1% і 1 ₴. Сценарій зміни магазину перевіряє незмінність історії `scope_id = *`, але окрему наявність для кожного магазину.
 
 ## 7d. EVA → онлайн-видача
 

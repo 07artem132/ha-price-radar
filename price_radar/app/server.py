@@ -266,7 +266,7 @@ def create_app(
         if browser is not None:
             app[BROWSER] = browser
         http = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser)
-        discovery = app[DISCOVERY] = Discovery(database, clock, create_registry(http, clock))
+        discovery = app[DISCOVERY] = Discovery(database, clock, create_registry(http, clock, product_codes=database))
         matching = app[MATCHING] = Matching(database, discovery, clock)
         app[SCHEDULER] = Scheduler(database, discovery, matching, clock, scan_times)
 
