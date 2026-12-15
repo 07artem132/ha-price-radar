@@ -9,6 +9,7 @@ from typing import Literal, Protocol
 Coordinates = tuple[float, float]
 Stock = Literal["in_stock", "running_out", "out_of_stock", "unknown"]
 PriceScope = Literal["store", "chain"]
+PickupMode = Literal["shelf", "online_pickup"]
 ErrorKind = Literal["paused", "blocked", "format_changed", "unavailable"]
 
 
@@ -34,7 +35,7 @@ class Store:
     lat: float
     lon: float
     city: str | None = None
-    pickup_mode: Literal["shelf", "online_pickup"] = "shelf"
+    pickup_mode: PickupMode = "shelf"
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +60,7 @@ class Offer:
     stock_qty: Decimal | None = None
     category: str | None = None
     conditional_offer: str | None = None
+    pickup_mode: PickupMode = "shelf"
 
     @property
     def product_key(self) -> str:

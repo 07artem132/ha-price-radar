@@ -1,0 +1,7 @@
+{
+  "statusCode": 200,
+  "data": [
+    {"type": "місто", "ref": "e718a680-4b33-11e4-ab6d-005056801329", "orders_count": "256806"},
+    {"type": "село", "ref": "0db2df4b-4b3a-11e4-ab6d-005056801329", "orders_count": "0"}
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "statusCode": 200,
+  "data": {
+    "shipping_methods": [
+      {"code": "pickup_pickup", "title": "Точки видачі EVA.UA", "min_price": 69, "min_shipping_price": 499},
+      {"code": "novaposhta_warehouse", "min_price": 99, "min_shipping_price": 1099}
+    ],
+    "shipping_time_info": "Термiн доставки: Зазвичай 2-7 днiв"
+  }
+}
