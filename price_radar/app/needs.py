@@ -9,6 +9,7 @@ from pathlib import Path
 from .providers.base import Offer
 
 _WORDS = re.compile(r"[^\W_]+")
+_TODO_AMOUNT = re.compile(r"(?<!\S)(?:[xх×]\s*\d+|\d+(?:[.,]\d+)?\s*(?:шт\.?|кг|г|мл|л))(?!\S)")
 _APOSTROPHES = str.maketrans("", "", "'’‘ʼ`")
 _STOP_WORDS = frozenset({"і", "й", "та", "з", "зі", "із", "в", "у", "для", "на"})
 _DICTIONARY = json.loads((Path(__file__).with_name("data") / "stems.json").read_text(encoding="utf-8"))
@@ -26,6 +27,10 @@ class NeedQuery:
         words = [word for word in _words(self.title) if word not in _STOP_WORDS]
         self.normalized = " ".join(words)
         self._needles = [_STEMS.get(word, (word, ())) for word in dict.fromkeys(words)]
+
+    @classmethod
+    def from_todo(cls, summary: str) -> "NeedQuery":
+        return cls(_TODO_AMOUNT.sub(" ", summary.lower()))
 
     def matches(self, title: str) -> bool:
         words = _words(title)

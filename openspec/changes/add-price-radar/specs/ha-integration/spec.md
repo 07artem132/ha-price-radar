@@ -82,8 +82,26 @@ Options flow SHALL мати пункти:
 - **WHEN** у todo-список додано «сир»
 - **THEN** протягом хвилини add-on отримує оновлений перелік і створює потребу «сир»
 
+#### Scenario: Пункт змінено без зміни лічильника
+- **WHEN** невиконаний пункт перейменовано або змінено його опис, але кількість невиконаних пунктів лишилася попередньою
+- **THEN** add-on отримує оновлений перелік
+
 ### Requirement: Сервіси
 Інтеграція SHALL реєструвати сервіси: `price_radar.search` (повертає відповідь, `SupportsResponse.ONLY`), `price_radar.add_watch`, `price_radar.remove_watch`, `price_radar.reject_match`, `price_radar.import_receipt` (повертає розпізнані позиції, `SupportsResponse.OPTIONAL`), `price_radar.scan_now`. Після змін списку стеження чи імпорту чека SHALL запитуватись оновлення даних.
+
+`search` приймає `query` і необов’язковий `chain` та повертає `offers` і `errors`. `add_watch` SHALL приймати один із `product_key` (конкретний товар) або `query` (потреба). `remove_watch` і `reject_match` приймають `watch_id`, а `reject_match` також потребує `product_key`. `scan_now` SHALL запускати позачерговий скан, якщо інший ще не триває, і не чекати на його завершення.
+
+#### Scenario: Пошук з автоматизації
+- **WHEN** автоматизація викликає `price_radar.search` з `query` і `response_variable`
+- **THEN** змінна отримує пропозиції та помилки окремих мереж
+
+#### Scenario: Зміна стеження з автоматизації
+- **WHEN** автоматизація викликає `price_radar.add_watch`, `price_radar.reject_match` або `price_radar.remove_watch`
+- **THEN** інтеграція передає зміну до add-on'а та запитує оновлення сенсорів після успіху
+
+#### Scenario: Позачерговий скан з автоматизації
+- **WHEN** автоматизація викликає `price_radar.scan_now` і скану ще немає
+- **THEN** add-on запускає скан, а сенсор останнього скану відображає його час після наступного оновлення
 
 #### Scenario: Імпорт чека з автоматизації
 - **WHEN** викликано `price_radar.import_receipt` з `url: https://check.checkbox.ua/<uuid>`

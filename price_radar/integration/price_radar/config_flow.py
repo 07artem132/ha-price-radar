@@ -2,6 +2,7 @@
 
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.components.todo.const import DOMAIN as TODO_DOMAIN
 from homeassistant.const import CONF_URL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import section
@@ -11,10 +12,14 @@ from yarl import URL
 
 from .client import AddonError, addon_url, async_get_client
 from .const import (
-    CONF_CHAINS, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_TARGET, CONF_QUIET_HOURS,
-    CONF_RADIUS_KM, DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DOMAIN, NAME,
+    CONF_CHAINS, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_TARGET, CONF_PICKUP_TODO_ENTITY, CONF_QUIET_HOURS,
+    CONF_RADIUS_KM, CONF_TODO_ENTITY, DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DOMAIN, NAME,
 )
 from .notifications import default_notify_target
+
+
+def _todo_selection(key: str, value: str | None) -> vol.Optional:
+    return vol.Optional(key, description={"suggested_value": value} if value else None)
 
 
 def _settings_schema(hass: HomeAssistant, chains: list[dict], options: dict) -> vol.Schema:
@@ -46,6 +51,12 @@ def _settings_schema(hass: HomeAssistant, chains: list[dict], options: dict) -> 
         vol.Optional(CONF_QUIET_HOURS, default=hours): section(vol.Schema({
             vol.Required(key, default=value): selector.TimeSelector() for key, value in hours.items()
         })),
+        _todo_selection(CONF_TODO_ENTITY, options.get(CONF_TODO_ENTITY)): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=TODO_DOMAIN),
+        ),
+        _todo_selection(CONF_PICKUP_TODO_ENTITY, options.get(CONF_PICKUP_TODO_ENTITY)): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=TODO_DOMAIN),
+        ),
     })
 
 
@@ -119,7 +130,9 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
     async def async_step_init(self, user_input=None):
         entry = self.config_entry
         if user_input is not None:
-            return self.async_create_entry(data={**entry.options, **user_input})
+            options = {key: value for key, value in entry.options.items()
+                       if key not in (CONF_TODO_ENTITY, CONF_PICKUP_TODO_ENTITY)}
+            return self.async_create_entry(data={**options, **user_input})
         try:
             chains = await async_get_client(self.hass, entry.data[CONF_URL]).async_chains()
         except AddonError:

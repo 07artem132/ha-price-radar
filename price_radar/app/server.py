@@ -262,6 +262,29 @@ async def _delete_watch(request: web.Request) -> web.Response:
     return web.Response(status=204)
 
 
+async def _shopping(request: web.Request) -> web.Response:
+    try:
+        data = await request.json()
+    except ValueError:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    if not isinstance(data, dict) or not isinstance(items := data.get("items"), list):
+        return web.json_response({"error": "invalid_shopping_items"}, status=400)
+    needs = {}
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(summary := item.get("summary"), str):
+            return web.json_response({"error": "invalid_shopping_items"}, status=400)
+        description = item.get("description")
+        if description is not None and not isinstance(description, str):
+            return web.json_response({"error": "invalid_shopping_items"}, status=400)
+        if description and "price_radar:plan:" in description:
+            continue
+        need = NeedQuery.from_todo(summary)
+        if need.normalized:
+            needs.setdefault(need.normalized, need.title)
+    await request.app[DATABASE].sync_shopping(needs, request.app[CLOCK].now())
+    return web.Response(status=204)
+
+
 async def _history(request: web.Request) -> web.Response:
     product_key = request.query.get("product_key", "")
     chain, _, ref = product_key.partition(":")
@@ -359,6 +382,7 @@ def create_app(
         web.get("/api/watchlist", _watchlist),
         web.post("/api/watchlist", _add_watch),
         web.post("/api/watchlist/{id}/reject", _reject_watch_match),
+        web.post("/api/shopping", _shopping),
         web.delete("/api/watchlist/{id}", _delete_watch),
         web.get("/api/history", _history),
         web.get("/api/deals", _deals),

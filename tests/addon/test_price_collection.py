@@ -201,8 +201,14 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert fake["evaluation"]["real_pct"] == 5
     assert "inflated_old_price" in fake["evaluation"]["flags"]
 
+    history_params = {"product_key": watch["product_key"]}
+    history = await request(client, "GET", "/api/history", params=history_params)
     await request(client, "DELETE", f"/api/watchlist/{watch['id']}", status=204)
     assert await request(client, "GET", "/api/deals") == empty
+    assert await request(client, "GET", "/api/watchlist") == []
+    assert await request(client, "GET", "/api/history", params=history_params) == history
+    revived = await request(client, "POST", "/api/watchlist", json=history_params)
+    assert (revived["id"], revived["sources"]) == (watch["id"], ["manual"])
 
 
 async def test_active_scan_rejects_overlap_and_isolates_provider_failure(open_client, postgres_dsn, clock):

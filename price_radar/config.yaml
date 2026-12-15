@@ -1,5 +1,5 @@
 name: Ціновий радар
-version: "0.3.0"
+version: "0.4.0"
 slug: price_radar
 description: Історія цін і справді вигідні пропозиції в магазинах поруч
 url: https://github.com/07artem132/ha-price-radar

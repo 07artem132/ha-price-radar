@@ -1,0 +1,49 @@
+search:
+  fields:
+    query:
+      required: true
+      example: гречка
+      selector:
+        text:
+    chain:
+      example: metro
+      selector:
+        text:
+
+add_watch:
+  fields:
+    product_key:
+      example: metro:04820086630382
+      selector:
+        text:
+    query:
+      example: гречка
+      selector:
+        text:
+
+remove_watch:
+  fields:
+    watch_id:
+      required: true
+      example: 1
+      selector:
+        number:
+          min: 1
+          mode: box
+
+reject_match:
+  fields:
+    watch_id:
+      required: true
+      example: 1
+      selector:
+        number:
+          min: 1
+          mode: box
+    product_key:
+      required: true
+      example: metro:04820086630382
+      selector:
+        text:
+
+scan_now: {}

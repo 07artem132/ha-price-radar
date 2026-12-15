@@ -387,11 +387,44 @@ class Database:
             watch = await connection.fetchrow("""
                 INSERT INTO watches (kind, title, query_norm, created_at)
                 VALUES ('need', $1, $2, $3)
-                ON CONFLICT (query_norm) DO UPDATE SET dismissed = false
+                ON CONFLICT (query_norm) DO UPDATE SET dismissed = false, dismissed_in_todo = NULL
                 RETURNING id, kind, title, product_key
                 """, title, query_norm, now,
             )
             return await self._manual_watch_source(connection, watch, now)
+
+    async def _lock_watch_lifecycle(self, connection: asyncpg.Connection) -> None:
+        await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('watches'))", self._schema)
+
+    async def sync_shopping(self, needs: Mapping[str, str], now: datetime) -> None:
+        queries = list(needs)
+        async with self._connection() as connection, connection.transaction():
+            await self._lock_watch_lifecycle(connection)
+            # Після зникнення видалену потребу можна відновити наступною появою в todo.
+            await connection.execute("""
+                UPDATE watches SET dismissed_in_todo = false
+                WHERE dismissed_in_todo IS TRUE AND NOT (query_norm = ANY($1::text[]))
+                """, queries,
+            )
+            await connection.execute("""
+                DELETE FROM watch_sources ws USING watches w
+                WHERE ws.watch_id = w.id AND ws.source = 'todo' AND NOT (w.query_norm = ANY($1::text[]))
+                """, queries,
+            )
+            if needs:
+                await connection.execute("""
+                    WITH active AS (
+                        INSERT INTO watches (kind, title, query_norm, created_at)
+                        SELECT 'need', title, query, $3
+                        FROM unnest($1::text[], $2::text[]) AS incoming(query, title)
+                        ON CONFLICT (query_norm) DO UPDATE SET dismissed = false, dismissed_in_todo = NULL
+                        WHERE NOT watches.dismissed OR watches.dismissed_in_todo IS FALSE
+                        RETURNING id
+                    )
+                    INSERT INTO watch_sources (watch_id, source, ref, added_at)
+                    SELECT id, 'todo', '', $3 FROM active ON CONFLICT DO NOTHING
+                    """, queries, list(needs.values()), now,
+                )
 
     async def due_needs(self, before: datetime) -> list[tuple[int, str, str | None, list[str]]]:
         async with self._connection() as connection:
@@ -413,7 +446,9 @@ class Database:
         async with self._connection() as connection, connection.transaction():
             updated = await connection.fetchval("""
                 UPDATE watches SET candidates_checked_at = $3, candidate_unit = $2
-                WHERE id = $1 AND NOT dismissed RETURNING id
+                WHERE id = $1 AND NOT dismissed
+                  AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = watches.id)
+                RETURNING id
                 """, watch_id, unit, now,
             )
             if updated is None:
@@ -439,7 +474,9 @@ class Database:
     async def reject_watch_match(self, watch_id: int, key: str, now: datetime) -> bool:
         async with self._connection() as connection, connection.transaction():
             active = await connection.fetchval("""
-                SELECT id FROM watches WHERE id = $1 AND NOT dismissed FOR UPDATE
+                SELECT id FROM watches WHERE id = $1 AND NOT dismissed
+                  AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = watches.id)
+                FOR UPDATE
                 """, watch_id,
             )
             if active is None:
@@ -477,8 +514,13 @@ class Database:
 
     async def dismiss_watch(self, watch_id: int) -> bool:
         async with self._connection() as connection, connection.transaction():
+            await self._lock_watch_lifecycle(connection)
             found = await connection.fetchval("""
-                UPDATE watches SET dismissed = true WHERE id = $1 AND NOT dismissed RETURNING id
+                UPDATE watches SET dismissed = true, best = NULL,
+                    dismissed_in_todo = (
+                        SELECT true FROM watch_sources WHERE watch_id = $1 AND source = 'todo' LIMIT 1
+                    )
+                WHERE id = $1 AND NOT dismissed RETURNING id
                 """, watch_id,
             )
             if found is not None:
@@ -652,9 +694,10 @@ class Database:
         for deal in deals:
             by_id.setdefault(deal["id"], []).append(deal)
         async with self._connection() as connection, connection.transaction():
+            await self._lock_watch_lifecycle(connection)
             await connection.execute("""
                 UPDATE watches SET best = $1::jsonb -> id::text
-                WHERE best IS NOT NULL OR $1::jsonb ? id::text
+                WHERE NOT dismissed AND (best IS NOT NULL OR $1::jsonb ? id::text)
                 """, best,
             )
             if by_id:
