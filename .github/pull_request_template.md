@@ -17,6 +17,6 @@
 
 ## Перевірки
 - [ ] `openspec validate add-price-radar --strict`
-- [ ] `python -m compileall -q price_radar custom_components`
+- [ ] `python -m compileall -q price_radar`
 - [ ] `pytest -q` у WSL з PostgreSQL: <кількість пройдених / пропущених>
 - [ ] гілка містить свіжий `main`, `ci-ok` зелений

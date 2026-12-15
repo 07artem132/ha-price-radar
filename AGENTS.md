@@ -7,7 +7,7 @@
 2. `openspec/changes/add-price-radar/design.md` — як (D1–D22); D21 — правила тестування, D22 — браузерний транспорт ABKit.
 3. `openspec/changes/add-price-radar/specs/*/spec.md` — поведінка (вимоги SHALL + сценарії). Сценарій = тест.
 4. `openspec/changes/add-price-radar/tasks.md` — зрізи, залежності, порядок.
-5. Глосарій і ADR: до зрізу 0 — `openspec/changes/add-price-radar/glossary.md` і `adr/`; після — `GLOSSARY.md` і `docs/adr/`.
+5. Глосарій і ADR: `GLOSSARY.md` і `docs/adr/`.
 
 Конфлікт між документами: spec > design > tasks. Невідповідність виправляй у тому самому PR (див. «Зміна плану»).
 
@@ -21,7 +21,7 @@
 
 ## Перевірки (перед кожним комітом у PR)
 - `openspec validate add-price-radar --strict`
-- `python -m compileall -q price_radar custom_components`
+- `python -m compileall -q price_radar` (також перевіряє вкладену інтеграцію).
 - `pytest -q` — лише у WSL (`wsl -d Ubuntu -- bash -lc '…'`), ніколи на Windows: `pytest-homeassistant-custom-component` не підтримує Windows. Репозиторій у WSL — `/mnt/e/Аналітика цен`; віртуальне середовище — у домашній теці WSL, не на `/mnt/e`: `UV_PROJECT_ENVIRONMENT=$HOME/.venvs/price-radar`, `uv venv -p 3.13 "$UV_PROJECT_ENVIRONMENT" && uv pip install -p "$UV_PROJECT_ENVIRONMENT" -r requirements-dev.txt`. `uv` — у `~/.local/bin`, тому лише `bash -lc`.
 - PostgreSQL для тестів — у WSL без Docker і sudo: бінарники PostgreSQL 16 з pip-пакета `pgserver` (колеса лише до Python 3.12, тому окремим інструментом). Зріз 0 кладе це в `tools/test-pg.sh start|stop`:
   ```bash
