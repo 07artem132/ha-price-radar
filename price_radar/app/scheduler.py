@@ -87,13 +87,17 @@ class Scheduler:
                 return False
             if not await self._discovery.enabled_chains():
                 return True
-            products = defaultdict(list)
             active = await self._db.active_watch_products()
-            for chain, key, ref, _ in active:
-                products[chain].append((key, ref))
+            due = await self._matching.due_needs()
             observed = []
-            if products:
+            if active or due:
                 stores = await self._discovery.selected_stores(refresh=True)
+                if stores and due:
+                    await self._matching.refresh_needs(stores, due)
+                    active = await self._db.active_watch_products()
+                products = defaultdict(list)
+                for chain, key, ref, _ in active:
+                    products[chain].append((key, ref))
                 results = await asyncio.gather(*(self._scan_store(store, products[store.chain])
                                                  for store in stores if store.chain in products),
                                                return_exceptions=True)
@@ -110,7 +114,7 @@ class Scheduler:
                     active = await self._db.active_watch_products()
             now = self._clock.now()
             await self._db.prune(now)
-            watches = {key: ids for _, key, _, ids in active}
+            watches = {key: units for _, key, _, units in active}
             snapshots, best = await self._snapshots(observed, watches) if observed else ([], {})
             await self._db.finish_scan(now, snapshots, best)
         except DatabaseUnavailable:
@@ -119,15 +123,18 @@ class Scheduler:
             self._lock.release()
         return True
 
-    async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, list[int]]
+    async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, dict[int, str | None]]
                          ) -> tuple[list[dict], dict[int, dict]]:
         settings = await self._db.discovery_settings()
         home = (settings["latitude"], settings["longitude"])
         candidates: dict[int, list[Offer]] = defaultdict(list)
         stores = {}
         for offer, store in observed:
-            for watch_id in watches.get(offer.product_key, ()):
-                candidates[watch_id].append(offer)
+            if (units := watches.get(offer.product_key)) is None:
+                continue
+            for watch_id, unit in units.items():
+                if unit is None or (offer.unit_price is not None and offer.unit_price_unit == unit):
+                    candidates[watch_id].append(offer)
             stores[(offer.chain, offer.store_id)] = store
 
         snapshots = []
