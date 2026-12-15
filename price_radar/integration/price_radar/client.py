@@ -30,6 +30,21 @@ class AddonClient:
         except (ClientError, TimeoutError, ValueError) as error:
             raise AddonError("cannot_connect") from error
 
+    async def async_media(
+        self, path: str, content_type: str, *, params: dict[str, str] | None,
+    ) -> tuple[int, bytes]:
+        try:
+            async with self._session.get(
+                self._url + path, params=params, timeout=ClientTimeout(total=60), allow_redirects=False,
+            ) as response:
+                if response.status in (400, 404, 503):
+                    return response.status, b""
+                if response.status != 200 or response.content_type != content_type:
+                    raise AddonError("invalid_media")
+                return 200, await response.read()
+        except (ClientError, TimeoutError) as error:
+            raise AddonError("cannot_connect") from error
+
     async def async_health(self) -> dict:
         health = await self._request("GET", "/health")
         if (not isinstance(health, dict) or type(health.get("api_version")) is not int
