@@ -6,14 +6,18 @@ import os
 from contextlib import suppress
 from pathlib import Path
 
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 
 from .clock import Clock
-from .db import MIGRATIONS, Database
+from .db import MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
+from .discovery import Discovery, InvalidSettings
+from .http import AiohttpTransport, HttpClient, Transport
+from .providers import create_registry
 
 API_VERSION = 1
 PORT = 8097
 DATABASE = web.AppKey("database", Database)
+DISCOVERY = web.AppKey("discovery", Discovery)
 
 
 async def _database_context(app: web.Application):
@@ -28,17 +32,42 @@ async def _database_context(app: web.Application):
 
 async def _health(request: web.Request) -> web.Response:
     database = request.app[DATABASE]
-    await database.check_ready()
+    pauses = {}
+    if await database.check_ready():
+        with suppress(DatabaseUnavailable):
+            pauses = await database.active_host_pauses()
     return web.json_response({
         "api_version": API_VERSION,
         "database": database.state,
         "schema_version": database.schema_version,
+        "providers": request.app[DISCOVERY].errors,
+        "host_pauses": {host: {"until": pause.until.isoformat(), "step": pause.step}
+                        for host, pause in pauses.items()},
     })
 
 
 async def _chains(request: web.Request) -> web.Response:
-    # Підтримуваних мереж ще немає: реєстр додається разом з провайдерами.
-    return web.json_response([])
+    return web.json_response([{"id": chain.id, "name": chain.name}
+                              for chain in request.app[DISCOVERY].registry.values()])
+
+
+async def _settings(request: web.Request) -> web.Response:
+    try:
+        update = await request.json()
+    except ValueError:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    try:
+        return web.json_response(await request.app[DISCOVERY].update(update))
+    except InvalidSettings as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+
+
+async def _stores(request: web.Request) -> web.Response:
+    discovery = request.app[DISCOVERY]
+    chain = request.query.get("chain") or None
+    if chain is not None and chain not in discovery.registry:
+        return web.json_response({"error": "invalid_chain"}, status=400)
+    return web.json_response(await discovery.stores(chain, all_stores=request.query.get("all") == "true"))
 
 
 async def _watchlist(request: web.Request) -> web.Response:
@@ -50,19 +79,39 @@ async def _watchlist(request: web.Request) -> web.Response:
 async def _require_database(request: web.Request, handler):
     if request.path not in {"/health", "/api/chains"} and not await request.app[DATABASE].check_ready():
         return web.json_response({"error": "database_unavailable"}, status=503)
-    return await handler(request)
+    try:
+        return await handler(request)
+    except DatabaseUnavailable:
+        return web.json_response({"error": "database_unavailable"}, status=503)
 
 
 def create_app(
     database_url: str, *, schema: str = "price_radar", clock: Clock | None = None,
-    migrations: Path = MIGRATIONS,
+    migrations: Path = MIGRATIONS, transport: Transport | None = None,
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
-    app[DATABASE] = Database(database_url, clock or Clock(), schema=schema, migrations=migrations)
+    clock = clock or Clock()
+    database = app[DATABASE] = Database(database_url, clock, schema=schema, migrations=migrations)
+
+    def configure(app: web.Application, transport: Transport) -> None:
+        http = HttpClient(transport, clock, PostgresPauseStore(database))
+        app[DISCOVERY] = Discovery(database, clock, create_registry(http, clock))
+
+    if transport is not None:
+        configure(app, transport)
+    else:
+        async def _transport_context(app: web.Application):
+            async with ClientSession(timeout=ClientTimeout(total=10)) as session:
+                configure(app, AiohttpTransport(session))
+                yield
+
+        app.cleanup_ctx.append(_transport_context)
     app.cleanup_ctx.append(_database_context)
     app.add_routes([
         web.get("/health", _health),
         web.get("/api/chains", _chains),
+        web.post("/api/settings", _settings),
+        web.get("/api/stores", _stores),
         web.get("/api/watchlist", _watchlist),
     ])
     return app

@@ -1,0 +1,87 @@
+"""Контракт між каталогами мереж і застосунком."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Literal, Protocol
+
+Coordinates = tuple[float, float]
+Stock = Literal["in_stock", "running_out", "out_of_stock", "unknown"]
+PriceScope = Literal["store", "chain"]
+ErrorKind = Literal["paused", "blocked", "format_changed", "unavailable"]
+
+
+class ProviderError(Exception):
+    def __init__(self, kind: ErrorKind, *, until: datetime | None = None) -> None:
+        super().__init__(kind)
+        self.kind = kind
+        self.until = until
+
+    def as_dict(self) -> dict[str, str]:
+        result = {"kind": self.kind}
+        if self.until is not None:
+            result["until"] = self.until.isoformat()
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class Store:
+    chain: str
+    store_id: str
+    name: str
+    address: str
+    lat: float
+    lon: float
+    city: str | None = None
+    pickup_mode: Literal["shelf", "online_pickup"] = "shelf"
+
+
+@dataclass(frozen=True, slots=True)
+class Offer:
+    chain: str
+    store_id: str
+    price_scope: PriceScope
+    product_id: str
+    title: str
+    price: Decimal
+    url: str
+    stock: Stock
+    seen_at: datetime
+    old_price: Decimal | None = None
+    brand: str | None = None
+    size_value: Decimal | None = None
+    size_unit: str | None = None
+    unit_price: Decimal | None = None
+    unit_price_unit: str | None = None
+    ean: str | None = None
+    image: str | None = None
+    stock_qty: Decimal | None = None
+    category: str | None = None
+    conditional_offer: str | None = None
+
+    @property
+    def product_key(self) -> str:
+        return f"{self.chain}:{self.product_id}"
+
+
+class Provider(Protocol):
+    async def stores(self, home: Coordinates, city: str) -> list[Store]: ...
+
+    async def search(self, store: Store, query: str, limit: int) -> list[Offer]: ...
+
+    async def fetch_offer(self, store: Store, product_ref: str) -> Offer | None: ...
+
+    async def availability(self, store: Store, offers: Sequence[Offer]) -> dict[str, Stock]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Chain:
+    id: str
+    name: str
+    price_scope: PriceScope
+    catalog: str
+    provider: Provider
+
+
+Registry = dict[str, Chain]

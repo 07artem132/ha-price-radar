@@ -1,0 +1,15 @@
+{
+  "city": "Київ",
+  "stores": [
+    {
+      "chain": "megamarket",
+      "store_id": "482676003",
+      "name": "MEGAMARKET Podol Kyiv DRIVE",
+      "address": "Hlybochytska, 44/4",
+      "distance_km": 2.131,
+      "manual": false,
+      "pickup_mode": "shelf"
+    }
+  ],
+  "missing": ["novus"]
+}

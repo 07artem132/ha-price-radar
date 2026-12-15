@@ -73,7 +73,7 @@ Add-on SHALL отримувати ціни з шести провайдерів 
 
 ### Requirement: Наявність товару в магазині
 Кожен Offer SHALL мати поле `stock` зі значенням `in_stock`, `running_out`, `out_of_stock` або `unknown`, визначеним для конкретного магазину, і `stock_qty` — числовий залишок, якщо джерело його дає (Сільпо, Varus, EVA), інакше `null`:
-- zakaz.ua: `in_stock=false` або `available_for_cart=false` → `out_of_stock`; `verbose_stock="running_out"` → `running_out`; інакше `in_stock`.
+- zakaz.ua: `in_stock=false` або `available_for_cart=false` → `out_of_stock`; `verbose_stock="running_out"` або `"low_stock"` → `running_out`; інакше `in_stock`.
 - Сільпо: `stock` товару у магазині `> 0` → `in_stock`, `0` або товару немає у магазині → `out_of_stock`.
 - АТБ: `GET /shop/shop-store/list-by-city?product_code=&city_id=` повертає лише магазини міста, де товар є. Вибраний магазин є в переліку → `in_stock`, немає → `out_of_stock`, HTTP 404 «Товар не знайдено» → `out_of_stock`. Перелік SHALL кешуватися на добу на (товар, місто).
 - Varus: `sqpp_data_<магазин>.in_stock = false` або `qty = 0` → `out_of_stock`; `qty` 1–2 → `running_out`; інакше `in_stock`.
