@@ -239,7 +239,8 @@ class Matching:
                     await self._db.record_observation(offer, self._clock.now())
                     observed.append((offer, store))
 
-    async def evaluate_groups(self, groups: dict[int, list[Offer]], purchases: dict[int, PurchaseStats]
+    async def evaluate_groups(self, groups: dict[int, list[Offer]],
+                              purchases: dict[int, PurchaseStats] | None = None
                               ) -> dict[int, list[tuple[Offer, Evaluation]]]:
         today = self._clock.today()
         settings = await self._db.discovery_settings()
@@ -247,13 +248,14 @@ class Matching:
         histories = {}
         results = {}
         for group, offers in groups.items():
+            purchase = purchases.get(group) if purchases is not None else None
             evaluated = []
             for offer in offers:
                 scope = offer.product_key, offer.scope_id
                 if scope not in histories:
                     histories[scope] = await self._db.history(*scope, today)
                 result = evaluate(offer, histories[scope], today=today, min_real_discount=threshold,
-                                  peers=offers, chain_names=self._names, purchase=purchases.get(group))
+                                  peers=offers, chain_names=self._names, purchase=purchase)
                 evaluated.append((offer, result))
             results[group] = evaluated
         return results

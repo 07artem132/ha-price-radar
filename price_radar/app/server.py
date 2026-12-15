@@ -162,7 +162,7 @@ async def _compare(request: web.Request) -> web.Response:
     if found is None:
         return web.json_response({"error": "product_not_found"}, status=404)
     offers, errors = found
-    evaluated = (await matching.evaluate_groups({0: offers}, {}))[0] if offers else []
+    evaluated = (await matching.evaluate_groups({0: offers}))[0] if offers else []
     return web.json_response({"offers": [{**offer_payload(offer), "evaluation": evaluation_payload(evaluation)}
                                          for offer, evaluation in evaluated], "errors": errors})
 
