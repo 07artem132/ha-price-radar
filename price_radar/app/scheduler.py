@@ -4,9 +4,10 @@ import asyncio
 from collections import defaultdict
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 
-from .analysis import best_offer
+from .analysis import Evaluation, best_offer
 from .clock import KYIV, Clock
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
@@ -14,7 +15,7 @@ from .geo import distance_km
 from .matching import Matching
 from .messages import deal_id, messages
 from .payloads import evaluation_payload, offer_payload
-from .providers.base import Offer, ProviderError, Store
+from .providers.base import Offer, ProviderError, Stock, Store
 
 DEFAULT_TIMES = (time(8), time(18))
 
@@ -139,7 +140,7 @@ class Scheduler:
 
         snapshots = []
         winners = {}
-        for watch_id, evaluated in (await self._matching.evaluate_groups(candidates)).items():
+        for watch_id, evaluated in (await self._confirm_deal_stock(candidates, stores)).items():
             best = best_offer(evaluated)
             if best is not None:
                 winners[watch_id] = {**offer_payload(best[0]), "evaluation": evaluation_payload(best[1]),
@@ -147,8 +148,10 @@ class Scheduler:
             fake = max((item for item in evaluated if item[1].verdict == "fake"),
                        key=lambda item: item[1].claimed_pct, default=None)
             selected = [fake] if fake else []
-            if best is not None and best[1].verdict in ("great", "good"):
-                selected.append(best)
+            available = best_offer(item for item in evaluated
+                                   if item[1].verdict in ("great", "good") and item[0].stock in ("in_stock", "running_out"))
+            if available is not None:
+                selected.append(available)
             for offer, evaluation in selected:
                 store = stores[(offer.chain, offer.store_id)]
                 chain_name = self._discovery.registry[offer.chain].name
@@ -158,6 +161,46 @@ class Scheduler:
                                   "evaluation": evaluation_payload(evaluation), "habitual": False, "chain_name": chain_name,
                                   "purchase": None, "message": message, "message_parts": parts})
         return snapshots, winners
+
+    async def _confirm_deal_stock(self, candidates: dict[int, list[Offer]], stores: dict[tuple[str, str], Store]
+                                  ) -> dict[int, list[tuple[Offer, Evaluation]]]:
+        evaluated = await self._matching.evaluate_groups(candidates)
+        checked = set()
+
+        async def check(store: Store, offers: list[Offer]) -> dict[str, Stock]:
+            started = self._clock.now()
+            provider = self._discovery.registry[store.chain].provider
+            try:
+                stocks = await provider.availability(store, offers)
+            except ProviderError as exc:
+                self._discovery.record_provider_result(store.chain, exc)
+                return {}
+            await self._db.record_availability(store.store_id, {k: (s, None) for k, s in stocks.items()
+                                                                if s != "unknown"}, started)
+            return stocks
+
+        # Після вилучення відсутнього з порівняння інший товар може стати вигідним кандидатом.
+        while True:
+            pending: dict[tuple[str, str], list[Offer]] = defaultdict(list)
+            for group in evaluated.values():
+                for offer, evaluation in group:
+                    key = offer.product_key
+                    if offer.stock == "unknown" and evaluation.verdict in ("great", "good") and key not in checked:
+                        pending[(offer.chain, offer.store_id)].append(offer)
+                        checked.add(key)
+            if not pending:
+                return evaluated
+
+            resolved = {key: stock for result in await asyncio.gather(
+                *(check(stores[location], offers) for location, offers in pending.items())
+            ) for key, stock in result.items() if stock != "unknown"}
+            if not resolved:
+                return evaluated
+            changed = {watch_id: [replace(offer, stock=resolved[offer.product_key], stock_qty=None)
+                                  if offer.product_key in resolved else offer for offer in offers]
+                       for watch_id, offers in candidates.items() if any(o.product_key in resolved for o in offers)}
+            candidates.update(changed)
+            evaluated.update(await self._matching.evaluate_groups(changed))
 
     async def _scan_store(self, store: Store, products: list[tuple[str, str]]
                           ) -> tuple[list[tuple[Offer, Store]], str | None]:
