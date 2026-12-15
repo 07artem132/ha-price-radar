@@ -1,0 +1,8 @@
+aiohttp>=3.12,<4
+asyncpg>=0.30,<1
+pillow
+pytest-asyncio
+pytest-homeassistant-custom-component==0.13.277
+# Версія aiodns у Home Assistant 2025.9 несумісна з pycares 5.
+pycares<5
+tzdata

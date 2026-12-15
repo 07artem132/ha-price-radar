@@ -1,0 +1,28 @@
+name: Ціновий радар
+version: "0.1.0"
+slug: price_radar
+description: Історія цін і справді вигідні пропозиції в магазинах поруч
+url: https://github.com/07artem132/ha-price-radar
+arch: [amd64]
+init: false
+startup: application
+boot: auto
+discovery: [price_radar]
+homeassistant_api: true
+map:
+  - type: homeassistant_config
+    read_only: false
+    path: /homeassistant
+options:
+  install_integration: true
+  database_url: ""
+  scan_times: ["08:00", "18:00"]
+  browser_fallback: true
+  log_level: info
+schema:
+  install_integration: bool
+  database_url: password?
+  scan_times:
+    - match(^([01][0-9]|2[0-3]):[0-5][0-9]$)
+  browser_fallback: bool
+  log_level: list(debug|info|warning|error)

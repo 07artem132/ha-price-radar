@@ -1,0 +1,10 @@
+ARG BUILD_FROM=ghcr.io/home-assistant/base:3.22
+FROM ${BUILD_FROM}
+
+RUN apk add --no-cache python3 py3-aiohttp py3-asyncpg py3-pillow font-dejavu tzdata
+
+COPY app /app
+COPY integration /integration
+COPY run.sh /run.sh
+RUN chmod +x /run.sh
+CMD ["/run.sh"]
