@@ -1,0 +1,192 @@
+"""Публічний каталог і ціни вибраного магазину Сільпо."""
+
+import logging
+from collections.abc import Sequence
+from datetime import datetime
+from decimal import Decimal
+from math import isfinite
+from urllib.parse import quote
+
+from aiohttp import ClientError
+
+from ..clock import Clock
+from ..http import HostBlocked, HostPaused, HttpClient
+from ..normalize import gtin13, normalize
+from .base import Coordinates, Offer, ProviderError, Stock, Store
+
+LOGGER = logging.getLogger(__name__)
+_BRANCHES = "https://sf-ecom-api.silpo.ua/v1/uk/branches"
+_DEFAULT_BRANCH = "00000000-0000-0000-0000-000000000000"
+_CONTROL = "молоко"
+_NOT_FOUND = object()
+
+
+def _items(data: object) -> list:
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ProviderError("format_changed")
+    return data["items"]
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError
+    return value
+
+
+def _coordinate(value: object, maximum: int) -> float:
+    coord = float(value)
+    if not isfinite(coord) or not -maximum <= coord <= maximum:
+        raise ValueError
+    return coord
+
+
+def _store(row: dict) -> Store | None:
+    if row["hasPickup"] is not True:
+        return None
+    return Store(
+        chain="silpo", store_id=_text(row["branchId"]), name="Сільпо", address=_text(row["addressFull"]),
+        lat=_coordinate(row["latitude"], 90), lon=_coordinate(row["longitude"], 180), city=_text(row["cityFull"]),
+    )
+
+
+def _quantity(value: object) -> Decimal:
+    if type(value) not in (int, float):
+        raise ValueError
+    number = Decimal(str(value))
+    if not number.is_finite() or number < 0:
+        raise ValueError
+    return number
+
+
+def _conditional_offer(row: dict) -> str | None:
+    terms = []
+    for offer in row.get("specialPrices") or ():
+        if offer.get("type") == "from":
+            count = offer["count"]
+            if type(count) is not int or count < 2:
+                raise ValueError
+            terms.append(f"від {count} шт — {_quantity(offer['price']):.2f} ₴")
+    return "; ".join(terms) or None
+
+
+def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
+    if row["branchId"] != store.store_id:
+        raise ValueError
+    product_id = row["externalProductId"]
+    if type(product_id) is not int or product_id <= 0:
+        raise ValueError
+    title = _text(row["title"])
+    slug = quote(_text(row["slug"]), safe="")
+    icon = row.get("icon")
+    price = _quantity(row["price"])
+    old_price = _quantity(row["oldPrice"]) if row.get("oldPrice") is not None else None
+    stock_qty = _quantity(row["stock"])
+    # Ціна вагового товару вже за кг; displayRatio описує показ ціни за 100 г.
+    weighted = row.get("weighted") is True or row.get("ratio") == "кг"
+    ratio = row.get("displayRatio")
+    if not weighted and isinstance(ratio, str):
+        item = normalize(ratio.replace("*", "×"), price, old_price=old_price)
+        if item.size_value is None:
+            item = normalize(title, price, old_price=old_price)
+    else:
+        item = normalize(title, price, old_price=old_price, weighted=weighted)
+    ean = next((code for barcode in row.get("barcodes") or ()
+                if isinstance(barcode, str) and (code := gtin13(barcode)) is not None), None)
+    return Offer(
+        chain="silpo", store_id=store.store_id, price_scope="store", product_id=str(product_id), title=title,
+        price=item.price, old_price=item.old_price, brand=row.get("brandTitle"), ean=ean,
+        stock="in_stock" if stock_qty else "out_of_stock", stock_qty=stock_qty, seen_at=seen_at,
+        size_value=item.size_value, size_unit=item.size_unit, unit_price=item.unit_price,
+        unit_price_unit=item.unit_price_unit, category=row.get("sectionSlug"), conditional_offer=_conditional_offer(row),
+        url=f"https://silpo.ua/product/{slug}",
+        image=f"https://images.silpo.ua/products/300x300/{quote(icon, safe='')}" if icon else None,
+    )
+
+
+def _products(store: Store) -> str:
+    return f"{_BRANCHES}/{quote(store.store_id, safe='')}/products"
+
+
+class SilpoProvider:
+    def __init__(self, http: HttpClient, clock: Clock) -> None:
+        self._http = http
+        self._clock = clock
+
+    async def _get(self, url: str, *, params=None, allow_not_found: bool = False):
+        try:
+            response = await self._http.request("GET", url, params=params)
+        except HostPaused as exc:
+            raise ProviderError("paused", until=exc.until) from exc
+        except HostBlocked as exc:
+            raise ProviderError("blocked", until=exc.until) from exc
+        except (ClientError, OSError) as exc:
+            raise ProviderError("unavailable") from exc
+        if response.status == 404 and allow_not_found:
+            return _NOT_FOUND
+        if not 200 <= response.status < 300:
+            raise ProviderError("unavailable")
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise ProviderError("format_changed") from exc
+
+    async def stores(self, home: Coordinates, city: str) -> list[Store]:
+        rows = _items(await self._get(_BRANCHES))
+        try:
+            return [store for row in rows if (store := _store(row)) is not None]
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ProviderError("format_changed") from exc
+
+    async def catalog_ready(self, store: Store) -> bool:
+        rows = _items(await self._get(_products(store), params={"search": _CONTROL, "limit": 1}))
+        if not rows:
+            return False
+        row = rows[0]
+        if not isinstance(row, dict) or row.get("branchId") != store.store_id:
+            raise ProviderError("format_changed")
+        return True
+
+    async def _require_catalog(self, store: Store) -> None:
+        if not await self.catalog_ready(store):
+            raise ProviderError("unavailable")
+
+    async def search(self, store: Store, query: str, limit: int) -> list[Offer]:
+        if limit <= 0:
+            return []
+        rows = _items(await self._get(_products(store), params={"search": query, "limit": limit}))
+        if not rows:
+            if query == _CONTROL:
+                raise ProviderError("unavailable")
+            await self._require_catalog(store)
+            return []
+        seen_at = self._clock.now()
+        results = []
+        invalid = 0
+        for row in rows:
+            try:
+                results.append(_offer(store, row, seen_at))
+            except (AttributeError, KeyError, TypeError, ValueError):
+                invalid += 1
+            if len(results) == limit:
+                break
+        if invalid:
+            LOGGER.warning("Пропущено записи Сільпо з невідомим форматом: %d", invalid)
+        if not results:
+            raise ProviderError("format_changed")
+        return results
+
+    async def fetch_offer(self, store: Store, product_ref: str) -> Offer | None:
+        # API приймає і slug, і стабільний externalProductId.
+        row = await self._get(f"{_products(store)}/{quote(product_ref, safe='')}", allow_not_found=True)
+        if row is _NOT_FOUND or (isinstance(row, dict) and row.get("branchId") == _DEFAULT_BRANCH):
+            # Ціну резервного каталогу не можна записувати як ціну магазину.
+            await self._require_catalog(store)
+            return None
+        try:
+            return _offer(store, row, self._clock.now())
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ProviderError("format_changed") from exc
+
+    async def availability(self, store: Store, offers: Sequence[Offer]) -> dict[str, Stock]:
+        return {offer.product_key: offer.stock for offer in offers
+                if (offer.chain, offer.store_id) == (store.chain, store.store_id)}
