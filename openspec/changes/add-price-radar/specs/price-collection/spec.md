@@ -14,7 +14,7 @@ Add-on SHALL отримувати ціни з шести провайдерів 
 - АТБ: HTML `atbmarket.com/sch?query=`; `data-productid`, `product-price__top` (ціна), `product-price__bottom` (стара ціна), одиниця з `product-price__unit`. Перед запитами SHALL встановлюватися магазин сесії так само, як це робить сайт для самовивозу: `POST /site/setdelivery` з `delivery=0`, `user_store=<id магазину>`, `cityid` і CSRF-токеном сторінки. Без вибору магазину сайт показує ціни інтернет-магазину, які на 3–5% вищі за магазинні.
 - Аврора: HTML `avrora.ua/index.php?dispatch=products.search&q=&items_per_page=48`; картки `ty-grid-list__item` з `data-product-id`, першим `href` (сторінка товару), `alt` (назва), `sec_discounted_price_<id>` (ціна в цілих гривнях), `sec_list_price_<id>` (стара ціна). Пошук не залежить від магазину; `store_id` — вибраний магазин Аврори.
 - Varus: id товарів з пошуку `api.multisearch.io` (`fields=id`; ключ `id` SHALL перечитуватися з конфігурації фронтенду сайту, якщо збережений ключ перестав працювати), далі `varus.ua/api/catalog/vue_storefront_catalog_2/product_v2/_search` з фільтром `id in [...]` і `_source_include`, що містить `sqpp_data_<id магазину>`. З `sqpp_data_<id магазину>`: якщо `special_price > 0` і сьогодні (Europe/Kyiv) в межах `special_price_from_date`…`special_price_to_date` (відсутня межа — без обмеження з цього боку) → `price = special_price`, `old_price = price`; інакше `price = price`, `old_price = null`. Ціни SHALL братися з даних вибраного магазину, а не з `sqpp_data_region_default`.
-- EVA: id з `search.eva.ua/?id=<ключ>&query=&lang=uk&limit=` (ключ `id` SHALL перечитуватися з конфігурації фронтенду `eva.ua`, як у Varus), деталі `api.eva.ua/v1/ua/api/products/<id>` із заголовками `Origin`/`Referer: https://eva.ua`; `price = final_price`, `old_price = price`, якщо `final_price < price`, інакше `null`; фасування з назви або характеристики «Об'єм»/«Вага». `store_id` — вибраний магазин EVA. Add-on SHALL звертатися лише до JSON API, а не до сторінок `eva.ua`, і SHALL не виконувати JavaScript-перевірки Cloudflare.
+- EVA: id з `search.eva.ua/?id=<ключ>&query=&lang=uk&limit=&fields=id&categories=0`, деталі `api.eva.ua/v1/ua/api/products/<id>` із заголовками `Origin`/`Referer: https://eva.ua`; `price = final_price`, `old_price = price`, якщо `final_price < price`, інакше `null`; фасування з назви або характеристики «Об'єм»/«Вага». `store_id` — вибраний магазин EVA; `/api/search` SHALL показувати `pickup_mode = "online_pickup"`. Add-on SHALL отримувати дані каталогу лише з JSON API. Якщо пошук відхилив ідентифікатор (401/404), add-on SHALL перечитати `multisearch.projectId` з публічної конфігурації фронтенду та повторити пошук лише з новим id. Add-on SHALL не виконувати JavaScript-перевірки Cloudflare.
 
 #### Scenario: Ціни конкретного магазину АТБ
 - **WHEN** для мережі `atb` вибрано магазин з id 1262
@@ -40,9 +40,9 @@ Add-on SHALL отримувати ціни з шести провайдерів 
 - **WHEN** `products/1354171` повертає `name` «Шампунь … 200 мл», `price: 330`, `final_price: 247`, `stock: {is_in_stock: true, qty: 1299}`
 - **THEN** Offer має `product_key = "eva:1354171"`, `price_scope = "chain"`, `price = 247.00`, `old_price = 330.00`, `stock = "in_stock"`, `size_value = 200`, `size_unit = "ml"`
 
-#### Scenario: API EVA вимагає перевірку
-- **WHEN** `api.eva.ua` відповідає 403 з `cf-mitigated: challenge`, а в браузерному рушії перевірка проходить
-- **THEN** пропозиції EVA оновлюються через браузерний транспорт, а `/health` показує для `api.eva.ua` `transport: "browser"`
+#### Scenario: API EVA відхиляє запит
+- **WHEN** `api.eva.ua` відповідає 403 (навіть з `cf-mitigated: challenge`) або 418
+- **THEN** add-on ставить хост на паузу без перемикання на браузерний транспорт, а `/health` показує паузу хоста й помилку `paused` для EVA
 
 #### Scenario: Парсинг картки Аврори
 - **WHEN** картка Аврори має `data-product-id="20907"`, `sec_discounted_price_20907` зі значенням 46 і `sec_list_price_20907` зі значенням 56

@@ -121,7 +121,7 @@
 Залежить від: 6. Демо: `/api/search` показує пропозицію EVA з ціною мережі й ознакою онлайн-видачі. HITL: ні.
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
-- [ ] 7d.1 S3 для EVA → `providers/eva.py`: магазини через `settlements`/`stockists`, JSON API з `Origin`/`Referer`, ключ `search.eva.ua` з перечитуванням публічної конфігурації, `price_scope = chain`, `final_price`, `stock.qty`, `shipping-info` з добовим кешем; `url`/`image` з даних товару, `conditional_offer` за спільним контрактом. На 403/418 — пауза й помилка в `/health`, без обходу перевірок.
+- [x] 7d.1 S3 для EVA → `providers/eva.py`: магазини через `settlements`/`stockists`, JSON API з `Origin`/`Referer`, ключ `search.eva.ua` з перечитуванням публічної конфігурації, `price_scope = chain`, `final_price`, `stock.qty`, `shipping-info` з добовим кешем; `url`/`image` з даних товару, `conditional_offer` за спільним контрактом. На 403/418 — пауза й помилка в `/health`, без обходу перевірок.
 
 ## 7e. Київ → шість мереж в одному скані
 
