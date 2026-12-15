@@ -23,9 +23,11 @@ async def request(client, method, path, *, status=200, **kwargs):
         return await response.json() if status != 204 else None
 
 
-async def wait_for_scan(client, since=None):
+async def wait_for_scan(client, since=None, *, clock=None):
     async with asyncio.timeout(3):
         while not (last := (await health(client)).get("last_scan")) or last == since:
+            if clock is not None:
+                clock.advance(timedelta(seconds=1))
             await asyncio.sleep(0.01)
     return last
 
@@ -91,7 +93,8 @@ async def test_search_watch_scans_and_scoped_history(open_client, postgres_dsn, 
     last = await scan(client, clock, last)
     result = await history()
     assert result == {"product_key": key, "price_scope": "store", "scope_id": METRO,
-                      "points": [{"day": "2025-01-20", "price": 90, "old_price": None}]}
+                      "points": [{"day": "2025-01-20", "price": 90, "old_price": None}],
+                      "ref_price": None, "min_price_90d": None, "pre_promo_min": None}
     active, = await request(client, "GET", "/api/watchlist")
     assert (active["best"]["price"], active["best"]["stock"]) == (90, "out_of_stock")
     last_seen = active["best"]["last_seen"]
@@ -125,6 +128,76 @@ async def test_search_watch_scans_and_scoped_history(open_client, postgres_dsn, 
     assert catalog.transport.requests.count(catalog.detail_route(OTHER)) == count
     restored = await request(client, "POST", "/api/watchlist", json={"product_key": key})
     assert restored["id"] == watch["id"]
+
+
+async def test_discount_snapshot_uses_history_and_survives_restart(open_client, postgres_dsn, clock):
+    catalog = Catalogue()
+    client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",))
+    await expect_database(client, "ok")
+    assert await request(client, "GET", "/api/deals") == {"deals": [], "fakes": []}
+    await catalog.settings(client)
+    last = await wait_for_scan(client)
+    watch = await catalog.watch(client, clock)
+    last = await scan(client, clock, last)
+    # Під час оновлення каталогу годинник рухається і між запитами до провайдера.
+    for _ in range(13):
+        clock.advance(timedelta(days=1))
+        await request(client, "POST", "/api/scan")
+        last = await wait_for_scan(client, last, clock=clock)
+    empty = {"deals": [], "fakes": []}
+    assert await request(client, "GET", "/api/deals") == empty
+    history = await request(client, "GET", "/api/history",
+                            params={"product_key": watch["product_key"]})
+    assert len(history["points"]) == 14
+    assert {point["price"] for point in history["points"]} == {100}
+    assert history["ref_price"] == history["min_price_90d"] == 100
+
+    catalog.offer(METRO, price=7990)
+    clock.advance(timedelta(days=1))
+    await request(client, "POST", "/api/scan")
+    last = await wait_for_scan(client, last, clock=clock)
+    snapshot = await request(client, "GET", "/api/deals")
+    deal, = snapshot["deals"]
+    assert snapshot["fakes"] == []
+    assert deal["id"] == f"{watch['product_key']}@{METRO}@79.90"
+    assert deal["watch_id"] == watch["id"]
+    assert deal["evaluation"]["verdict"] == "great"
+    assert deal["evaluation"]["history_days"] == 14
+    assert deal["evaluation"]["ref_price"] == 100
+    assert deal["offer"]["price"] == 79.90
+    assert "79.90 ₴" in deal["message"]
+
+    await client.close()
+    client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",))
+    await expect_database(client, "ok")
+    assert await request(client, "GET", "/api/deals") == snapshot
+    assert (await health(client))["last_scan"] == last
+
+    await catalog.settings(client, min_real_discount=30)
+    last = await scan(client, clock, last)
+    assert await request(client, "GET", "/api/deals") == empty
+    await catalog.settings(client, min_real_discount=15)
+
+    catalog.offer(METRO, price=7990, available_for_cart=False)
+    last = await scan(client, clock, last)
+    assert await request(client, "GET", "/api/deals") == empty
+    catalog.offer(METRO, price=7990)
+    last = await scan(client, clock, last)
+    assert [item["id"] for item in (await request(client, "GET", "/api/deals"))["deals"]] == [deal["id"]]
+    catalog.offer(METRO, status=404)
+    last = await scan(client, clock, last)
+    assert await request(client, "GET", "/api/deals") == empty
+    catalog.offer(METRO, price=9500, discount={"status": True, "old_price": 15000})
+    last = await scan(client, clock, last)
+    snapshot = await request(client, "GET", "/api/deals")
+    assert snapshot["deals"] == []
+    fake, = snapshot["fakes"]
+    assert fake["evaluation"]["verdict"] == "fake"
+    assert fake["evaluation"]["real_pct"] == 5
+    assert "inflated_old_price" in fake["evaluation"]["flags"]
+
+    await request(client, "DELETE", f"/api/watchlist/{watch['id']}", status=204)
+    assert await request(client, "GET", "/api/deals") == empty
 
 
 async def test_active_scan_rejects_overlap_and_isolates_provider_failure(open_client, postgres_dsn, clock):

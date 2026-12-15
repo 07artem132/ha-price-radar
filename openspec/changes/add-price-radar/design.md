@@ -93,7 +93,7 @@ Add-on підключається до зовнішнього сервера Pos
 | `watch_products` | `watch_id`, product_key, role (`self\|match\|candidate\|excluded`), habitual, refreshed_at | PK (`watch_id`, product_key); індекс (product_key); FK → `watches` і products ON DELETE CASCADE |
 | `receipts` | id (`fiscal:<ФН>:<номер>` або `sha256:<hex>`, D9), fiscal_key (null без ФН), hash, imported_at, store_text | PK id; `UNIQUE (hash)`; `UNIQUE (fiscal_key) WHERE fiscal_key IS NOT NULL` — дубль за ФН **або** хешем |
 | `purchases` | id, receipt_id, line_no, day, title, title_norm, title_key (без фасування, для автопотреби), qty, price, total, product_key (null, якщо не розпізнано) | PK id; `UNIQUE (receipt_id, line_no)`; індекси (day), (title_key), (product_key); FK → receipts ON DELETE CASCADE, → products ON DELETE SET NULL |
-| `deal_snapshots` | deal_id, scan_at, payload `jsonb`, first_seen, last_seen | PK deal_id; індекс (last_seen); очищення 30 днів; знімок і `last_scan` пишуться в одній транзакції |
+| `deal_snapshots` (`0005_deal_snapshots.sql`) | deal_id, scan_at, payload `jsonb`, first_seen, last_seen | PK deal_id; індекс (last_seen); очищення 30 днів; знімок і `last_scan` пишуться в одній транзакції; `/api/deals` читає лише знімки останнього завершеного скану |
 | `plans` | plan_id, payload `jsonb`, created_at | PK plan_id; TTL 7 днів |
 | `host_pauses` | host, until, step | PK host |
 | `schema_migrations` | version, applied_at | PK version |

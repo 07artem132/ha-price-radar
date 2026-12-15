@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 import asyncpg
 
+from .analysis import PricePoint
 from .clock import KYIV, Clock
 from .http import HostPause
 from .providers.base import Offer, Store
@@ -22,6 +23,7 @@ CONNECT_TIMEOUT = 5
 COMMAND_TIMEOUT = 15
 ACQUIRE_TIMEOUT = 3
 HISTORY_DAYS = 180
+DEAL_RETENTION = timedelta(days=30)
 CONNECTION_ERRORS = (OSError, TimeoutError, asyncpg.PostgresConnectionError,
                      asyncpg.CannotConnectNowError, asyncpg.InvalidAuthorizationSpecificationError)
 
@@ -333,7 +335,7 @@ class Database:
                 """, product_key, store_id, now,
             )
 
-    async def history(self, product_key: str, scope_id: str, today: date, days: int = HISTORY_DAYS) -> list[dict]:
+    async def history(self, product_key: str, scope_id: str, today: date, days: int = HISTORY_DAYS) -> list[PricePoint]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
                 SELECT day, price, old_price FROM prices
@@ -401,13 +403,14 @@ class Database:
                  {key: row[key] for key in row.keys() if key not in ("id", "kind", "sources")}
                  if row["store_id"] is not None else None) for row in rows]
 
-    async def active_watch_products(self) -> list[tuple[str, str, str]]:
+    async def active_watch_products(self) -> list[tuple[str, str, str, list[int]]]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
-                SELECT DISTINCT p.chain, p.product_key, p.product_id
+                SELECT p.chain, p.product_key, p.product_id, array_agg(w.id ORDER BY w.id)
                 FROM watch_products wp JOIN products p USING (product_key) JOIN watches w ON w.id = wp.watch_id
                 WHERE wp.role <> 'excluded' AND NOT w.dismissed
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
+                GROUP BY p.chain, p.product_key, p.product_id
                 ORDER BY p.chain, p.product_key
                 """,
             )
@@ -417,13 +420,41 @@ class Database:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'last_scan'")
 
-    async def finish_scan(self, now: datetime) -> None:
-        async with self._connection() as connection:
+    async def finish_scan(self, now: datetime, deals: Sequence[dict]) -> None:
+        by_id: dict[str, list[dict]] = {}
+        for deal in deals:
+            by_id.setdefault(deal["id"], []).append(deal)
+        async with self._connection() as connection, connection.transaction():
+            if by_id:
+                await connection.executemany("""
+                    INSERT INTO deal_snapshots (deal_id, scan_at, payload, first_seen, last_seen)
+                    VALUES ($1, $2, $3, $2, $2)
+                    ON CONFLICT (deal_id) DO UPDATE SET scan_at = EXCLUDED.scan_at,
+                        last_seen = EXCLUDED.last_seen, payload = EXCLUDED.payload
+                    """, ((deal_id, now, payload) for deal_id, payload in by_id.items()),
+                )
             await connection.execute("""
                 INSERT INTO settings (key, value) VALUES ('last_scan', $1)
                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
                 """, now.isoformat(),
             )
+
+    async def latest_deals(self) -> list[dict]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT deal
+                FROM deal_snapshots s CROSS JOIN LATERAL jsonb_array_elements(s.payload) AS d(deal)
+                JOIN watches w ON w.id = (d.deal->>'watch_id')::bigint
+                JOIN watch_products wp ON wp.watch_id = w.id
+                    AND wp.product_key = d.deal#>>'{offer,product_key}'
+                WHERE s.scan_at = (SELECT (value#>>'{}')::timestamptz FROM settings WHERE key = 'last_scan')
+                  AND s.last_seen >= $1 AND NOT w.dismissed AND wp.role <> 'excluded'
+                  AND (SELECT value->'chains' FROM settings WHERE key = 'discovery') ? (deal#>>'{offer,chain}')
+                  AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
+                ORDER BY (deal#>>'{evaluation,score}')::numeric DESC, s.deal_id, w.id
+                """, self._clock.now() - DEAL_RETENTION,
+            )
+        return [row["deal"] for row in rows]
 
     async def prune(self, now: datetime) -> None:
         retention = timedelta(days=HISTORY_DAYS)
@@ -431,6 +462,7 @@ class Database:
         oldest_day = now.astimezone(KYIV).date() - retention
         async with self._connection() as connection, connection.transaction():
             await connection.execute("DELETE FROM prices WHERE day <= $1", oldest_day)
+            await connection.execute("DELETE FROM deal_snapshots WHERE last_seen < $1", now - DEAL_RETENTION)
             await connection.execute("""
                 DELETE FROM products p WHERE last_seen < $1
                   AND NOT EXISTS (SELECT FROM watches w WHERE w.product_key = p.product_key)
