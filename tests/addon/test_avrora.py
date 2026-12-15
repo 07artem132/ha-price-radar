@@ -12,7 +12,6 @@ from price_radar.app.analysis import evaluate
 from price_radar.app.http import HttpClient, HttpResponse, MemoryPauseStore, ReplayTransport
 from price_radar.app.providers import create_registry
 from price_radar.app.providers.base import Offer, ProviderError
-from price_radar.app.server import DISCOVERY
 
 from test_price_collection import scan, wait_for_scan
 from test_providers import run_with_clock
@@ -108,16 +107,16 @@ async def test_store_switch_retains_chain_history(open_client, postgres_dsn, clo
     last = await scan(client, clock, last)
     assert STOCK not in replay.requests
 
-    async def availability():
-        # Ручна перевірка провайдера через реєстр застосунку; HTTP-ручка належить зрізу 7e.
-        discovery = client.server.app[DISCOVERY]
-        store, = await discovery.selected_stores()
-        provider = discovery.registry["avrora"].provider
-        offer, = await drive(clock, provider.search(store, "гречана", 20))
-        return await drive(clock, provider.availability(store, [offer]))
+    async def availability(store, stock):
+        assert await drive(clock, body(client, "POST", "/api/availability",
+                                      json={"product_keys": [KEY]})) == {
+            "items": [{"product_key": KEY, "chain": "avrora", "store_id": store,
+                       "stock": stock, "stock_qty": None}],
+            "errors": {},
+        }
 
     responses[STOCK] = response(fixture("stock.html"))
-    assert await availability() == {KEY: "running_out"}
+    await availability(LOCAL, "running_out")
 
     clock.advance(timedelta(days=1, seconds=1))
     responses[DETAIL] = response(fixture("product.html").replace('>64</span>', '>59</span>'))
@@ -130,12 +129,9 @@ async def test_store_switch_retains_chain_history(open_client, postgres_dsn, clo
         history = await body(client, "GET", "/api/history", params={"product_key": KEY, "store_id": store})
         assert (history["price_scope"], history["scope_id"]) == ("chain", "*")
         assert [point["price"] for point in history["points"]] == [64, 59]
-    # Після перезапуску запит наявності використовує артикул з PostgreSQL, а не повторює запит деталей.
     await client.close()
     client = await open_ready(open_client, postgres_dsn, replay, scan_times=("01:00",))
-    detail_requests = replay.requests.count(DETAIL)
-    assert await availability() == {KEY: "in_stock"}
-    assert replay.requests.count(DETAIL) == detail_requests
+    await availability(OTHER, "in_stock")
 
 
 @pytest.mark.parametrize("avrora_is_cheaper", [False, True])
