@@ -28,6 +28,7 @@ MIGRATIONS = Path(__file__).with_name("migrations")
 CONNECT_TIMEOUT = 5
 COMMAND_TIMEOUT = 15
 ACQUIRE_TIMEOUT = 3
+CLOSE_TIMEOUT = 5
 HISTORY_DAYS = 180
 DEAL_RETENTION = timedelta(days=30)
 PLAN_RETENTION = timedelta(days=7)
@@ -174,7 +175,13 @@ class Database:
                 await self._clock.sleep(delay)
                 delay = min(2 * delay, 60)
         finally:
-            self._close_pool()
+            pool, self._pool = self._pool, None
+            if pool is not None:
+                # Дочекатися навіть повернення з'єднань, що триває після скасування скану.
+                try:
+                    await asyncio.wait_for(pool.close(), CLOSE_TIMEOUT)
+                except TimeoutError:
+                    LOGGER.warning("Пул PostgreSQL примусово закрито після вичерпання часу очікування.")
 
     async def wait_ready(self) -> None:
         await self._ready.wait()
