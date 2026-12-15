@@ -6,6 +6,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import timedelta
 
+from .analysis import DEFAULT_MIN_REAL_DISCOUNT
 from .clock import Clock
 from .db import Database, StoreSelection
 from .geo import distance_km, home_city
@@ -21,8 +22,9 @@ class InvalidSettings(ValueError):
 def _settings(current: dict, update: object, registry: Registry) -> tuple[dict, dict[str, str] | None]:
     if not isinstance(update, dict):
         raise InvalidSettings("invalid_settings")
-    settings = {"radius_km": 5, "chains": [], "city_override": None, **current}
-    for key in ("latitude", "longitude", "radius_km", "chains", "city_override"):
+    settings = {"radius_km": 5, "chains": [], "city_override": None,
+                "min_real_discount": DEFAULT_MIN_REAL_DISCOUNT, **current}
+    for key in ("latitude", "longitude", "radius_km", "chains", "city_override", "min_real_discount"):
         if key in update:
             settings[key] = update[key]
     for key, bound in (("latitude", 90), ("longitude", 180)):
@@ -32,6 +34,9 @@ def _settings(current: dict, update: object, registry: Registry) -> tuple[dict, 
     radius = settings["radius_km"]
     if type(radius) not in (int, float) or not 1 <= radius <= 50:
         raise InvalidSettings("invalid_radius")
+    discount = settings["min_real_discount"]
+    if type(discount) not in (int, float) or not 0 <= discount <= 100:
+        raise InvalidSettings("invalid_min_real_discount")
     chains = settings["chains"]
     if not isinstance(chains, list) or any(not isinstance(chain, str) or chain not in registry for chain in chains):
         raise InvalidSettings("invalid_chains")

@@ -1,0 +1,117 @@
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+from price_radar.app.analysis import best_offer, evaluate
+from price_radar.app.messages import deal_id, messages
+from price_radar.app.providers.base import Offer, Store
+
+TODAY = date(2025, 7, 1)
+OFFER = Offer("metro", "42", "store", "123", "Сир 3*200г", Decimal(80),
+              "https://metro.zakaz.ua/uk/products/123/", "in_stock", datetime(2025, 7, 1, tzinfo=UTC))
+
+
+def history(*runs, end=1):
+    result = []
+    for count, price, old_price in reversed(runs):
+        for offset in range(end, end + count):
+            result.append({"day": TODAY - timedelta(days=offset), "price": Decimal(price),
+                           "old_price": Decimal(old_price) if old_price is not None else None})
+        end += count
+    return result[::-1]
+
+
+@pytest.mark.parametrize("runs,price,old,threshold,verdict,ref,real,claimed,required,score", [
+    ([(60, 100, None)], 85, 140, 15, "great", 100, 15, 39.2857,
+     {"lowest_90d", "inflated_old_price", "overstated_discount"}, .30),
+    ([(60, 100, None)], 80, None, 15, "great", 100, 20, None, {"lowest_90d"}, .40),
+    ([(30, 120, None), (15, 129, None)], 109, 199, 10, "fake", 120, 9.1667, 45.2261,
+     {"inflated_old_price", "overstated_discount"}, .183333),
+    ([(60, 80, None), (14, 110, None)], 88, 110, 15, "fake", 80, -10, 20,
+     {"price_hike_before_promo", "overstated_discount"}, 0),
+    ([(10, 99, None), (50, 99, 150)], 99, 150, 15, "fake", 99, 0, 34,
+     {"always_on_sale", "overstated_discount"}, 0),
+    ([(60, 100, None)], 80, 160, 30, "normal", 100, 20, 50,
+     {"inflated_old_price", "overstated_discount"}, .40),
+    ([(60, 100, None)], 80, 160, 15, "great", 100, 20, 50,
+     {"inflated_old_price", "overstated_discount"}, .40),
+    ([(13, 100, None)], 40, 160, 15, "normal", 100, 60, 75, {"short_history"}, 1),
+    ([(14, 100, None)], 40, 160, 15, "great", 100, 60, 75, {"lowest_90d"}, 1),
+    ([(1, 65, None), (45, 100, None)], 80, None, 15, "good", 100, 20, None, set(), .32),
+])
+def test_evaluate_own_history(runs, price, old, threshold, verdict, ref, real, claimed, required, score):
+    points = history(*runs)
+    offer = replace(OFFER, price=Decimal(price), old_price=Decimal(old) if old is not None else None)
+    result = evaluate(offer, points, min_real_discount=threshold, today=TODAY)
+    assert (result.verdict, result.ref_price, result.history_days) == (verdict, ref, len(points))
+    assert float(result.real_pct) == pytest.approx(real, abs=.0001)
+    if claimed is None:
+        assert result.claimed_pct is None
+        assert result.pre_promo_min is None
+        assert "падіння ціни без акції" in " ".join(result.reasons)
+    else:
+        assert float(result.claimed_pct) == pytest.approx(claimed, abs=.0001)
+    assert required <= set(result.flags)
+    assert ("short_history" in result.flags) == (len(points) < 14)
+    if len(points) < 14:
+        assert not {"inflated_old_price", "overstated_discount"} & set(result.flags)
+        assert "мало історії" in " ".join(result.reasons)
+    assert float(result.score) == pytest.approx(score, abs=.000001)
+
+
+def test_90_day_baseline_excludes_today_and_uses_earlier_promo_windows():
+    points = history((1, 1, None), (69, 100, None), (30, 130, None), (60, 80, 130), (1, 2, 130), end=0)
+    offer = replace(OFFER, old_price=Decimal(130))
+    result = evaluate(offer, points, today=TODAY)
+    assert (result.history_days, result.ref_price, result.min_price_90d) == (90, 80, 80)
+    assert result.pre_promo_min == 130
+    assert result.real_pct == 0
+    assert "price_hike_before_promo" in result.flags
+    assert result.verdict == "fake"
+
+
+def test_best_offer_prioritizes_verdict_then_unit_and_pack_price():
+    out = replace(OFFER, price=Decimal(50), unit_price=Decimal(50), stock="out_of_stock")
+    good = replace(OFFER, price=Decimal(65), unit_price=Decimal(65))
+    cheap_pack = replace(OFFER, price=Decimal(60), unit_price=Decimal(120))
+    cheap_unit = replace(OFFER, price=Decimal(79), unit_price=Decimal(79))
+    winner = replace(OFFER, price=Decimal(78), unit_price=Decimal(79))
+    history_100 = history((14, 100, None))
+    candidates = [(offer, evaluate(offer, history_100, today=TODAY))
+                  for offer in (out, cheap_pack, cheap_unit, winner)]
+    candidates.append((good, evaluate(good, history((1, 50, None), (14, 100, None)), today=TODAY)))
+    assert best_offer(candidates)[0] == winner
+
+
+def test_always_on_sale_ignores_days_without_observations():
+    points = history((8, 99, None), end=50) + history((6, 99, 150))
+    result = evaluate(replace(OFFER, price=Decimal(99), old_price=Decimal(150)), points, today=TODAY)
+    assert result.verdict == "fake"
+    assert "always_on_sale" in result.flags
+
+
+def test_messages_explain_amounts_and_keep_structured_and_plain_content_equal():
+    offer = replace(OFFER, price=Decimal(109), old_price=Decimal(199))
+    evaluation = evaluate(offer, history((30, 120, None), (15, 129, None)), today=TODAY)
+    store = Store("metro", "42", "METRO Почайна", "просп. Степана Бандери, 26", 50.49, 30.50)
+    message, parts = messages(offer, evaluation, store, chain_name="METRO", distance_km=4.25)
+    assert message == "".join(part["text"] for part in parts)
+    assert "Сир 3*200г — 109.00 ₴" in message
+    assert "METRO Почайна" in message and store.address in message and "4.25 км" in message
+    assert "реально −9.2% від звичної 120.00 ₴" in message
+    assert "стара ціна 199.00 ₴ не діяла (макс. за 90 днів 129.00 ₴)" in evaluation.reasons
+    assert any(part["style"] == "bold" and "109.00 ₴" in part["text"] for part in parts)
+    assert parts[-1] == {"style": "link", "text": offer.url, "href": offer.url}
+    assert message.splitlines()[-1] == offer.url
+
+
+@pytest.mark.parametrize("scope,price,expected", [
+    ("store", "79.9", "metro:123@42@79.90"),
+    ("store", "74.90", "metro:123@42@74.90"),
+    ("chain", "79.90", "metro:123@*@79.90"),
+])
+def test_deal_identity_depends_on_price_scope_and_price(scope, price, expected):
+    offer = replace(OFFER, price_scope=scope, price=Decimal(price))
+    assert deal_id(offer) == expected
