@@ -11,6 +11,7 @@ from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, web
 
+from .browser import BrowserEngine, BrowserTransport
 from .clock import Clock
 from .db import HISTORY_DAYS, MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery, InvalidSettings
@@ -25,6 +26,7 @@ DATABASE = web.AppKey("database", Database)
 DISCOVERY = web.AppKey("discovery", Discovery)
 SCHEDULER = web.AppKey("scheduler", Scheduler)
 CLOCK = web.AppKey("clock", Clock)
+BROWSER = web.AppKey("browser", BrowserTransport)
 
 
 async def _database_context(app: web.Application):
@@ -71,12 +73,14 @@ def _offer_payload(offer: Offer) -> dict:
 
 async def _health(request: web.Request) -> web.Response:
     database = request.app[DATABASE]
-    pauses = {}
+    pauses, browser_hosts = {}, {}
     last_scan = None
     if await database.check_ready():
         with suppress(DatabaseUnavailable):
             pauses = await database.active_host_pauses()
+            browser_hosts = await database.browser_hosts()
             last_scan = await database.last_scan()
+    browser = request.app.get(BROWSER)
     return web.json_response({
         "api_version": API_VERSION,
         "database": database.state,
@@ -85,6 +89,9 @@ async def _health(request: web.Request) -> web.Response:
         "providers": request.app[DISCOVERY].errors,
         "host_pauses": {host: {"until": pause.until.isoformat(), "step": pause.step}
                         for host, pause in pauses.items()},
+        "hosts": {host: {"transport": "browser", "until": until.isoformat()}
+                  for host, until in browser_hosts.items()},
+        "browser": browser.engine.as_dict() if browser is not None else {"state": "disabled"},
     })
 
 
@@ -223,24 +230,36 @@ async def _require_database(request: web.Request, handler):
 
 def create_app(
     database_url: str, *, schema: str = "price_radar", clock: Clock | None = None,
-    migrations: Path = MIGRATIONS, transport: Transport | None = None, scan_times: tuple[str, ...] = (),
+    migrations: Path = MIGRATIONS, transport: Transport | None = None, browser: BrowserTransport | None = None,
+    browser_fallback: bool = True, data_dir: Path = Path("/data"), abkit_host: Path | None = None,
+    scan_times: tuple[str, ...] = (),
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
     database = app[DATABASE] = Database(database_url, clock, schema=schema, migrations=migrations)
 
-    def configure(app: web.Application, transport: Transport) -> None:
-        http = HttpClient(transport, clock, PostgresPauseStore(database))
+    def configure(app: web.Application, transport: Transport, browser: BrowserTransport | None) -> None:
+        if browser is not None:
+            app[BROWSER] = browser
+        http = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser)
         discovery = app[DISCOVERY] = Discovery(database, clock, create_registry(http, clock))
         app[SCHEDULER] = Scheduler(database, discovery, clock, scan_times)
 
     if transport is not None:
-        configure(app, transport)
+        configure(app, transport, browser)
     else:
         async def _transport_context(app: web.Application):
             async with ClientSession(timeout=ClientTimeout(total=10)) as session:
-                configure(app, AiohttpTransport(session))
-                yield
+                engine_browser = browser
+                if engine_browser is None and browser_fallback:
+                    engine = BrowserEngine(data_dir / "abkit", session, host=abkit_host)
+                    engine_browser = BrowserTransport(engine, data_dir / "abkit-profile")
+                configure(app, AiohttpTransport(session), engine_browser)
+                try:
+                    yield
+                finally:
+                    if engine_browser is not None:
+                        await engine_browser.aclose()
 
         app.cleanup_ctx.append(_transport_context)
     app.cleanup_ctx.append(_database_context)
@@ -262,8 +281,13 @@ def create_app(
 
 def main() -> None:
     logging.basicConfig(level=os.environ.get("PRICE_RADAR_LOG_LEVEL", "info").upper())
-    app = create_app(os.environ.get("PRICE_RADAR_DATABASE_URL", ""),
-                     scan_times=tuple(os.environ.get("PRICE_RADAR_SCAN_TIMES", "").split()))
+    host = os.environ.get("PRICE_RADAR_ABKIT_HOST")
+    app = create_app(
+        os.environ.get("PRICE_RADAR_DATABASE_URL", ""),
+        browser_fallback=os.environ.get("PRICE_RADAR_BROWSER_FALLBACK", "true") != "false",
+        abkit_host=Path(host) if host else None,
+        scan_times=tuple(os.environ.get("PRICE_RADAR_SCAN_TIMES", "").split()),
+    )
     # Порт не опублікований Supervisor; access log не зберігає запити з даними користувача.
     web.run_app(app, port=PORT, access_log=None)
 

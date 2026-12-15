@@ -14,6 +14,7 @@ from .clock import Clock
 
 USER_AGENT = "PriceRadar (+https://github.com/07artem132/ha-price-radar)"
 PAUSE_HOURS = (1, 2, 4, 6)
+BROWSER_TTL = timedelta(hours=24)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,10 +71,15 @@ class PauseStore(Protocol):
 
     async def clear(self, host: str) -> None: ...
 
+    async def browser_until(self, host: str) -> datetime | None: ...
+
+    async def set_browser(self, host: str, until: datetime) -> None: ...
+
 
 class MemoryPauseStore:
     def __init__(self) -> None:
         self._pauses: dict[str, HostPause] = {}
+        self._browser: dict[str, datetime] = {}
 
     async def get(self, host: str) -> HostPause | None:
         return self._pauses.get(host)
@@ -84,11 +90,34 @@ class MemoryPauseStore:
     async def clear(self, host: str) -> None:
         self._pauses.pop(host, None)
 
+    async def browser_until(self, host: str) -> datetime | None:
+        return self._browser.get(host)
+
+    async def set_browser(self, host: str, until: datetime) -> None:
+        self._browser[host] = until
+
 
 class HostPaused(Exception):
     def __init__(self, until: datetime) -> None:
         super().__init__(until.isoformat())
         self.until = until
+
+
+class HostBlocked(Exception):
+    """Браузерна перевірка не пройдена або рушій недоступний; капчі не розв'язуються."""
+
+    def __init__(self, until: datetime | None, reason: str) -> None:
+        super().__init__(reason)
+        self.until = until
+        self.reason = reason
+
+
+class ChallengeNotPassed(Exception):
+    """Сторінка перевірки не пропустила до даних за відведений час."""
+
+
+class BrowserUnavailable(Exception):
+    """Браузерний рушій не вдалося підготувати; причина — для `/health`."""
 
 
 @dataclass(slots=True)
@@ -97,22 +126,34 @@ class _Host:
     last_start: datetime | None = None
 
 
-def _is_pausing_response(response: HttpResponse) -> bool:
-    if response.status in (403, 429):
-        return True
-    return response.status == 503 and (
+def is_challenge(response: HttpResponse) -> bool:
+    """Сторінка браузерної перевірки WAF (Cloudflare), а не звичайна відмова."""
+    return response.status in (403, 503) and (
         any(key.lower() == "cf-mitigated" and value.lower() == "challenge"
             for key, value in response.headers.items())
         or b"<title>just a moment" in response.body[:4096].lower()
     )
 
 
+def _is_pausing_response(response: HttpResponse) -> bool:
+    return response.status in (403, 429) or is_challenge(response)
+
+
 class HttpClient:
-    def __init__(self, transport: Transport, clock: Clock, pauses: PauseStore) -> None:
+    def __init__(
+        self, transport: Transport, clock: Clock, pauses: PauseStore, *, browser: Transport | None = None,
+    ) -> None:
         self._transport = transport
+        self._browser = browser
         self._clock = clock
         self._pauses = pauses
         self._hosts: dict[str, _Host] = {}
+
+    async def _pause(self, host: str, previous: HostPause | None) -> datetime:
+        step = min(previous.step + 1, len(PAUSE_HOURS) - 1) if previous is not None else 0
+        until = self._clock.now() + timedelta(hours=PAUSE_HOURS[step])
+        await self._pauses.set(host, HostPause(until, step))
+        return until
 
     async def request(self, method: str, url: str, *, params=None, headers=None, data=None) -> HttpResponse:
         target = URL(url).extend_query(params) if params is not None else URL(url)
@@ -128,24 +169,38 @@ class HttpClient:
             pause = await self._pauses.get(host)
             if pause is not None and pause.until > self._clock.now():
                 raise HostPaused(pause.until)
-            for attempt in range(3):
+            browser = False
+            if self._browser is not None:
+                browser_until = await self._pauses.browser_until(host)
+                browser = browser_until is not None and browser_until > self._clock.now()
+            attempt = 0
+            while True:
                 if state.last_start is not None:
                     delay = 1 - (self._clock.now() - state.last_start).total_seconds()
                     if delay > 0:
                         await self._clock.sleep(delay)
                 state.last_start = self._clock.now()
+                transport = self._browser if browser else self._transport
                 try:
-                    response = await self._transport.request(method, url, headers=headers, data=data)
+                    response = await transport.request(method, url, headers=headers, data=data)
                 except TimeoutError:
-                    if attempt == 2:
+                    attempt += 1
+                    if attempt == 3:
                         raise
                     continue
+                except ChallengeNotPassed as exc:
+                    raise HostBlocked(await self._pause(host, pause), "challenge_not_passed") from exc
+                except BrowserUnavailable as exc:
+                    raise HostBlocked(None, str(exc)) from exc
+                if not browser and self._browser is not None and is_challenge(response):
+                    # Хост 24 год ходить через браузерний рушій, далі знову пробується звичайний HTTP.
+                    await self._pauses.set_browser(host, self._clock.now() + BROWSER_TTL)
+                    browser = True
+                    continue
                 if _is_pausing_response(response):
-                    step = min(pause.step + 1, len(PAUSE_HOURS) - 1) if pause is not None else 0
-                    until = self._clock.now() + timedelta(hours=PAUSE_HOURS[step])
-                    await self._pauses.set(host, HostPause(until, step))
-                    raise HostPaused(until)
+                    raise HostPaused(await self._pause(host, pause))
                 if pause is not None and 200 <= response.status < 300:
                     await self._pauses.clear(host)
-                if response.status < 500 or attempt == 2:
+                attempt += 1
+                if response.status < 500 or attempt == 3:
                     return response

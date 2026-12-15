@@ -83,13 +83,14 @@ class Scheduler:
             products = defaultdict(list)
             for chain, key, ref in await self._db.active_watch_products():
                 products[chain].append((key, ref))
-            stores = await self._discovery.selected_stores(refresh=True)
-            results = await asyncio.gather(*(self._scan_store(store, products[store.chain])
-                                             for store in stores if store.chain in products),
-                                           return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+            if products:
+                stores = await self._discovery.selected_stores(refresh=True)
+                results = await asyncio.gather(*(self._scan_store(store, products[store.chain])
+                                                 for store in stores if store.chain in products),
+                                               return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
             now = self._clock.now()
             await self._db.prune(now)
             await self._db.finish_scan(now)

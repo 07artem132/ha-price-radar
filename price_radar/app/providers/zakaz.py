@@ -10,7 +10,7 @@ from urllib.parse import quote
 from aiohttp import ClientError
 
 from ..clock import Clock
-from ..http import HostPaused, HttpClient
+from ..http import HostBlocked, HostPaused, HttpClient
 from ..normalize import gtin13, normalize
 from .base import Coordinates, Offer, ProviderError, Stock, Store
 
@@ -134,6 +134,8 @@ class ZakazProvider:
             response = await self._http.request("GET", url, params=params)
         except HostPaused as exc:
             raise ProviderError("paused", until=exc.until) from exc
+        except HostBlocked as exc:
+            raise ProviderError("blocked", until=exc.until) from exc
         except (ClientError, OSError) as exc:
             raise ProviderError("unavailable") from exc
         if response.status == 404 and allow_not_found:
