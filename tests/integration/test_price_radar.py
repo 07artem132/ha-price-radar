@@ -12,6 +12,7 @@ from aiohttp.test_utils import TestServer
 from freezegun import freeze_time
 from homeassistant import config_entries
 from homeassistant.components import persistent_notification, repairs
+from homeassistant.components.http.auth import async_sign_path
 from homeassistant.const import CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResultType
@@ -41,6 +42,9 @@ class FakeAddonClient:
         self.settings = []
         self.online = True
         self.polls = 0
+        self.offers = []
+        self.store_queries = []
+        self.next_watch = 2
         self.shopping = []
         self.shopping_online = True
 
@@ -53,7 +57,8 @@ class FakeAddonClient:
         return self.health.copy()
 
     async def async_chains(self):
-        return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"}, {"id": "eva", "name": "EVA"}]
+        return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"},
+                {"id": "eva", "name": "EVA"}, {"id": "silpo", "name": "Сільпо"}]
 
     async def async_set_settings(self, settings):
         self.settings.append(settings)
@@ -66,8 +71,37 @@ class FakeAddonClient:
     async def async_watchlist(self):
         return self.watches
 
-    async def async_stores(self):
+    async def async_stores(self, *, chain=None, all_stores=False):
+        if chain is not None:
+            self.store_queries.append((chain, all_stores))
+            return {**self.stores, "stores": [item for item in self.stores["stores"] if item["chain"] == chain]}
         return self.stores
+
+    async def async_search(self, query, chain=None):
+        return {"offers": [offer for offer in self.offers if query.casefold() in offer["title"].casefold()], "errors": {}}
+
+    async def async_add_watch(self, payload):
+        if payload["kind"] == "product":
+            offer = next(item for item in self.offers if item["product_key"] == payload["product_key"])
+            extra = {"title": offer["title"], "matches": [], "best": offer}
+        else:
+            extra = {"title": payload["query"], "product_key": None, "candidates": [], "best": None}
+        watch = {"id": self.next_watch, "sources": ["manual"], **payload, **extra}
+        self.next_watch += 1
+        self.watches.append(watch)
+        return watch
+
+    async def async_remove_watch(self, watch_id):
+        self.watches = [watch for watch in self.watches if watch["id"] != watch_id]
+
+    async def async_reject_match(self, watch_id, product_key):
+        watch = next(item for item in self.watches if item["id"] == watch_id)
+        field = "matches" if watch["kind"] == "product" else "candidates"
+        if product_key not in {item["product_key"] for item in watch[field]}:
+            raise self.error("candidate_not_found")
+        watch[field] = [item for item in watch[field] if item["product_key"] != product_key]
+        if watch["best"] and watch["best"].get("product_key") == product_key:
+            watch["best"] = None
 
     async def async_deals(self):
         return self.deals
@@ -202,17 +236,39 @@ async def test_todo_retries_a_snapshot_after_failed_post(hass, addon, frozen):
     assert addon.shopping == [[], [{"summary": "Сир", "description": None}]]
 
 
-async def test_real_client_reads_shared_api_contract(hass, installation, socket_enabled):
+async def test_real_client_reads_shared_api_and_media_contract(
+    hass, installation, hass_client_no_auth, hass_access_token,
+):
     responses = {
         "/health": {"api_version": 1, "database": "ok", "last_scan": "2025-01-20T22:30:04+00:00"},
+        "/api/chains": [{"id": "megamarket", "name": "Мегамаркет"}],
         "/api/watchlist": golden("watchlist"),
         "/api/stores": golden("stores"),
         "/api/deals": golden("deals"),
     }
     received = []
+    farther_store = {**responses["/api/stores"]["stores"][0], "store_id": "48267601", "distance_km": 8.5}
+    media_reads = []
+    key = responses["/api/watchlist"][0]["product_key"]
+    deal_id = responses["/api/deals"]["deals"][0]["id"]
+    jpeg = b"\xff\xd8\xff\xd9"
 
     async def get_payload(request):
-        return web.json_response(responses[request.path])
+        payload = responses[request.path]
+        if request.path == "/api/stores" and dict(request.query) == {"chain": "megamarket", "all": "true"}:
+            payload = {**payload, "stores": [*payload["stores"], farther_store]}
+        return web.json_response(payload)
+
+    async def get_image(request):
+        media_reads.append(dict(request.query))
+        if request.match_info["key"] != key:
+            return web.json_response({"error": "Фото немає"}, status=404)
+        return web.Response(body=jpeg, content_type="image/jpeg")
+
+    async def get_chart(request):
+        assert request.match_info["key"] == key
+        assert dict(request.query) == {"store_id": "metro", "days": "30"}
+        return web.Response(body=b"\x89PNG\r\n\x1a\n", content_type="image/png")
 
     async def post_settings(request):
         received.append(await request.json())
@@ -231,9 +287,15 @@ async def test_real_client_reads_shared_api_contract(hass, installation, socket_
     for route in responses:
         server.router.add_get(route, get_payload)
     server.router.add_post("/api/settings", post_settings)
+    server.router.add_get("/api/image/{key}", get_image)
+    server.router.add_get("/api/chart/{key}.png", get_chart)
     async with TestServer(server) as endpoint:
         registry, watch_id = await install(hass, str(endpoint.make_url("/")), todo_entity=source)
-        assert hass.states.get(watch_id).state == "90.0"
+        watch = hass.states.get(watch_id)
+        expected = responses["/api/watchlist"][0]["best"]
+        assert watch.state == "90.0"
+        assert watch.attributes["entity_picture"] == watch.attributes["image_url"] == expected["image"]
+        assert watch.attributes["product_url"] == expected["url"]
         assert shopping == [{"items": [{"summary": "Гречка", "description": "Крупа"}]}]
         deals_id = registry.async_get_entity_id("sensor", DOMAIN, "deals")
         state = hass.states.get(deals_id)
@@ -242,6 +304,52 @@ async def test_real_client_reads_shared_api_contract(hass, installation, socket_
         assert deal["product_url"] == responses["/api/deals"]["deals"][0]["offer"]["url"]
         assert deal["image_url"] == responses["/api/deals"]["deals"][0]["offer"]["image"]
         assert received == [{**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}]
+
+        client = await hass_client_no_auth()
+        path = f"/api/price_radar/media/image/{key}"
+        expired = async_sign_path(hass, path, -timedelta(minutes=1))
+        for denied in (path, expired, f"/api/price_radar/media/card/{deal_id}"):
+            async with client.get(denied) as response:
+                assert response.status == 401
+        assert media_reads == []
+
+        signed = async_sign_path(hass, path, timedelta(minutes=5))
+        authorization = {"Authorization": f"Bearer {hass_access_token}"}
+        for url, headers in ((signed, {}), (path, authorization)):
+            async with client.get(url, headers=headers) as response:
+                assert response.status == 200
+                assert response.content_type == "image/jpeg"
+                assert response.headers["Cache-Control"] == "private, max-age=3600"
+                assert await response.read() == jpeg
+        assert media_reads == [{}, {}]  # Підпис і токен залишаються в HA.
+
+        async with client.get(path + "-missing", headers=authorization) as response:
+            assert response.status == 404
+
+        chart = f"/api/price_radar/media/chart/{key}?store_id=metro&days=30"
+        async with client.get(async_sign_path(hass, chart, timedelta(minutes=5))) as response:
+            assert response.status == 200
+            assert response.content_type == "image/png"
+            assert await response.read() == b"\x89PNG\r\n\x1a\n"
+
+        result = await open_options(hass, "stores")
+        result = await select_step(hass, result, next_step_id="store_chain")
+        result = await select_step(hass, result, chain="megamarket")
+        result = await select_step(hass, result, store_id=f"store:{farther_store['store_id']}")
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert received[-1]["store_overrides"] == {"megamarket": farther_store["store_id"]}
+
+
+async def select_step(hass, result, **data):
+    return await hass.config_entries.options.async_configure(result["flow_id"], data)
+
+
+async def open_options(hass, step):
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    menu = await hass.config_entries.options.async_init(entry.entry_id)
+    assert menu["type"] is FlowResultType.MENU
+    return await select_step(hass, menu, next_step_id=step)
 
 
 async def test_automation_actions_use_addon_and_refresh_sensors(hass, installation, socket_enabled, frozen):
@@ -366,8 +474,8 @@ async def test_add_watch_validates_input_and_creates_need(hass, installation, so
 
 async def test_options_send_updated_settings(hass, addon):
     await install(hass)
+    result = await open_options(hass, "settings")
     entry, = hass.config_entries.async_entries(DOMAIN)
-    result = await hass.config_entries.options.async_init(entry.entry_id)
     settings = {"radius_km": 12, "chains": ["eva"], "min_real_discount": 32}
     notify_settings = {"notify_target": "", "quiet_hours": {"start": "23:30:00", "end": "07:30:00"}}
     result = await hass.config_entries.options.async_configure(result["flow_id"], {**settings, **notify_settings})
@@ -377,28 +485,113 @@ async def test_options_send_updated_settings(hass, addon):
     assert entry.options == {**settings, **notify_settings}
 
 
+async def test_options_search_add_and_remove_watches(hass, addon):
+    registry, _ = await install(hass)
+    addon.offers = [{**addon.watches[0]["best"], "product_key": "silpo:961183", "chain": "silpo",
+                     "title": "Крупа гречана Ситий двір ядриця", "price": 109, "stock": "in_stock"}]
+
+    result = await open_options(hass, "add_watch")
+    result = await select_step(hass, result, query="   ")
+    assert result["errors"] == {"query": "invalid_query"}
+    result = await select_step(hass, result, query=" гречана ")
+    choices = result["data_schema"].schema["product_key"].config["options"]
+    assert any(option["label"].endswith("109.00 ₴ (Сільпо)") for option in choices)
+    result = await select_step(hass, result, product_key="silpo:961183")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    watch = addon.watches[-1]
+    assert (watch["kind"], watch["product_key"]) == ("product", "silpo:961183")
+    entity_id = registry.async_get_entity_id("sensor", DOMAIN, f"watch_{watch['id']}")
+    assert hass.states.get(entity_id).state == "109"
+
+    result = await open_options(hass, "add_watch")
+    result = await select_step(hass, result, query=" сир ")
+    result = await select_step(hass, result, product_key="need")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    need = addon.watches[-1]
+    assert (need["kind"], need["query"]) == ("need", "сир")
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"watch_{need['id']}")
+
+    result = await open_options(hass, "remove_watch")
+    result = await select_step(hass, result, watch_id=str(watch["id"]))
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(entity_id) is None
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"watch_{watch['id']}") is None
+    assert len(addon.settings) == 1
+
+
+@pytest.mark.parametrize(("kind", "field"), [("need", "candidates"), ("product", "matches")])
+async def test_options_reject_selected_match(hass, addon, kind, field):
+    candidate = {"product_key": "silpo:961183", "title": "Крупа гречана"}
+    addon.watches[0].update(kind=kind, **{field: [candidate]})
+    await install(hass)
+    result = await open_options(hass, "reject_match")
+    result = await select_step(hass, result, watch_id="1")
+    result = await select_step(hass, result, product_key=candidate["product_key"])
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    result = await open_options(hass, "reject_match")
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "no_matches"
+
+
+async def test_options_choose_city_store_and_nearest(hass, addon):
+    await install(hass, store_overrides={"eva": "17"})
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    addon.stores["stores"].append({**addon.stores["stores"][0], "chain": "silpo", "store_id": "42"})
+
+    result = await open_options(hass, "stores")
+    result = await select_step(hass, result, next_step_id="city")
+    result = await select_step(hass, result, city_override=" Київ ")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert {key: addon.settings[-1][key] for key in ("city_override", "store_overrides")} == {
+        "city_override": "Київ", "store_overrides": {},
+    }
+
+    for store_id, expected in (("store:42", {"silpo": "42"}), ("nearest", {})):
+        result = await open_options(hass, "stores")
+        result = await select_step(hass, result, next_step_id="store_chain")
+        result = await select_step(hass, result, chain="silpo")
+        result = await select_step(hass, result, store_id=store_id)
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert entry.options["store_overrides"] == expected
+        assert addon.settings[-1] == {
+            **SETTINGS, "latitude": 50.4501, "longitude": 30.5234,
+            "city_override": "Київ", "store_overrides": expected,
+        }
+    assert addon.store_queries == [("silpo", True), ("silpo", True)]
+
+    result = await open_options(hass, "stores")
+    result = await select_step(hass, result, next_step_id="city")
+    await select_step(hass, result, city_override="")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert addon.settings[-1]["city_override"] is None
+
+
 async def test_options_choose_a_todo_source_and_default_pickup_list(hass, addon):
     source = await create_todo(hass, "Покупки")
     pickup = await create_todo(hass, "Самовивіз")
     await install(hass)
     assert addon.shopping == []
     entry, = hass.config_entries.async_entries(DOMAIN)
-    result = await hass.config_entries.options.async_init(entry.entry_id)
-    await hass.config_entries.options.async_configure(result["flow_id"], {**SETTINGS, "todo_entity": source})
+    result = await open_options(hass, "settings")
+    await select_step(hass, result, **SETTINGS, todo_entity=source)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert entry.options["todo_entity"] == source
     assert entry.runtime_data.pickup_todo_entity == source
     assert addon.settings[-1] == {**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}
 
-    result = await hass.config_entries.options.async_init(entry.entry_id)
-    await hass.config_entries.options.async_configure(result["flow_id"], {
-        **SETTINGS, "todo_entity": source, "pickup_todo_entity": pickup,
-    })
+    result = await open_options(hass, "settings")
+    await select_step(hass, result, **SETTINGS, todo_entity=source, pickup_todo_entity=pickup)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert entry.runtime_data.pickup_todo_entity == pickup
 
-    result = await hass.config_entries.options.async_init(entry.entry_id)
-    await hass.config_entries.options.async_configure(result["flow_id"], SETTINGS)
+    result = await open_options(hass, "settings")
+    await select_step(hass, result, **SETTINGS)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert "todo_entity" not in entry.options
     assert "pickup_todo_entity" not in entry.options

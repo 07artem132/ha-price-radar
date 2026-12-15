@@ -144,6 +144,7 @@ Add-on підключається до зовнішнього сервера Pos
 ### D8. Цикл сканування
 `scheduler`: після `POST /api/settings` і далі у фіксовані години `scan_times` (за замовч. 08:00 і 18:00 Europe/Kyiv): оновити перелік магазинів (якщо старше 24 год; стабільний вибір — магазин міняється лише після 3 невдалих сканів поспіль, зникнення з переліку чи зміни налаштувань) → для кожного активного стеження оновити відповідники/кандидатів (якщо старше 7 днів) → `fetch_offer` для всіх `watch_products` у кожній з вибраних мереж (один метод для всіх 6 провайдерів) → `record_observation(offer, now)` → перерахувати оцінки → крок наявності: `availability()` для кандидатів у вигідні пропозиції зі `stock = unknown` → записати знімок у `deal_snapshots` + `settings.last_scan`. Один скан за раз (`asyncio.Lock`). Орієнтовний обсяг: 30 записів стеження × (топ-5 + звичні) × 6 мереж ≈ 300–500 запитів ≈ 5–8 хв на скан із лімітом 1 rps/хост (хости паралельні).
 - Чому фіксовані години, а не інтервал: ранковий скан встигає до походу в магазин, вечірній ловить денні зміни; повідомлення в тихі години (22:00–08:00) інтеграція відкладає.
+- Каталоги, залежні від місця, оновлюються також при зміні міста або координат; загальні каталоги зберігають кеш 24 год. Якщо змінити місто в налаштуваннях HA, мережі повертаються до автоматичного вибору магазину (Q16).
 
 ### D9. Чеки
 Парсер рядків: позиція = рядок назви + рядок `кількість x ціна = сума` або одиночний рядок `назва … сума [літера ПДВ]`; стоп-слова службових рядків (СУМА, ПДВ, КАРТКА, ГОТІВКА, РЕШТА, ЧЕК, ФН, ЗН, ПН…). Ідентифікатор чека — `ФН`+номер чека, якщо знайдені, інакше SHA-256 нормалізованого тексту. Checkbox: з URL береться UUID → `GET api.checkbox.ua/api/v1/receipts/{uuid}/text`. ДПС не підтримується через reCAPTCHA (обхід суперечить принципам, як і в `ha-dtek-dnem`).
@@ -179,7 +180,7 @@ tests/  fixtures/{api,providers,receipts}/  addon/  integration/
 
 `POST /api/availability` приймає `{"product_keys": ["мережа:артикул"]}` для відомих товарів, зокрема з пошуку або порівняння. Повертає `{items, errors}`: у `items` — `product_key`, `chain`, `store_id`, `stock` і `stock_qty` для вибраних магазинів; дублікати пропускаються. Якщо магазин не вибрано, товар пропускається; помилка мережі йде в `errors` та `/health` і не заважає іншим мережам. Дані товару перевіряються у провайдера; якщо він не повідомив залишку, використовується окремий запит наявності з кешем провайдера. Перевірка не записує ціни до історії. Некоректне тіло повертає `400`, невідомий ключ — `404`.
 
-Для ручної потреби `POST /api/watchlist` приймає `{"kind": "need", "query": "гречка"}`. `GET /api/watchlist` для `need` повертає `candidates` зі стислими полями `product_key` і `title`. `POST /api/watchlist/{id}/reject` приймає `{"product_key": "мережа:артикул"}` і повертає `204` для кандидата або відповідника цього стеження (включно з повторним виключенням), `404` — якщо підстави для виключення не знайдено.
+Для ручної потреби `POST /api/watchlist` приймає `{"kind": "need", "query": "гречка"}`. `GET /api/watchlist` повертає `candidates` для `need` або підтверджені `matches` для `product`: стислий список `product_key` і `title` без виключених позицій. `POST /api/watchlist/{id}/reject` приймає `{"product_key": "мережа:артикул"}` і повертає `204` для кандидата або відповідника цього стеження (включно з повторним виключенням), `404` — якщо підстави для виключення не знайдено.
 
 `POST /api/shopping` приймає повний знімок `{"items": [{"summary": "Молоко 2 шт", "description": null}]}` та повертає `204`. `description` необов’язковий; `items: []` означає, що невиконаних пунктів немає. Некоректний знімок повертає `400` і не змінює джерела.
 
@@ -191,7 +192,7 @@ tests/  fixtures/{api,providers,receipts}/  addon/  integration/
 | Offer | product_key, chain, store_id, price_scope, pickup_mode, title, brand, price, old_price, size_value/unit, unit_price/unit, ean, url, image, stock, stock_qty, conditional_offer, seen_at, last_seen | `/api/search`, `/api/compare` |
 | Evaluation | verdict, flags[], reasons[], score, ref_price, min_price_90d, pre_promo_min, real_pct, claimed_pct, history_days | вкладено в `Offer` або `Deal` |
 | `Deal` | id, offer, evaluation, `watch_id`, habitual, message, message_parts[], purchase | `/api/deals` |
-| `Watch` | id, kind, title, product_key, sources[], best (Offer+Evaluation), best_habitual, purchase | `/api/watchlist` |
+| `Watch` | id, kind, title, product_key, sources[], candidates[] або matches[], best (Offer+Evaluation), best_habitual, purchase | `/api/watchlist` |
 | History | product_key, scope_id, price_scope, points[{day, price, old_price}], ref_price, min_price_90d, pre_promo_min | `/api/history` |
 | Plan | plan_id, stores[{store, items[{product_key, title, url, packs, quantity, requested, available_qty, price, sum, stock, verdict, savings, notes}], fee, sum}], total, savings, partial[], unavailable[], stale[] | `/api/plan` |
 

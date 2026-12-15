@@ -19,6 +19,7 @@ from .db import HISTORY_DAYS, MIGRATIONS, Database, DatabaseUnavailable, Postgre
 from .discovery import Discovery, InvalidSettings
 from .http import AiohttpTransport, HttpClient, Transport
 from .matching import Matching
+from .media import ImageCache
 from .needs import NeedQuery
 from .payloads import evaluation_payload, json_fields, offer_payload
 from .plan_inputs import prepare_plan_inputs
@@ -35,6 +36,7 @@ MATCHING = web.AppKey("matching", Matching)
 SCHEDULER = web.AppKey("scheduler", Scheduler)
 CLOCK = web.AppKey("clock", Clock)
 BROWSER = web.AppKey("browser", BrowserTransport)
+IMAGES = web.AppKey("images", ImageCache)
 
 
 async def _database_context(app: web.Application):
@@ -402,6 +404,14 @@ async def _saved_plan(request: web.Request) -> web.Response:
     return web.json_response(payload)
 
 
+async def _image(request: web.Request) -> web.Response:
+    source = await request.app[DATABASE].watched_image(request.match_info["product_key"])
+    photo = await request.app[IMAGES].get(source) if source else None
+    if photo is None:
+        return web.json_response({"error": "Фото немає"}, status=404)
+    return web.Response(body=photo, content_type="image/jpeg")
+
+
 async def _deals(request: web.Request) -> web.Response:
     deals, fakes = [], []
     for entry in await request.app[DATABASE].latest_deals():
@@ -437,6 +447,7 @@ def create_app(
         if browser is not None:
             app[BROWSER] = browser
         http = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser)
+        app[IMAGES] = ImageCache(data_dir / "images", http, clock)
         discovery = app[DISCOVERY] = Discovery(database, clock, create_registry(http, clock, product_codes=database))
         matching = app[MATCHING] = Matching(database, discovery, clock)
         app[SCHEDULER] = Scheduler(database, discovery, matching, clock, scan_times)
@@ -474,6 +485,7 @@ def create_app(
         web.post("/api/shopping", _shopping),
         web.delete("/api/watchlist/{id}", _delete_watch),
         web.get("/api/history", _history),
+        web.get("/api/image/{product_key}", _image),
         web.get("/api/deals", _deals),
         web.post("/api/plan", _create_plan),
         web.get("/api/plan/{plan_id}", _saved_plan),

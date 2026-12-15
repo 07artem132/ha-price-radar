@@ -40,6 +40,53 @@
   "options": {
     "step": {
       "init": {
+        "title": "Manage Price Radar",
+        "menu_options": {
+          "add_watch": "Add product",
+          "remove_watch": "Remove watch",
+          "reject_match": "Reject incorrect match",
+          "stores": "Stores",
+          "settings": "Settings"
+        }
+      },
+      "add_watch": {
+        "title": "Add product",
+        "data": {"query": "Search query"}
+      },
+      "choose_product": {
+        "title": "Choose a specific product or a general need",
+        "data": {"product_key": "Product or need"}
+      },
+      "remove_watch": {
+        "title": "Remove watch",
+        "data": {"watch_id": "Watch"}
+      },
+      "reject_match": {
+        "title": "Reject incorrect match",
+        "data": {"watch_id": "Watch"}
+      },
+      "choose_match": {
+        "title": "Choose an incorrect match or candidate",
+        "data": {"product_key": "Match or candidate"}
+      },
+      "stores": {
+        "title": "Stores",
+        "menu_options": {"city": "Home city", "store_chain": "Choose a store for a retail chain"}
+      },
+      "city": {
+        "title": "Home city",
+        "data": {"city_override": "City name"},
+        "description": "Leave blank to detect the city automatically. Changing the city setting clears manual store selections."
+      },
+      "store_chain": {
+        "title": "Choose a store for a retail chain",
+        "data": {"chain": "Retail chain"}
+      },
+      "choose_store": {
+        "title": "Choose a store",
+        "data": {"store_id": "Store"}
+      },
+      "settings": {
         "title": "Price Radar settings",
         "data": {
           "radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount",
@@ -62,7 +109,16 @@
         }
       }
     },
-    "abort": {"cannot_connect": "Could not connect to the Price Radar add-on."}
+    "error": {
+      "cannot_connect": "Could not connect to the Price Radar add-on.",
+      "invalid_query": "Enter a product name or a general need.",
+      "cannot_update_watch": "Could not update the watch. Try again or reopen the form."
+    },
+    "abort": {
+      "cannot_connect": "Could not connect to the Price Radar add-on.",
+      "no_watches": "There are no active watches.",
+      "no_matches": "There are no watch matches or candidates to reject."
+    }
   },
   "entity": {"sensor": {
     "last_scan": {"name": "Last scan"},

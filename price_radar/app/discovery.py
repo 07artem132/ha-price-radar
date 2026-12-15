@@ -1,6 +1,7 @@
 """Вибір магазинів і кеш останнього успішного переліку."""
 
 import asyncio
+import json
 from collections import defaultdict
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
@@ -90,17 +91,18 @@ class Discovery:
         await asyncio.gather(*(self._refresh_catalog(catalog, home, city) for catalog in catalogs))
 
     async def _refresh_catalog(self, catalog: str, home: Coordinates, city: str) -> None:
-        refreshed = await self._db.catalog_refreshed_at(catalog)
+        group = self._catalogs[catalog]
+        location = json.dumps((city.casefold(), *home), ensure_ascii=False) if group[0].local_catalog else None
+        refreshed = await self._db.catalog_refreshed_at(catalog, location)
         if refreshed is not None and self._clock.now() - refreshed < CATALOG_TTL:
             return
-        group = self._catalogs[catalog]
         chains = [chain.id for chain in group]
         try:
             stores = await group[0].provider.stores(home, city)
         except ProviderError as error:
             self._errors.update(dict.fromkeys(chains, error))
             return
-        await self._db.refresh_catalog(catalog, chains, stores, self._clock.now())
+        await self._db.refresh_catalog(catalog, chains, stores, self._clock.now(), location)
         for chain in chains:
             self._errors.pop(chain, None)
 
