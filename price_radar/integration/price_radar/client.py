@@ -17,14 +17,17 @@ class AddonClient:
         self._session = session
         self._url = url.rstrip("/")
 
-    async def _request(self, method: str, path: str, *, payload: dict | None = None, timeout: int = 10) -> Any:
+    async def _request(
+        self, method: str, path: str, *, payload: dict | None = None, timeout: int = 10, expected_status: int = 200,
+    ) -> Any:
         try:
             async with self._session.request(
                 method, self._url + path, json=payload, timeout=ClientTimeout(total=timeout), allow_redirects=False,
             ) as response:
-                if response.status != 200:
+                if response.status != expected_status:
                     raise AddonError(f"HTTP {response.status}")
-                return await response.json()
+                if expected_status != 204:
+                    return await response.json()
         except (ClientError, TimeoutError, ValueError) as error:
             raise AddonError("cannot_connect") from error
 
@@ -40,6 +43,9 @@ class AddonClient:
 
     async def async_set_settings(self, settings: dict) -> None:
         await self._request("POST", "/api/settings", payload=settings, timeout=60)
+
+    async def async_sync_shopping(self, items: list[dict[str, str | None]]) -> None:
+        await self._request("POST", "/api/shopping", payload={"items": items}, expected_status=204)
 
     async def async_watchlist(self) -> list[dict]:
         return await self._request("GET", "/api/watchlist")

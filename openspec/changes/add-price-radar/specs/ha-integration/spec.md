@@ -82,6 +82,10 @@ Options flow SHALL мати пункти:
 - **WHEN** у todo-список додано «сир»
 - **THEN** протягом хвилини add-on отримує оновлений перелік і створює потребу «сир»
 
+#### Scenario: Пункт змінено без зміни лічильника
+- **WHEN** невиконаний пункт перейменовано або змінено його опис, але кількість невиконаних пунктів лишилася попередньою
+- **THEN** add-on отримує оновлений перелік
+
 ### Requirement: Сервіси
 Інтеграція SHALL реєструвати сервіси: `price_radar.search` (повертає відповідь, `SupportsResponse.ONLY`), `price_radar.add_watch`, `price_radar.remove_watch`, `price_radar.reject_match`, `price_radar.import_receipt` (повертає розпізнані позиції, `SupportsResponse.OPTIONAL`), `price_radar.scan_now`. Після змін списку стеження чи імпорту чека SHALL запитуватись оновлення даних.
 
