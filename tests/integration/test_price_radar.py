@@ -238,14 +238,19 @@ async def test_todo_retries_a_snapshot_after_failed_post(hass, addon, frozen):
 async def test_real_client_reads_shared_api_contract(hass, installation, socket_enabled):
     responses = {
         "/health": {"api_version": 1, "database": "ok", "last_scan": "2025-01-20T22:30:04+00:00"},
+        "/api/chains": [{"id": "megamarket", "name": "Мегамаркет"}],
         "/api/watchlist": golden("watchlist"),
         "/api/stores": golden("stores"),
         "/api/deals": golden("deals"),
     }
     received = []
+    farther_store = {**responses["/api/stores"]["stores"][0], "store_id": "48267601", "distance_km": 8.5}
 
     async def get_payload(request):
-        return web.json_response(responses[request.path])
+        payload = responses[request.path]
+        if request.path == "/api/stores" and dict(request.query) == {"chain": "megamarket", "all": "true"}:
+            payload = {**payload, "stores": [*payload["stores"], farther_store]}
+        return web.json_response(payload)
 
     async def post_settings(request):
         received.append(await request.json())
@@ -275,6 +280,14 @@ async def test_real_client_reads_shared_api_contract(hass, installation, socket_
         assert deal["product_url"] == responses["/api/deals"]["deals"][0]["offer"]["url"]
         assert deal["image_url"] == responses["/api/deals"]["deals"][0]["offer"]["image"]
         assert received == [{**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}]
+
+        result = await open_options(hass, "stores")
+        result = await select_step(hass, result, next_step_id="store_chain")
+        result = await select_step(hass, result, chain="megamarket")
+        result = await select_step(hass, result, store_id=f"store:{farther_store['store_id']}")
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert received[-1]["store_overrides"] == {"megamarket": farther_store["store_id"]}
 
 
 async def select_step(hass, result, **data):
