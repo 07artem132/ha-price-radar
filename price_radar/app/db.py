@@ -796,6 +796,16 @@ class Database:
                 """, now.isoformat(),
             )
 
+    async def card_snapshot(self, deal_id: str) -> tuple[datetime, dict] | None:
+        async with self._connection() as connection:
+            row = await connection.fetchrow("""
+                SELECT scan_at, payload -> 0 AS deal
+                FROM deal_snapshots
+                WHERE deal_id = $1 AND last_seen >= $2
+                """, deal_id, self._clock.now() - DEAL_RETENTION,
+            )
+        return (row["scan_at"], row["deal"]) if row else None
+
     async def latest_deals(self) -> list[dict]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
