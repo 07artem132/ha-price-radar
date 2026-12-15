@@ -640,12 +640,13 @@ class Database:
             row = await connection.fetchrow("SELECT chain, product_id, ean FROM products WHERE product_key = $1", key)
         return tuple(row) if row is not None else None
 
-    async def product_refs(self, keys: Sequence[str]) -> dict[str, tuple[str, str]]:
+    async def products_by_key(self, keys: Sequence[str]) -> dict[str, asyncpg.Record]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
-                SELECT product_key, chain, product_id FROM products WHERE product_key = ANY($1::text[])
+                SELECT product_key, chain, product_id, title, url, image
+                FROM products WHERE product_key = ANY($1::text[])
                 """, keys)
-        return {key: (chain, ref) for key, chain, ref in rows}
+        return {row["product_key"]: row for row in rows}
 
     async def product_brands(self, chains: Sequence[str]) -> list[str]:
         async with self._connection() as connection:
@@ -744,7 +745,8 @@ class Database:
                     o.conditional_offer, o.seen_at, o.not_found_since,
                     winners.payload AS winners,
                     ARRAY(
-                        SELECT jsonb_build_object('product_key', cp.product_key, 'title', cp.title, 'brand', cp.brand)
+                        SELECT jsonb_build_object('product_key', cp.product_key, 'title', cp.title, 'brand', cp.brand,
+                            'url', cp.url, 'image', cp.image)
                         FROM watch_products wp JOIN products cp USING (product_key)
                         JOIN store_selection cs ON cs.chain = cp.chain
                         JOIN stores sr ON (sr.chain, sr.store_id) = (cs.chain, cs.store_id) AND sr.gone_at IS NULL
@@ -774,7 +776,7 @@ class Database:
                 WHERE NOT w.dismissed ORDER BY w.id
                 """, chains,
             )
-        watch_fields = ("id", "kind", "title", "product_key", "sources")
+        watch_fields = ("id", "kind", "title", "product_key", "sources", "url", "image")
         result = []
         for row in rows:
             winners = row["winners"] or {}

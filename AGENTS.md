@@ -22,7 +22,7 @@
 ## Перевірки (перед кожним комітом у PR)
 - `openspec validate add-price-radar --strict`
 - `python -m compileall -q price_radar` (також перевіряє вкладену інтеграцію).
-- `pytest -q` — лише у WSL (`wsl -d Ubuntu -- bash -lc '…'`), ніколи на Windows: `pytest-homeassistant-custom-component` не підтримує Windows. Репозиторій у WSL — `/mnt/e/Аналітика цен`; віртуальне середовище — у домашній теці WSL, не на `/mnt/e`: `UV_PROJECT_ENVIRONMENT=$HOME/.venvs/price-radar`, `uv venv -p 3.13 "$UV_PROJECT_ENVIRONMENT" && uv pip install -p "$UV_PROJECT_ENVIRONMENT" -r requirements-dev.txt`. `uv` — у `~/.local/bin`, тому лише `bash -lc`.
+- `pytest -q` — лише у WSL (`wsl -d Ubuntu -- bash -lc '…'`), ніколи на Windows: `pytest-homeassistant-custom-component` не підтримує Windows. Репозиторій у WSL — `/mnt/e/Аналітика цен`; віртуальне середовище — у домашній теці WSL, не на `/mnt/e`: `UV_PROJECT_ENVIRONMENT=$HOME/.venvs/price-radar-py314`, `uv venv -p 3.14 "$UV_PROJECT_ENVIRONMENT" && uv pip install -p "$UV_PROJECT_ENVIRONMENT" -r requirements-dev.txt`. `uv` — у `~/.local/bin`, тому лише `bash -lc`.
 - PostgreSQL для тестів — у WSL без Docker і sudo: бінарники PostgreSQL 16 з pip-пакета `pgserver` (колеса лише до Python 3.12, тому окремим інструментом). Зріз 0 кладе це в `tools/test-pg.sh start|stop`:
   ```bash
   BIN=$(uv run -q -p 3.12 --with pgserver python -c 'import pgserver, pathlib; print(pathlib.Path(pgserver.__file__).parent / "pginstall" / "bin")')

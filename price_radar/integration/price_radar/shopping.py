@@ -14,9 +14,9 @@ from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.event import async_track_state_change_event, async_track_state_report_event
 
 from .client import AddonClient
+from .const import PLAN_MARKER
 
 _LOGGER = logging.getLogger(__name__)
-_PLAN_MARKER = "price_radar:plan:"
 
 
 class ShoppingSync:
@@ -57,7 +57,7 @@ class ShoppingSync:
         items = []
         for item in response[self._entity_id]["items"]:
             description = item.get(ATTR_DESCRIPTION)
-            if not description or _PLAN_MARKER not in description:
+            if not description or PLAN_MARKER not in description:
                 items.append({"summary": item["summary"], "description": description})
         items.sort(key=lambda item: (item["summary"], item["description"] is not None, item["description"] or ""))
         digest = hashlib.sha256(json.dumps(items, ensure_ascii=False).encode()).digest()

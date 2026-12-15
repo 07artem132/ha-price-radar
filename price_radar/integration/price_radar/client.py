@@ -12,6 +12,14 @@ class AddonError(Exception):
     """Add-on недоступний або повернув некоректну відповідь."""
 
 
+class AddonResponseError(AddonError):
+    """Add-on відхилив запит."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
 class AddonClient:
     def __init__(self, session: ClientSession, url: str) -> None:
         self._session = session
@@ -25,7 +33,7 @@ class AddonClient:
                 allow_redirects=False,
             ) as response:
                 if response.status != expected_status:
-                    raise AddonError(f"HTTP {response.status}")
+                    raise AddonResponseError(response.status)
                 return None if response.status == 204 else await response.json()
         except (ClientError, TimeoutError, ValueError) as error:
             raise AddonError("cannot_connect") from error
@@ -69,6 +77,32 @@ class AddonClient:
         if chain is not None:
             params["chain"] = chain
         return await self._request("GET", "/api/search", params=params, timeout=60)
+
+    async def async_search_evaluated(self, query: str, chains: list[str] | None = None) -> dict:
+        params = {"q": query, "evaluate": "true"}
+        if chains:
+            params["chains"] = ",".join(chains)
+        return await self._request("GET", "/api/search", params=params, timeout=60)
+
+    async def async_compare(self, **params: str) -> dict:
+        return await self._request("GET", "/api/compare", params=params, timeout=60)
+
+    async def async_availability(self, product_keys: list[str]) -> dict:
+        return await self._request("POST", "/api/availability", payload={"product_keys": product_keys}, timeout=60)
+
+    async def async_history(self, product_key: str, *, store_id: str | None = None, days: int | None = None) -> dict:
+        params = {"product_key": product_key}
+        if store_id is not None:
+            params["store_id"] = store_id
+        if days is not None:
+            params["days"] = str(days)
+        return await self._request("GET", "/api/history", params=params)
+
+    async def async_plan(self, items: list[dict], criteria: dict) -> dict:
+        return await self._request("POST", "/api/plan", payload={"items": items, "criteria": criteria}, timeout=60)
+
+    async def async_saved_plan(self, plan_id: str) -> dict:
+        return await self._request("GET", f"/api/plan/{plan_id}")
 
     async def async_watchlist(self) -> list[dict]:
         return await self._request("GET", "/api/watchlist")

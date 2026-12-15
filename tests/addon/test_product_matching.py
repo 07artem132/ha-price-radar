@@ -41,6 +41,11 @@ async def test_compare_and_scan_only_share_verified_products(open_client, postgr
     last = await wait_for_scan(client)
     found = await drive(clock, body(client, "GET", "/api/search", params={"q": "гречка", "chain": "silpo"}))
     assert [row["product_key"] for row in found["offers"]] == [SILPO_KEY]
+    evaluated = await drive(clock, body(client, "GET", "/api/search",
+        params={"q": "гречка", "chains": "silpo,novus", "evaluate": "true"}))
+    assert {row["product_key"]: row["evaluation"]["verdict"] for row in evaluated["offers"]} == {
+        NOVUS_KEY: "normal", SILPO_KEY: "normal", f"novus:{unrelated['ean']}": "normal",
+    }
     watch = await body(client, "POST", "/api/watchlist", json={"product_key": SILPO_KEY})
     last = await scan(client, clock, last)
     comparisons = await drive(clock, body(client, "GET", "/api/compare", params={"product_key": SILPO_KEY}))
@@ -62,9 +67,11 @@ async def test_compare_and_scan_only_share_verified_products(open_client, postgr
     assert "медіан" in deals["message"]
     watched, = await body(client, "GET", "/api/watchlist")
     assert watched["best"]["product_key"] == NOVUS_KEY
-    assert watched["matches"] == [{"product_key": NOVUS_KEY, "title": novus["title"]}]
+    match, = watched["matches"]
+    assert match == {key: deals["offer"][key] for key in ("product_key", "title", "url", "image")}
     history = await body(client, "GET", "/api/history", params={"product_key": NOVUS_KEY})
     assert len(history["points"]) == 1 and history["points"][0]["price"] == 80
+    assert {key: history[key] for key in ("product_key", "title", "url", "image")} == match
 
     responses[("GET", f"{ROOT}{NOVUS}/products/0{GTIN}/")] = replay_json(
         200, {"product": {**novus, "in_stock": False}})

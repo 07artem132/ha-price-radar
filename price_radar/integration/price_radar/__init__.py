@@ -5,10 +5,12 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_URL, Platform
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import llm
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
 
+from .assistant import RadarAPI
 from .client import async_get_client
 from .const import DOMAIN, RESTART_NOTIFICATION
 from .coordinator import RadarCoordinator
@@ -50,6 +52,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> boo
     entry.async_on_unload(persistent_notification.async_register_callback(hass, on_notification))
     await coordinator.async_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(llm.async_register_api(hass, RadarAPI(hass, entry.entry_id, coordinator)))
     return True
 
 

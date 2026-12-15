@@ -215,7 +215,7 @@ tests/  fixtures/{api,providers,receipts}/  addon/  integration/
 - Критерії користувача за замовчуванням: «найдешевше за кг або дуже великі знижки» = `cheapest` + підказка «про запас» для `great`; асистент може попросити `deals_first`.
 
 ### D15. AI-асистент через вбудований MCP Server HA, а не власний MCP-сервер
-- Інтеграція реєструє `llm.API` (`price_radar-<entry_id>`, `requires_admin=True`) з інструментами з `assistant-tools`; інтеграція HA «Model Context Protocol» сама віддає його на `/api/mcp/price_radar-<entry_id>` (Streamable HTTP, OAuth HA). Перевірено за документацією HA (developers: LLM API → «Served over MCP»).
+- Інтеграція реєструє `llm.API` (`price_radar-<entry_id>`) з інструментами з `assistant-tools`; інтеграція HA «Model Context Protocol» сама віддає його на `/api/mcp/price_radar-<entry_id>` (Streamable HTTP, OAuth HA). Мінімальна версія HA — 2026.10: вона має анотації та результати інструментів, але ще не має поля `requires_admin`. Тому API перевіряє адміністратора за контекстом HA перед видачею інструментів.
 - Чому не MCP в add-on'і: не потрібні власна авторизація, TLS і відкритий порт назовні; клієнт (Claude) підключається тим самим URL HA, що й для решти будинку; інструменти доступні й локальному Assist.
 - Інструменти — тонкі обгортки над HTTP API add-on'а; бізнес-логіка лишається в add-on'і (D1). Змінювальні інструменти мають `read_only=False`, тож клієнт питає дозвіл перед викликом.
 - Назви інструментів без префікса домену, бо це власний API, а не внесок у `assist`.

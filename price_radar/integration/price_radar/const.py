@@ -16,3 +16,4 @@ DEFAULT_QUIET_HOURS = {"start": "22:00:00", "end": "08:00:00"}
 PRICE_LABEL = "онлайн-ціна"
 DEFAULT_SETTINGS = {CONF_RADIUS_KM: 5, CONF_CHAINS: [], CONF_MIN_REAL_DISCOUNT: 15}
 RESTART_NOTIFICATION = "price_radar_restart"
+PLAN_MARKER = "price_radar:plan:"
