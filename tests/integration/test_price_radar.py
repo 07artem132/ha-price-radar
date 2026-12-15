@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import io
 import json
 import shutil
 from datetime import timedelta
@@ -20,6 +21,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry, issue_registry
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from homeassistant.util import dt as dt_util
+from PIL import Image
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from price_radar.app.browser import AbHost
@@ -46,6 +48,8 @@ class FakeAddonClient:
         self.polls = 0
         self.shopping = []
         self.shopping_online = True
+        self.media = []
+        self.reject_media = False
 
     async def async_health(self):
         # Як і HTTP-запит, опитування віддає керування перед читанням відповіді.
@@ -74,6 +78,16 @@ class FakeAddonClient:
 
     async def async_deals(self):
         return self.deals
+
+    async def async_media(self, path, content_type, *, params):
+        self.media.append((path, dict(params or {})))
+        return (404, b"") if self.reject_media else (200, tiny_png())
+
+
+def tiny_png():
+    with io.BytesIO() as output:
+        Image.new("RGB", (2, 2)).save(output, format="PNG")
+        return output.getvalue()
 
 
 @pytest.fixture
@@ -124,9 +138,14 @@ async def test_dashboard_card_module_loads_without_manual_resource(hass, addon, 
 
 
 @pytest.mark.browser
-async def test_dashboard_card_modes_in_browser(hass, addon, installation, abkit_host, tmp_path, socket_enabled):
+async def test_dashboard_card_modes_in_browser(
+    hass, addon, installation, abkit_host, tmp_path, hass_ws_client, hass_client_no_auth,
+):
     deal, = golden("deals")["deals"]
-    deal["offer"]["stock"] = "running_out"
+    deal["offer"].update(stock="running_out", image="/sample-photo.png")
+    addon.watches[0]["best"]["image"] = None
+    store_id = "метро &+"
+    deal["offer"]["store_id"] = store_id
     deal["evaluation"]["flags"].append("short_history")
     fake = {
         **deal, "id": "fake", "offer": {**deal["offer"], "title": "Оманлива ціна", "image": None},
@@ -134,7 +153,7 @@ async def test_dashboard_card_modes_in_browser(hass, addon, installation, abkit_
     }
     addon.deals = {"deals": [deal, {**deal, "id": "second"}], "fakes": [deal, fake]}
     addon.stores["stores"].append({
-        "chain": "metro", "store_id": "48215633", "name": "METRO Київ",
+        "chain": "metro", "store_id": store_id, "name": "METRO Київ",
         "address": "вул. Сержа Лифаря, 2А", "distance_km": 9.79,
     })
     registry, watch_id = await install(hass)
@@ -143,6 +162,8 @@ async def test_dashboard_card_modes_in_browser(hass, addon, installation, abkit_
     await hass.async_block_till_done()
     ids = ("sensor.pereimenovano", registry.async_get_entity_id("sensor", DOMAIN, "fake_discounts"), watch_id)
     states = {entity_id: hass.states.get(entity_id).as_dict() for entity_id in ids}
+    ws = await hass_ws_client()
+    client = await hass_client_no_auth()
 
     async def page(request):
         return web.Response(text='<script type="module" src="/card.js"></script>', content_type="text/html")
@@ -150,9 +171,26 @@ async def test_dashboard_card_modes_in_browser(hass, addon, installation, abkit_
     async def module(request):
         return web.FileResponse(installation / "frontend/price-radar-card.js")
 
+    async def photo(request):
+        return web.Response(body=tiny_png(), content_type="image/png")
+
+    async def call_ws(request):
+        await ws.send_json_auto_id(await request.json())
+        return web.json_response(await ws.receive_json())
+
+    async def chart(request):
+        async with client.get(request.rel_url) as response:
+            body = await response.read()
+            addon.reject_media = True
+            return web.Response(body=body, status=response.status, content_type=response.content_type,
+                                headers={"Cache-Control": "no-store"})
+
     site = web.Application()
     site.router.add_get("/", page)
     site.router.add_get("/card.js", module)
+    site.router.add_get("/sample-photo.png", photo)
+    site.router.add_post("/ws-command", call_ws)
+    site.router.add_get("/api/price_radar/media/chart/{key}", chart)
     async with TestServer(site) as server:
         browser = await AbHost.start(abkit_host, tmp_path / "profile")
         try:
@@ -169,6 +207,9 @@ async def test_dashboard_card_modes_in_browser(hass, addon, installation, abkit_
                     function=(ROOT / "tests/integration/card_scenarios.js").read_text(encoding="utf-8"),
                 )
                 assert result["value"] == []
+                assert addon.media == [
+                    ("/api/chart/metro:4820000000000.png", {"store_id": store_id, "days": "90"}),
+                ] * 2
         finally:
             await browser.close()
 
