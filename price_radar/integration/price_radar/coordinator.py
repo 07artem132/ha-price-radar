@@ -12,6 +12,7 @@ from homeassistant.util import dt as dt_util
 
 from .client import AddonClient, AddonError
 from .const import CONF_PICKUP_TODO_ENTITY, CONF_TODO_ENTITY, DEFAULT_SETTINGS, NAME, PRICE_LABEL
+from .media import card_path, chart_path
 from .notifications import RadarNotifications
 from .repairs import RadarRepairs
 from .shopping import ShoppingSync
@@ -33,7 +34,14 @@ class RadarData:
 
 def _deal_details(deal: dict) -> dict:
     offer = deal["offer"]
-    return {**deal, "image_url": offer.get("image"), "product_url": offer.get("url"), "price_label": PRICE_LABEL}
+    return {
+        **deal,
+        "image_url": offer.get("image"),
+        "product_url": offer.get("url"),
+        "chart_path": chart_path(offer["product_key"], offer.get("store_id")),
+        "card_path": card_path(deal["id"]),
+        "price_label": PRICE_LABEL,
+    }
 
 
 class RadarCoordinator(DataUpdateCoordinator[RadarData]):
