@@ -84,6 +84,10 @@ async def test_discovery_cache_manual_selection_and_restart(open_client, postgre
     assert (await body(client, "GET", "/api/stores"))["stores"] == [manual]
     adjusted = await body(client, "POST", "/api/settings", json={"radius_km": 6})
     assert adjusted["stores"][0] == manual
+    invalid = await body(client, "POST", "/api/settings", status=400, json={"min_real_discount": 101})
+    assert invalid == {"error": "invalid_min_real_discount"}
+    persisted = await body(client, "POST", "/api/settings", json={"min_real_discount": 21})
+    assert persisted == adjusted
     await body(client, "POST", "/api/settings", status=400, json={"store_overrides": {CHAIN: "missing"}})
     assert (await body(client, "GET", "/api/stores"))["stores"] == adjusted["stores"]
     restored = await body(client, "POST", "/api/settings", json={"store_overrides": {}, "city_override": None})

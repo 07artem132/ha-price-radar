@@ -100,9 +100,12 @@ async def test_search_watch_scans_and_scoped_history(open_client, postgres_dsn, 
     catalog.offer(METRO, status=404)
     last = await scan(client, clock, last)
     active, = await request(client, "GET", "/api/watchlist")
-    assert active["id"] == watch["id"]
-    assert active["best"]["price"] == 90 and active["best"]["last_seen"] == last_seen
-    assert active["best"]["stock"] == "out_of_stock"
+    expected, = json.loads((FIXTURES.parents[1] / "api/watchlist.json").read_text(encoding="utf-8"))
+    assert {key: active[key] for key in expected if key != "best"} == {
+        key: expected[key] for key in expected if key != "best"
+    }
+    assert {key: active["best"][key] for key in expected["best"]} == expected["best"]
+    assert active["best"]["last_seen"] == last_seen
     assert (await history())["points"] == result["points"]
 
     catalog.offer(METRO, price=9500)
