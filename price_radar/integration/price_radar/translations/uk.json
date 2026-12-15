@@ -13,8 +13,21 @@
       },
       "settings": {
         "title": "Налаштування Цінового радара",
-        "data": {"radius_km": "Радіус пошуку", "chains": "Мережі", "min_real_discount": "Мінімальна реальна знижка"},
-        "data_description": {"chains": "Залиште порожнім, щоб увімкнути всі мережі."}
+        "data": {
+          "radius_km": "Радіус пошуку", "chains": "Мережі", "min_real_discount": "Мінімальна реальна знижка",
+          "notify_target": "Месенджер"
+        },
+        "data_description": {
+          "chains": "Залиште порожнім, щоб увімкнути всі мережі.",
+          "notify_target": "Оберіть сутність або дію notify, або виберіть «—», щоб вимкнути месенджер."
+        },
+        "sections": {
+          "quiet_hours": {
+            "name": "Тихі години",
+            "description": "За місцевим часом Home Assistant. Однакові початок і кінець вимикають тихі години.",
+            "data": {"start": "Початок", "end": "Кінець"}
+          }
+        }
       }
     },
     "error": {
@@ -27,13 +40,30 @@
     "step": {
       "init": {
         "title": "Налаштування Цінового радара",
-        "data": {"radius_km": "Радіус пошуку", "chains": "Мережі", "min_real_discount": "Мінімальна реальна знижка"},
-        "data_description": {"chains": "Залиште порожнім, щоб увімкнути всі мережі."}
+        "data": {
+          "radius_km": "Радіус пошуку", "chains": "Мережі", "min_real_discount": "Мінімальна реальна знижка",
+          "notify_target": "Месенджер"
+        },
+        "data_description": {
+          "chains": "Залиште порожнім, щоб увімкнути всі мережі.",
+          "notify_target": "Оберіть сутність або дію notify, або виберіть «—», щоб вимкнути месенджер."
+        },
+        "sections": {
+          "quiet_hours": {
+            "name": "Тихі години",
+            "description": "За місцевим часом Home Assistant. Однакові початок і кінець вимикають тихі години.",
+            "data": {"start": "Початок", "end": "Кінець"}
+          }
+        }
       }
     },
     "abort": {"cannot_connect": "Не вдалося підключитися до add-on'а Ціновий радар."}
   },
-  "entity": {"sensor": {"last_scan": {"name": "Останній скан"}}},
+  "entity": {"sensor": {
+    "last_scan": {"name": "Останній скан"},
+    "deals": {"name": "Вигідні пропозиції"},
+    "fake_discounts": {"name": "Оманливі знижки"}
+  }},
   "issues": {
     "api_version_unsupported": {
       "title": "Інтеграція Ціновий радар потребує оновлення",
