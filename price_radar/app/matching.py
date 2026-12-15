@@ -1,0 +1,176 @@
+"""Точне зіставлення товарів лише у вибраних магазинах."""
+
+import asyncio
+from collections.abc import Sequence
+from datetime import timedelta
+
+from .analysis import DEFAULT_MIN_REAL_DISCOUNT, Evaluation, evaluate
+from .clock import Clock
+from .db import Database
+from .discovery import Discovery
+from .normalize import gtin13
+from .providers.base import Offer, ProviderError, Store
+
+MATCH_INTERVAL = timedelta(days=7)
+SEARCH_LIMIT = 20
+
+
+class Matching:
+    def __init__(self, database: Database, discovery: Discovery, clock: Clock) -> None:
+        self._db = database
+        self._discovery = discovery
+        self._clock = clock
+        self._names = {chain.id: chain.name for chain in discovery.registry.values()}
+
+    async def _search(self, store: Store, query: str) -> list[Offer]:
+        return await self._discovery.registry[store.chain].provider.search(store, query, SEARCH_LIMIT)
+
+    async def _details(self, store: Store, ref: str) -> Offer | None:
+        return await self._discovery.registry[store.chain].provider.fetch_offer(store, ref)
+
+    async def _verified(self, store: Store, offer: Offer) -> Offer | None:
+        # Сільпо не завжди повертає штрихкоди у списку результатів.
+        return await self._details(store, offer.product_id) if offer.ean is None and store.chain == "silpo" else offer
+
+    async def _find(self, store: Store, ean: str, found: Sequence[Offer] = ()) -> Offer | None:
+        for offer in found:
+            if offer.ean == ean:
+                return offer
+        for candidate in await self._search(store, ean):
+            verified = await self._verified(store, candidate)
+            if verified is not None and verified.ean == ean:
+                return verified
+        return None
+
+    def _report(self, store: Store, error: ProviderError | None, errors: dict) -> None:
+        self._discovery.record_provider_result(store.chain, error)
+        if error is not None:
+            errors[store.chain] = error.as_dict()
+
+    async def _search_selected(self, stores: Sequence[Store], query: str, errors: dict) -> list[list[Offer]]:
+        async def search(store: Store) -> list[Offer]:
+            try:
+                result = await self._search(store, query)
+            except ProviderError as exc:
+                self._report(store, exc, errors)
+                return []
+            self._report(store, None, errors)
+            return result
+
+        return await asyncio.gather(*(search(store) for store in stores))
+
+    async def search(self, query: str, chain: str | None) -> tuple[list[Offer], dict]:
+        errors = {}
+        stores = [s for s in await self._discovery.selected_stores() if chain is None or s.chain == chain]
+        groups = await self._search_selected(stores, query, errors)
+        offers = [offer for group in groups for offer in group]
+        await self._db.remember_products(offers)
+        return offers, errors
+
+    async def compare(self, *, query: str, key: str) -> tuple[list[Offer], dict] | None:
+        errors = {}
+        stores = await self._discovery.selected_stores()
+        listings = {}
+        anchor = None
+        source_chain = None
+        ean = gtin13(query)
+        if key:
+            product = await self._db.product_identity(key)
+            if product is None:
+                return None
+            source_chain, ref, ean = product
+            store = next((s for s in stores if s.chain == source_chain), None)
+            if store is not None:
+                try:
+                    anchor = await self._details(store, ref)
+                except ProviderError as exc:
+                    self._report(store, exc, errors)
+                else:
+                    self._report(store, None, errors)
+                    if anchor is not None:
+                        ean = anchor.ean
+        elif ean is None:
+            groups = await self._search_selected(stores, query, errors)
+            listings = dict(zip((store.chain for store in stores), groups, strict=True))
+            for store, group in zip(stores, groups, strict=True):
+                if not group:
+                    continue
+                try:
+                    anchor = await self._verified(store, group[0])
+                except ProviderError as exc:
+                    self._report(store, exc, errors)
+                    continue
+                if anchor is not None:
+                    break
+            ean = anchor.ean if anchor is not None else None
+
+        async def match(store: Store) -> Offer | None:
+            if anchor is not None and store.chain == anchor.chain:
+                return anchor
+            if not ean or store.chain in errors or store.chain == source_chain:
+                return None
+            try:
+                result = await self._find(store, ean, listings.get(store.chain, ()))
+            except ProviderError as exc:
+                self._report(store, exc, errors)
+                return None
+            self._report(store, None, errors)
+            return result
+
+        matches = await asyncio.gather(*(match(store) for store in stores))
+        offers = [offer for offer in matches if offer is not None]
+        await self._db.remember_products(offers)
+        return sorted(offers, key=lambda o: (o.unit_price is None, o.unit_price, o.price, o.product_key)), errors
+
+    async def refresh(self, stores: Sequence[Store], observed: list[tuple[Offer, Store]],
+                      failed: set[str]) -> None:
+        now = self._clock.now()
+        by_chain = {store.chain: store for store in stores}
+        verified: dict[tuple[str, str], Offer | None] = {
+            (offer.chain, offer.ean): offer for offer, _ in observed if offer.ean is not None
+        }
+        due = await self._db.due_product_matches(stores, now - MATCH_INTERVAL)
+        found = {}
+        errors = {}
+        for key, ean, target in due:
+            if target in errors or target in failed:
+                continue
+            store = by_chain[target]
+            identity = target, ean
+            if identity not in verified:
+                try:
+                    match = await self._find(store, ean)
+                except ProviderError as exc:
+                    self._report(store, exc, errors)
+                    continue
+                self._report(store, None, errors)
+                verified[identity] = match
+                if match is not None:
+                    await self._db.remember_products([match])
+                    found[match.product_key] = match, store
+            await self._db.link_products(key, store, ean, verified[identity], self._clock.now())
+        await self._db.sync_watch_matches()
+        if found:
+            active = {key for _, key, _, _ in await self._db.active_watch_products()}
+            for key, (offer, store) in found.items():
+                if key in active:
+                    await self._db.record_observation(offer, self._clock.now())
+                    observed.append((offer, store))
+
+    async def evaluate_groups(self, groups: dict[int, list[Offer]]) -> dict[int, list[tuple[Offer, Evaluation]]]:
+        today = self._clock.today()
+        settings = await self._db.discovery_settings()
+        threshold = settings.get("min_real_discount", DEFAULT_MIN_REAL_DISCOUNT)
+        histories = {}
+        results = {}
+        for group, offers in groups.items():
+            evaluated = []
+            for offer in offers:
+                scope = offer.product_key, offer.scope_id
+                if scope not in histories:
+                    histories[scope] = await self._db.history(*scope, today)
+                result = evaluate(offer, histories[scope], today=today, min_real_discount=threshold,
+                                  peers=offers, chain_names=self._names)
+                evaluated.append((offer, result))
+            results[group] = evaluated
+        return results

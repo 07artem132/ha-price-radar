@@ -49,6 +49,18 @@ def evaluation_reasons(flags: Collection[str], days: int, usual: Decimal | None,
     return tuple(reasons)
 
 
+def comparison_reasons(offer: Offer, cheaper: Offer | None, name: str | None,
+                       typical: Decimal, saving: Decimal | None) -> tuple[str, ...]:
+    unit = {"kg": "кг", "l": "л", "pcs": "шт"}[offer.unit_price_unit]
+    if cheaper is not None:
+        difference = (offer.unit_price - cheaper.unit_price) * 100 / offer.unit_price
+        return (f"у {name} дешевше: {_money(cheaper.unit_price)}/{unit} проти "
+                f"{_money(offer.unit_price)}/{unit} ({_percentage(difference)})",)
+    change = f" ({_percentage(saving)})" if saving is not None else ""
+    return (f"у вибраних магазинах немає суттєво дешевшої пропозиції; "
+            f"{_money(offer.unit_price)}/{unit} проти медіани {_money(typical)}/{unit}{change}",)
+
+
 def messages(offer: Offer, evaluation: "Evaluation", store: Store, *, chain_name: str,
              distance_km: float) -> tuple[str, list[dict[str, str]]]:
     place = store.name if chain_name.casefold() in store.name.casefold() else f"{chain_name}, {store.name}"

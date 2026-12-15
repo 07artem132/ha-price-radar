@@ -51,17 +51,18 @@ _PRODUCT_UPSERT = """
     ) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12)
     ON CONFLICT (product_key) DO UPDATE SET
         title = EXCLUDED.title, title_norm = EXCLUDED.title_norm, norm_version = EXCLUDED.norm_version,
-        brand = EXCLUDED.brand, ean = EXCLUDED.ean, size_value = EXCLUDED.size_value,
+        brand = EXCLUDED.brand, ean = CASE WHEN $13 THEN EXCLUDED.ean ELSE COALESCE(EXCLUDED.ean, products.ean) END,
+        size_value = EXCLUDED.size_value,
         size_unit = EXCLUDED.size_unit, url = EXCLUDED.url, image = EXCLUDED.image,
         category = EXCLUDED.category, last_seen = EXCLUDED.last_seen
     WHERE products.last_seen <= EXCLUDED.last_seen
 """
 
 
-def _product_values(offer: Offer, now: datetime) -> tuple:
+def _product_values(offer: Offer, now: datetime, *, complete: bool) -> tuple:
     return (offer.chain, offer.product_id, offer.title, " ".join(offer.title.casefold().split()),
             offer.brand, offer.ean, offer.size_value, offer.size_unit, offer.url, offer.image,
-            offer.category, now)
+            offer.category, now, complete)
 
 
 class Database:
@@ -295,13 +296,13 @@ class Database:
     async def remember_products(self, offers: Sequence[Offer]) -> None:
         if offers:
             async with self._connection() as connection:
-                await connection.executemany(_PRODUCT_UPSERT, (_product_values(o, o.seen_at) for o in offers))
+                await connection.executemany(_PRODUCT_UPSERT, (_product_values(o, o.seen_at, complete=False) for o in offers))
 
     async def record_observation(self, offer: Offer, now: datetime) -> None:
         scope_id = offer.store_id if offer.price_scope == "store" else "*"
         day = now.astimezone(KYIV).date()
         async with self._connection() as connection, connection.transaction():
-            await connection.execute(_PRODUCT_UPSERT, *_product_values(offer, now))
+            await connection.execute(_PRODUCT_UPSERT, *_product_values(offer, now, complete=True))
             await connection.execute("""
                 INSERT INTO offers (
                     product_key, store_id, price, old_price, unit_price, unit_price_unit,
@@ -381,13 +382,89 @@ class Database:
                 await connection.execute("DELETE FROM watch_sources WHERE watch_id = $1", watch_id)
         return found is not None
 
+    async def product_identity(self, key: str) -> tuple[str, str, str | None] | None:
+        async with self._connection() as connection:
+            row = await connection.fetchrow("SELECT chain, product_id, ean FROM products WHERE product_key = $1", key)
+        return tuple(row) if row is not None else None
+
+    async def due_product_matches(self, stores: Sequence[Store], before: datetime) -> list[tuple[str, str, str]]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT p.product_key, p.ean, s.chain
+                FROM watches w JOIN products p USING (product_key)
+                CROSS JOIN unnest($1::text[], $2::text[]) s(chain, store_id)
+                LEFT JOIN product_match_checks c ON c.product_key = p.product_key AND c.chain = s.chain
+                WHERE NOT w.dismissed AND p.chain <> s.chain AND p.ean IS NOT NULL
+                  AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
+                  AND (c.checked_at IS NULL OR c.checked_at <= $3 OR c.store_id <> s.store_id OR c.ean <> p.ean)
+                ORDER BY p.product_key, s.chain
+                """, [s.chain for s in stores], [s.store_id for s in stores], before,
+            )
+        return [tuple(row) for row in rows]
+
+    async def link_products(self, key: str, store: Store, ean: str, match: Offer | None, now: datetime) -> None:
+        async with self._connection() as connection, connection.transaction():
+            if match is not None:
+                a, b = sorted((key, match.product_key))
+                await connection.execute("""
+                    INSERT INTO product_links (a, b, method, score, checked_at)
+                    VALUES ($1, $2, 'ean', 1, $3)
+                    ON CONFLICT (a, b) DO UPDATE SET method = 'ean', score = 1, checked_at = EXCLUDED.checked_at
+                    """, a, b, now,
+                )
+            await connection.execute("""
+                INSERT INTO product_match_checks (product_key, chain, store_id, ean, checked_at)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (product_key, chain) DO UPDATE SET store_id = EXCLUDED.store_id,
+                    ean = EXCLUDED.ean, checked_at = EXCLUDED.checked_at
+                """, key, store.chain, store.store_id, ean, now,
+            )
+
+    async def sync_watch_matches(self) -> None:
+        async with self._connection() as connection, connection.transaction():
+            # Зникнення товару з магазину не спростовує збіг артикулів; зміна штрихкоду спростовує.
+            await connection.execute("""
+                DELETE FROM product_links l USING products p, products q
+                WHERE l.method = 'ean' AND l.a = p.product_key AND l.b = q.product_key
+                  AND (p.ean IS NULL OR q.ean IS NULL OR p.ean <> q.ean)
+                """,
+            )
+            await connection.execute("""
+                DELETE FROM watch_products wp USING watches w
+                WHERE wp.watch_id = w.id AND w.kind = 'product' AND wp.role = 'match'
+                  AND NOT EXISTS (
+                    SELECT FROM product_links l WHERE (l.a = w.product_key AND l.b = wp.product_key)
+                                                    OR (l.b = w.product_key AND l.a = wp.product_key)
+                )
+                """,
+            )
+            await connection.execute("""
+                INSERT INTO watch_products (watch_id, product_key, role, refreshed_at)
+                SELECT w.id, matches.product_key, 'match', matches.checked_at
+                FROM watches w
+                JOIN LATERAL (
+                    SELECT b AS product_key, checked_at FROM product_links WHERE a = w.product_key
+                    UNION ALL
+                    SELECT a AS product_key, checked_at FROM product_links WHERE b = w.product_key
+                ) matches ON true
+                WHERE NOT w.dismissed AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
+                ON CONFLICT (watch_id, product_key) DO UPDATE SET refreshed_at = EXCLUDED.refreshed_at
+                WHERE watch_products.role = 'match' AND watch_products.refreshed_at < EXCLUDED.refreshed_at
+                """,
+            )
+
     async def watchlist(self, chains: Collection[str]) -> list[tuple[dict, dict | None]]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
                 SELECT w.id, w.kind, w.title, w.product_key, source_set.sources,
                     p.chain, p.product_id, p.brand, p.size_value, p.size_unit, p.ean, p.url, p.image, p.category,
                     o.store_id, o.price, o.old_price, o.unit_price, o.unit_price_unit, o.stock, o.stock_qty,
-                    o.conditional_offer, o.seen_at, o.not_found_since
+                    o.conditional_offer, o.seen_at, o.not_found_since,
+                    CASE WHEN chosen.store_id IS NOT NULL AND ref.gone_at IS NULL
+                        AND EXISTS (
+                            SELECT FROM watch_products wp WHERE wp.watch_id = w.id
+                              AND wp.product_key = w.best->>'product_key' AND wp.role <> 'excluded'
+                        ) THEN w.best END AS best
                 FROM watches w JOIN products p USING (product_key)
                 JOIN LATERAL (
                     SELECT array_agg(DISTINCT source ORDER BY source) AS sources
@@ -395,13 +472,16 @@ class Database:
                 ) source_set ON true
                 LEFT JOIN store_selection s ON s.chain = p.chain AND s.chain = ANY($1::text[])
                 LEFT JOIN offers o ON o.product_key = p.product_key AND o.store_id = s.store_id
+                LEFT JOIN store_selection chosen ON chosen.chain = w.best->>'chain'
+                    AND chosen.chain = ANY($1::text[]) AND chosen.store_id = w.best->>'store_id'
+                LEFT JOIN stores ref ON (ref.chain, ref.store_id) = (chosen.chain, chosen.store_id)
                 WHERE NOT w.dismissed ORDER BY w.id
                 """, chains,
             )
         watch_fields = ("id", "kind", "title", "product_key", "sources")
         return [({key: row[key] for key in watch_fields},
-                 {key: row[key] for key in row.keys() if key not in ("id", "kind", "sources")}
-                 if row["store_id"] is not None else None) for row in rows]
+                 row["best"] or ({key: row[key] for key in row.keys() if key not in ("id", "kind", "sources", "best")}
+                                 if row["store_id"] is not None else None)) for row in rows]
 
     async def active_watch_products(self) -> list[tuple[str, str, str, list[int]]]:
         async with self._connection() as connection:
@@ -420,11 +500,16 @@ class Database:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'last_scan'")
 
-    async def finish_scan(self, now: datetime, deals: Sequence[dict]) -> None:
+    async def finish_scan(self, now: datetime, deals: Sequence[dict], best: Mapping[int, dict]) -> None:
         by_id: dict[str, list[dict]] = {}
         for deal in deals:
             by_id.setdefault(deal["id"], []).append(deal)
         async with self._connection() as connection, connection.transaction():
+            await connection.execute("""
+                UPDATE watches SET best = $1::jsonb -> id::text
+                WHERE best IS NOT NULL OR $1::jsonb ? id::text
+                """, best,
+            )
             if by_id:
                 await connection.executemany("""
                     INSERT INTO deal_snapshots (deal_id, scan_at, payload, first_seen, last_seen)

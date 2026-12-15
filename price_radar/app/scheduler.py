@@ -6,11 +6,12 @@ from collections.abc import Sequence
 from contextlib import suppress
 from datetime import UTC, datetime, time, timedelta
 
-from .analysis import DEFAULT_MIN_REAL_DISCOUNT, Evaluation, best_offer, evaluate
+from .analysis import best_offer
 from .clock import KYIV, Clock
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
 from .geo import distance_km
+from .matching import Matching
 from .messages import deal_id, messages
 from .payloads import evaluation_payload, offer_payload
 from .providers.base import Offer, ProviderError, Store
@@ -29,9 +30,11 @@ def next_run(now: datetime, scan_times: Sequence[time] = DEFAULT_TIMES) -> datet
 
 
 class Scheduler:
-    def __init__(self, database: Database, discovery: Discovery, clock: Clock, scan_times: Sequence[str]) -> None:
+    def __init__(self, database: Database, discovery: Discovery, matching: Matching, clock: Clock,
+                 scan_times: Sequence[str]) -> None:
         self._db = database
         self._discovery = discovery
+        self._matching = matching
         self._clock = clock
         self._times = tuple(time.fromisoformat(value) for value in scan_times)
         self._lock = asyncio.Lock()
@@ -85,48 +88,55 @@ class Scheduler:
             if not await self._discovery.enabled_chains():
                 return True
             products = defaultdict(list)
-            watches = {}
-            for chain, key, ref, watch_ids in await self._db.active_watch_products():
+            active = await self._db.active_watch_products()
+            for chain, key, ref, _ in active:
                 products[chain].append((key, ref))
-                watches[key] = watch_ids
             observed = []
             if products:
                 stores = await self._discovery.selected_stores(refresh=True)
                 results = await asyncio.gather(*(self._scan_store(store, products[store.chain])
                                                  for store in stores if store.chain in products),
                                                return_exceptions=True)
+                failed = set()
                 for result in results:
                     if isinstance(result, BaseException):
                         raise result
-                    observed.extend(result)
+                    offers, failed_chain = result
+                    observed.extend(offers)
+                    if failed_chain is not None:
+                        failed.add(failed_chain)
+                if stores:
+                    await self._matching.refresh(stores, observed, failed)
+                    active = await self._db.active_watch_products()
             now = self._clock.now()
             await self._db.prune(now)
-            snapshots = await self._snapshots(observed, watches, now) if observed else []
-            await self._db.finish_scan(now, snapshots)
+            watches = {key: ids for _, key, _, ids in active}
+            snapshots, best = await self._snapshots(observed, watches) if observed else ([], {})
+            await self._db.finish_scan(now, snapshots, best)
         except DatabaseUnavailable:
             return False
         finally:
             self._lock.release()
         return True
 
-    async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, list[int]],
-                         now: datetime) -> list[dict]:
+    async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, list[int]]
+                         ) -> tuple[list[dict], dict[int, dict]]:
         settings = await self._db.discovery_settings()
         home = (settings["latitude"], settings["longitude"])
-        today = now.astimezone(KYIV).date()
-        candidates: dict[int, list[tuple[Offer, Evaluation]]] = defaultdict(list)
+        candidates: dict[int, list[Offer]] = defaultdict(list)
         stores = {}
         for offer, store in observed:
-            history = await self._db.history(offer.product_key, offer.scope_id, today)
-            evaluation = evaluate(offer, history, today=today,
-                                  min_real_discount=settings.get("min_real_discount", DEFAULT_MIN_REAL_DISCOUNT))
-            for watch_id in watches[offer.product_key]:
-                candidates[watch_id].append((offer, evaluation))
+            for watch_id in watches.get(offer.product_key, ()):
+                candidates[watch_id].append(offer)
             stores[(offer.chain, offer.store_id)] = store
 
         snapshots = []
-        for watch_id, evaluated in candidates.items():
+        winners = {}
+        for watch_id, evaluated in (await self._matching.evaluate_groups(candidates)).items():
             best = best_offer(evaluated)
+            if best is not None:
+                winners[watch_id] = {**offer_payload(best[0]), "evaluation": evaluation_payload(best[1]),
+                                     "not_found_since": None}
             fake = max((item for item in evaluated if item[1].verdict == "fake"),
                        key=lambda item: item[1].claimed_pct, default=None)
             selected = [fake] if fake else []
@@ -140,9 +150,10 @@ class Scheduler:
                 snapshots.append({"id": deal_id(offer), "watch_id": watch_id, "offer": offer_payload(offer),
                                   "evaluation": evaluation_payload(evaluation), "habitual": False,
                                   "purchase": None, "message": message, "message_parts": parts})
-        return snapshots
+        return snapshots, winners
 
-    async def _scan_store(self, store: Store, products: list[tuple[str, str]]) -> list[tuple[Offer, Store]]:
+    async def _scan_store(self, store: Store, products: list[tuple[str, str]]
+                          ) -> tuple[list[tuple[Offer, Store]], str | None]:
         provider = self._discovery.registry[store.chain].provider
         observed = []
         error = None
@@ -163,4 +174,4 @@ class Scheduler:
                 await self._db.record_observation(offer, now)
                 observed.append((offer, store))
         await self._discovery.report_scan(store, error, failed=not answered)
-        return observed
+        return observed, store.chain if error is not None else None
