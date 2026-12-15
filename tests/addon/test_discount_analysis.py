@@ -98,7 +98,7 @@ def test_messages_explain_amounts_and_keep_structured_and_plain_content_equal():
     store = Store("metro", "42", "METRO Почайна", "просп. Степана Бандери, 26", 50.49, 30.50)
     message, parts = messages(offer, evaluation, store, chain_name="METRO", distance_km=4.25)
     assert message == "".join(part["text"] for part in parts)
-    assert "Сир 3*200г — 109.00 ₴" in message
+    assert "Сир 3*200г — онлайн-ціна 109.00 ₴" in message
     assert "METRO Почайна" in message and store.address in message and "4.25 км" in message
     assert "реально −9.2% від звичної 120.00 ₴" in message
     assert "стара ціна 199.00 ₴ не діяла (макс. за 90 днів 129.00 ₴)" in evaluation.reasons

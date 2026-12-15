@@ -168,7 +168,9 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert deal["evaluation"]["history_days"] == 14
     assert deal["evaluation"]["ref_price"] == 100
     assert deal["offer"]["price"] == 79.90
-    assert "79.90 ₴" in deal["message"]
+    assert "онлайн-ціна 79.90 ₴" in deal["message"]
+    assert deal["chain_name"] == "МЕТРО"
+    assert deal["message"].endswith(deal["offer"]["url"])
 
     await client.close()
     client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",))

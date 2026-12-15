@@ -53,7 +53,7 @@ def messages(offer: Offer, evaluation: "Evaluation", store: Store, *, chain_name
              distance_km: float) -> tuple[str, list[dict[str, str]]]:
     place = store.name if chain_name.casefold() in store.name.casefold() else f"{chain_name}, {store.name}"
     parts = [
-        {"style": "bold", "text": f"{offer.title} — {_money(offer.price)}"},
+        {"style": "bold", "text": f"{offer.title} — онлайн-ціна {_money(offer.price)}"},
         {"style": "plain", "text": f"\n{place}, {store.address} ({distance_km:.2f} км)"},
     ]
     if evaluation.real_pct is not None:

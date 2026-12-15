@@ -13,8 +13,21 @@
       },
       "settings": {
         "title": "Price Radar settings",
-        "data": {"radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount"},
-        "data_description": {"chains": "Leave empty to enable all chains."}
+        "data": {
+          "radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount",
+          "notify_target": "Messenger"
+        },
+        "data_description": {
+          "chains": "Leave empty to enable all chains.",
+          "notify_target": "Choose a notify entity or action, or select — to disable the messenger."
+        },
+        "sections": {
+          "quiet_hours": {
+            "name": "Quiet hours",
+            "description": "Use Home Assistant local time. Set start and end to the same time to disable quiet hours.",
+            "data": {"start": "Start", "end": "End"}
+          }
+        }
       }
     },
     "error": {"cannot_connect": "Could not connect to the Price Radar add-on.", "invalid_url": "Enter a valid HTTP or HTTPS URL without credentials."},
@@ -24,13 +37,30 @@
     "step": {
       "init": {
         "title": "Price Radar settings",
-        "data": {"radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount"},
-        "data_description": {"chains": "Leave empty to enable all chains."}
+        "data": {
+          "radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount",
+          "notify_target": "Messenger"
+        },
+        "data_description": {
+          "chains": "Leave empty to enable all chains.",
+          "notify_target": "Choose a notify entity or action, or select — to disable the messenger."
+        },
+        "sections": {
+          "quiet_hours": {
+            "name": "Quiet hours",
+            "description": "Use Home Assistant local time. Set start and end to the same time to disable quiet hours.",
+            "data": {"start": "Start", "end": "End"}
+          }
+        }
       }
     },
     "abort": {"cannot_connect": "Could not connect to the Price Radar add-on."}
   },
-  "entity": {"sensor": {"last_scan": {"name": "Last scan"}}},
+  "entity": {"sensor": {
+    "last_scan": {"name": "Last scan"},
+    "deals": {"name": "Deals"},
+    "fake_discounts": {"name": "Misleading discounts"}
+  }},
   "issues": {
     "api_version_unsupported": {
       "title": "Update the Price Radar integration",
