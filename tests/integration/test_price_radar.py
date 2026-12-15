@@ -7,6 +7,7 @@ from base64 import b64decode
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from urllib.parse import quote, urlsplit
 
 import pytest
@@ -877,7 +878,7 @@ async def tick(hass, frozen, minutes):
 @pytest.fixture
 def frozen(hass, monkeypatch):
     monkeypatch.setattr(hass.config, "time_zone", "UTC")
-    real_loop_time = hass.loop.time
+    real_loop_time = monotonic
     with freeze_time("2025-01-21T00:00:00Z", real_asyncio=True) as clock, monkeypatch.context() as patch:
         start = dt_util.utcnow()
         patch.setattr(hass.loop, "time", lambda: real_loop_time() + (dt_util.utcnow() - start).total_seconds())

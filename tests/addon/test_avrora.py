@@ -108,12 +108,11 @@ async def test_store_switch_retains_chain_history(open_client, postgres_dsn, clo
     assert STOCK not in replay.requests
 
     async def availability(store, stock):
-        assert await drive(clock, body(client, "POST", "/api/availability",
-                                      json={"product_keys": [KEY]})) == {
-            "items": [{"product_key": KEY, "chain": "avrora", "store_id": store,
-                       "stock": stock, "stock_qty": None}],
-            "errors": {},
-        }
+        result = await drive(clock, body(client, "POST", "/api/availability", json={"product_keys": [KEY]}))
+        item, = result["items"]
+        assert result["errors"] == {}
+        assert (item["product_key"], item["chain"], item["store_id"]) == (KEY, "avrora", store)
+        assert (item["stock"], item["stock_qty"]) == (stock, None)
 
     responses[STOCK] = response(fixture("stock.html"))
     await availability(LOCAL, "running_out")
