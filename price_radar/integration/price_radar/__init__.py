@@ -14,12 +14,14 @@ from .coordinator import RadarCoordinator
 from .media_view import MediaView
 from .notifications import RadarNotifications, notification_store
 from .repairs import RadarRepairs
+from .services import async_register_services
 
 PLATFORMS = [Platform.SENSOR]
 type RadarConfigEntry = ConfigEntry[RadarCoordinator]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    async_register_services(hass)
     hass.http.register_view(MediaView(hass))
     return True
 
