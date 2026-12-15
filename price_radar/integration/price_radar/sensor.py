@@ -132,6 +132,7 @@ class WatchSensor(RadarEntity, SensorEntity):
             for key in ("chain", "store_id", "price_scope", "old_price", "unit_price", "unit_price_unit",
                         "stock", "stock_qty", "conditional_offer", "last_seen", "not_found_since"):
                 attributes[key] = best.get(key)
+            attributes["image_url"] = best.get("image")
             attributes["product_url"] = best.get("url")
             attributes["price_label"] = PRICE_LABEL
             if evaluation := best.get("evaluation"):

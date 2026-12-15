@@ -5,6 +5,7 @@ import pytest
 
 from price_radar.app.http import ReplayTransport
 from price_radar.app.needs import NeedQuery
+from test_media import NO_PHOTO, photo, png
 from test_price_collection import METRO, fixture, request, scan, wait_for_scan
 from test_providers import ROOT, replay_json
 from test_store_discovery import CENTER, LOCAL, drive, open_ready
@@ -31,7 +32,7 @@ def search_route(store, query):
     return "GET", f"{ROOT}{store}/products/search/?{urlencode({'q': query})}"
 
 
-async def test_need_limits_prices_and_keeps_rejection_scoped(open_client, postgres_dsn, clock):
+async def test_need_limits_prices_and_keeps_rejection_scoped(open_client, postgres_dsn, clock, tmp_path):
     def row(index, title, price, weight=1000):
         # Контрфактичний асортимент на основі записаної відповіді каталогу.
         return {**fixture("product"), "ean": f"48200000000{index:02d}", "title": title, "price": price,
@@ -55,7 +56,9 @@ async def test_need_limits_prices_and_keeps_rejection_scoped(open_client, postgr
     for store, items in ((METRO, [cheap, packed, invalid, *grams, newcomer]), (LOCAL, [other])):
         routes.update({("GET", f"{ROOT}{store}/products/{item['ean']}/"): replay_json(200, {"product": item})
                        for item in items})
-    client = await open_ready(open_client, postgres_dsn, ReplayTransport(routes), scan_times=("01:00",))
+    routes["GET", cheap["img"]["s350x350"]] = png("red")
+    client = await open_ready(open_client, postgres_dsn, ReplayTransport(routes),
+                              scan_times=("01:00",), data_dir=tmp_path)
     await drive(clock, request(client, "POST", "/api/settings", json={**CENTER, "chains": ["metro", "megamarket"],
                 "store_overrides": {"metro": METRO, "megamarket": LOCAL}}))
     last = await wait_for_scan(client)
@@ -85,6 +88,7 @@ async def test_need_limits_prices_and_keeps_rejection_scoped(open_client, postgr
         key(cheap), 20, "good",
     )
     assert await deal_keys() == {(need["id"], key(cheap))}
+    assert await photo(client, f"/api/image/{key(cheap)}") == await photo(client, f"/api/image/{key(grams[0])}")
     assert len(await history(cheap)) == len(await history(grams[0])) == 1
     assert await history(packed) == await history(invalid) == await history(grams[-1]) == []
 
@@ -92,6 +96,7 @@ async def test_need_limits_prices_and_keeps_rejection_scoped(open_client, postgr
     await request(client, "POST", reject, json={"product_key": key(newcomer)}, status=404)
     await request(client, "POST", reject, json={"product_key": key(cheap)}, status=204)
     assert await deal_keys() == set()
+    assert await request(client, "GET", f"/api/image/{key(cheap)}", status=404) == NO_PHOTO
     assert (await watch())["best"] is None
     routes[searches] = replay_json(200, {"results": [cheap, *grams, newcomer]})
     old_points = await history(cheap)

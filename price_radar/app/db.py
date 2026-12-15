@@ -690,6 +690,20 @@ class Database:
             )
         return [(chain, key, ref, dict(zip(ids, units, strict=True))) for chain, key, ref, ids, units in rows]
 
+    async def watched_image(self, product_key: str) -> str | None:
+        # Поточні пропозиції теж належать до активних товарів стеження.
+        async with self._connection() as connection:
+            return await connection.fetchval("""
+                SELECT p.image
+                FROM products p
+                WHERE p.product_key = $1 AND EXISTS (
+                    SELECT FROM watch_products wp JOIN watches w ON w.id = wp.watch_id
+                    WHERE wp.product_key = p.product_key AND wp.role <> 'excluded' AND NOT w.dismissed
+                      AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
+                )
+                """, product_key,
+            )
+
     async def last_scan(self) -> str | None:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'last_scan'")
