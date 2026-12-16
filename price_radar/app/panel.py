@@ -1,0 +1,129 @@
+"""Панель акаунтів: окремий HTTP-сервер за ingress-проксі Supervisor."""
+
+import asyncio
+import json
+import logging
+import re
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+from .accounts import CHAINS
+from .accounts.browser_login import LoginBusy, LoginManager
+from .accounts.flows import LoginResult
+from .accounts.store import AccountStore
+from .db import Database, DatabaseUnavailable
+
+PANEL_PORT = 8099
+INGRESS_PEER = "172.30.32.2"
+_UI = Path(__file__).with_name("ui")
+_PREFIX = re.compile(r"(?:/[a-zA-Z0-9_-]+)*/?")
+_INPUT_TYPES = {"mouse", "wheel", "key", "text"}
+_LOGGER = logging.getLogger(__name__)
+
+
+def create_panel(
+    manager: LoginManager, store: AccountStore, database: Database, *, allowed_peer: str = INGRESS_PEER,
+) -> web.Application:
+    sockets: set[web.WebSocketResponse] = set()
+
+    @web.middleware
+    async def ingress_only(request: web.Request, handler):
+        peer = request.transport.get_extra_info("peername") if request.transport is not None else None
+        if not peer or peer[0] != allowed_peer:
+            raise web.HTTPForbidden()
+        if request.headers.get("Sec-Fetch-Site") == "cross-site":
+            raise web.HTTPForbidden()
+        if request.path.startswith("/api/") and database.state != "ok":
+            raise web.HTTPServiceUnavailable()
+        try:
+            return await handler(request)
+        except DatabaseUnavailable:
+            raise web.HTTPServiceUnavailable() from None
+
+    async def index(request: web.Request) -> web.Response:
+        prefix = request.headers.get("X-Ingress-Path", "")
+        if not _PREFIX.fullmatch(prefix):
+            raise web.HTTPBadRequest()
+        html = (_UI / "index.html").read_text(encoding="utf-8")
+        return web.Response(text=html.replace('<base href="/">', f'<base href="{prefix.rstrip("/")}/">'),
+                            content_type="text/html", headers={"Cache-Control": "no-store"})
+
+    async def javascript(_: web.Request) -> web.FileResponse:
+        return web.FileResponse(_UI / "panel.js")
+
+    async def accounts(_: web.Request) -> web.Response:
+        rows = await store.list()
+        for row in rows:
+            row["login_supported"] = manager.supports(row["chain"])
+        return web.json_response(rows, headers={"Cache-Control": "no-store"})
+
+    async def logout(request: web.Request) -> web.Response:
+        chain = request.match_info["chain"]
+        if chain not in CHAINS:
+            raise web.HTTPNotFound()
+        try:
+            return web.json_response(await manager.logout(chain))
+        except LoginBusy:
+            raise web.HTTPConflict() from None
+
+    async def inputs(socket: web.WebSocketResponse):
+        async for message in socket:
+            if message.type != WSMsgType.TEXT:
+                continue
+            try:
+                events = json.loads(message.data)
+            except (ValueError, RecursionError):
+                continue
+            if (isinstance(events, list) and 0 < len(events) <= 32 and
+                    all(isinstance(event, dict) and isinstance(event.get("type"), str) and
+                        event["type"] in _INPUT_TYPES for event in events)):
+                yield events
+
+    async def login(request: web.Request) -> web.WebSocketResponse:
+        chain = request.match_info["chain"]
+        if chain not in CHAINS:
+            raise web.HTTPNotFound()
+        if not manager.supports(chain):
+            raise web.HTTPNotImplemented()
+        socket = web.WebSocketResponse(autoclose=False, max_msg_size=16384)
+        try:
+            async with manager.session(chain) as session:
+                await socket.prepare(request)
+                sockets.add(socket)
+                try:
+                    result = await session.run(socket.send_bytes, inputs(socket))
+                    if isinstance(result, LoginResult):
+                        await manager.complete(chain, result)
+                        status = "connected"
+                    else:
+                        status = result
+                except Exception as exc:
+                    # Винятки браузера або потоку входу можуть містити секрети й введені дані.
+                    _LOGGER.warning("Сесія входу %s перервалась (%s).", chain, type(exc).__name__)
+                    status = "error"
+            if status != "closed" and not socket.closed:
+                try:
+                    await socket.send_json({"status": status})
+                except ConnectionError:
+                    pass
+            await socket.close()
+            return socket
+        except LoginBusy:
+            raise web.HTTPConflict() from None
+        finally:
+            sockets.discard(socket)
+
+    async def shutdown(_: web.Application) -> None:
+        await asyncio.gather(*(socket.close() for socket in sockets))
+
+    app = web.Application(middlewares=[ingress_only])
+    app.on_shutdown.append(shutdown)
+    app.add_routes([
+        web.get("/", index),
+        web.get("/panel.js", javascript),
+        web.get("/api/accounts", accounts),
+        web.delete("/api/accounts/{chain}", logout),
+        web.get("/api/accounts/{chain}/login", login, allow_head=False),
+    ])
+    return app

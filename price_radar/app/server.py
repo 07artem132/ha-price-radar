@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
 
 from .accounts import CHAINS
+from .accounts.browser_login import LoginBusy, LoginManager
 from .accounts.store import AccountStore
 from .accounts.vault import Vault
 from .analysis import history_summary
@@ -24,6 +25,7 @@ from .http import AiohttpTransport, HostBlocked, HostPaused, HttpClient, Transpo
 from .matching import Matching
 from .media import ImageCache
 from .needs import NeedQuery
+from .panel import PANEL_PORT, create_panel
 from .payloads import evaluation_payload, json_fields, offer_payload
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria, PlanItem, plan
@@ -38,6 +40,7 @@ API_VERSION = 1
 PORT = 8097
 DATABASE = web.AppKey("database", Database)
 ACCOUNTS = web.AppKey("accounts", AccountStore)
+LOGIN_MANAGER = web.AppKey("login_manager", LoginManager)
 DISCOVERY = web.AppKey("discovery", Discovery)
 MATCHING = web.AppKey("matching", Matching)
 SCHEDULER = web.AppKey("scheduler", Scheduler)
@@ -124,7 +127,11 @@ async def _logout_account(request: web.Request) -> web.Response:
     chain = request.match_info["chain"]
     if chain not in CHAINS:
         return web.json_response({"error": "unknown_chain"}, status=404)
-    return web.json_response(await request.app[ACCOUNTS].logout(chain))
+    store = request.app.get(LOGIN_MANAGER, request.app[ACCOUNTS])
+    try:
+        return web.json_response(await store.logout(chain))
+    except LoginBusy:
+        return web.json_response({"error": "login_active"}, status=409)
 
 
 async def _settings(request: web.Request) -> web.Response:
@@ -562,7 +569,7 @@ def create_app(
     database_url: str, *, schema: str = "price_radar", clock: Clock | None = None,
     migrations: Path = MIGRATIONS, transport: Transport | None = None, browser: BrowserTransport | None = None,
     browser_fallback: bool = True, data_dir: Path = Path("/data"), abkit_host: Path | None = None,
-    scan_times: tuple[str, ...] = (),
+    scan_times: tuple[str, ...] = (), panel_port: int | None = None,
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
@@ -581,24 +588,44 @@ def create_app(
 
     if transport is not None:
         configure(app, transport, browser)
-    else:
+
+    if transport is None or panel_port is not None:
         async def _transport_context(app: web.Application):
             async with ClientSession(timeout=ClientTimeout(total=10), cookie_jar=DummyCookieJar()) as session:
-                engine_browser = browser
-                if engine_browser is None and browser_fallback:
+                engine = None
+                use_fallback = transport is None and browser is None and browser_fallback
+                if panel_port is not None or use_fallback:
                     engine = BrowserEngine(data_dir / "abkit", session, host=abkit_host)
+                engine_browser = browser
+                if use_fallback:
                     engine_browser = BrowserTransport(engine, data_dir / "abkit-profile")
-                configure(app, AiohttpTransport(session), engine_browser)
+                if transport is None:
+                    configure(app, AiohttpTransport(session), engine_browser)
+                if panel_port is not None:
+                    app[LOGIN_MANAGER] = LoginManager(engine, app[ACCOUNTS], clock, data_dir)
                 try:
                     yield
                 finally:
-                    if engine_browser is not None:
+                    if transport is None and engine_browser is not None:
                         await engine_browser.aclose()
 
         app.cleanup_ctx.append(_transport_context)
     app.cleanup_ctx.append(_database_context)
     app.cleanup_ctx.append(_renders_context)
     app.cleanup_ctx.append(_scheduler_context)
+
+    if panel_port is not None:
+        async def _panel_context(app: web.Application):
+            panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database)
+            runner = web.AppRunner(panel, access_log=None)
+            await runner.setup()
+            try:
+                await web.TCPSite(runner, port=panel_port).start()
+                yield
+            finally:
+                await runner.cleanup()
+
+        app.cleanup_ctx.append(_panel_context)
     app.add_routes([
         web.get("/health", _health),
         web.get("/api/chains", _chains),
@@ -635,6 +662,7 @@ def main() -> None:
         browser_fallback=os.environ.get("PRICE_RADAR_BROWSER_FALLBACK", "true") != "false",
         abkit_host=Path(host) if host else None,
         scan_times=tuple(os.environ.get("PRICE_RADAR_SCAN_TIMES", "").split()),
+        panel_port=PANEL_PORT,
     )
     # Порт не опублікований Supervisor; access log не зберігає запити з даними користувача.
     web.run_app(app, port=PORT, access_log=None)
