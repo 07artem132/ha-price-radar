@@ -1,6 +1,7 @@
 """Виявлення add-on'а й налаштування підключення."""
 
 import re
+from math import isfinite
 from string import punctuation
 
 import voluptuous as vol
@@ -147,13 +148,31 @@ _RECEIPT_TITLE_ESCAPE = str.maketrans({symbol: f"\\{symbol}" for symbol in punct
 _SCAN_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 _ACCOUNT_SYNC_DAYS = "account_sync_days"
 _ACCOUNT_SYNC_OVERRIDES = f"{_ACCOUNT_SYNC_DAYS}_overrides"
-SETTINGS_GROUPS = {"scanning": ("scan_global", "scan_chain", "poll_interval", "scan_networks", "stores", "local_lists"),
-                   "legacy_discount": (), "notifications": (), "retention": (),
-                   "account_settings": ("account_sync_global", "account_sync_chain", "accounts")}
 _RETENTION_LIMITS = {
     "history_retention_days": (90, MAX_HISTORY_DAYS),
     "deal_retention_days": (1, 90),
     "plan_retention_days": (1, 30),
+}
+_PLAN_STEPS = ("plan_mode", "plan_max_stores", "plan_max_distance_km", "plan_store_penalty_uah",
+               "plan_deals_premium_pct", "plan_max_overbuy_ratio")
+SETTINGS_GROUPS = {
+    "scanning": ("scan_global", "scan_chain", "poll_interval", "need_interval", "candidate_global", "candidate_chain",
+                 "scan_networks", "stores", "local_lists"),
+    "discounts": ("discount_global", "discount_chain"),
+    "pickup_plan": _PLAN_STEPS,
+    "notifications": (),
+    "retention": (),
+    "account_settings": ("account_sync_global", "account_sync_chain", "accounts"),
+}
+_POLICY_NUMBERS = {
+    "min_real_discount": (0, 100, "any", "%"),
+    "need_match_interval_days": (7, 30, 1, "днів"),
+    "need_candidate_limit": (1, 5, 1, ""),
+    "plan_max_stores": (1, 3, 1, ""),
+    "plan_max_distance_km": (0, 100, "any", "км"),
+    "plan_store_penalty_uah": (0, 1000, "any", "грн"),
+    "plan_deals_premium_pct": (0, 100, "any", "%"),
+    "plan_max_overbuy_ratio": (1, 5, "any", "×"),
 }
 
 
@@ -325,6 +344,156 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_form(step_id="retention", data_schema=vol.Schema(fields), errors=errors,
                                     description_placeholders=placeholders)
 
+    async def async_step_discounts(self, user_input=None):
+        return self.async_show_menu(step_id="discounts", menu_options=[*SETTINGS_GROUPS["discounts"], "settings"])
+
+    async def async_step_pickup_plan(self, user_input=None):
+        return self.async_show_menu(step_id="pickup_plan", menu_options=[*_PLAN_STEPS, "settings"])
+
+    async def async_step_discount_global(self, user_input=None):
+        return await self._policy_form("discount_global", "min_real_discount", user_input, legacy=True)
+
+    async def async_step_discount_chain(self, user_input=None):
+        return await self._choose_policy_chain("discount_chain", "discount_chain_value", user_input)
+
+    async def async_step_discount_chain_value(self, user_input=None):
+        return await self._policy_form("discount_chain_value", "min_real_discount", user_input, chain=self._policy_chain)
+
+    async def async_step_need_interval(self, user_input=None):
+        return await self._policy_form("need_interval", "need_match_interval_days", user_input)
+
+    async def async_step_candidate_global(self, user_input=None):
+        return await self._policy_form("candidate_global", "need_candidate_limit", user_input)
+
+    async def async_step_candidate_chain(self, user_input=None):
+        return await self._choose_policy_chain("candidate_chain", "candidate_chain_value", user_input)
+
+    async def async_step_candidate_chain_value(self, user_input=None):
+        return await self._policy_form("candidate_chain_value", "need_candidate_limit", user_input,
+                                       chain=self._policy_chain)
+
+    async def async_step_plan_mode(self, user_input=None):
+        return await self._policy_form("plan_mode", "plan_mode", user_input)
+
+    async def async_step_plan_max_stores(self, user_input=None):
+        return await self._policy_form("plan_max_stores", "plan_max_stores", user_input)
+
+    async def async_step_plan_max_distance_km(self, user_input=None):
+        return await self._policy_form("plan_max_distance_km", "plan_max_distance_km", user_input)
+
+    async def async_step_plan_store_penalty_uah(self, user_input=None):
+        return await self._policy_form("plan_store_penalty_uah", "plan_store_penalty_uah", user_input)
+
+    async def async_step_plan_deals_premium_pct(self, user_input=None):
+        return await self._policy_form("plan_deals_premium_pct", "plan_deals_premium_pct", user_input)
+
+    async def async_step_plan_max_overbuy_ratio(self, user_input=None):
+        return await self._policy_form("plan_max_overbuy_ratio", "plan_max_overbuy_ratio", user_input)
+
+    async def _choose_policy_chain(self, step, next_step, user_input):
+        if user_input is not None:
+            self._policy_chain = user_input["chain"]
+            return await getattr(self, f"async_step_{next_step}")()
+        try:
+            chains = await self._client.async_chains()
+        except AddonError:
+            return self.async_abort(reason="cannot_connect")
+        return self._select(step, "chain", [_choice(chain["id"], chain["name"]) for chain in chains])
+
+    async def _policy_form(self, step, key, user_input, *, chain=None, legacy=False):
+        errors = {}
+
+        async def read_policy():
+            try:
+                return await self._read_discovery()
+            except AddonError as error:
+                errors.setdefault("base", "unsupported_settings" if str(error) == "unsupported_settings"
+                                  else "cannot_confirm_settings")
+                return None
+
+        previous = self._field_policy if user_input is not None else None
+        policy = previous or await read_policy()
+        owner = (policy["chains"].get(chain, {}) if chain else policy["global"]) if policy is not None else {}
+        effective = owner.get(key)
+        if effective is None:
+            if legacy and policy is None and not errors and user_input is None:
+                return await self.async_step_legacy_discount()
+            errors.setdefault("base", "unsupported_settings")
+        distance = key == "plan_max_distance_km"
+        unlimited = distance and user_input is not None and user_input.get("unlimited", False)
+        value = user_input.get(key) if user_input is not None else None
+        inherit = user_input is not None and user_input.get("inherit", False)
+        if effective is not None and previous is not None and user_input is not None:
+            if inherit:
+                value = None
+            elif unlimited:
+                value = "unlimited"
+            elif key in _POLICY_NUMBERS:
+                lower, upper, step_size, _ = _POLICY_NUMBERS[key]
+                if (type(value) not in (int, float) or not lower <= value <= upper or not isfinite(value)
+                        or (step_size == 1 and int(value) != value)):
+                    errors[key] = "invalid_policy_value"
+                elif step_size == 1:
+                    value = int(value)
+            elif value not in ("cheapest", "deals_first"):
+                errors[key] = "invalid_policy_value"
+            if not errors:
+                if chain:
+                    map_key = f"{key}_overrides"
+                    overrides = policy["values"].get(map_key, {}).copy()
+                    if inherit:
+                        overrides.pop(chain, None)
+                    else:
+                        overrides[chain] = value
+                    changes = {map_key: overrides}
+                else:
+                    changes = {key: value}
+                try:
+                    await self._client.async_write_policy(policy, changes)
+                except AddonError as error:
+                    errors["base"] = ("stale_settings" if isinstance(error, AddonResponseError) and error.status == 409
+                                      else "cannot_confirm_settings")
+                    policy = await read_policy()
+                    owner = (policy["chains"].get(chain, {}) if chain else policy["global"]) if policy is not None else {}
+                    effective = owner.get(key)
+                else:
+                    return self.async_create_entry(data=None)
+        self._field_policy = policy
+        explicit = (policy["values"].get(f"{key}_overrides", {}).get(chain) if chain
+                    else policy["values"].get(key)) if policy is not None else None
+        strings = await translation.async_get_translations(self.hass, self.hass.config.language, "selector", [DOMAIN])
+        prefix = f"component.{DOMAIN}.selector"
+        source = "—"
+        current = "—"
+        if effective is not None:
+            source = strings[f"{prefix}.settings_source.options.{effective['source']}"]
+            current = effective["value"]
+            if key == "plan_mode" or (distance and current is None):
+                current = strings[f"{prefix}.pickup_plan_value.options.{current or 'unlimited'}"]
+        suggested = user_input.get(key) if user_input is not None else (effective or {}).get("value")
+        if key in _POLICY_NUMBERS:
+            lower, upper, step_size, unit = _POLICY_NUMBERS[key]
+            control = selector.NumberSelector(selector.NumberSelectorConfig(
+                min=lower, max=upper, step=step_size, unit_of_measurement=unit, mode=selector.NumberSelectorMode.BOX,
+            ))
+        else:
+            control = selector.SelectSelector(selector.SelectSelectorConfig(
+                options=["cheapest", "deals_first"], translation_key="pickup_plan_value",
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            ))
+        schema = {
+            vol.Optional(key, description={"suggested_value": suggested} if suggested is not None else None): control,
+            vol.Optional("inherit", default=inherit if user_input is not None else explicit is None):
+                selector.BooleanSelector(),
+        }
+        if distance:
+            schema[vol.Optional("unlimited", default=unlimited if user_input is not None else explicit == "unlimited")] = (
+                selector.BooleanSelector()
+            )
+        return self.async_show_form(step_id=step, data_schema=vol.Schema(schema), errors=errors,
+                                    description_placeholders={"current": str(current), "source": source,
+                                                               "chain": chain or ""})
+
     async def async_step_local_lists(self, user_input=None):
         fields = (CONF_TODO_ENTITY, CONF_PICKUP_TODO_ENTITY)
         options = self.config_entry.options
@@ -453,7 +622,22 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         return await self._discovery_form("scan_networks", (CONF_RADIUS_KM, CONF_CHAINS), user_input)
 
     async def async_step_legacy_discount(self, user_input=None):
-        return await self._discovery_form("legacy_discount", (CONF_MIN_REAL_DISCOUNT,), user_input)
+        if user_input is not None:
+            try:
+                # Поки форма відкрита, add-on могли оновити.
+                if await self._read_discovery() is not None:
+                    return await self.async_step_discount_global()
+                await self._write_discovery(user_input, self._legacy_discovery(user_input))
+            except AddonError:
+                errors = {"base": "cannot_confirm_settings"}
+            else:
+                return self._save_options(**user_input)
+        else:
+            errors = {}
+        schema = _settings_schema(self.hass, [], self.config_entry.options)
+        return self.async_show_form(step_id="legacy_discount", errors=errors, data_schema=vol.Schema({
+            key: validator for key, validator in schema.schema.items() if key.schema == CONF_MIN_REAL_DISCOUNT
+        }))
 
     async def async_step_notifications(self, user_input=None):
         options = self.config_entry.options
@@ -575,32 +759,18 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
     async def _discovery_form(self, step, fields, user_input):
         options = self.config_entry.options
         current, chains, errors = options, [], {}
-        threshold = CONF_MIN_REAL_DISCOUNT in fields
-        policy = getattr(self, "_threshold_policy", None) if threshold and user_input is not None else None
+        policy = None
         try:
-            if CONF_CHAINS in fields:
-                chains = await self._client.async_chains()
-            if policy is None:
-                policy = await self._read_discovery()
+            chains = await self._client.async_chains()
+            policy = await self._read_discovery()
             if user_input is not None:
                 if policy is None:
                     await self._write_discovery(user_input, self._legacy_discovery(user_input))
                     return self._save_options(**user_input)
-                if threshold:
-                    await self._client.async_write_policy(policy, user_input)
-                else:
-                    await self._write_discovery(user_input)
+                await self._write_discovery(user_input)
                 return self.async_create_entry(data=None)
-        except AddonError as error:
-            errors["base"] = ("stale_settings" if isinstance(error, AddonResponseError) and error.status == 409
-                              else "cannot_confirm_settings")
-            if threshold:
-                try:
-                    policy = await self._read_discovery()
-                except AddonError:
-                    policy = None
-        if threshold:
-            self._threshold_policy = policy
+        except AddonError:
+            errors["base"] = "cannot_confirm_settings"
         if policy is not None:
             current = {key: policy["global"][key]["value"] for key in fields}
         schema = _settings_schema(self.hass, chains, current)

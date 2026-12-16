@@ -28,6 +28,12 @@ def history(*runs, end=1):
     ([(60, 100, None)], 85, 140, 15, "great", 100, 15, 39.2857,
      {"lowest_90d", "inflated_old_price", "overstated_discount"}, .30),
     ([(60, 100, None)], 80, None, 15, "great", 100, 20, None, {"lowest_90d"}, .40),
+    ([(60, 100, None)], 100, None, 0, "great", 100, 0, None, {"lowest_90d"}, 0),
+    ([(60, 100, None)], 80, None, 100, "normal", 100, 20, None, {"lowest_90d"}, .40),
+    ([(60, 100, None)], 95, 150, 0, "fake", 100, 5, 36.6667,
+     {"inflated_old_price", "overstated_discount"}, .10),
+    ([(60, 100, None)], 95, 150, 100, "fake", 100, 5, 36.6667,
+     {"inflated_old_price", "overstated_discount"}, .10),
     ([(30, 120, None), (15, 129, None)], 109, 199, 10, "fake", 120, 9.1667, 45.2261,
      {"inflated_old_price", "overstated_discount"}, .183333),
     ([(60, 80, None), (14, 110, None)], 88, 110, 15, "fake", 80, -10, 20,
@@ -51,7 +57,7 @@ def test_evaluate_own_history(runs, price, old, threshold, verdict, ref, real, c
     if claimed is None:
         assert result.claimed_pct is None
         assert result.pre_promo_min is None
-        assert "падіння ціни без акції" in " ".join(result.reasons)
+        assert ("падіння ціни без акції" in " ".join(result.reasons)) == (real > 0)
     else:
         assert float(result.claimed_pct) == pytest.approx(claimed, abs=.0001)
     assert required <= set(result.flags)

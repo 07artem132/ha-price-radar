@@ -366,7 +366,7 @@ async def prepare_plan_inputs(
     items: tuple[PlanItem, ...], criteria: PlanCriteria, *, database: Database,
     discovery: Discovery, matching: Matching, clock: Clock, budget: float = 20,
     recipes: tuple[RecipeNeed, ...] | None = None, recipe_chains: Collection[str] | None = None,
-    recipe_revision: object = None,
+    recipe_revision: object = None, state: tuple[dict, dict] | None = None,
 ) -> PlanInputs | RecipeInputs:
     if recipes is not None:
         return await _prepare_recipe_inputs(recipes, criteria, database=database, discovery=discovery, clock=clock,
@@ -374,13 +374,15 @@ async def prepare_plan_inputs(
     started = clock.now()
     if not items:
         return PlanInputs(started, (), ())
+    settings, policy = await database.settings_state() if state is None else state
+    thresholds = matching.discount_thresholds(policy["values"])
     shops: list[_Shop] = []
     tracked: dict[int, tuple[str, ...]] = {}
     evaluated: dict[int, dict[tuple[str, str], tuple[Offer, Evaluation]]] = {}
 
     async def evaluate(groups: dict[int, list[Offer]]) -> None:
         if groups:
-            for index, group in (await matching.evaluate_groups(groups)).items():
+            for index, group in (await matching.evaluate_groups(groups, thresholds)).items():
                 evaluated[index] = {(offer.store_id, offer.product_key): (offer, result) for offer, result in group}
 
     def tracked_groups() -> dict[int, list[Offer]]:
@@ -388,7 +390,6 @@ async def prepare_plan_inputs(
         return {index: [offer for key in keys for offer in offers.get(key, ())] for index, keys in tracked.items()}
 
     async def collect() -> None:
-        settings = await database.discovery_settings()
         if not settings:
             return
         chains = [chain for chain in settings["chains"] or discovery.registry
