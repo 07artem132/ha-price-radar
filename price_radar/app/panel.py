@@ -14,6 +14,7 @@ from .accounts.flows import LoginNeedsLogout, LoginResult
 from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
 from .db import Database, DatabaseUnavailable
+from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError
 
 PANEL_PORT = 8099
 INGRESS_PEER = "172.30.32.2"
@@ -30,6 +31,7 @@ def _is_recipe_path(path: str) -> bool:
 
 def create_panel(
     manager: LoginManager, store: AccountStore, database: Database, *, allowed_peer: str = INGRESS_PEER,
+    recipe_search: RecipeSearch | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
 
@@ -60,6 +62,26 @@ def create_panel(
 
     async def recipes(_: web.Request) -> web.Response:
         return web.json_response(await database.list_recipes())
+
+    async def search_recipes(request: web.Request) -> web.Response:
+        if recipe_search is None:
+            raise web.HTTPForbidden(text="Пошук рецептів недоступний")
+        # Не приймаємо простий міжсайтовий POST із HTML-форми; міжсайтовий JSON потребує CORS.
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            payload = await request.json()
+        except (ValueError, RecursionError, LookupError):
+            raise web.HTTPBadRequest(text="Некоректний запит пошуку") from None
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Некоректний запит пошуку")
+        try:
+            sources = await recipe_search.search(payload.get("query"), payload.get("sources"))
+        except RecipeSearchDisabled:
+            raise web.HTTPForbidden(text="Рецепти вимкнено") from None
+        except RecipeSearchInputError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from None
+        return web.json_response({"sources": sources})
 
     async def prevent_recipe_caching(request: web.Request, response: web.StreamResponse) -> None:
         if _is_recipe_path(request.path):
@@ -141,6 +163,7 @@ def create_panel(
         web.get("/", index),
         web.get("/panel.js", javascript),
         web.get(_RECIPES_PATH, recipes),
+        web.post(f"{_RECIPES_PATH}/search", search_recipes),
         web.get("/api/accounts", accounts),
         web.delete("/api/accounts/{chain}", logout),
         web.get("/api/accounts/{chain}/login", login, allow_head=False),
