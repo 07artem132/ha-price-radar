@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
@@ -14,7 +15,10 @@ from .accounts.flows import LoginNeedsLogout, LoginResult
 from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
 from .db import Database, DatabaseUnavailable
-from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError
+from .matching import Matching
+from .needs import NeedQuery
+from .payloads import offer_payload, personalize_payload
+from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError, RecipeSearchSettings
 
 PANEL_PORT = 8099
 INGRESS_PEER = "172.30.32.2"
@@ -23,6 +27,7 @@ _PREFIX = re.compile(r"(?:/[a-zA-Z0-9_-]+)*/?")
 _INPUT_TYPES = {"mouse", "wheel", "key", "text"}
 _LOGGER = logging.getLogger(__name__)
 _RECIPES_PATH = "/recipes"
+_SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
 
 
 def _is_recipe_path(path: str) -> bool:
@@ -31,7 +36,8 @@ def _is_recipe_path(path: str) -> bool:
 
 def create_panel(
     manager: LoginManager, store: AccountStore, database: Database, *, allowed_peer: str = INGRESS_PEER,
-    recipe_search: RecipeSearch | None = None,
+    recipe_search: RecipeSearch | None = None, matching: Matching | None = None,
+    recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
 
@@ -95,6 +101,37 @@ def create_panel(
         except RecipeSearchInputError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from None
         return web.json_response({"sources": sources})
+
+    async def compare_recipe_sku(request: web.Request) -> web.Response:
+        if matching is None or not recipe_settings().enabled:
+            raise web.HTTPForbidden(text="Рецепти вимкнено")
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            data = await request.json()
+        except (ValueError, RecursionError, LookupError):
+            raise web.HTTPBadRequest(text="Некоректний запит порівняння") from None
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest(text="Некоректний запит порівняння")
+        key, query, chains = data.get("product_key"), data.get("query"), data.get("chains")
+        if (not isinstance(key, str) or not _SKU.fullmatch(key) or not isinstance(query, str)
+                or not 1 <= len(query := query.strip()) <= 150 or not query.isprintable()
+                or (chains is not None and (not isinstance(chains, list) or len(chains) > 16
+                    or any(not isinstance(chain, str) or not re.fullmatch(r"[a-z]{1,24}", chain) for chain in chains)))):
+            raise web.HTTPBadRequest(text="Некоректний товар, складник або мережа")
+        result = await matching.compare(query="", key=key, need=NeedQuery(query), chains=chains)
+        if result is None:
+            raise web.HTTPNotFound(text="Відповідний товар не знайдено")
+        offers, errors = result
+        personal = await database.personal_offers(tuple(offer.product_key for offer in offers), for_recipe=True)
+        payload = []
+        for offer in offers:
+            row = offer_payload(offer)
+            personalize_payload(row, personal)
+            payload.append(row)
+        if not recipe_settings().enabled:
+            raise web.HTTPForbidden(text="Рецепти вимкнено")
+        return web.json_response({"offers": payload, "errors": errors})
 
     async def prevent_recipe_caching(request: web.Request, response: web.StreamResponse) -> None:
         if _is_recipe_path(request.path):
@@ -178,6 +215,7 @@ def create_panel(
         web.get(_RECIPES_PATH, recipes),
         web.get(f"{_RECIPES_PATH}/sources", recipe_sources),
         web.post(f"{_RECIPES_PATH}/search", search_recipes),
+        web.post(f"{_RECIPES_PATH}/compare", compare_recipe_sku),
         web.get("/api/accounts", accounts),
         web.delete("/api/accounts/{chain}", logout),
         web.get("/api/accounts/{chain}/login", login, allow_head=False),

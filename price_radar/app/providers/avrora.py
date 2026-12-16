@@ -341,6 +341,11 @@ class AvroraProvider:
             self._learned_codes[product_id] = code
         return code
 
+    def availability_until(self, store: Store, product_ref: str) -> datetime | None:
+        city_id = self._cities.get(store.city) if store.city else None
+        cached = self._stock.get((product_ref, city_id)) if city_id is not None else None
+        return cached[0] if cached else None
+
     async def availability(self, store: Store, offers: Sequence[Offer]) -> dict[str, Stock]:
         if not offers:
             return {}
