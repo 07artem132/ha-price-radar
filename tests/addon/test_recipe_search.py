@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 from datetime import timedelta
 from urllib.parse import urlencode
@@ -6,11 +7,12 @@ from urllib.parse import urlencode
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from price_radar.app.browser import AbHost
 from price_radar.app.http import USER_AGENT, HostPaused, HttpResponse, ReplayResponse, ReplayTransport
 from price_radar.app.panel import create_panel
 from price_radar.app.recipe_network import XML_BYTES, RecipeResourceError, recipe_body_reader
-from price_radar.app.recipe_search import SHUBA, RecipeSearchSettings
-from price_radar.app.recipe_urls import RecipeURLPolicy, validate_recipe_url
+from price_radar.app.recipe_search import BUILTIN_RECIPE_PROFILES, SHUBA, RecipeJsonApi, RecipeSearchSettings, RecipeSiteProfile
+from price_radar.app.recipe_urls import RecipeURLPolicy, RecipeURLSource, validate_recipe_url
 from price_radar.app.server import ACCOUNTS, DATABASE, HTTP, LOGIN_MANAGER, RECIPE_NETWORK, RECIPE_SEARCH
 
 ROOT = "https://shuba.life"
@@ -211,6 +213,220 @@ async def test_search_requires_explicit_json_action_and_enabled_source(recipe_pa
     assert cross.status == 403 and cross.headers["Cache-Control"] == "no-store"
     assert (await panel.post(PATH, data=INPUT)).status == 415
     assert (await api.post(PATH, json=INPUT)).status == 404
+    assert (await api.get("/recipes/sources")).status == 404
     settings = RecipeSearchSettings(enabled=False, profiles=(SHUBA,))
     assert (await panel.post(PATH, json=INPUT)).status == 403
     assert not replay.requests
+
+
+async def test_builtin_forms_send_only_the_first_page_and_return_clean_recipe_links(recipe_panel, clock):
+    query = "що приготувати з курки & +?"
+    cases = [
+        ("klopotenko.com", "GET", "/?" + urlencode({"s": query}), None,
+         '<article class="type-post"><a href="/other-post/">Стаття</a></article>'
+         '<article class="type-ranna_recipe"><p><a href="/test-dish/?utm_source=x">Зразок</a>'
+         '<a href="/test-dish">Дублікат</a><a rel="next" href="/page">Далі</a></article>'
+         '<footer><a href="/about/">Про сайт</a></footer>',
+         "/test-dish/"),
+        ("shuba.life", "GET", "/search?" + urlencode({"term": query}), None,
+         '<a href="/recipes/1-test?utm_source=x">Зразок</a>', "/recipes/1-test"),
+        ("picantecooking.com", "GET", "/uk/poshuk?" + urlencode({"q": query}), None,
+         '<a href="/pl/recipe/test">Інша мова</a><a href="/uk/recipe/test?utm_source=x">Зразок</a>',
+         "/uk/recipe/test"),
+        ("www.smachno.in.ua", "POST", "/view_search.php", {"search": query, "submit": "Знайти"},
+         '<a href="https://smachno.in.ua/prygotuvannya.php?id=4&amp;utm_source=x#ref">Зразок</a>'
+         '<a href="/prygotuvannya.php?id=4">Дублікат</a>'
+         '<a href="/prygotuvannya.php">Без ідентифікатора</a>'
+         '<a href="http://www.smachno.in.ua/prygotuvannya.php?id=5">HTTP</a>'
+         '<a href="/prygotuvannya.php?id=6">Другий зразок</a>',
+         "/prygotuvannya.php?id=4"),
+    ]
+    responses = {}
+    for host, method, path, fields, html, result in cases:
+        root = f"https://{host}"
+        responses["GET", root + "/robots.txt"] = NOT_FOUND
+        responses[method, root + path] = HttpResponse(
+            200, (html + '<a rel="next" href="?page=2">Далі</a>').encode(), HTML,
+        )
+    replay = ReplayTransport(responses)
+    _, panel, browser = await recipe_panel(
+        replay, settings=lambda: RecipeSearchSettings(profiles=BUILTIN_RECIPE_PROFILES),
+    )
+    hosts = [case[0] for case in cases]
+    catalog = await panel.get("/recipes/sources")
+    assert catalog.headers["Cache-Control"] == "no-store"
+    assert [row["source"] for row in (await catalog.json())["sources"]] == hosts
+    assert not replay.requests
+
+    request = asyncio.create_task(panel.post(PATH, json={"query": query, "sources": hosts}))
+    async with asyncio.timeout(3):
+        await seen(replay, len(hosts))
+        clock.advance(timedelta(seconds=1))
+        response = await request
+    assert response.status == 200
+    rows = (await response.json())["sources"]
+    assert [row["source"] for row in rows] == hosts
+    for row, (host, method, path, fields, _, result) in zip(rows, cases, strict=True):
+        expected = [{"title": "Зразок", "url": f"https://{host}{result}"}]
+        if fields is not None:
+            expected.append({"title": "Другий зразок", "url": f"https://{host}/prygotuvannya.php?id=6"})
+        assert row["status"] == "ok" and row["results"] == expected
+        assert replay.request_data[replay.requests.index((method, f"https://{host}{path}"))] == fields
+    assert set(replay.requests) == responses.keys() and len(replay.requests) == len(responses)
+    assert not browser.requests
+
+
+async def test_documented_json_api_filters_and_caps_results(recipe_panel, clock):
+    source = RecipeURLSource("synthetic.example", ("alias.synthetic.example",))
+    profile = RecipeSiteProfile("Синтетичне джерело", source, RecipeURLPolicy(re.compile(r"/dish/\d+")),
+                                RecipeJsonApi("/api/search", "phrase", "items", "label", "link"))
+    query = ("GET", f"https://{source.host}/api/search?" + urlencode({"phrase": QUERY}))
+    rows = [
+        {"label": "<b>Зразок</b>", "link": "https://alias.synthetic.example/dish/1?via=search#ref"},
+        {"label": "Дублікат", "link": "/dish/1"},
+        {"label": "Інший сайт", "link": "https://other.example/dish/1"},
+        {"label": "Завелика назва" * 30, "link": "/dish/2"},
+        {"label": "Сторінка", "link": "/news/2"},
+        *({"label": f"Зразок {i}", "link": f"/dish/{i}"} for i in range(3, 15)),
+    ]
+    replay = ReplayTransport({
+        ("GET", f"https://{source.host}/robots.txt"): NOT_FOUND,
+        query: HttpResponse(200, json.dumps({"items": rows, "next": "/api/search?page=2"}).encode(),
+                            {"Content-Type": "application/json"}),
+    })
+    _, panel, _ = await recipe_panel(replay, settings=lambda: RecipeSearchSettings(profiles=(profile,)))
+    response = await finish(clock, panel.post(PATH, json={"query": QUERY, "sources": [source.host]}))
+    row, = (await response.json())["sources"]
+    assert row["status"] == "ok"
+    assert row["results"] == [
+        {"title": title, "url": f"https://{source.host}/dish/{number}"}
+        for number, title in [(1, "<b>Зразок</b>"), *((i, f"Зразок {i}") for i in range(3, 12))]
+    ]
+    assert replay.requests == [("GET", f"https://{source.host}/robots.txt"), query]
+
+
+async def test_empty_and_failed_sources_do_not_hide_a_success(recipe_panel, clock, caplog):
+    query = "що приготувати з курки"
+    requests = [
+        ("GET", "https://shuba.life/search?" + urlencode({"term": query})),
+        ("GET", "https://picantecooking.com/uk/poshuk?" + urlencode({"q": query})),
+        ("POST", "https://www.smachno.in.ua/view_search.php"),
+    ]
+    hosts = ["shuba.life", "picantecooking.com", "www.smachno.in.ua"]
+    caplog.set_level("DEBUG")
+    secret = "невидимі дані відповіді"
+    replay = ReplayTransport({
+        **{("GET", f"https://{host}/robots.txt"): NOT_FOUND for host in hosts},
+        requests[0]: RESULTS,
+        requests[1]: HttpResponse(200, b'<a href="?page=2">Next</a>', HTML),
+        requests[2]: HttpResponse(503, secret.encode(), HTML),
+    })
+    _, panel, _ = await recipe_panel(replay, settings=lambda: RecipeSearchSettings(profiles=BUILTIN_RECIPE_PROFILES))
+    request = asyncio.create_task(panel.post(PATH, json={"query": query, "sources": hosts}))
+    async with asyncio.timeout(3):
+        await seen(replay, len(hosts))
+        clock.advance(timedelta(seconds=1))
+        response = await request
+    assert response.status == 200
+    found, empty, failed = (await response.json())["sources"]
+    assert found["results"] == [{"title": "<Test>", "url": ROOT + "/recipes/1-test"}]
+    assert empty["status"] == "empty" and empty["message"] == "Змініть запит"
+    assert failed["status"] == "error" and secret not in failed["message"]
+    assert set(replay.requests) == {*(("GET", f"https://{host}/robots.txt") for host in hosts), *requests}
+    assert all(value not in caplog.text for value in (query, secret, "<Test>", ROOT, requests[0][1]))
+
+
+@pytest.mark.browser
+async def test_recipe_panel_searches_only_on_submit_and_renders_text(recipe_panel, clock, abkit_host, tmp_path):
+    picante = ("GET", "https://picantecooking.com/uk/poshuk?" + urlencode({"q": QUERY}))
+    replay = ReplayTransport({
+        ROBOTS: NOT_FOUND,
+        SEARCH: RESULTS,
+        ("GET", "https://picantecooking.com/robots.txt"): NOT_FOUND,
+        picante: HttpResponse(503, b"fixture", TEXT),
+    })
+    _, panel, browser = await recipe_panel(
+        replay, settings=lambda: RecipeSearchSettings(profiles=BUILTIN_RECIPE_PROFILES),
+    )
+
+    async with asyncio.timeout(10):
+        host = await AbHost.start(abkit_host, tmp_path / "test-panel-browser")
+        try:
+            block = (await host.call("open", url=str(panel.make_url("/"))))["block"]
+
+            async def evaluate(js):
+                return (await host.call("eval", block=block, function=js, world="page"))["value"]
+
+            after = 0
+            while True:
+                batch = await host.call("events", block=block, after=after, wait=True)
+                if any(event["type"] == "loaded" for event in batch["events"]):
+                    break
+                after = batch["next"]
+            assert await evaluate("""() => {
+                [...document.querySelectorAll('button')].find(button => button.textContent === 'Рецепти').click();
+                return !document.querySelector('#recipe-section').hidden;
+            }""")
+
+            async def until(js):
+                while not (value := await evaluate(js)):
+                    await asyncio.sleep(0.01)
+                return value
+
+            await until("() => !document.querySelector('#recipe-search').hidden")
+            assert await evaluate("""() => {
+                const form = document.querySelector('#recipe-search');
+                form.querySelector('[value="shuba.life"]').click();
+                form.querySelector('[value="picantecooking.com"]').click();
+                form.requestSubmit();
+                const input = form.querySelector('input[type="search"]');
+                input.value = 'борщ';
+                input.dispatchEvent(new Event('input', {bubbles: true}));
+                return input.value === 'борщ';
+            }""")
+            assert not replay.requests
+            await evaluate("() => { document.querySelector('#recipe-search').requestSubmit(); return true; }")
+            await seen(replay, 2)
+            clock.advance(timedelta(seconds=1))
+            assert await until("""() => {
+                const results = document.querySelector('#recipe-results');
+                const link = results.querySelector('a');
+                return link && results.children.length === 2 && {
+                    title: link.textContent, url: link.href, html: !!link.querySelector('test'),
+                    links: results.querySelectorAll('a').length,
+                };
+            }""") == {"title": "<Test>", "url": ROOT + "/recipes/1-test", "html": False, "links": 1}
+            assert set(replay.requests) == {ROBOTS, SEARCH, picante, ("GET", "https://picantecooking.com/robots.txt")}
+            assert len(replay.requests) == 4 and not browser.requests
+        finally:
+            await host.close()
+
+
+@pytest.mark.parametrize("blocked_on_robots", [True, False])
+async def test_disable_cancels_an_active_search_without_restarting(recipe_panel, clock, blocked_on_robots):
+    blocked = asyncio.get_running_loop().create_future()
+    responses = {ROBOTS: NOT_FOUND, SEARCH: RESULTS}
+    responses[ROBOTS if blocked_on_robots else SEARCH] = ReplayResponse(
+        200, TEXT if blocked_on_robots else HTML, (blocked,),
+    )
+    replay = ReplayTransport(responses)
+    settings = RecipeSearchSettings(profiles=(SHUBA,))
+    api, panel, _ = await recipe_panel(replay, settings=lambda: settings)
+    request = asyncio.create_task(panel.post(PATH, json=INPUT))
+    await seen(replay, 1)
+    if not blocked_on_robots:
+        clock.advance(timedelta(seconds=1))
+        await seen(replay, 2)
+    settings = RecipeSearchSettings(enabled=False, profiles=(SHUBA,))
+    api.app[RECIPE_SEARCH].settings_changed()
+    async with asyncio.timeout(2):
+        response = await request
+    assert response.status == 403 and response.headers["Cache-Control"] == "no-store"
+    assert blocked.cancelled()
+    assert (await panel.get("/recipes")).status == 403
+    catalog = await panel.get("/recipes/sources")
+    assert await catalog.json() == {"enabled": False, "sources": []}
+    settings = RecipeSearchSettings(profiles=(SHUBA,))
+    api.app[RECIPE_SEARCH].settings_changed()
+    assert (await panel.get("/recipes")).status == 200
+    assert replay.requests == ([ROBOTS] if blocked_on_robots else [ROBOTS, SEARCH])

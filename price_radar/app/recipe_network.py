@@ -191,10 +191,17 @@ class _RulesSnapshot:
     read_at: datetime
 
 
+@dataclass(slots=True)
+class _RobotsLoad:
+    revision: int
+    task: asyncio.Task[_RulesSnapshot]
+    waiters: int = 0
+
+
 class RecipeNetwork:
     def __init__(self, http: HttpClient, clock: Clock, database: Database) -> None:
         self._http, self._clock, self._database = http, clock, database
-        self._loading: dict[str, tuple[int, asyncio.Task[_RulesSnapshot]]] = {}
+        self._loading: dict[str, _RobotsLoad] = {}
 
     async def rules(
         self, source: RecipeURLSource, *, ttl: timedelta = ROBOTS_TTL, revision: int = 0,
@@ -204,55 +211,65 @@ class RecipeNetwork:
     async def _snapshot(self, source: RecipeURLSource, ttl: timedelta, revision: int) -> _RulesSnapshot:
         host = source.host
         while (active := self._loading.get(host)) is not None:
-            if active[0] == revision:
-                return await asyncio.shield(active[1])
+            if active.revision == revision:
+                return await self._wait_rules(host, active)
             # Дія після зміни профілю не використовує результат старого оновлення.
-            await asyncio.gather(asyncio.shield(active[1]), return_exceptions=True)
+            await asyncio.gather(asyncio.shield(active.task), return_exceptions=True)
         task = asyncio.create_task(self._load(source, ttl, revision))
-        self._loading[host] = (revision, task)
-        task.add_done_callback(self._observe)
-        return await asyncio.shield(task)
+        active = self._loading[host] = _RobotsLoad(revision, task)
+        task.add_done_callback(lambda _: self._finish_load(host, active))
+        return await self._wait_rules(host, active)
 
-    @staticmethod
-    def _observe(task: asyncio.Task[_RulesSnapshot]) -> None:
-        if not task.cancelled():
-            task.exception()  # Усі запити панелі могли вже закритися.
+    async def _wait_rules(self, host: str, active: _RobotsLoad) -> _RulesSnapshot:
+        active.waiters += 1
+        try:
+            return await asyncio.shield(active.task)
+        finally:
+            active.waiters -= 1
+            if not active.waiters and not active.task.done():
+                if self._loading.get(host) is active:
+                    del self._loading[host]
+                active.task.cancel()
+                await asyncio.gather(active.task, return_exceptions=True)
+
+    def _finish_load(self, host: str, active: _RobotsLoad) -> None:
+        if self._loading.get(host) is active:
+            del self._loading[host]
+        if not active.task.cancelled():
+            active.task.exception()
 
     async def _load(self, source: RecipeURLSource, ttl: timedelta, revision: int) -> _RulesSnapshot:
         host = source.host
-        try:
-            async with self._database.acquire() as conn:
-                row = await conn.fetchrow("SELECT * FROM recipe_robots WHERE host = $1", host)
-            if row is not None:
-                await self._http.set_recipe_interval(host, row["interval_seconds"])
-                if row["revision"] == revision and self._clock.now() - row["read_at"] < ttl:
-                    rules = RobotsRules(row["interval_seconds"], tuple(row["sitemaps"]), row["host_hint"],
-                                        tuple(row["visit_times"]))
-                    return _RulesSnapshot(rules, row["read_at"])
+        async with self._database.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM recipe_robots WHERE host = $1", host)
+        if row is not None:
+            await self._http.set_recipe_interval(host, row["interval_seconds"])
+            if row["revision"] == revision and self._clock.now() - row["read_at"] < ttl:
+                rules = RobotsRules(row["interval_seconds"], tuple(row["sitemaps"]), row["host_hint"],
+                                    tuple(row["visit_times"]))
+                return _RulesSnapshot(rules, row["read_at"])
 
-            target = validate_recipe_url(f"https://{host}/robots.txt", source, _ROBOTS_POLICY)
-            rules = RobotsRules()
+        target = validate_recipe_url(f"https://{host}/robots.txt", source, _ROBOTS_POLICY)
+        rules = RobotsRules()
 
-            def publish(response: HttpResponse) -> float:
-                nonlocal rules
-                if response.status == 200:
-                    rules = parse_robots(response.body)
-                return rules.interval
+        def publish(response: HttpResponse) -> float:
+            nonlocal rules
+            if response.status == 200:
+                rules = parse_robots(response.body)
+            return rules.interval
 
-            await self._http.request_recipe("GET", target, read_body=_ROBOTS_READER, interval_from_response=publish)
-            read_at = self._clock.now()
-            async with self._database.acquire() as conn:
-                await conn.execute("""
-                    INSERT INTO recipe_robots (host, revision, read_at, interval_seconds, sitemaps, host_hint, visit_times)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7)
-                    ON CONFLICT (host) DO UPDATE SET
-                        revision = EXCLUDED.revision, read_at = EXCLUDED.read_at,
-                        interval_seconds = EXCLUDED.interval_seconds, sitemaps = EXCLUDED.sitemaps,
-                        host_hint = EXCLUDED.host_hint, visit_times = EXCLUDED.visit_times
-                """, host, revision, read_at, rules.interval, rules.sitemaps, rules.host_hint, rules.visit_times)
-            return _RulesSnapshot(rules, read_at)
-        finally:
-            self._loading.pop(host)
+        await self._http.request_recipe("GET", target, read_body=_ROBOTS_READER, interval_from_response=publish)
+        read_at = self._clock.now()
+        async with self._database.acquire() as conn:
+            await conn.execute("""
+                INSERT INTO recipe_robots (host, revision, read_at, interval_seconds, sitemaps, host_hint, visit_times)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (host) DO UPDATE SET
+                    revision = EXCLUDED.revision, read_at = EXCLUDED.read_at,
+                    interval_seconds = EXCLUDED.interval_seconds, sitemaps = EXCLUDED.sitemaps,
+                    host_hint = EXCLUDED.host_hint, visit_times = EXCLUDED.visit_times
+            """, host, revision, read_at, rules.interval, rules.sitemaps, rules.host_hint, rules.visit_times)
+        return _RulesSnapshot(rules, read_at)
 
     async def request(
         self, method: str, target: RecipeURL, source: RecipeURLSource, *, read_body: ResponseReader,
@@ -275,15 +292,13 @@ class RecipeNetwork:
 
     async def forget_rules(self, host: str) -> None:
         if (active := self._loading.get(host)) is not None:
-            active[1].cancel()
-            await asyncio.gather(active[1], return_exceptions=True)
-            if self._loading.get(host) is active:
-                del self._loading[host]
+            active.task.cancel()
+            await asyncio.gather(active.task, return_exceptions=True)
         async with self._database.acquire() as conn:
             await conn.execute("DELETE FROM recipe_robots WHERE host = $1", host)
 
     async def close(self) -> None:
-        tasks = [task for _, task in self._loading.values()]
+        tasks = [active.task for active in self._loading.values()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

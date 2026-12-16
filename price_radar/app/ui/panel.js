@@ -193,6 +193,15 @@ const recipeList = document.querySelector("#recipes-list");
 const recipeStatus = document.querySelector("#recipes-status");
 const recipeFilter = document.querySelector("#recipes-filter");
 const recipeRetry = document.querySelector("#recipes-retry");
+const recipeLibrary = document.querySelector("#recipe-library");
+const recipeAvailability = document.querySelector("#recipe-availability");
+const recipeSearch = document.querySelector("#recipe-search");
+const recipeQuery = document.querySelector("#recipe-query");
+const recipeSources = document.querySelector("#recipe-sources");
+const searchStatus = document.querySelector("#recipe-search-status");
+const searchResults = document.querySelector("#recipe-results");
+let searchRequest = null;
+let loadingSources = false;
 let savedRecipes = null;
 let loadingRecipes = false;
 
@@ -217,8 +226,13 @@ async function loadRecipes() {
   recipeStatus.textContent = "Завантаження…";
   try {
     const response = await fetch("recipes", {cache: "no-store"});
+    if (response.status === 403) {
+      disableRecipes();
+      return;
+    }
     if (!response.ok) throw new Error();
     const rows = await response.json();
+    if (recipeLibrary.hidden) return;
     savedRecipes = rows.map(({title, site_name, source_url}) => {
       const item = document.createElement("li");
       const source = document.createElement("a");
@@ -239,15 +253,158 @@ async function loadRecipes() {
   }
 }
 
+function clearSearch() {
+  searchRequest?.controller.abort();
+  searchRequest = null;
+  recipeSearch.removeAttribute("aria-busy");
+  searchStatus.textContent = "";
+  searchResults.replaceChildren();
+}
+
+function disableRecipes() {
+  recipeAvailability.textContent = "Рецепти вимкнено";
+  recipeLibrary.hidden = true;
+  recipeSearch.hidden = true;
+  recipeQuery.value = "";
+  recipeSources.querySelectorAll("label").forEach(label => label.remove());
+  savedRecipes = null;
+  recipeList.replaceChildren();
+  clearSearch();
+}
+
+function selectedRecipeSources() {
+  return [...recipeSources.querySelectorAll("input:checked")].map(input => input.value);
+}
+
+async function loadRecipeSources() {
+  if (loadingSources) return;
+  loadingSources = true;
+  try {
+    const response = await fetch("recipes/sources", {cache: "no-store"});
+    if (!response.ok) throw new Error();
+    const {enabled, sources} = await response.json();
+    if (!enabled) {
+      disableRecipes();
+      return;
+    }
+    recipeLibrary.hidden = false;
+    if (savedRecipes === null) void loadRecipes();
+    const selected = new Set(selectedRecipeSources());
+    const active = sources.filter(source => source.enabled);
+    recipeSources.querySelectorAll("label").forEach(label => label.remove());
+    for (const {source, name} of active) {
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.value = source;
+      input.checked = selected.has(source);
+      label.append(input, ` ${name} (${source})`);
+      recipeSources.append(label);
+    }
+    recipeSearch.hidden = active.length === 0;
+    recipeAvailability.textContent = active.length ? "" : sources.length ? "Увімкніть сайт" : "Додайте сайт";
+    const enabledHosts = new Set(active.map(site => site.source));
+    if (active.length === 0 || searchRequest?.sources.some(host => !enabledHosts.has(host)) ||
+        [...searchResults.children].some(group => !enabledHosts.has(group.dataset.source))) {
+      clearSearch();
+    }
+  } catch {
+    recipeAvailability.textContent = "Не вдалося прочитати налаштування сайтів.";
+  } finally {
+    loadingSources = false;
+  }
+}
+
+function renderSearchResults(sources) {
+  for (const source of sources) {
+    const group = document.createElement("section");
+    group.dataset.source = source.source;
+    const heading = document.createElement("h4");
+    heading.textContent = `${source.name} (${source.source})`;
+    group.append(heading);
+    if (source.message) {
+      const message = document.createElement("p");
+      message.textContent = source.message;
+      if (source.status === "paused" && source.until) {
+        message.append(` до ${new Date(source.until).toLocaleString("uk")}`);
+      }
+      group.append(message);
+    }
+    const list = document.createElement("ul");
+    for (const {title, url} of source.results) {
+      const item = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = url;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      link.textContent = title;
+      item.append(link);
+      list.append(item);
+    }
+    if (list.childElementCount) group.append(list);
+    searchResults.append(group);
+  }
+}
+
+recipeSearch.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (recipeSearch.hidden) return;
+  const query = recipeQuery.value.trim();
+  const sources = selectedRecipeSources();
+  if (!query || sources.length === 0) {
+    searchStatus.textContent = query ? "Виберіть сайти для пошуку." : "Уведіть пошукову фразу.";
+    return;
+  }
+  clearSearch();
+  const request = {controller: new AbortController(), sources};
+  searchRequest = request;
+  searchStatus.textContent = "Пошук…";
+  recipeSearch.setAttribute("aria-busy", "true");
+  try {
+    const response = await fetch("recipes/search", {
+      method: "POST", headers: {"Content-Type": "application/json"}, cache: "no-store",
+      body: JSON.stringify({query, sources}), signal: request.controller.signal,
+    });
+    if (request !== searchRequest) return;
+    if (response.status === 403) {
+      disableRecipes();
+      void loadRecipeSources();
+      return;
+    }
+    if (response.status === 400) {
+      searchStatus.textContent = "Перевірте пошукову фразу й вибрані сайти.";
+      void loadRecipeSources();
+      return;
+    }
+    if (!response.ok) throw new Error();
+    const results = (await response.json()).sources;
+    if (request !== searchRequest) return;
+    renderSearchResults(results);
+    searchStatus.textContent = results.every(source => source.status === "empty") ? "Змініть запит" :
+      results.some(source => source.results.length) ? "Пошук завершено." : "Немає результатів із вибраних сайтів.";
+  } catch {
+    if (request === searchRequest) searchStatus.textContent = "Не вдалося виконати пошук.";
+  } finally {
+    if (request === searchRequest) {
+      searchRequest = null;
+      recipeSearch.removeAttribute("aria-busy");
+    }
+  }
+});
+
 function selectRecipes(selected) {
   accountSection.hidden = selected;
   recipeSection.hidden = !selected;
   showAccounts.setAttribute("aria-pressed", String(!selected));
   showRecipes.setAttribute("aria-pressed", String(selected));
-  if (selected && savedRecipes === null) void loadRecipes();
+  if (selected) void loadRecipeSources();
 }
 
 showAccounts.addEventListener("click", () => selectRecipes(false));
 showRecipes.addEventListener("click", () => selectRecipes(true));
 recipeFilter.addEventListener("input", filterRecipes);
 recipeRetry.addEventListener("click", () => void loadRecipes());
+window.addEventListener("focus", () => {
+  if (!recipeSection.hidden) void loadRecipeSources();
+});
+window.addEventListener("pagehide", clearSearch);

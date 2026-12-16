@@ -11,7 +11,8 @@
     li { margin: .75rem 0; }
     button { margin-inline-start: .65rem; font: inherit; }
     button[aria-pressed="true"] { font-weight: bold; }
-    #recipes-filter { max-width: 100%; font: inherit; }
+    #recipes-filter, #recipe-query { max-width: 100%; font: inherit; }
+    #recipe-sources label { display: block; }
     canvas { display: block; max-width: 100%; height: auto; background: white; touch-action: none; }
     #browser { position: relative; }
     #keyboard { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
@@ -37,13 +38,27 @@
                   autocomplete="off" spellcheck="false" autocapitalize="off"></textarea>
       </section>
     </section>
-    <section id="recipe-section" aria-labelledby="saved-title" hidden>
-      <h2 id="saved-title">Збережені</h2>
-      <label for="recipes-filter">Фільтр за назвою страви або сайту</label>
-      <input id="recipes-filter" type="search" autocomplete="off">
-      <p id="recipes-status" role="status"></p>
-      <ul id="recipes-list"></ul>
-      <button id="recipes-retry" type="button" hidden>Спробувати ще раз</button>
+    <section id="recipe-section" aria-labelledby="recipe-title" hidden>
+      <h2 id="recipe-title">Рецепти</h2>
+      <p><a href="/config/integrations/integration/price_radar" target="_top">Налаштування рецептів</a></p>
+      <p id="recipe-availability" role="status"></p>
+      <section id="recipe-library" aria-labelledby="saved-title" hidden>
+        <h3 id="saved-title">Збережені</h3>
+        <label for="recipes-filter">Фільтр за назвою страви або сайту</label>
+        <input id="recipes-filter" type="search" autocomplete="off">
+        <p id="recipes-status" role="status"></p>
+        <ul id="recipes-list"></ul>
+        <button id="recipes-retry" type="button" hidden>Спробувати ще раз</button>
+      </section>
+      <form id="recipe-search" aria-labelledby="recipe-search-title" autocomplete="off" hidden>
+        <h3 id="recipe-search-title">Шукати на сайтах</h3>
+        <label for="recipe-query">Пошукова фраза</label>
+        <input id="recipe-query" type="search" maxlength="150" required>
+        <fieldset id="recipe-sources"><legend>Сайти для пошуку</legend></fieldset>
+        <button type="submit">Шукати на сайтах</button>
+      </form>
+      <p id="recipe-search-status" role="status"></p>
+      <div id="recipe-results"></div>
     </section>
   </main>
 </body>
