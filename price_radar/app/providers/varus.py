@@ -214,12 +214,14 @@ class VarusProvider:
 
     async def stores(self, home: Coordinates, city: str) -> list[Store]:
         cities = await self._catalog("tms_city", complete=True, size=100, _source_include="id,name,lat,long")
-        if not cities:
-            return []
         try:
-            chosen = min(cities, key=lambda row: (
-                _text(row["name"]).casefold() != city.casefold(), distance_km(home, _coordinates(row)),
-            ))
+            located = (row for row in cities if not (row["lat"] is None and row["long"] is None))
+            city_match = city.casefold()
+            chosen = min(located, key=lambda row: (
+                _text(row["name"]).casefold() != city_match, distance_km(home, _coordinates(row)),
+            ), default=None)
+            if chosen is None:
+                return []
             city_id, city_name = _id(chosen["id"]), _text(chosen["name"])
         except _FORMAT_ERRORS as exc:
             raise ProviderError("format_changed") from exc
