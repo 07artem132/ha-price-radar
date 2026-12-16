@@ -58,6 +58,7 @@ async def test_store_session_prices_and_city_stock_cache(clock):
     assert (offer.product_key, offer.store_id, offer.price_scope) == ('atb:97606', '1262', 'store')
     assert (offer.price, offer.old_price, offer.ean, offer.stock) == (Decimal('69.50'), None, None, 'unknown')
     assert (offer.size_value, offer.size_unit) == (300, 'g')
+    assert (offer.sale_kind, offer.pack_count) == ("packaged", None)
     assert offer.conditional_offer == 'З карткою АТБ — 65.96 ₴'
     assert offer.url == ROOT + '/product/moloko-300g-icna-zgusene-z-cukrom-ta-kakao'
     assert offer.image.endswith('catalog_list_108251.png')

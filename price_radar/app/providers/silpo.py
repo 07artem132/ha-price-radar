@@ -83,13 +83,10 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     stock_qty = _quantity(stock) if (stock := row.get("stock")) is not None else None
     # Ціна вагового товару вже за кг; displayRatio описує показ ціни за 100 г.
     weighted = row.get("weighted") is True or row.get("ratio") == "кг"
+    # «ratio: шт» стосується ціни і не відрізняє штуку від упаковки.
     ratio = row.get("displayRatio")
-    if not weighted and isinstance(ratio, str):
-        item = normalize(ratio.replace("*", "×"), price, old_price=old_price)
-        if item.size_value is None:
-            item = normalize(title, price, old_price=old_price)
-    else:
-        item = normalize(title, price, old_price=old_price, weighted=weighted)
+    label = ratio.replace("*", "×") if not weighted and isinstance(ratio, str) else ""
+    item = normalize(title, price, old_price=old_price, weighted=weighted, pack_label=label)
     ean = next((code for barcode in row.get("barcodes") or ()
                 if isinstance(barcode, str) and (code := gtin13(barcode)) is not None), None)
     return Offer(
@@ -98,7 +95,7 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
         stock="unknown" if stock_qty is None else "in_stock" if stock_qty else "out_of_stock",
         stock_qty=stock_qty, seen_at=seen_at,
         size_value=item.size_value, size_unit=item.size_unit, unit_price=item.unit_price,
-        weighted=weighted,
+        weighted=weighted, sale_kind=item.sale_kind, pack_count=item.pack_count,
         unit_price_unit=item.unit_price_unit, category=row.get("sectionSlug"), conditional_offer=_conditional_offer(row),
         url=f"https://silpo.ua/product/{slug}",
         image=f"https://images.silpo.ua/products/300x300/{quote(icon, safe='')}" if icon else None,
