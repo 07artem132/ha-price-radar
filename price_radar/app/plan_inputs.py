@@ -267,10 +267,10 @@ async def _prepare_recipe_inputs(
         allowed = set(criteria.chains or discovery.registry)
         if selected_chains is not None:
             allowed.intersection_update(selected_chains)
+        chains = tuple(sorted(allowed))
+        initial_context = await database.recipe_input_revision((), chains, normalized)
         if not allowed or not needs:
             return
-        chains = tuple(allowed)
-        initial_context = await database.recipe_input_revision((), chains, normalized)
         settings = await database.discovery_settings()
         if not settings:
             return
@@ -309,13 +309,11 @@ async def _prepare_recipe_inputs(
     finished = await _within_budget(collect(), clock, budget)
     candidates = {key for _, rows in by_shop for row in rows for key in row.offers}
     keys = tuple(candidates.union(known_keys))
-    observed_revision = await database.recipe_input_revision(keys, chains, normalized) if by_shop else ()
+    observed_revision = await database.recipe_input_revision(keys, chains, normalized) if by_shop else initial_context
     personal = await database.personal_offers(candidates, for_recipe=True)
-    coherent = not by_shop or (
-        observed_revision == await database.recipe_input_revision(keys, chains, normalized)
-        and initial_context == await database.recipe_input_revision((), chains, normalized)
-        and (not known_keys or initial_offers == await database.recipe_input_revision(known_keys, chains, normalized))
-    )
+    coherent = (initial_context == await database.recipe_input_revision((), chains, normalized)
+                and (not by_shop or observed_revision == await database.recipe_input_revision(keys, chains, normalized))
+                and (not known_keys or initial_offers == await database.recipe_input_revision(known_keys, chains, normalized)))
     now = clock.now()
     rows = []
     stores = []
@@ -359,7 +357,7 @@ async def _prepare_recipe_inputs(
     status = ("incomplete" if not finished or not coherent or any(row.status == "incomplete" for row in rows)
               else "error" if any(row.status == "error" for row in rows) else "complete")
     return RecipeInputs(now, tuple(rows), tuple(stores), status, min(expires, default=None),
-                        revision, observed_revision, keys, chains, normalized)
+                        revision, observed_revision, keys, chains, normalized, coherent)
 
 
 async def prepare_plan_inputs(

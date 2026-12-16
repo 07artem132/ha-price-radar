@@ -4,7 +4,8 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from decimal import Decimal
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
@@ -22,6 +23,7 @@ from .needs import NeedQuery
 from .payloads import offer_payload, personalize_payload
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria
+from .recipe_calculator import PantrySnapshot, RecipeCalculator
 from .recipe_inputs import RecipeNeed
 from .recipe_library import RecipeLibraryError
 from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError, RecipeSearchSettings
@@ -36,6 +38,7 @@ _INPUT_TYPES = {"mouse", "wheel", "key", "text"}
 _LOGGER = logging.getLogger(__name__)
 _RECIPES_PATH = "/recipes"
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
+RECIPE_CALCULATOR = web.AppKey("recipe_calculator", RecipeCalculator)
 
 
 def _is_recipe_path(path: str) -> bool:
@@ -47,6 +50,7 @@ def create_panel(
     recipe_search: RecipeSearch | None = None, matching: Matching | None = None,
     recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
     recipe_policies: RecipePolicies | None = None, discovery: Discovery | None = None, clock: Clock | None = None,
+    recipe_pantry: Callable[[], Awaitable[PantrySnapshot]] | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
 
@@ -75,11 +79,11 @@ def create_panel(
     async def javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "panel.js")
 
-    async def recipe_json(request: web.Request) -> dict:
+    async def recipe_json(request: web.Request, *, loads=json.loads) -> dict:
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType()
         try:
-            payload = await request.json()
+            payload = await request.json(loads=loads)
         except (ValueError, RecursionError, LookupError):
             raise web.HTTPBadRequest(text="Некоректний запит рецепта") from None
         if not isinstance(payload, dict):
@@ -101,6 +105,24 @@ def create_panel(
             if recipe_search is not None:
                 recipe_search.require_enabled(generation)
             return web.json_response(rows)
+        except RecipeSearchDisabled:
+            return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
+    async def calculate_recipes(request: web.Request) -> web.Response:
+        calculator = request.app.get(RECIPE_CALCULATOR)
+        if recipe_search is None or calculator is None:
+            return library_error(RecipeLibraryError(403, "Калькуляція рецептів недоступна"))
+        try:
+            generation = recipe_search.require_enabled()
+            data = await recipe_json(request, loads=lambda value: json.loads(value, parse_float=Decimal))
+
+            async def calculate():
+                return await calculator.calculate(data, generation)
+
+            result = await recipe_search.while_enabled(calculate, generation)
+            return web.json_response(result.payload)
         except RecipeSearchDisabled:
             return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))
         except RecipeLibraryError as exc:
@@ -392,6 +414,10 @@ def create_panel(
         await asyncio.gather(*(socket.close() for socket in sockets))
 
     app = web.Application(middlewares=[ingress_only])
+    if all(dep is not None for dep in (recipe_search, recipe_policies, discovery, matching, clock)):
+        extra = {} if recipe_pantry is None else {"pantry": recipe_pantry}
+        app[RECIPE_CALCULATOR] = RecipeCalculator(database=database, discovery=discovery, matching=matching,
+                                                 clock=clock, search=recipe_search, policies=recipe_policies, **extra)
     app.on_response_prepare.append(prevent_recipe_caching)
     app.on_shutdown.append(shutdown)
     app.add_routes([
@@ -404,6 +430,7 @@ def create_panel(
         web.post(f"{_RECIPES_PATH}/search", search_recipes),
         web.post(f"{_RECIPES_PATH}/sitemap/cancel", cancel_sitemap),
         web.post(f"{_RECIPES_PATH}/compare", compare_recipe_sku),
+        web.post(f"{_RECIPES_PATH}/calculate", calculate_recipes),
         web.post(f"{_RECIPES_PATH}/import", preview_recipe),
         web.post(f"{_RECIPES_PATH}/import/confirm", confirm_recipe),
         web.get(f"{_RECIPES_PATH}/import/{{preview_id}}/{{dish_key}}/photo", recipe_photo, allow_head=False),
