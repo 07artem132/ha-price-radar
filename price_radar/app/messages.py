@@ -4,6 +4,7 @@ from collections.abc import Collection
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from .personal_offers import PersonalOffer
 from .providers.base import Offer, Store
 from .purchases import PurchaseStats, regular_interval
 
@@ -62,11 +63,21 @@ def comparison_reasons(offer: Offer, cheaper: Offer | None, name: str | None,
             f"{_money(offer.unit_price)}/{unit} проти медіани {_money(typical)}/{unit}{change}",)
 
 
+def personal_message_parts(offers: tuple[PersonalOffer, ...]) -> list[dict[str, str]]:
+    parts = []
+    for offer in offers:
+        description = " ".join(part for part in (_money(offer.price) if offer.price is not None else None,
+                                                 offer.conditions) if part)
+        parts.append({"style": "plain", "text": f"\nДля вас: {description}"})
+    return parts
+
+
 def messages(offer: Offer, evaluation: "Evaluation", store: Store, *, chain_name: str,
              distance_km: float, purchase: PurchaseStats | None = None) -> tuple[str, list[dict[str, str]]]:
     place = store.name if chain_name.casefold() in store.name.casefold() else f"{chain_name}, {store.name}"
     parts = [
         {"style": "bold", "text": f"{offer.title} — онлайн-ціна {_money(offer.price)}"},
+        *personal_message_parts(offer.personal),
         {"style": "plain", "text": f"\n{place}, {store.address} ({distance_km:.2f} км)"},
     ]
     if evaluation.real_pct is not None:

@@ -8,6 +8,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from itertools import combinations
 from math import ceil, floor
 
+from .payloads import personal_payload
 from .providers.base import Offer, Store
 from .providers.zakaz import ZAKAZ_CHAINS
 
@@ -87,6 +88,7 @@ class _Pick:
     quantity: Decimal
     coverage: Decimal
     overbuy: bool
+    price: Decimal
     cost: Decimal
     unit_price: Decimal
     deal: int = 0
@@ -126,13 +128,17 @@ def _pick(item: PlanItem, candidate: PlanCandidate, criteria: PlanCriteria) -> _
     if quantity <= 0:
         return None
     coverage = pack_size * quantity
+    price = min(offer.price, min((row.price for row in offer.personal if row.auto_applied and row.price is not None),
+                                 default=offer.price))
     unit_price = offer.unit_price
     if unit_price is None:
         size_factor = {"g": 1000, "ml": 1000, "pcs": 1}.get(offer.size_unit)
-        unit_price = (offer.price * size_factor / offer.size_value
-                      if not offer.weighted and size_factor and offer.size_value else offer.price)
+        unit_price = (price * size_factor / offer.size_value
+                      if not offer.weighted and size_factor and offer.size_value else price)
+    elif price < offer.price:
+        unit_price = unit_price * price / offer.price
     return _Pick(candidate, _store_key(offer), packs, quantity, coverage,
-                 coverage > criteria.max_overbuy_ratio * item.amount, _money(offer.price * quantity), unit_price)
+                 coverage > criteria.max_overbuy_ratio * item.amount, price, _money(price * quantity), unit_price)
 
 
 def _options(position: PlanPosition, stores: dict[_StoreKey, PlanStore], criteria: PlanCriteria) -> list[_Pick]:
@@ -240,8 +246,12 @@ def _item_row(position: PlanPosition, pick: _Pick, options: list[_Pick], stale: 
            "stock": offer.stock,
            "size_value": _number(offer.size_value), "size_unit": offer.size_unit, "requested": _requested(item),
            "packs": float(pick.packs), "quantity": float(pick.quantity), "available_qty": _number(offer.stock_qty),
-           "price": float(offer.price), "sum": float(pick.cost), "savings": _number(savings),
+           "price": float(pick.price), "sum": float(pick.cost), "savings": _number(savings),
            "verdict": pick.candidate.verdict, "notes": notes}
+    if pick.price < offer.price:
+        row.update(personal=True, public_price=float(offer.price))
+    if options_payload := [personal_payload(option) for option in offer.personal if not option.auto_applied]:
+        row["personal_options"] = options_payload
     if pick.candidate.verdict == "great" and not _FRESH.search((offer.category or "").casefold().replace("_", " ")):
         row["stock_up_qty"] = float(pick.quantity * 2)
         notes.append("варто взяти про запас")

@@ -107,14 +107,15 @@ class AccountSync:
                     raise
                 except AccountFailure as exc:
                     reasons.append(exc.reason)
-                product_ids = [ref for owner, _, ref, _ in await self._db.active_watch_products() if owner == chain]
-                if product_ids:
-                    try:
-                        await adapter.personal_prices(product_ids)
-                    except SessionExpired:
-                        raise
-                    except AccountFailure as exc:
-                        reasons.append(exc.reason)
+                tracked = {ref: key for owner, key, ref, _ in await self._db.active_watch_products() if owner == chain}
+                try:
+                    personal = await adapter.personal_prices(tuple(tracked)) if tracked else ()
+                    await self._db.replace_personal_offers(chain, [(tracked[ref], offer) for ref, offer in personal],
+                                                           self._clock.now(), row["connected_at"])
+                except SessionExpired:
+                    raise
+                except AccountFailure as exc:
+                    reasons.append(exc.reason)
             # Новий запуск має побачити завершену задачу після публікації результату.
             async with self._manual:
                 if reasons:

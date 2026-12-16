@@ -106,14 +106,15 @@ class Discovery:
         for chain in chains:
             self._errors.pop(chain, None)
 
-    async def update(self, update: object) -> tuple[dict, bool]:
+    async def update(self, update: object) -> tuple[dict, bool, bool]:
         async with self._lock:
             previous = await self._db.discovery_settings()
             settings, overrides = _settings(previous, update, self.registry)
             reselect = any(previous.get(key) != settings[key] for key in ("latitude", "longitude", "radius_km"))
-            result = await self._select(settings, store_settings=settings != previous, overrides=overrides,
-                                        reselect=reselect)
-            return result, not previous
+            changed = settings != previous
+            result, stores_changed = await self._select(settings, store_settings=changed, overrides=overrides,
+                                                        reselect=reselect)
+            return result, not previous, changed or stores_changed
 
     def record_provider_result(self, chain: str, error: ProviderError | None) -> None:
         if error is None:
@@ -176,12 +177,13 @@ class Discovery:
             settings = await self._db.discovery_settings()
             if not settings:
                 return {"stores": [], "missing": []}
-            return await self._select(settings, chain=chain, all_stores=all_stores)
+            result, _ = await self._select(settings, chain=chain, all_stores=all_stores)
+            return result
 
     async def _select(
         self, settings: dict, *, chain: str | None = None, all_stores: bool = False,
         store_settings: bool = False, overrides: dict[str, str] | None = None, reselect: bool = False,
-    ) -> dict:
+    ) -> tuple[dict, bool]:
         home = settings["latitude"], settings["longitude"]
         city = home_city(home, settings["city_override"])
         enabled = settings["chains"] or list(self.registry)
@@ -232,4 +234,4 @@ class Discovery:
                     missing.append(key)
                 else:
                     result.append(options[choice.store_id].response(choice.manual))
-        return {"city": city, "stores": result, "missing": missing}
+        return {"city": city, "stores": result, "missing": missing}, bool(updates)

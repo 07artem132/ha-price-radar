@@ -49,9 +49,15 @@ class Scheduler:
         self.price_diagnostics: dict[str, dict] = {}
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[bool] | None = None
+        self._follow_up = False
 
-    async def start(self) -> bool:
-        if self._lock.locked():
+    @property
+    def running(self) -> bool:
+        return self._lock.locked()
+
+    async def start(self, *, follow_up: bool = False) -> bool:
+        if self.running:
+            self._follow_up |= follow_up
             return False
         await self._lock.acquire()
         self._task = asyncio.create_task(self._scan_locked())
@@ -96,6 +102,16 @@ class Scheduler:
 
     async def _scan_locked(self) -> bool:
         try:
+            while True:
+                self._follow_up = False
+                result = await self._scan_once()
+                if not self._follow_up:
+                    return result
+        finally:
+            self._lock.release()
+
+    async def _scan_once(self) -> bool:
+        try:
             if not await self._db.check_ready():
                 return False
             self.price_diagnostics.clear()
@@ -133,8 +149,6 @@ class Scheduler:
             await self._db.finish_scan(now, snapshots, best, best_habitual)
         except DatabaseUnavailable:
             return False
-        finally:
-            self._lock.release()
         return True
 
     async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, dict[int, str | None]]
@@ -278,6 +292,8 @@ class Scheduler:
                 with http_attempt_budget(budget.charge):
                     result = await overlay_price(self._silpo_prices, store, key, offer, failure, now,
                                                  product_title=product["title"], product_url=product["url"])
+                if result.personal is not None:
+                    await self._db.record_personal_offer(store.chain, key, result.personal, now, silpo["connected_at"])
                 offer, from_mcp = result.offer, result.from_mcp
                 divergences += result.divergence
                 used_fallback |= result.source == "mcp"

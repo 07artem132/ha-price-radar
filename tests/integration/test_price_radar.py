@@ -72,6 +72,9 @@ class FakeAddonClient:
         self.plans = {}
         self.carts = {}
         self.store_queries = []
+        self.running = False
+        self.settings_scan_pending = False
+        self.watch_starts_scan = False
         self.next_watch = 2
         self.shopping = []
         self.shopping_online = True
@@ -97,6 +100,14 @@ class FakeAddonClient:
 
     async def async_set_settings(self, settings):
         self.settings.append(settings)
+        self.running |= self.settings_scan_pending
+        return self.settings_scan_pending
+
+    async def async_scan_now(self):
+        self.running = True
+
+    async def async_scan_running(self):
+        return self.running
 
     async def async_sync_shopping(self, items):
         if not self.shopping_online:
@@ -158,7 +169,8 @@ class FakeAddonClient:
         watch = {"id": self.next_watch, "sources": ["manual"], **payload, **extra}
         self.next_watch += 1
         self.watches.append(watch)
-        return watch
+        self.running |= self.watch_starts_scan
+        return {**watch, "scan_pending": self.watch_starts_scan}
 
     async def async_remove_watch(self, watch_id):
         self.watches = [watch for watch in self.watches if watch["id"] != watch_id]
@@ -654,6 +666,64 @@ async def test_receipt_service_returns_optional_response_and_refreshes(hass, add
     await tick(hass, frozen, 1)
     assert hass.states.get(watch_id).attributes["purchase"] == later_purchase
     assert addon.receipts == [{"url": RECEIPT_URL}, {"text": RECEIPT_TEXT}]
+
+
+@pytest.mark.parametrize("action", ["scan_now", "add_watch", "settings"])
+async def test_refreshes_after_background_scan(hass, addon, frozen, action):
+    addon.watch_starts_scan = action == "add_watch"
+    registry, _ = await install(hass)
+    last_scan_id = registry.async_get_entity_id("sensor", DOMAIN, "last_scan")
+    previous = addon.health["last_scan"]
+
+    if action == "settings":
+        addon.settings_scan_pending = True
+        result = await open_options(hass, "stores")
+        result = await select_step(hass, result, next_step_id="city")
+        await select_step(hass, result, city_override="Київ")
+        await hass.async_block_till_done()
+    else:
+        data = {"query": "гречка"} if action == "add_watch" else None
+        await hass.services.async_call(DOMAIN, action, data, blocking=True)
+    assert addon.running
+    assert hass.states.get(last_scan_id).state == previous
+
+    frozen.tick(timedelta(seconds=20))
+    await asyncio.sleep(0)
+    await hass.async_block_till_done()
+    assert hass.states.get(last_scan_id).state == previous
+
+    if action == "add_watch":
+        addon.watches = [
+            {**watch, "best": golden("watchlist")[0]["best"]} if watch["id"] == 2 else watch
+            for watch in addon.watches
+        ]
+    addon.health["last_scan"] = dt_util.utcnow().isoformat()
+    addon.running = False
+    await tick(hass, frozen, 1)
+    assert hass.states.get(last_scan_id).state == addon.health["last_scan"]
+    if action == "add_watch":
+        watch_id = registry.async_get_entity_id("sensor", DOMAIN, "watch_2")
+        assert hass.states.get(watch_id).state == "90.0"
+
+
+async def test_scan_wait_timeout_returns_to_regular_polling(hass, addon, frozen):
+    registry, _ = await install(hass)
+    last_scan_id = registry.async_get_entity_id("sensor", DOMAIN, "last_scan")
+    await hass.services.async_call(DOMAIN, "scan_now", blocking=True)
+    await hass.async_block_till_done()
+    assert addon.running
+
+    addon.health["last_scan"] = dt_util.utcnow().isoformat()
+    await tick(hass, frozen, 11)
+    # HA не очікує на задачу, доки asyncio.timeout обробляє скасування.
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(last_scan_id).state == addon.health["last_scan"]
+
+    frozen.tick(timedelta(minutes=1))
+    addon.health["last_scan"] = dt_util.utcnow().isoformat()
+    addon.running = False
+    await tick(hass, frozen, 1)
+    assert hass.states.get(last_scan_id).state != addon.health["last_scan"]
 
 
 async def test_automation_actions_use_addon_and_refresh_sensors(hass, installation, socket_enabled, frozen):
@@ -1520,6 +1590,23 @@ async def test_assistant_api_lifetime_and_admin(hass, addon, hass_admin_user, ha
     assert exported["get_watchlist"].inputSchema["properties"] == {}
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert api_id not in {api.id for api in llm.async_get_apis(hass)}
+
+
+async def test_personal_offers_surface_in_watched_sensor_and_llm(hass, addon, hass_admin_user):
+    card = {"kind": "card", "price": 85.25, "auto_applied": True, "conditions": "з карткою"}
+    coupon = {"kind": "coupon", "price": None, "auto_applied": False, "conditions": "−20 % після активації"}
+    addon.watches[0]["best"]["personal"] = [card, coupon]
+    _, entity_id = await install(hass)
+    sensor = hass.states.get(entity_id)
+    assert sensor.state == "90.0"
+    assert list(sensor.attributes["personal_price"]) == [card, coupon]
+
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    api = await llm.async_get_api(hass, f"{DOMAIN}-{entry.entry_id}", assistant_context(hass_admin_user))
+    response = await call_tool(api, "get_watchlist")
+    (watched,) = response.data["watches"]
+    assert watched["best"]["personal"] == [{**card, "price": "85.25"}, coupon]
+    assert "personal_options" in api.api_prompt and "public_price" in api.api_prompt
 
 
 async def test_assistant_changes_and_errors(hass, addon, hass_admin_user):

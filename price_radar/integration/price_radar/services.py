@@ -28,11 +28,12 @@ def async_register_services(hass: HomeAssistant) -> None:
                     return await client.async_search(data["query"], data.get("chain"))
                 case "scan_now":
                     await client.async_scan_now()
+                    coordinator.async_refresh_after_scan()
                     return None
                 case "add_watch":
                     payload = ({"kind": "product", "product_key": data["product_key"]} if "product_key" in data
                                else {"kind": "need", "query": data["query"]})
-                    await client.async_add_watch(payload)
+                    await coordinator.async_add_watch(payload)
                 case "remove_watch":
                     await client.async_remove_watch(data["watch_id"])
                 case "reject_match":

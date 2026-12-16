@@ -298,15 +298,61 @@ async def test_active_scan_rejects_overlap_and_isolates_provider_failure(open_cl
             while route not in catalog.transport.requests:
                 clock.advance(timedelta(seconds=1))
                 await asyncio.sleep(0.01)
+        assert await request(client, "GET", "/api/scan") == {"running": True, "last_scan": last}
         assert await request(client, "POST", "/api/scan") == {"started": False}
     finally:
         if not gate.done():
             gate.set_result(replay_json(200, {"changed": True}))
     clock.advance(timedelta(seconds=1))
-    await wait_for_scan(client, last)
+    finished = await wait_for_scan(client, last)
+    assert await request(client, "GET", "/api/scan") == {"running": False, "last_scan": finished}
     assert (await health(client))["providers"]["metro"] == {"kind": "format_changed"}
     other_watch = next(w for w in await request(client, "GET", "/api/watchlist") if w["id"] == other["id"])
     assert other_watch["best"]["price"] == 100
+
+
+async def test_scan_after_watch_and_store_changes(open_client, postgres_dsn, clock):
+    catalog = Catalogue()
+    title = "Крупа гречана Metro Chef 1 кг"
+    catalog.responses[catalog.search_route(OTHER)] = replay_json(200, {
+        "results": [{**fixture("search-first"), "title": title}],
+    })
+    catalog.offer(OTHER, title=title)
+    client = await open_client(postgres_dsn, transport=catalog.transport)
+    await expect_database(client, "ok")
+    await catalog.settings(client)
+    last = await wait_for_scan(client)
+    watch = await catalog.watch(client, clock)
+
+    # Скан уже прочитав список стеження та вибраний магазин.
+    gate = asyncio.get_running_loop().create_future()
+    route = catalog.detail_route(METRO)
+    catalog.responses[route] = gate
+    clock.advance(timedelta(seconds=1))
+    assert await request(client, "POST", "/api/scan") == {"started": True}
+    try:
+        async with asyncio.timeout(3):
+            while route not in catalog.transport.requests:
+                clock.advance(timedelta(seconds=1))
+                await asyncio.sleep(0.01)
+        settings = {"store_overrides": {"metro": OTHER}}
+        assert (await request(client, "POST", "/api/settings?scan=true", json=settings))["scan_pending"]
+        need = await request(client, "POST", "/api/watchlist?scan=true", json={"kind": "need", "query": "гречка"})
+        assert (await request(client, "GET", "/api/scan"))["running"]
+    finally:
+        catalog.offer(METRO)
+        if not gate.done():
+            gate.set_result(catalog.responses[route])
+
+    async with asyncio.timeout(3):
+        while (await request(client, "GET", "/api/scan"))["running"]:
+            clock.advance(timedelta(seconds=1))
+            await asyncio.sleep(0.01)
+    assert (await health(client))["last_scan"] != last
+    watches = {item["id"]: item for item in await request(client, "GET", "/api/watchlist")}
+    assert watches[watch["id"]]["best"]["store_id"] == OTHER
+    assert watches[need["id"]]["best"]["store_id"] == OTHER
+    assert not (await request(client, "POST", "/api/settings?scan=true", json=settings))["scan_pending"]
 
 
 async def test_changes_automatic_store_only_after_three_consecutive_failures(open_client, postgres_dsn, clock):

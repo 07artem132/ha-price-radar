@@ -30,9 +30,10 @@ from .discovery import Discovery, InvalidSettings
 from .http import AiohttpTransport, HostBlocked, HostPaused, HttpClient, Transport
 from .matching import Matching
 from .media import ImageCache
+from .messages import personal_message_parts
 from .needs import NeedQuery
 from .panel import PANEL_PORT, create_panel
-from .payloads import evaluation_payload, json_fields, offer_payload
+from .payloads import evaluation_payload, json_fields, offer_payload, personalize_payload
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria, PlanItem, plan
 from .providers import create_registry
@@ -159,11 +160,15 @@ async def _settings(request: web.Request) -> web.Response:
     except ValueError:
         return web.json_response({"error": "invalid_json"}, status=400)
     try:
-        result, first = await request.app[DISCOVERY].update(update)
+        result, first, changed = await request.app[DISCOVERY].update(update)
     except InvalidSettings as exc:
         return web.json_response({"error": str(exc)}, status=400)
-    if first:
-        await request.app[SCHEDULER].start()
+    scheduler = request.app[SCHEDULER]
+    scan_requested = request.query.get("scan") == "true"
+    if first or (scan_requested and changed):
+        await scheduler.start(follow_up=scan_requested)
+    if scan_requested:
+        result["scan_pending"] = scheduler.running
     return web.json_response(result)
 
 
@@ -189,6 +194,7 @@ async def _search(request: web.Request) -> web.Response:
     matching = request.app[MATCHING]
     offers, errors = await matching.search(query, frozenset(chains))
     payload = [offer_payload(offer) for offer in offers]
+    await _personalize(request.app[DATABASE], payload)
     if offers and request.query.get("evaluate") == "true":
         evaluated = await matching.evaluate_groups({index: [offer] for index, offer in enumerate(offers)})
         for index, row in enumerate(payload):
@@ -212,8 +218,16 @@ async def _compare(request: web.Request) -> web.Response:
         return web.json_response({"error": "product_not_found"}, status=404)
     offers, errors = found
     evaluated = (await matching.evaluate_groups({0: offers}))[0] if offers else []
-    return web.json_response({"offers": [{**offer_payload(offer), "evaluation": evaluation_payload(evaluation)}
-                                         for offer, evaluation in evaluated], "errors": errors})
+    payload = [{**offer_payload(offer), "evaluation": evaluation_payload(evaluation)}
+               for offer, evaluation in evaluated]
+    await _personalize(request.app[DATABASE], payload)
+    return web.json_response({"offers": payload, "errors": errors})
+
+
+async def _personalize(database: Database, offers: list[dict]) -> None:
+    personal = await database.personal_offers({row["product_key"] for row in offers})
+    for row in offers:
+        personalize_payload(row, personal)
 
 
 async def _availability(request: web.Request) -> web.Response:
@@ -279,6 +293,7 @@ async def _watchlist(request: web.Request) -> web.Response:
     database, today = request.app[DATABASE], request.app[CLOCK].today()
     rows = await database.watchlist(await discovery.enabled_chains())
     purchases = await database.purchases_for([row["id"] for row in rows], today)
+    offers = []
     for watch in rows:
         bought = purchases.get(watch["id"], ())
         stats = purchase_stats(bought, today)
@@ -299,6 +314,8 @@ async def _watchlist(request: web.Request) -> web.Response:
                 best = watch[slot] = json_fields(watch[slot])
                 best["price_scope"] = discovery.registry[best["chain"]].price_scope
                 best["last_seen"] = best["seen_at"]
+                offers.append(best)
+    await _personalize(database, offers)
     return web.json_response(rows)
 
 
@@ -353,13 +370,18 @@ async def _add_watch(request: web.Request) -> web.Response:
     database, now = request.app[DATABASE], request.app[CLOCK].now()
     if kind == "need" and isinstance(query := data.get("query"), str):
         need = NeedQuery(query)
-        if need.normalized:
-            return web.json_response(await database.add_need_watch(need.title, need.normalized, now))
-    if kind != "product" or not isinstance(key := data.get("product_key"), str) or not key:
+        if not need.normalized:
+            return web.json_response({"error": "invalid_watch"}, status=400)
+        watch = await database.add_need_watch(need.title, need.normalized, now)
+    elif kind == "product" and isinstance(key := data.get("product_key"), str) and key:
+        watch = await database.add_product_watch(key, now)
+        if watch is None:
+            return web.json_response({"error": "product_not_found"}, status=404)
+    else:
         return web.json_response({"error": "invalid_watch"}, status=400)
-    watch = await database.add_product_watch(key, now)
-    if watch is None:
-        return web.json_response({"error": "product_not_found"}, status=404)
+    if request.query.get("scan") == "true":
+        await request.app[SCHEDULER].start(follow_up=True)
+        watch["scan_pending"] = True
     return web.json_response(watch)
 
 
@@ -576,9 +598,24 @@ async def _deal_card(request: web.Request) -> web.Response:
 
 async def _deals(request: web.Request) -> web.Response:
     deals, fakes = [], []
-    for entry in await request.app[DATABASE].latest_deals():
+    database = request.app[DATABASE]
+    entries = await database.latest_deals()
+    personal = await database.personal_offers({entry["offer"]["product_key"] for entry in entries})
+    for entry in entries:
+        rows = personalize_payload(entry["offer"], personal)
+        if rows:
+            parts = entry["message_parts"]
+            parts[1:1] = personal_message_parts(rows)
+            entry["message"] = "".join(part["text"] for part in parts)
         (fakes if entry["evaluation"]["verdict"] == "fake" else deals).append(entry)
     return web.json_response({"deals": deals, "fakes": fakes})
+
+
+async def _scan_status(request: web.Request) -> web.Response:
+    scheduler = request.app[SCHEDULER]
+    running = scheduler.running
+    last_scan = await request.app[DATABASE].last_scan()
+    return web.json_response({"running": running or scheduler.running, "last_scan": last_scan})
 
 
 async def _scan(request: web.Request) -> web.Response:
@@ -703,6 +740,7 @@ def create_app(
         web.get("/api/deals/{deal_id}/card.png", _deal_card),
         web.post("/api/plan", _create_plan),
         web.get("/api/plan/{plan_id}", _saved_plan),
+        web.get("/api/scan", _scan_status),
         web.post("/api/scan", _scan),
     ])
     return app
