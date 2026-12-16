@@ -105,9 +105,21 @@ class Matching:
         await self._db.remember_products(offers)
         return offers, errors
 
-    async def compare(self, *, query: str, key: str) -> tuple[list[Offer], dict] | None:
+    async def compare(
+        self, *, query: str, key: str, need: NeedQuery | None = None, chains: Collection[str] | None = None,
+    ) -> tuple[list[Offer], dict] | None:
         errors = {}
-        stores = await self._discovery.selected_stores()
+        stores = await self._discovery.selected_stores(chains=chains)
+        excluded = frozenset()
+        if need is not None:
+            roles = (await self._db.recipe_watch_products((need.normalized,))).get(need.normalized, {})
+            excluded = frozenset(product for product, role in roles.items() if role == "excluded")
+            if key in excluded:
+                return None
+
+        def eligible(offer: Offer) -> bool:
+            return need is None or (offer.product_key not in excluded and need.matches_offer(offer))
+
         listings = {}
         anchor = None
         source_chain = None
@@ -115,8 +127,12 @@ class Matching:
         if key:
             product = await self._db.product_identity(key)
             if product is None:
-                return None
-            source_chain, ref, ean = product
+                if need is None:
+                    return None
+                source_chain, _, ref = key.partition(":")
+                ean = None
+            else:
+                source_chain, ref, ean = product
             store = next((s for s in stores if s.chain == source_chain), None)
             if store is not None:
                 try:
@@ -126,7 +142,15 @@ class Matching:
                 else:
                     self._report(store, None, errors)
                     if anchor is not None:
+                        if need is not None and (anchor.product_key != key or not eligible(anchor)):
+                            return None
                         ean = anchor.ean
+                    elif need is not None:
+                        return None
+            elif need is not None:
+                return [], errors
+            if need is not None and anchor is None:
+                return [], errors
         elif ean is None:
             groups = await self._search_selected(stores, query, errors)
             listings = dict(zip((store.chain for store in stores), groups, strict=True))
@@ -177,7 +201,10 @@ class Matching:
 
                 offers.extend(offer for offer in await asyncio.gather(*(fuzzy(store) for store in targets))
                               if offer is not None)
-        await self._db.remember_products(offers)
+        if need is None:
+            await self._db.remember_products(offers)
+        else:
+            offers = [offer for offer in offers if eligible(offer)]
         return sorted(offers, key=lambda o: (o.unit_price is None, o.unit_price, o.price, o.product_key)), errors
 
     async def due_needs(self, chains: Collection[str], interval_days: int) -> list[DueNeed]:

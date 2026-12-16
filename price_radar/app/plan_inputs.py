@@ -2,9 +2,9 @@
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Coroutine
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from itertools import chain
 from urllib.parse import urlsplit
 
@@ -17,10 +17,13 @@ from .matching import SEARCH_LIMIT, Matching
 from .needs import NeedQuery
 from .normalize import gtin13
 from .planning import PlanCandidate, PlanCriteria, PlanInputs, PlanItem, PlanPosition, PlanStore
+from .providers.atb import AtbProvider
+from .providers.avrora import AvroraProvider
 from .providers.base import Offer, Provider, ProviderError, Store
 from .providers.eva import EvaProvider, PickupTerms
+from .recipe_inputs import CollectionStatus, InputReason, RecipeCandidate, RecipeInputs, RecipeNeed, RecipeStoreInput
+from .recipe_inputs import PRICE_AGE as _PRICE_AGE, public_price_until
 
-_PRICE_AGE = timedelta(hours=24)
 _PROVIDER_FAILURES = (ProviderError, TimeoutError)
 
 
@@ -77,11 +80,11 @@ async def _pickup(provider: Provider, shop: _Shop, offer: Offer) -> None:
             shop.terms[offer.product_key] = None
 
 
-async def _search(provider: Provider, store: Store, need: NeedQuery, found: dict[str, Offer]) -> None:
+async def _search(provider: Provider, store: Store, need: NeedQuery, found: dict[str, Offer]) -> bool:
     if need.title.isdecimal():
         ean = gtin13(need.title)
         if ean is None:
-            return
+            return True
         offers = await provider.search(store, ean, SEARCH_LIMIT)
         for offer in offers:
             if offer.ean is None and store.chain == "silpo":
@@ -94,10 +97,12 @@ async def _search(provider: Provider, store: Store, need: NeedQuery, found: dict
                 offer = detail
             if offer.ean == ean:
                 found.setdefault(offer.product_key, offer)
-        return
-    for offer in await provider.search(store, need.search_query, SEARCH_LIMIT):
+        return len(offers) < SEARCH_LIMIT
+    offers = await provider.search(store, need.search_query, SEARCH_LIMIT)
+    for offer in offers:
         if need.matches_offer(offer):
             found.setdefault(offer.product_key, offer)
+    return len(offers) < SEARCH_LIMIT
 
 
 async def _refresh_prices(shop: _Shop, provider: Provider, keys: dict[str, None], started: datetime,
@@ -148,14 +153,229 @@ def _known_offers(shops: list[_Shop]) -> dict[str, list[Offer]]:
     return offers
 
 
+async def _within_budget(collect: Coroutine, clock: Clock, budget: float) -> bool:
+    deadline = asyncio.create_task(clock.sleep(budget))
+    work = asyncio.create_task(collect)
+    try:
+        done, _ = await asyncio.wait((deadline, work), return_when=asyncio.FIRST_COMPLETED)
+        if work in done:
+            work.result()
+            return True
+        deadline.result()
+        return False
+    finally:
+        for task in (deadline, work):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(deadline, work, return_exceptions=True)
+
+
+@dataclass(slots=True)
+class _RecipeRow:
+    need: RecipeNeed
+    query: NeedQuery
+    shop: _Shop
+    known: tuple[str, ...]
+    excluded: frozenset[str]
+    offers: dict[str, Offer] = field(default_factory=dict)
+    status: CollectionStatus = "incomplete"
+    stock_until: dict[str, datetime] = field(default_factory=dict)
+
+    def accepts(self, offer: Offer) -> bool:
+        ean = gtin13(self.query.title) if self.query.title.isdecimal() else None
+        return (offer.product_key not in self.excluded
+                and (offer.ean == ean if ean else self.query.matches_offer(offer)))
+
+
+async def _recipe_shop(shop: _Shop, rows: list[_RecipeRow], provider: Provider, clock: Clock) -> None:
+    checked: dict[str, tuple[Offer | None, bool, datetime | None]] = {}
+    cached_availability = isinstance(provider, (AtbProvider, AvroraProvider))
+    searched: dict[str, tuple[dict[str, Offer], CollectionStatus]] = {}
+    for row in rows:
+        if row.query.normalized not in searched:
+            found: dict[str, Offer] = {}
+            try:
+                complete = await _search(provider, shop.store, row.query, found)
+            except _PROVIDER_FAILURES:
+                status: CollectionStatus = "error"
+            else:
+                status = "complete" if complete else "incomplete"
+            searched[row.query.normalized] = found, status
+        found, status = searched[row.query.normalized]
+        for offer in found.values():
+            if row.accepts(offer):
+                row.offers[offer.product_key] = offer
+        for key in dict.fromkeys(chain(row.offers, row.known)):
+            if key in checked and (offer := row.offers.get(key)) is not None:
+                previous, _, _ = checked[key]
+                if previous is None or (offer.stock != previous.stock and previous.stock == "unknown"):
+                    checked.pop(key)
+            if key not in checked:
+                offer = row.offers.get(key)
+                failed = False
+                until = None
+                if offer is None or clock.now() >= public_price_until(offer):
+                    try:
+                        live = await provider.fetch_offer(shop.store, key.partition(":")[2])
+                        if live is not None and live.product_key != key:
+                            raise ProviderError("format_changed")
+                    except _PROVIDER_FAILURES:
+                        failed = True
+                    else:
+                        if live is not None:
+                            offer = live
+                if offer is not None and clock.now() < public_price_until(offer):
+                    if offer.stock == "unknown" or cached_availability:
+                        try:
+                            stock = (await provider.availability(shop.store, [offer])).get(key, "unknown")
+                        except _PROVIDER_FAILURES:
+                            failed = True
+                            stock = "unknown"
+                        offer = replace(offer, stock=stock, stock_qty=None)
+                        if stock != "unknown" and cached_availability:
+                            until = provider.availability_until(shop.store, offer.product_id)
+                    if offer.stock in ("in_stock", "running_out"):
+                        await _pickup(provider, shop, offer)
+                        failed = failed or not shop.pickup_known(offer)
+                checked[key] = offer, failed, until
+            offer, failed, until = checked[key]
+            if offer is not None and row.accepts(offer):
+                row.offers[key] = offer
+                if until is not None:
+                    row.stock_until[key] = until
+            else:
+                row.offers.pop(key, None)
+            if failed:
+                status = "error"
+        row.status = status
+
+
+async def _prepare_recipe_inputs(
+    needs: tuple[RecipeNeed, ...], criteria: PlanCriteria, *, database: Database, discovery: Discovery,
+    clock: Clock, budget: float, selected_chains: Collection[str] | None, revision: object,
+) -> RecipeInputs:
+    queries = tuple(NeedQuery(need.query) for need in needs)
+    normalized = tuple(dict.fromkeys(query.normalized for query in queries))
+    by_shop: list[tuple[_Shop, list[_RecipeRow]]] = []
+    known_keys: tuple[str, ...] = ()
+    chains: tuple[str, ...] = ()
+    initial_context: tuple[str, ...] = ()
+    initial_offers: tuple[str, ...] = ()
+
+    async def collect() -> None:
+        nonlocal chains, known_keys, initial_context, initial_offers
+        allowed = set(criteria.chains or discovery.registry)
+        if selected_chains is not None:
+            allowed.intersection_update(selected_chains)
+        if not allowed or not needs:
+            return
+        chains = tuple(allowed)
+        initial_context = await database.recipe_input_revision((), chains, normalized)
+        settings = await database.discovery_settings()
+        if not settings:
+            return
+        home = settings["latitude"], settings["longitude"]
+        stores = []
+        for store in await discovery.selected_stores(chains=allowed):
+            distance = distance_km(home, (store.lat, store.lon))
+            if criteria.max_distance_km is None or distance <= criteria.max_distance_km:
+                stores.append(store)
+                by_shop.append((_Shop(store, distance), []))
+        if not stores:
+            return
+        scopes = {store.chain: discovery.registry[store.chain].price_scope for store in stores}
+        watch = await database.recipe_watch_products(normalized)
+        known = set()
+        for need, query in zip(needs, queries, strict=True):
+            roles = watch.get(query.normalized, {})
+            excluded = need.excluded.union(key for key, role in roles.items() if role == "excluded")
+            keys = tuple(dict.fromkeys(chain(need.known_keys, roles)))
+            for shop, rows in by_shop:
+                wanted = tuple(key for key in keys if key not in excluded and key.partition(":")[0] == shop.store.chain)
+                known.update(wanted)
+                rows.append(_RecipeRow(need, query, shop, wanted, excluded))
+        known_keys = tuple(known)
+        initial_offers = await database.recipe_input_revision(known_keys, chains, normalized) if known_keys else initial_context
+        cached = await database.plan_offers(known_keys, stores, scopes)
+        async with asyncio.TaskGroup() as group:
+            for shop, rows in by_shop:
+                store = shop.store
+                for row in rows:
+                    for key in row.known:
+                        if (offer := cached.get((store.chain, store.store_id, key))) is not None and row.accepts(offer):
+                            row.offers[key] = offer
+                group.create_task(_recipe_shop(shop, rows, discovery.registry[store.chain].provider, clock))
+
+    finished = await _within_budget(collect(), clock, budget)
+    candidates = {key for _, rows in by_shop for row in rows for key in row.offers}
+    keys = tuple(candidates.union(known_keys))
+    observed_revision = await database.recipe_input_revision(keys, chains, normalized) if by_shop else ()
+    personal = await database.personal_offers(candidates, for_recipe=True)
+    coherent = not by_shop or (
+        observed_revision == await database.recipe_input_revision(keys, chains, normalized)
+        and initial_context == await database.recipe_input_revision((), chains, normalized)
+        and (not known_keys or initial_offers == await database.recipe_input_revision(known_keys, chains, normalized))
+    )
+    now = clock.now()
+    rows = []
+    stores = []
+    expires = []
+    for shop, shop_rows in by_shop:
+        for row in shop_rows:
+            candidates = []
+            reasons: set[InputReason] = set()
+            for offer in row.offers.values():
+                until = row.stock_until.get(offer.product_key)
+                if until is not None and now >= until:
+                    offer = replace(offer, stock="unknown", stock_qty=None)
+                options = personal.for_offer(offer.product_key, offer.store_id, offer.seen_at, offer.card_price)
+                candidate = RecipeCandidate.from_offer(replace(offer, personal=options), now)
+                candidate = replace(candidate, valid_until=min(candidate.valid_until, until)
+                                    if until is not None and now < until else candidate.valid_until,
+                                    pickup_known=shop.pickup_known(offer))
+                candidates.append(candidate)
+                if candidate.price is not None:
+                    expires.append(candidate.valid_until)
+                elif now >= candidate.valid_until:
+                    reasons.add("stale")
+                else:
+                    reasons.add("no_price")
+                if offer.stock == "unknown":
+                    reasons.add("unknown_stock")
+                elif offer.stock == "out_of_stock" or offer.stock_qty == 0:
+                    reasons.add("no_product")
+                if offer.stock in ("in_stock", "running_out") and not candidate.pickup_known:
+                    reasons.add("pickup_unknown")
+                if candidate.purchasable:
+                    shop.offers[offer.product_key] = offer
+            if row.status == "complete":
+                if any(key not in row.offers for key in row.known):
+                    reasons.add("no_price")
+                elif not candidates:
+                    reasons.add("no_product")
+            rows.append(RecipeStoreInput(row.need.key, row.shop.store, row.status, frozenset(reasons), tuple(candidates)))
+        if (store := shop.plan_store()) is not None:
+            stores.append(store)
+    status = ("incomplete" if not finished or not coherent or any(row.status == "incomplete" for row in rows)
+              else "error" if any(row.status == "error" for row in rows) else "complete")
+    return RecipeInputs(now, tuple(rows), tuple(stores), status, min(expires, default=None),
+                        revision, observed_revision, keys, chains, normalized)
+
+
 async def prepare_plan_inputs(
     items: tuple[PlanItem, ...], criteria: PlanCriteria, *, database: Database,
-    discovery: Discovery, matching: Matching, clock: Clock, settings: dict,
-    thresholds: Mapping[str, int | float], budget: float = 20,
-) -> PlanInputs:
+    discovery: Discovery, matching: Matching, clock: Clock, budget: float = 20,
+    recipes: tuple[RecipeNeed, ...] | None = None, recipe_chains: Collection[str] | None = None,
+    recipe_revision: object = None, state: tuple[dict, dict] | None = None,
+) -> PlanInputs | RecipeInputs:
+    if recipes is not None:
+        return await _prepare_recipe_inputs(recipes, criteria, database=database, discovery=discovery, clock=clock,
+                                            budget=budget, selected_chains=recipe_chains, revision=recipe_revision)
     started = clock.now()
     if not items:
         return PlanInputs(started, (), ())
+    settings, policy = await database.settings_state() if state is None else state
+    thresholds = matching.discount_thresholds(policy["values"])
     shops: list[_Shop] = []
     tracked: dict[int, tuple[str, ...]] = {}
     evaluated: dict[int, dict[tuple[str, str], tuple[Offer, Evaluation]]] = {}
@@ -262,19 +482,7 @@ async def prepare_plan_inputs(
             needs.setdefault(need.normalized, need)
             selectors.append(("query", need.normalized))
 
-    deadline = asyncio.create_task(clock.sleep(budget))
-    work = asyncio.create_task(collect())
-    try:
-        done, _ = await asyncio.wait((deadline, work), return_when=asyncio.FIRST_COMPLETED)
-        if work in done:
-            work.result()
-        else:
-            deadline.result()
-    finally:
-        for task in (deadline, work):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(deadline, work, return_exceptions=True)
+    await _within_budget(collect(), clock, budget)
 
     offers_by_key = _known_offers(shops)
     keys = set(offers_by_key)

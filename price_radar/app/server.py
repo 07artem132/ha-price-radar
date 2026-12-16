@@ -561,7 +561,8 @@ async def _create_plan(request: web.Request) -> web.Response:
     except ValueError:
         return web.json_response({"error": "invalid_json"}, status=400)
     database = request.app[DATABASE]
-    settings, policy = await database.settings_state()
+    state = await database.settings_state()
+    settings, policy = state
     values = policy["values"]
     defaults = {field.key.removeprefix("plan_"): discovery.policy.resolve(field.key, values, settings)["value"]
                 for field in PLAN_FIELDS}
@@ -572,8 +573,7 @@ async def _create_plan(request: web.Request) -> web.Response:
     clock = request.app[CLOCK]
     matching = request.app[MATCHING]
     inputs = await prepare_plan_inputs(items, criteria, database=database, discovery=discovery,
-                                       matching=matching, clock=clock, settings=settings,
-                                       thresholds=matching.discount_thresholds(values))
+                                       matching=matching, clock=clock, state=state)
     payload = plan(inputs, criteria)
     plan_id = uuid4()
     payload["plan_id"] = str(plan_id)
@@ -751,7 +751,8 @@ def create_app(
     app.cleanup_ctx.append(_recipe_context)
     if panel_port is not None:
         async def _panel_context(app: web.Application):
-            panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH])
+            panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH],
+                                 matching=app[MATCHING], recipe_settings=recipe_settings)
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:
