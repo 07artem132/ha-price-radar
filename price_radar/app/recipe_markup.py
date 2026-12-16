@@ -64,6 +64,7 @@ class ParsedRecipe:
 class RecipePage:
     recipes: tuple[ParsedRecipe, ...] = ()
     issues: tuple[Issue, ...] = ()
+    canonical: str | None = None
 
 
 class _PlainText(HTMLParser):
@@ -288,6 +289,7 @@ class _PageParser(HTMLParser):
         self.inert: list[str] = []
         self.overflow = 0
         self.json_parts: list[str] | None = None
+        self.canonical: str | None = None
 
     def _candidate(self, name, rows, recipe_yield, times, images, identifier) -> _Candidate | None:
         if len(name) > _NAME_LIMIT:
@@ -384,6 +386,9 @@ class _PageParser(HTMLParser):
                 self.inert.append(tag)
             return
         attributes = dict(attrs)
+        if (tag == "link" and self.canonical is None and attributes.get("href")
+                and "canonical" in (attributes.get("rel") or "").lower().split()):
+            self.canonical = attributes["href"]
         if tag in _INERT:
             self.inert.append(tag)
             if tag == "script" and (attributes.get("type") or "").strip().lower() == "application/ld+json":
@@ -512,4 +517,4 @@ def parse_recipe_page(body: bytes | str) -> RecipePage:
     parser.feed(text)
     parser.close()
     recipes = tuple(_unique_recipes(parser.json_recipes + list(parser.microdata())))
-    return RecipePage(recipes, tuple(parser.issues))
+    return RecipePage(recipes, tuple(parser.issues), parser.canonical)

@@ -10,7 +10,9 @@ from html.parser import HTMLParser
 from urllib.parse import urlencode
 
 from .clock import Clock
+from .db import Database
 from .http import HostPaused, RecipeConnectionError
+from .recipe_library import RecipeLibrary
 from .recipe_network import PAGE_BYTES, ROBOTS_TTL, RecipeNetwork, RecipeResourceError, recipe_body_reader
 from .recipe_sitemap_jobs import SitemapJobs
 from .recipe_urls import RecipeURL, RecipeURLPolicy, RecipeURLRejected, RecipeURLSource, validate_recipe_url
@@ -57,6 +59,7 @@ class RecipeSiteProfile:
     enabled: bool = True
     revision: int = 0
     sitemap_policy: RecipeURLPolicy = _SITEMAP_POLICY
+    photo_hosts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,15 +185,16 @@ def _json_results(body: bytes, api: RecipeJsonApi, matches: _Matches) -> None:
 
 class RecipeSearch:
     def __init__(self, network: RecipeNetwork, settings: Callable[[], RecipeSearchSettings], clock: Clock,
-                 sitemaps: SitemapJobs) -> None:
+                 sitemaps: SitemapJobs, database: Database) -> None:
         self._network, self._settings, self._clock, self._sitemaps = network, settings, clock, sitemaps
+        self.library = RecipeLibrary(network, settings, clock, database)
         self._running: dict[asyncio.Task, tuple[RecipeSiteProfile, set[str]]] = {}
         self._disabled_generation = 0
 
     def catalog(self) -> dict:
         settings = self._settings()
         return {"enabled": settings.enabled, "sources": [
-            {"source": profile.source.host, "name": profile.name, "enabled": profile.enabled}
+            {"source": profile.source.host, "name": profile.name, "enabled": profile.enabled, "revision": profile.revision}
             for profile in settings.profiles
         ] if settings.enabled else []}
 
@@ -201,6 +205,7 @@ class RecipeSearch:
     def settings_changed(self) -> None:
         """Викликати синхронно після застосування нової політики."""
         self._sitemaps.reconcile()
+        self.library.settings_changed()
         settings = self._settings()
         if not settings.enabled:
             self._disabled_generation += 1
