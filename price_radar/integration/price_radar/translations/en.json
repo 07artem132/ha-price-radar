@@ -107,8 +107,9 @@
       },
       "choose_store": {
         "title": "Choose a store",
-        "description": "Automatic selection only considers stores within {radius_km} km. If no eligible store is within range, the chain will not be scanned: choose a store manually or increase the radius in settings.",
-        "data": {"store_id": "Store"}
+        "description": "Automatic selection only considers stores within {radius_km} km. If no eligible store is within range, the chain will not be scanned: choose a store manually or increase the radius for this chain.",
+        "data": {"store_id": "Store", "chain_radius_km": "Radius for this chain, km"},
+        "data_description": {"chain_radius_km": "Leave blank to use the general search radius."}
       },
       "settings": {
         "title": "Price Radar settings",

@@ -146,7 +146,9 @@ async def test_scans_keep_zero_stock_price_and_do_not_reselect_after_one_empty_c
                  search_route(LOCAL, "гречка", 20): replay_json(200, {"items": [row]}),
                  route: replay_json(200, row)}
     client = await open_ready(open_client, postgres_dsn, ReplayTransport(responses), scan_times=("01:00",))
-    result = await drive(clock, body(client, "POST", "/api/settings", json={**CENTER, "chains": ["silpo"]}))
+    result = await drive(clock, body(client, "POST", "/api/settings", json={
+        **CENTER, "chains": ["silpo"], "radius_km": 1.1, "radius_overrides": {"silpo": 5},
+    }))
     assert result["stores"][0]["store_id"] == LOCAL
     last = await wait_for_scan(client)
     clock.advance(timedelta(seconds=1))
