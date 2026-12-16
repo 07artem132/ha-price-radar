@@ -5,7 +5,7 @@ import errno
 import json
 import logging
 import socket
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -16,12 +16,14 @@ from typing import Protocol
 
 import aiohttp
 from aiohttp.resolver import ThreadedResolver
+from multidict import CIMultiDict
 from yarl import URL
 
 from .clock import Clock
 from .recipe_urls import RecipeURL
 
 USER_AGENT = "PriceRadar (+https://github.com/07artem132/ha-price-radar)"
+RECIPE_TIMEOUT = 10
 PAUSE_HOURS = (1, 2, 4, 6)
 BROWSER_TTL = timedelta(hours=24)
 _LOGGER = logging.getLogger(__name__)
@@ -49,7 +51,27 @@ class HttpResponse:
         return json.loads(self.body)
 
 
-ResponseReader = Callable[[aiohttp.ClientResponse], Awaitable[bytes]]
+class ResponseContent(Protocol):
+    async def read(self, n: int = -1) -> bytes: ...
+
+
+class ResponseStream(Protocol):
+    @property
+    def status(self) -> int: ...
+
+    @property
+    def headers(self) -> Mapping[str, str]: ...
+
+    @property
+    def content(self) -> ResponseContent: ...
+
+    @property
+    def content_type(self) -> str: ...
+
+    async def read(self) -> bytes: ...
+
+
+ResponseReader = Callable[[ResponseStream], Awaitable[bytes]]
 
 
 class Transport(Protocol):
@@ -60,6 +82,10 @@ class Transport(Protocol):
 
 class RecipeConnectionError(ValueError):
     """Безпечна для показу причина відмови мережі без зовнішньої адреси."""
+
+
+class RecipeChallenge(Exception):
+    """Читач виявив сторінку перевірки, далі тіло не потрібне."""
 
 
 def _public_ip(host: str) -> bool:
@@ -85,8 +111,11 @@ def public_https_session() -> aiohttp.ClientSession:
     # Без проксі, DNS-кешу та повторного використання сокета: кожне підключення
     # проходить ту саму перевірку; TLS звіряє ім’я з URL, а не числову адресу.
     connector = aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False, force_close=True, ssl=True)
-    return aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=10),
-                                 cookie_jar=aiohttp.DummyCookieJar(), trust_env=False)
+    session = aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=RECIPE_TIMEOUT),
+                                    cookie_jar=aiohttp.DummyCookieJar(), trust_env=False)
+    # aiohttp може повторити ідемпотентний запит навіть без пулу.
+    session._retry_connection = False
+    return session
 
 
 class AiohttpTransport:
@@ -99,20 +128,97 @@ class AiohttpTransport:
             return HttpResponse(response.status, body, response.headers, response.cookies)
 
 
+@dataclass(frozen=True, slots=True)
+class ReplayResponse:
+    status: int
+    headers: Mapping[str, str]
+    chunks: Sequence[bytes | Awaitable[bytes]]
+    cookies: Mapping = field(default_factory=dict)
+
+
+class _ReplayContent:
+    def __init__(self, chunks: Sequence[bytes | Awaitable[bytes]], count: Callable[[int], None]) -> None:
+        self._chunks = iter(chunks)
+        self._pending: memoryview | None = None
+        self._count = count
+
+    async def read(self, n: int = -1) -> bytes:
+        if n < 0:
+            return b"".join([part async for part in self.iter_any()])
+        if n == 0:
+            return b""
+        while not self._pending:
+            chunk = next(self._chunks, None)
+            if chunk is None:
+                return b""
+            self._pending = memoryview(chunk if isinstance(chunk, bytes) else await chunk)
+        part = self._pending[:n].tobytes()
+        self._pending = self._pending[len(part):]
+        self._count(len(part))
+        return part
+
+    async def iter_any(self):
+        while chunk := await self.read(64 * 1024):
+            yield chunk
+
+    async def __aiter__(self):
+        buffer = bytearray()
+        async for chunk in self.iter_any():
+            buffer.extend(chunk)
+            start = 0
+            while (end := buffer.find(b"\n", start)) >= 0:
+                yield bytes(buffer[start:end + 1])
+                start = end + 1
+            del buffer[:start]
+        if buffer:
+            yield bytes(buffer)
+
+
+class _ReplayStream:
+    def __init__(self, status: int, headers: Mapping[str, str], content: _ReplayContent) -> None:
+        self.status = status
+        self.headers = CIMultiDict(headers)
+        self.content = content
+        self.content_type = self.headers.get("Content-Type", "application/octet-stream").partition(";")[0].strip().lower()
+
+    async def read(self) -> bytes:
+        return await self.content.read()
+
+
+_Replay = HttpResponse | ReplayResponse
+
+
 class ReplayTransport:
-    def __init__(self, responses: Mapping[tuple[str, str], HttpResponse | Awaitable[HttpResponse] | Exception]) -> None:
+    def __init__(self, responses: Mapping[tuple[str, str], _Replay | Awaitable[_Replay] | Exception]) -> None:
         self._responses = responses
         self.requests: list[tuple[str, str]] = []
         self.request_headers: list[Mapping[str, str]] = []
+        self.request_data: list = []
+        self.response_bytes_read: list[int] = []
 
     async def request(self, method, url, *, headers, data=None, read_body=None) -> HttpResponse:
         key = method, url
+        index = len(self.requests)
         self.requests.append(key)
         self.request_headers.append(headers)
+        self.request_data.append(dict(data) if isinstance(data, Mapping) else data)
+        self.response_bytes_read.append(0)
         response = self._responses[key]
         if isinstance(response, Exception):
             raise response
-        return response if isinstance(response, HttpResponse) else await response
+        if not isinstance(response, (HttpResponse, ReplayResponse)):
+            response = await response
+        if isinstance(response, HttpResponse) and read_body is None:
+            self.response_bytes_read[index] = len(response.body)
+            return response
+
+        def count(size: int) -> None:
+            self.response_bytes_read[index] += size
+
+        chunks = response.chunks if isinstance(response, ReplayResponse) else (response.body,)
+        stream = _ReplayStream(response.status, response.headers, _ReplayContent(chunks, count))
+        body = await stream.read() if read_body is None else await read_body(stream)
+        return HttpResponse(response.status, body, response.headers, response.cookies)
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,13 +288,18 @@ class BrowserUnavailable(Exception):
 class _Host:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_start: datetime | None = None
+    interval: float = 1
+
+
+def has_challenge_header(headers: Mapping[str, str]) -> bool:
+    return any(key.lower() == "cf-mitigated" and value.lower() == "challenge"
+               for key, value in headers.items())
 
 
 def is_challenge(response: HttpResponse) -> bool:
     """Сторінка браузерної перевірки WAF (Cloudflare), а не звичайна відмова."""
     return response.status in (403, 503) and (
-        any(key.lower() == "cf-mitigated" and value.lower() == "challenge"
-            for key, value in response.headers.items())
+        has_challenge_header(response.headers)
         or b"<title>just a moment" in response.body[:4096].lower()
     )
 
@@ -223,13 +334,27 @@ class HttpClient:
         return await self._request(method, target, self._transport, headers=headers, data=data, cookies=cookies,
                                    browser_fallback=browser_fallback, read_body=read_body)
 
+    async def set_recipe_interval(self, host: str, interval: float) -> None:
+        state = self._host(host)
+        async with state.lock:
+            state.interval = max(1, interval)
+
+    def _host(self, host: str) -> _Host:
+        if host not in self._hosts:
+            self._hosts[host] = _Host()
+        return self._hosts[host]
+
     async def request_recipe(
         self, method: str, target: RecipeURL, *, data=None, read_body: ResponseReader | None = None,
+        interval_from_response: Callable[[HttpResponse], float] | None = None,
     ) -> HttpResponse:
         if self._recipe_transport is None:
             raise RecipeConnectionError("Безпечний транспорт рецептів недоступний")
         try:
-            return await self._request(method, target.url, self._recipe_transport, data=data, read_body=read_body)
+            return await self._request(method, target.url, self._recipe_transport, data=data, read_body=read_body,
+                                       recipe=True, interval_from_response=interval_from_response)
+        except TimeoutError:
+            raise RecipeConnectionError("Сайт не відповів за 10 секунд") from None
         except aiohttp.ClientConnectorCertificateError:
             raise RecipeConnectionError("Не вдалося перевірити сертифікат HTTPS") from None
         except aiohttp.ClientSSLError:
@@ -239,17 +364,32 @@ class HttpClient:
         except aiohttp.ClientError:
             raise RecipeConnectionError("Не вдалося з’єднатися із сайтом рецептів") from None
 
+    async def _recipe_attempt(self, send: Awaitable[HttpResponse], started: datetime) -> HttpResponse:
+        async def deadline():
+            await self._clock.sleep(RECIPE_TIMEOUT - (self._clock.now() - started).total_seconds())
+
+        timer = asyncio.create_task(deadline())
+        exchange = asyncio.ensure_future(send)
+        try:
+            done, _ = await asyncio.wait((timer, exchange), return_when=asyncio.FIRST_COMPLETED)
+            if timer in done:
+                raise TimeoutError
+            return exchange.result()
+        finally:
+            timer.cancel()
+            exchange.cancel()
+            await asyncio.gather(timer, exchange, return_exceptions=True)
+
     async def _request(
         self, method: str, target: URL, plain_transport: Transport, *, headers=None, data=None,
         cookies: aiohttp.CookieJar | None = None, browser_fallback: bool = False,
-        read_body: ResponseReader | None = None,
+        read_body: ResponseReader | None = None, recipe: bool = False,
+        interval_from_response: Callable[[HttpResponse], float] | None = None,
     ) -> HttpResponse:
         host = target.host
         if host is None:
             raise ValueError("HTTP-запит потребує хоста")
-        if host not in self._hosts:
-            self._hosts[host] = _Host()
-        state = self._hosts[host]
+        state = self._host(host)
         method, url = method.upper(), str(target)
         headers = {"User-Agent": USER_AGENT, **(headers or {})}
         async with state.lock:
@@ -264,7 +404,7 @@ class HttpClient:
             attempt = 0
             while True:
                 if state.last_start is not None:
-                    delay = 1 - (self._clock.now() - state.last_start).total_seconds()
+                    delay = state.interval - (self._clock.now() - state.last_start).total_seconds()
                     if delay > 0:
                         await self._clock.sleep(delay)
                 if (charge := _attempt_budget.get()) is not None:
@@ -276,10 +416,15 @@ class HttpClient:
                     request_headers = {**headers, "Cookie": filtered.output(header="", sep=";").strip()}
                 try:
                     if read_body is None or browser:
-                        response = await transport.request(method, url, headers=request_headers, data=data)
+                        send = transport.request(method, url, headers=request_headers, data=data)
                     else:
-                        response = await transport.request(method, url, headers=request_headers, data=data, read_body=read_body)
+                        send = transport.request(method, url, headers=request_headers, data=data, read_body=read_body)
+                    response = await self._recipe_attempt(send, state.last_start) if recipe else await send
+                except RecipeChallenge:
+                    raise HostPaused(await self._pause(host, pause)) from None
                 except TimeoutError:
+                    if recipe:
+                        raise
                     _LOGGER.debug("HTTP %s: час очікування вичерпано", method)
                     attempt += 1
                     if attempt == 3:
@@ -298,10 +443,12 @@ class HttpClient:
                 if cookies is not None and not browser:
                     received = response.cookies or SimpleCookie(response.headers.get("Set-Cookie", ""))
                     cookies.update_cookies(received, target)
-                if _is_pausing_response(response):
+                if _is_pausing_response(response) or (recipe and has_challenge_header(response.headers)):
                     raise HostPaused(await self._pause(host, pause), status=response.status)
+                if interval_from_response is not None:
+                    state.interval = max(1, interval_from_response(response))
                 if pause is not None and 200 <= response.status < 300:
                     await self._pauses.clear(host)
                 attempt += 1
-                if response.status < 500 or attempt == 3:
+                if recipe or response.status < 500 or attempt == 3:
                     return response
