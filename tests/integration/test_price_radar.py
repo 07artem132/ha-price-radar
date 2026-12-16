@@ -25,7 +25,7 @@ from homeassistant.const import CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import Context, callback
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError, ServiceNotFound, ServiceValidationError, Unauthorized
-from homeassistant.helpers import entity_registry, issue_registry, llm
+from homeassistant.helpers import entity_registry, issue_registry, llm, translation
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from homeassistant.helpers.storage import Store
 from homeassistant.setup import async_setup_component
@@ -58,6 +58,13 @@ class FakeAddonClient:
         self.watches = golden("watchlist")
         self.stores = golden("stores")
         self.deals = {"deals": [], "fakes": []}
+        self.accounts = {
+            chain: {
+                "chain": chain, "state": "needs_login", "ever_connected": False, "label": None,
+                "connected_at": None, "expires_at": None, "last_sync": None, "reason": None, "bonuses": None,
+            }
+            for chain in ("silpo", "atb", "varus")
+        }
         self.settings = []
         self.online = True
         self.polls = 0
@@ -83,6 +90,9 @@ class FakeAddonClient:
     async def async_chains(self):
         return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"},
                 {"id": "eva", "name": "EVA"}, {"id": "silpo", "name": "Сільпо"}]
+
+    async def async_accounts(self):
+        return [account.copy() for account in self.accounts.values()]
 
     async def async_set_settings(self, settings):
         self.settings.append(settings)
@@ -407,6 +417,10 @@ async def test_real_client_reads_shared_api_and_media_contract(
         "/api/watchlist": golden("watchlist"),
         "/api/stores": golden("stores"),
         "/api/deals": golden("deals"),
+        "/api/accounts": [{
+            "chain": "atb", "state": "connected", "ever_connected": True, "label": None,
+            "last_sync": None, "reason": None, "bonuses": {"amount": 0, "unit": "грн", "card": None},
+        }],
     }
     responses["/api/stores"]["stores"].append({
         "chain": "metro", "store_id": "48215633", "name": "METRO Київ",
@@ -469,6 +483,10 @@ async def test_real_client_reads_shared_api_and_media_contract(
         assert watch.state == "90.0"
         assert watch.attributes["entity_picture"] == watch.attributes["image_url"] == expected["image"]
         assert watch.attributes["product_url"] == expected["url"]
+        bonuses_id = registry.async_get_entity_id("sensor", DOMAIN, "bonuses_atb")
+        bonuses = hass.states.get(bonuses_id)
+        assert bonuses.state == "0"
+        assert bonuses.attributes["unit_of_measurement"] == "грн"
         assert shopping == [{"items": [{"summary": "Гречка", "description": "Крупа"}]}]
         deals_id = registry.async_get_entity_id("sensor", DOMAIN, "deals")
         state = hass.states.get(deals_id)
@@ -732,6 +750,91 @@ async def test_add_watch_validates_input_and_creates_need(hass, installation, so
         await hass.async_block_till_done()
         watch_id = registry.async_get_entity_id("sensor", DOMAIN, "watch_1")
         assert hass.states.get(watch_id).name.endswith("гречка")
+
+
+async def test_silpo_connection_creates_and_updates_account_sensors(hass, addon, frozen):
+    registry, _ = await install(hass)
+
+    def sensor_id(unique_id):
+        return registry.async_get_entity_id("sensor", DOMAIN, unique_id)
+
+    assert sensor_id("account_silpo") is None
+    assert sensor_id("bonuses_silpo") is None
+    last_sync = "2025-01-21T00:15:00+00:00"
+    addon.accounts["silpo"].update(
+        state="connected", ever_connected=True, label="+380•••••12", last_sync=last_sync,
+        bonuses={"amount": 152.40, "unit": "бали", "card": "Тестова картка"},
+    )
+    await tick(hass, frozen, 30)
+    account_id, bonuses_id = sensor_id("account_silpo"), sensor_id("bonuses_silpo")
+    assert account_id is not None and bonuses_id is not None
+    account = hass.states.get(account_id)
+    assert account.state == "connected"
+    assert account.attributes["device_class"] == "enum"
+    assert account.attributes["options"] == ["needs_login", "connected", "expired", "error"]
+    assert {key: account.attributes[key] for key in ("label", "last_sync", "reason")} == {
+        "label": "+380•••••12", "last_sync": last_sync, "reason": None,
+    }
+    bonuses = hass.states.get(bonuses_id)
+    assert bonuses.state == "152.4"
+    assert bonuses.attributes["unit_of_measurement"] == "бали"
+    assert bonuses.attributes["card"] == "Тестова картка"
+    assert sensor_id("account_atb") is None
+
+    addon.accounts["silpo"].update(state="needs_login", label=None, bonuses=None)
+    await tick(hass, frozen, 30)
+    assert hass.states.get(account_id).state == "needs_login"
+    assert hass.states.get(bonuses_id).state == "unknown"
+    assert "card" not in hass.states.get(bonuses_id).attributes
+
+
+@pytest.mark.parametrize("restored_state", ["connected", "needs_login"])
+async def test_expired_varus_links_to_panel_until_reconnected_or_logged_out(hass, addon, frozen, restored_state):
+    await install(hass, "http://1234abcd-price-radar:8097")
+    issue = issue_registry.async_get(hass)
+    assert issue.async_get_issue(DOMAIN, "account_expired_varus") is None
+    addon.accounts["varus"].update(state="expired", ever_connected=True)
+    await tick(hass, frozen, 30)
+    repair = issue.async_get_issue(DOMAIN, "account_expired_varus")
+    assert repair is not None
+    assert repair.learn_more_url == "homeassistant://app/1234abcd_price_radar"
+    assert repair.translation_key == "account_expired"
+    assert repair.translation_placeholders == {"chain": "Varus"}
+    assert not repair.is_fixable
+
+    addon.accounts["varus"]["state"] = restored_state
+    await tick(hass, frozen, 30)
+    assert issue.async_get_issue(DOMAIN, "account_expired_varus") is None
+
+
+async def test_options_show_all_account_states_and_discovered_panel(hass, addon):
+    hass.config.language = "uk"
+    addon.accounts["silpo"].update(state="connected", ever_connected=True)
+    addon.accounts["varus"].update(state="expired", ever_connected=True)
+    info = HassioServiceInfo({"host": "radar-alias", "port": 8097}, "Ціновий радар", "abcd1234_price_radar", "example")
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "hassio"}, data=info)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    await hass.config_entries.flow.async_configure(result["flow_id"], SETTINGS)
+    await hass.async_block_till_done()
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    options_before = dict(entry.options)
+
+    result = await open_options(hass, "accounts")
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "accounts"
+    assert not result["data_schema"]
+    strings = await translation.async_get_translations(hass, "uk", "options", [DOMAIN])
+    assert strings[f"component.{DOMAIN}.options.step.init.menu_options.accounts"] == "Акаунти мереж"
+    description = strings[f"component.{DOMAIN}.options.step.accounts.description"].format(
+        **result["description_placeholders"],
+    )
+    assert "Сільпо: Підключено" in description
+    assert "АТБ: Потрібен вхід" in description
+    assert "Varus: Сеанс завершився" in description
+    assert "[Відкрити панель акаунтів](/app/abcd1234_price_radar)" in description
+    result = await select_step(hass, result)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == options_before
 
 
 async def test_options_send_updated_settings(hass, addon):

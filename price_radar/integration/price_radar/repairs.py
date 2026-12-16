@@ -11,6 +11,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .accounts import ACCOUNT_CHAINS
 from .const import API_VERSION, DOMAIN, RESTART_NOTIFICATION
 
 DATABASE_GRACE = timedelta(minutes=30)
@@ -24,10 +25,12 @@ def _disk_version(path: Path) -> str | None:
 
 
 class RadarRepairs:
-    def __init__(self, hass: HomeAssistant, entry_id: str, manifest: Path, version: str) -> None:
+    def __init__(self, hass: HomeAssistant, entry_id: str, manifest: Path, version: str, panel_url: str) -> None:
         self.hass = hass
         self._manifest = manifest
         self._version = version
+        # Repairs відкриває внутрішні посилання зі схемою homeassistant://.
+        self._panel_link = f"homeassistant:/{panel_url}"
         self._store = Store(hass, 1, f"{DOMAIN}.{entry_id}.database")
         self._database_since = None
 
@@ -50,6 +53,24 @@ class RadarRepairs:
     def async_clear(self) -> None:
         for issue in ("restart_required", "api_version_unsupported", "addon_outdated", "database_unavailable"):
             self._set_issue(issue, False)
+        for chain in ACCOUNT_CHAINS:
+            ir.async_delete_issue(self.hass, DOMAIN, f"account_expired_{chain}")
+
+    @callback
+    def async_check_accounts(self, accounts: dict[str, dict]) -> None:
+        for chain, name in ACCOUNT_CHAINS.items():
+            if chain not in accounts:
+                continue
+            issue_id = f"account_expired_{chain}"
+            state = accounts[chain]["state"]
+            if state == "expired":
+                ir.async_create_issue(
+                    self.hass, DOMAIN, issue_id, severity=ir.IssueSeverity.WARNING, is_fixable=False,
+                    translation_key="account_expired", translation_placeholders={"chain": name},
+                    learn_more_url=self._panel_link, is_persistent=False,
+                )
+            elif state in ("connected", "needs_login"):
+                ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
     async def async_check_restart(self) -> None:
         installed = await self.hass.async_add_executor_job(_disk_version, self._manifest)
