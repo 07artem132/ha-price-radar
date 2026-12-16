@@ -12,7 +12,7 @@ from homeassistant.util import dt as dt_util
 
 from .client import AddonClient, AddonError
 from .const import (
-    CONF_CITY_OVERRIDE, CONF_PICKUP_TODO_ENTITY, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY,
+    CONF_CITY_OVERRIDE, CONF_PICKUP_TODO_ENTITY, CONF_RADIUS_OVERRIDES, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY,
     DEFAULT_SETTINGS, NAME, PRICE_LABEL,
 )
 from .media import card_path, chart_path
@@ -66,7 +66,8 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
             self._shopping.async_listen(entry, self.async_request_refresh)
         self._settings = {key: entry.options.get(key, default) for key, default in DEFAULT_SETTINGS.items()}
         self._settings.update(
-            {key: entry.options[key] for key in (CONF_CITY_OVERRIDE, CONF_STORE_OVERRIDES) if key in entry.options},
+            {key: entry.options[key] for key in (CONF_CITY_OVERRIDE, CONF_RADIUS_OVERRIDES, CONF_STORE_OVERRIDES)
+             if key in entry.options},
         )
         self._settings_pending = True
         self._last_success = None

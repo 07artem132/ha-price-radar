@@ -1027,6 +1027,42 @@ async def test_options_explain_when_all_stores_are_outside_radius(hass, addon):
     assert addon.settings[-1]["store_overrides"] == {"silpo": "42"}
 
 
+async def test_options_set_and_clear_one_chain_radius(hass, addon):
+    hass.config.language = "uk"
+    store = {**addon.stores["stores"][0], "address": "Київ", "distance_km": 6.49}
+    addon.stores["stores"] = [{**store, "chain": chain} for chain in ("silpo", "metro")]
+    await install(hass, radius_km=5)
+
+    async def choose(chain):
+        result = await open_options(hass, "stores")
+        result = await select_step(hass, result, next_step_id="store_chain")
+        return await select_step(hass, result, chain=chain)
+
+    def automatic_label(result):
+        return result["data_schema"].schema["store_id"].config["options"][0]["label"]
+
+    result = await choose("silpo")
+    strings = await translation.async_get_translations(hass, "uk", "options", [DOMAIN])
+    assert strings[f"component.{DOMAIN}.options.step.choose_store.data.chain_radius_km"] == (
+        "Радіус для цієї мережі, км"
+    )
+    result = await select_step(hass, result, store_id="nearest", chain_radius_km=7)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert addon.settings[-1]["radius_overrides"] == {"silpo": 7}
+    assert addon.settings[-1]["radius_km"] == 5
+
+    result = await choose("silpo")
+    assert automatic_label(result) == "Найближчий у межах 7 км"
+    assert automatic_label(await choose("metro")) == "Найближчий у межах 5 км (немає магазинів)"
+
+    result = await select_step(hass, result, store_id="nearest")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert addon.settings[-1]["radius_overrides"] == {}
+    assert automatic_label(await choose("silpo")) == "Найближчий у межах 5 км (немає магазинів)"
+
+
 async def test_options_choose_city_store_and_nearest(hass, addon):
     hass.config.language = "uk"
     await install(hass, store_overrides={"eva": "17"})

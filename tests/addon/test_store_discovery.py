@@ -103,6 +103,42 @@ async def test_discovery_cache_manual_selection_and_restart(open_client, postgre
     assert replay.requests == []
 
 
+async def test_chain_radius_override_persists_and_clears_without_changing_other_chains(
+    open_client, postgres_dsn, catalog,
+):
+    replay = ReplayTransport({CATALOG: replay_json(200, catalog)})
+    client = await open_ready(open_client, postgres_dsn, replay)
+    baseline = await body(client, "POST", "/api/settings", json={**CENTER, "chains": ["metro", "novus", CHAIN]})
+    assert set(baseline["missing"]) == {"metro", "novus"}
+    nearby, = baseline["stores"]
+
+    wider = await body(client, "POST", "/api/settings", json={"radius_overrides": {"metro": 10}})
+    assert wider["missing"] == ["novus"]
+    metro, = [store for store in wider["stores"] if store["chain"] == "metro"]
+    assert metro["store_id"] == "48215633" and 5 < metro["distance_km"] <= 10
+    assert not metro["manual"]
+    assert nearby in wider["stores"]
+    for invalid in ({"unknown": 10}, {"metro": 51}, {"metro": True}, {"metro": None}, []):
+        response = await body(client, "POST", "/api/settings", status=400, json={"radius_overrides": invalid})
+        assert response == {"error": "invalid_radius_overrides"}
+
+    await client.close()
+    client = await open_ready(open_client, postgres_dsn, ReplayTransport({}))
+    assert (await body(client, "GET", "/api/stores?chain=metro"))["stores"] == [metro]
+    cleared = await body(client, "POST", "/api/settings", json={"radius_overrides": {}})
+    assert cleared == baseline
+    all_stores = await body(client, "GET", "/api/stores?chain=metro&all=true")
+    assert metro in all_stores["stores"]
+    pinned = await body(client, "POST", "/api/settings", json={"store_overrides": {"metro": metro["store_id"]}})
+    assert {**metro, "manual": True} in pinned["stores"]
+
+    # Зміна радіуса вимкненої мережі не залишає застарілий автоматичний вибір.
+    await body(client, "POST", "/api/settings", json={"store_overrides": {}, "radius_overrides": {"metro": 10}})
+    await body(client, "POST", "/api/settings", json={"chains": ["novus", CHAIN]})
+    await body(client, "POST", "/api/settings", json={"radius_overrides": {}})
+    assert await body(client, "POST", "/api/settings", json={"chains": ["metro", "novus", CHAIN]}) == baseline
+
+
 async def test_failed_refresh_does_not_drop_selection_and_success_can_replace_it(
     open_client, postgres_dsn, clock, catalog,
 ):
