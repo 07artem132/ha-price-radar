@@ -18,7 +18,8 @@
       "plan_max_distance_km": {"value": null, "source": "default"},
       "plan_store_penalty_uah": {"value": 30, "source": "default"},
       "plan_deals_premium_pct": {"value": 15, "source": "default"},
-      "plan_max_overbuy_ratio": {"value": 1.5, "source": "default"}
+      "plan_max_overbuy_ratio": {"value": 1.5, "source": "default"},
+      "account_sync_days": {"value": 1, "source": "default"}
     },
     "chains": {
       "metro": {
@@ -32,6 +33,13 @@
         "radius_km": {"value": 5, "source": "default"},
         "min_real_discount": {"value": 0, "source": "ha_chain"},
         "need_candidate_limit": {"value": 5, "source": "default"}
+      },
+      "silpo": {
+        "scan_times": {"value": ["09:00", "21:00"], "source": "addon"},
+        "radius_km": {"value": 5, "source": "default"},
+        "min_real_discount": {"value": 15, "source": "default"},
+        "need_candidate_limit": {"value": 5, "source": "default"},
+        "account_sync_days": {"value": 1, "source": "default"}
       }
     }
   }

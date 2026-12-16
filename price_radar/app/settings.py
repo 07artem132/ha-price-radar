@@ -84,6 +84,22 @@ def _list(value: object) -> list:
     return value
 
 
+ACCOUNT_SYNC_DAYS = "account_sync_days"
+ACCOUNT_SYNC_OFF = "off"
+
+
+def account_sync_field(supports: Callable[[str], bool]) -> PolicyField:
+    def parse(value: object) -> int | str:
+        if value == ACCOUNT_SYNC_OFF:
+            return ACCOUNT_SYNC_OFF
+        if type(value) is int and 1 <= value <= 30:
+            return value
+        raise ValueError("invalid_account_sync_days")
+
+    return PolicyField(ACCOUNT_SYNC_DAYS, "accounts", parse, 1, "next_scheduled_sync",
+                       public=True, resettable=True, per_chain=True, supports=supports)
+
+
 SCAN_TIMES = PolicyField("scan_times", "scanning", scan_times, DEFAULT_SCAN_TIMES,
                          "next_schedule", public=True, resettable=True, per_chain=True)
 MIN_REAL_DISCOUNT = PolicyField("min_real_discount", "discounts", _discount, DEFAULT_MIN_REAL_DISCOUNT,
@@ -122,9 +138,11 @@ class PolicyRegistry:
 
     def __init__(self, chains: Collection[str], addon_values: Mapping[str, Any],
                  fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, NEED_MATCH_INTERVAL_DAYS,
-                                                  NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, *DISCOVERY_FIELDS)) -> None:
+                                                  NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, *DISCOVERY_FIELDS), *,
+                 extra_fields: Sequence[PolicyField] = ()) -> None:
         self.chains = chains
         self.addon_values = addon_values
+        fields = (*fields, *extra_fields)
         self.fields = {field.key: field for field in fields}
         self._writable = {key: field for field in fields if field.discovery_key is None
                           for key in ((field.key, field.overrides) if field.per_chain else (field.key,))}
