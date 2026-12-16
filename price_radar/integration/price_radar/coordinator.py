@@ -12,8 +12,8 @@ from homeassistant.util import dt as dt_util
 
 from .client import AddonClient, AddonError
 from .const import (
-    CONF_CITY_OVERRIDE, CONF_PICKUP_TODO_ENTITY, CONF_RADIUS_OVERRIDES, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY,
-    DEFAULT_SETTINGS, NAME, PRICE_LABEL,
+    CONF_PICKUP_TODO_ENTITY, CONF_POLL_INTERVAL, CONF_TODO_ENTITY, DEFAULT_POLL_MINUTES, DEFAULT_SETTINGS,
+    DISCOVERY_OPTIONS, NAME, PRICE_LABEL,
 )
 from .media import card_path, chart_path
 from .notifications import RadarNotifications
@@ -21,7 +21,6 @@ from .repairs import RadarRepairs
 from .shopping import ShoppingSync
 
 _LOGGER = logging.getLogger(__name__)
-POLL_INTERVAL = timedelta(minutes=30)
 RETRY_INTERVALS = tuple(timedelta(minutes=minutes) for minutes in (2, 5, 10, 15))
 MAX_STALE = timedelta(hours=6)
 SCAN_WAIT_TIMEOUT = 600
@@ -55,25 +54,75 @@ def _deal_details(deal: dict, stores: dict[tuple[str, str], dict]) -> dict:
 class RadarCoordinator(DataUpdateCoordinator[RadarData]):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, client: AddonClient,
                  repairs: RadarRepairs, notifications: RadarNotifications) -> None:
-        super().__init__(hass, _LOGGER, name=NAME, config_entry=entry, update_interval=POLL_INTERVAL, always_update=False)
+        self._normal_interval = timedelta(minutes=entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_MINUTES))
+        super().__init__(hass, _LOGGER, name=NAME, config_entry=entry, update_interval=self._normal_interval,
+                         always_update=False)
         self.client = client
         self.repairs = repairs
         self._notifications = notifications
-        todo_entity = entry.options.get(CONF_TODO_ENTITY)
-        self.pickup_todo_entity = entry.options.get(CONF_PICKUP_TODO_ENTITY, todo_entity)
-        self._shopping = ShoppingSync(hass, client, todo_entity) if todo_entity else None
-        if self._shopping:
-            self._shopping.async_listen(entry, self.async_request_refresh)
-        self._settings = {key: entry.options.get(key, default) for key, default in DEFAULT_SETTINGS.items()}
-        self._settings.update(
-            {key: entry.options[key] for key in (CONF_CITY_OVERRIDE, CONF_RADIUS_OVERRIDES, CONF_STORE_OVERRIDES)
-             if key in entry.options},
-        )
+        self._shopping = None
+        self._todo_entity = None
+        self._stop_shopping = None
+        self._set_shopping(entry.options)
+        entry.async_on_unload(self._async_stop_shopping)
+        self._settings = self._discovery_options(entry.options)
         self._settings_pending = True
+        self._initialize_settings = True
+        self._addon_owns_discovery = False
         self._last_success = None
         self._retry = 0
         self._scan_wait: asyncio.Task[None] | None = None
         self._scan_request = 0
+
+    @staticmethod
+    def _discovery_options(options: dict) -> dict:
+        return {**DEFAULT_SETTINGS, **{key: options[key] for key in DISCOVERY_OPTIONS if key in options}}
+
+    @callback
+    def _async_stop_shopping(self) -> None:
+        if self._stop_shopping is not None:
+            self._stop_shopping()
+            self._stop_shopping = None
+
+    @callback
+    def _set_shopping(self, options: dict) -> None:
+        entity = options.get(CONF_TODO_ENTITY)
+        self.pickup_todo_entity = options.get(CONF_PICKUP_TODO_ENTITY, entity)
+        if entity == self._todo_entity:
+            return
+        self._async_stop_shopping()
+        self._todo_entity = entity
+        self._shopping = ShoppingSync(self.hass, self.client, entity) if entity else None
+        if self._shopping:
+            self._stop_shopping = self._shopping.async_listen(self.async_request_refresh)
+
+    @callback
+    def accept_legacy_discovery(self, settings: dict) -> None:
+        self._settings = settings
+        self._settings_pending = False
+
+    async def async_options_changed(self, _hass: HomeAssistant, entry: ConfigEntry) -> None:
+        options = entry.options
+        old_entity = self._todo_entity
+        self._set_shopping(options)
+        self._notifications.apply_options(options)
+        normal = timedelta(minutes=options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_MINUTES))
+        if normal != self._normal_interval:
+            self._normal_interval = normal
+            if not self._retry and self._scan_wait is None:
+                self.update_interval = normal
+                if self._listeners:
+                    self._async_unsub_refresh()
+                    self._schedule_refresh()
+        if not self._addon_owns_discovery:
+            settings = self._discovery_options(options)
+            if settings != self._settings:
+                self._settings = settings
+                self._settings_pending = True
+                await self.async_request_refresh()
+                return
+        if old_entity != self._todo_entity:
+            await self.async_request_refresh()
 
     async def async_add_watch(self, payload: dict) -> dict:
         watch = await self.client.async_add_watch(payload)
@@ -118,10 +167,19 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
             if health["database"] != "ok":
                 raise AddonError("database_unavailable")
             if self._settings_pending:
-                scan_pending = await self.client.async_set_settings({
-                    **self._settings, "latitude": self.hass.config.latitude, "longitude": self.hass.config.longitude,
-                })
-                self._settings_pending = False
+                sent = self._settings
+                payload = {**sent, "latitude": self.hass.config.latitude, "longitude": self.hass.config.longitude}
+                if self._initialize_settings:
+                    self._addon_owns_discovery, scan_pending = await self.client.async_initialize_settings(payload)
+                    self._initialize_settings = False
+                    if self._addon_owns_discovery:
+                        entry = self.config_entry
+                        local = {key: value for key, value in entry.options.items() if key not in DISCOVERY_OPTIONS}
+                        if local != entry.options:
+                            self.hass.config_entries.async_update_entry(entry, options=local)
+                else:
+                    scan_pending = await self.client.async_set_settings(payload)
+                self._settings_pending = not self._addon_owns_discovery and self._settings != sent
                 if scan_pending:
                     self.async_refresh_after_scan()
             if self._shopping:
@@ -140,7 +198,7 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
                     return self.data
             raise UpdateFailed(str(error)) from error
         self._retry = 0
-        self.update_interval = POLL_INTERVAL
+        self.update_interval = self._normal_interval
         self._last_success = dt_util.utcnow()
         stores_by_id = {(store["chain"], store["store_id"]): store for store in stores["stores"]}
         deals = [_deal_details(deal, stores_by_id) for deal in snapshot["deals"]]

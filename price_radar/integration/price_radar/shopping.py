@@ -6,7 +6,6 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from homeassistant.components.todo.const import ATTR_DESCRIPTION, ATTR_STATUS, DOMAIN, TodoItemStatus, TodoServices
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -27,7 +26,7 @@ class ShoppingSync:
         self._sent_digest: bytes | None = None
 
     @callback
-    def async_listen(self, entry: ConfigEntry, refresh: Callable[[], Awaitable[None]]) -> None:
+    def async_listen(self, refresh: Callable[[], Awaitable[None]]) -> Callable[[], None]:
         debounce = Debouncer(self._hass, _LOGGER, cooldown=5, immediate=False, function=refresh)
 
         @callback
@@ -35,10 +34,17 @@ class ShoppingSync:
             debounce.async_schedule_call()
 
         entity_ids = [self._entity_id]
-        entry.async_on_unload(debounce.async_shutdown)
-        entry.async_on_unload(async_track_state_change_event(self._hass, entity_ids, on_update))
+        change = async_track_state_change_event(self._hass, entity_ids, on_update)
         # При перейменуванні пункту стан-лічильник може не змінитися.
-        entry.async_on_unload(async_track_state_report_event(self._hass, entity_ids, on_update))
+        report = async_track_state_report_event(self._hass, entity_ids, on_update)
+
+        @callback
+        def stop() -> None:
+            debounce.async_shutdown()
+            change()
+            report()
+
+        return stop
 
     async def async_sync(self) -> None:
         state = self._hass.states.get(self._entity_id)

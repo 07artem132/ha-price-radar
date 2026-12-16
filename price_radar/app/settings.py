@@ -1,0 +1,154 @@
+"""Версійні політики add-on'а та походження ефективних значень."""
+
+import re
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from .analysis import DEFAULT_MIN_REAL_DISCOUNT
+
+SCHEMA_VERSION = 1
+DEFAULT_SCAN_TIMES = ("08:00", "18:00")
+_TIMES = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+
+
+class InvalidSettings(ValueError):
+    def __init__(self, code: str, *, field: str | None = None, status: int = 400) -> None:
+        super().__init__(code)
+        self.field = field
+        self.status = status
+
+
+def scan_times(value: object) -> list[str]:
+    if (not isinstance(value, list) or not 1 <= len(value) <= 12
+            or any(not isinstance(item, str) or not _TIMES.fullmatch(item) for item in value)
+            or len(set(value)) != len(value)):
+        raise ValueError("invalid_scan_times")
+    return sorted(value)
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyField:
+    key: str
+    group: str
+    parse: Callable[[object], Any]
+    default: Any
+    apply: str
+    public: bool
+    resettable: bool
+    per_chain: bool = False
+    supports: Callable[[str], bool] = lambda _: True
+    discovery_key: str | None = None
+    discovery_overrides: str | None = None
+
+    @property
+    def overrides(self) -> str:
+        return f"{self.key}_overrides"
+
+
+def _radius(value: object) -> float:
+    if type(value) not in (int, float) or not 1 <= value <= 50:
+        raise ValueError("invalid_radius")
+    return value
+
+
+def _discount(value: object) -> float:
+    if type(value) not in (int, float) or not 0 <= value <= 100:
+        raise ValueError("invalid_min_real_discount")
+    return value
+
+
+def _list(value: object) -> list:
+    if not isinstance(value, list):
+        raise ValueError("invalid_chains")
+    return value
+
+
+SCAN_TIMES = PolicyField("scan_times", "scanning", scan_times, DEFAULT_SCAN_TIMES,
+                         "next_schedule", public=True, resettable=True, per_chain=True)
+MIN_REAL_DISCOUNT = PolicyField("min_real_discount", "discounts", _discount, DEFAULT_MIN_REAL_DISCOUNT,
+                                "next_evaluation", public=True, resettable=True)
+DISCOVERY_FIELDS = (
+    PolicyField("radius_km", "scanning", _radius, 5, "next_scan", public=True, resettable=False,
+                per_chain=True, discovery_key="radius_km", discovery_overrides="radius_overrides"),
+    PolicyField("chains", "scanning", _list, (), "next_scan", public=True, resettable=False,
+                discovery_key="chains"),
+)
+
+
+class PolicyRegistry:
+    """Приймає поля від можливостей при створенні застосунку; власник — add-on."""
+
+    def __init__(self, chains: Collection[str], addon_values: Mapping[str, Any],
+                 fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, *DISCOVERY_FIELDS)) -> None:
+        self.chains = chains
+        self.addon_values = addon_values
+        self.fields = {field.key: field for field in fields}
+        self._writable = {key: field for field in fields if field.discovery_key is None
+                          for key in ((field.key, field.overrides) if field.per_chain else (field.key,))}
+
+    def patch(self, current: dict, section: object, *, legacy: Mapping[str, Any] | None = None) -> dict:
+        if not isinstance(section, dict) or section.keys() != {"schema_version", "revision", "values"}:
+            raise InvalidSettings("invalid_policy", field="policy")
+        if type(section["schema_version"]) is not int or section["schema_version"] != SCHEMA_VERSION:
+            raise InvalidSettings("unsupported_policy_schema", field="schema_version")
+        revision = current.get("revision", 0)
+        if type(section["revision"]) is not int or section["revision"] < 0:
+            raise InvalidSettings("invalid_policy_revision", field="revision")
+        if section["revision"] != revision:
+            raise InvalidSettings("stale_policy", field="revision", status=409)
+        update = section["values"]
+        if not isinstance(update, dict):
+            raise InvalidSettings("invalid_policy", field="values")
+        previous = current.get("values", {})
+        values = previous.copy()
+        for key, value in ({**legacy, **update} if legacy else update).items():
+            field = self._writable.get(key)
+            if field is None:
+                raise InvalidSettings("unknown_policy_field", field=key)
+            try:
+                if value is None:
+                    if key == field.key and not field.resettable:
+                        raise ValueError("policy_not_resettable")
+                    values.pop(key, None)
+                elif key == field.key:
+                    values[key] = field.parse(value)
+                elif not isinstance(value, dict) or any(
+                    slug not in self.chains or not field.supports(slug) for slug in value
+                ):
+                    raise ValueError("invalid_policy_overrides")
+                else:
+                    values[key] = {slug: field.parse(item) for slug, item in value.items()}
+            except ValueError as error:
+                raise InvalidSettings(str(error), field=key) from error
+        return {"revision": revision + 1, "values": values} if values != previous else current
+
+    def resolve(self, key: str, values: dict, discovery: dict, chain: str | None = None) -> dict:
+        field = self.fields[key]
+        override_key = field.overrides
+        if field.discovery_key:
+            values = discovery
+            key = field.discovery_key
+            override_key = field.discovery_overrides or override_key
+        if field.per_chain and chain is not None:
+            overrides = values.get(override_key, {})
+            if chain in overrides:
+                return {"value": overrides[chain], "source": "ha_chain"}
+        if key in values:
+            return {"value": values[key], "source": "ha_global"}
+        if field.key in self.addon_values:
+            return {"value": self.addon_values[field.key], "source": "addon"}
+        return {"value": field.default, "source": "default"}
+
+    def response(self, policy: dict, discovery: dict) -> dict:
+        fields = [field for field in self.fields.values() if field.public]
+        values = policy.get("values", {})
+        return {
+            "schema_version": SCHEMA_VERSION, "revision": policy.get("revision", 0),
+            "values": {key: value for key, value in values.items()
+                       if (field := self._writable.get(key)) is not None and field.public},
+            "global": {field.key: self.resolve(field.key, values, discovery) for field in fields},
+            "chains": {slug: {field.key: self.resolve(field.key, values, discovery, slug)
+                              for field in fields if field.per_chain and field.supports(slug)}
+                       for slug in self.chains},
+        }

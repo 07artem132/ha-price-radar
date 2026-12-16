@@ -4,6 +4,7 @@ import logging
 from datetime import timedelta
 from io import BytesIO
 from urllib.parse import quote, urlencode
+from zoneinfo import ZoneInfo
 
 from PIL import Image
 
@@ -254,6 +255,23 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert "онлайн-ціна 79.90 ₴" in deal["message"]
     assert deal["chain_name"] == "МЕТРО"
     assert deal["message"].endswith(deal["offer"]["url"])
+    await catalog.settings(client, chains=["metro", "megamarket"])
+    search = ("GET", f"{ROOT}{MEGAMARKET}/products/search/?q={catalog.ean.removeprefix('0')}")
+    catalog.responses[search] = replay_json(200, {"results": []})
+    policy = (await request(client, "GET", "/api/settings"))["policy"]
+    next_hour = (clock.now() + timedelta(minutes=1)).astimezone(ZoneInfo("Europe/Kyiv")).strftime("%H:%M")
+    await request(client, "POST", "/api/settings", json={"policy": {
+        "schema_version": 1, "revision": policy["revision"], "values": {"scan_times_overrides": {
+            "megamarket": [next_hour],
+        }},
+    }})
+    catalog.offer(METRO, status=404)
+    catalog.transport.requests.clear()
+    clock.advance(timedelta(minutes=1))
+    last = await wait_for_scan(client, last, clock=clock)
+    assert catalog.transport.requests == [search]
+    assert await request(client, "GET", "/api/deals") == snapshot
+    catalog.offer(METRO, price=7990)
     card_path = f"/api/deals/{quote(deal['id'], safe='')}/card.png"
     missing = {"error": "Пропозицію не знайдено"}
     assert await request(client, "GET", "/api/deals/unknown/card.png", status=404) == missing

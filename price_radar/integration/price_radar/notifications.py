@@ -46,11 +46,14 @@ class RadarNotifications:
         self._hass = hass
         self._client = client
         self._store = notification_store(hass, entry_id)
+        self._state = {}
+        self.apply_options(options)
+
+    def apply_options(self, options: dict) -> None:
         self._target = options.get(CONF_NOTIFY_TARGET)
         hours = {**DEFAULT_QUIET_HOURS, **options.get(CONF_QUIET_HOURS, {})}
         self._start = time.fromisoformat(hours["start"])
         self._end = time.fromisoformat(hours["end"])
-        self._state = {}
 
     async def async_load(self) -> None:
         self._state = await self._store.async_load() or {}

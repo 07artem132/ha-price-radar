@@ -153,6 +153,49 @@ async def test_need_search_interval_survives_unchanged_stores_and_extra_source(
     assert active["candidates"] == []
 
 
+@pytest.mark.parametrize("reject_old", [False, True])
+async def test_partial_need_search_only_retains_a_unit_with_candidates(
+    open_client, postgres_dsn, clock, need_catalog, reject_old,
+):
+    catalog = need_catalog
+    empty_search(catalog, MEGAMARKET)
+    client = await open_ready(open_client, postgres_dsn, catalog.transport, scan_times=("01:00",))
+    await catalog.settings(client, chains=["metro", "megamarket"])
+    last = await wait_for_scan(client)
+    watch = await request(client, "POST", WATCHLIST, json=NEED)
+    await drive(clock, scan(client, clock, last))
+    metro_key = f"metro:{catalog.ean}"
+    active, = await request(client, "GET", WATCHLIST)
+    assert [item["product_key"] for item in active["candidates"]] == [metro_key]
+    assert active["best"]["unit_price_unit"] == "kg"
+    if reject_old:
+        await request(client, "POST", f"{WATCHLIST}/{watch['id']}/reject", status=204, json={"product_key": metro_key})
+
+    packed = {"title": "Крупа гречана 1 шт", "weight": None}
+    catalog.responses[catalog.search_route(MEGAMARKET)] = replay_json(200, {
+        "results": [{**fixture("search-first"), **packed}],
+    })
+    catalog.offer(MEGAMARKET, **packed)
+    await client.close()
+    clock.advance(timedelta(days=8))
+    client = await open_ready(open_client, postgres_dsn, catalog.transport, scan_times=("01:00",))
+    last = await wait_for_scan(client)
+    policy = (await request(client, "GET", "/api/settings"))["policy"]
+    await request(client, "POST", "/api/settings", json={"policy": {
+        "schema_version": 1, "revision": policy["revision"], "values": {
+            "scan_times": ["14:00"], "scan_times_overrides": {"megamarket": ["10:00"]},
+        },
+    }})
+    catalog.transport.requests.clear()
+    clock.advance(timedelta(hours=2))
+    await wait_for_scan(client, last, clock=clock)
+    active, = await request(client, "GET", WATCHLIST)
+    expected = (f"megamarket:{catalog.ean}", "pcs") if reject_old else (metro_key, "kg")
+    assert [item["product_key"] for item in active["candidates"]] == [expected[0]]
+    assert (active["best"]["product_key"], active["best"]["unit_price_unit"]) == expected
+    assert catalog.search_route(METRO) not in catalog.transport.requests
+
+
 async def test_need_searches_again_after_matcher_upgrade(open_client, postgres_dsn, clock, need_catalog, tmp_path):
     old_migrations = tmp_path / "old"
     old_migrations.mkdir()
