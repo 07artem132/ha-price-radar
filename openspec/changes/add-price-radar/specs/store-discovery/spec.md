@@ -28,7 +28,7 @@ Add-on SHALL визначати місто дому без звернень до
 - Сільпо — `GET sf-ecom-api.silpo.ua/v1/uk/branches` (`latitude`, `longitude`), лише магазини з `hasPickup = true` (магазини без онлайн-каталогу повертають порожні результати);
 - АТБ — місто з переліку міст сайту (`data-cityid`), що збігається з назвою міста дому (за відсутності збігу — найближче місто з `data-coord`); магазини міста з координатами й адресами — `POST /site/getstore` з полем `city` (поле `id` відповіді — ідентифікатор магазину для вибору);
 - Аврора — `GET avrora.ua/index.php?dispatch=rescarriers.get_city_list&q=<назва міста>&is_ajax=1` (`objects[].id`, точна назва з `objects[].text`, місто перед однойменним селом); магазини міста — `GET index.php?dispatch=rescarriers.get_stores&city_id=&is_ajax=1` (`full_title`, `shopNumber`, `latitude`, `longitude`; сторінки `page` за `total_objects`). Місто вважається правильним, лише якщо хоч один його магазин у радіусі від дому; інакше Аврора йде в `missing`;
-- Varus — найближче до дому `tms_city` (`lat`, `long`) з каталогу `varus.ua/api/catalog/vue_storefront_catalog_2/tms_city/_search`, магазини — `tms_shop` з фільтром `city_id`, лише з методом доставки `PICKUP` і `is_darkhub = 0`;
+- Varus — місто `tms_city` з каталогу `varus.ua/api/catalog/vue_storefront_catalog_2/tms_city/_search`, що збігається за назвою, або найближче до дому за `lat` і `long`. Записи, де обидві координати `null`, SHALL пропускатися; невідомий формат координат SHALL повертати `format_changed`. Магазини — `tms_shop` з фільтром `city_id`, лише з методом доставки `PICKUP` і `is_darkhub = 0`;
 - EVA — `ref` міста з `api.eva.ua/v1/ua/api/checkout/settlements/<назва міста>` (запис з `type = "місто"` і найбільшим `orders_count`), магазини — `stockists/<ref>` (`name`, `address`, `latitude`, `longitude`, `url_key`).
 Мережі без публічного переліку магазинів і каталогу цін (наприклад, локальні магазини) SHALL не входити до `GET /api/chains`.
 Перелік SHALL кешуватися щонайменше на 24 години.
@@ -40,6 +40,10 @@ Add-on SHALL визначати місто дому без звернень до
 #### Scenario: Магазини Києва зі знімка переліків
 - **WHEN** провайдери відповідають записаними переліками магазинів Києва (фікстури, знімок 2026-12-15), координати дому — центр міста (50.4501, 30.5234), радіус 10 км, мережі `atb`, `varus`, `avrora`, `eva`, `silpo`, `metro`
 - **THEN** `stores` містить рівно по одному магазину кожної з шести мереж, кожен — найближчий до центру міста серед магазинів своєї мережі у фікстурі, з `distance_km` ≤ 10, а `missing` порожній
+
+#### Scenario: Місто Varus без координат не заважає пошуку магазинів
+- **WHEN** серед міст `tms_city` є запис, де `lat` і `long` дорівнюють `null`, а Київ має координати й обирається за назвою або відстанню
+- **THEN** провайдер повертає магазини самовивозу Києва
 
 #### Scenario: Темний склад Varus не обирається
 - **WHEN** найближчий до дому запис `tms_shop` має `is_darkhub = "1"` або не має методу `PICKUP`
