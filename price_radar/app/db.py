@@ -5,7 +5,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -21,7 +21,7 @@ from .needs import NeedQuery
 from .product_identity import ProductIdentity
 from .providers.base import Offer, PriceScope, Stock, Store
 from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
-from .receipts import Receipt, ReceiptItem
+from .receipts import AccountItem, AccountReceipt, Receipt, ReceiptItem, checkbox_receipt_id
 
 LOGGER = logging.getLogger(__name__)
 MIGRATIONS = Path(__file__).with_name("migrations")
@@ -336,34 +336,55 @@ class Database:
             async with self._connection() as connection:
                 await connection.executemany(_PRODUCT_UPSERT, (_product_values(o, o.seen_at, complete=False) for o in offers))
 
-    async def record_observation(self, offer: Offer, now: datetime) -> None:
+    async def record_observation(self, offer: Offer, now: datetime, *, from_mcp: bool = False) -> Offer:
         scope_id = offer.store_id if offer.price_scope == "store" else "*"
         day = now.astimezone(KYIV).date()
         async with self._connection() as connection, connection.transaction():
-            await connection.execute(_PRODUCT_UPSERT, *_product_values(offer, now, complete=True))
+            if from_mcp:
+                public = await connection.fetchrow("""
+                    SELECT p.price, p.old_price, o.unit_price, o.unit_price_unit, o.weighted,
+                           o.stock, o.stock_qty, o.conditional_offer, o.promotion_ends_at
+                    FROM prices p JOIN offers o ON o.product_key = p.product_key AND o.store_id = $4
+                    WHERE p.product_key = $1 AND p.scope_id = $2 AND p.day = $3 AND NOT p.from_mcp
+                    """, offer.product_key, scope_id, day, offer.store_id)
+                if public is not None:
+                    offer = replace(
+                        offer, price=public["price"], old_price=public["old_price"], unit_price=public["unit_price"],
+                        unit_price_unit=public["unit_price_unit"], weighted=public["weighted"],
+                        stock=public["stock"] if offer.stock == "unknown" else offer.stock, stock_qty=public["stock_qty"],
+                        conditional_offer=offer.conditional_offer or public["conditional_offer"],
+                        promotion_ends_at=offer.promotion_ends_at or public["promotion_ends_at"],
+                    )
+            else:
+                await connection.execute(_PRODUCT_UPSERT, *_product_values(offer, now, complete=True))
             await connection.execute("""
                 INSERT INTO offers (
                     product_key, store_id, price, old_price, unit_price, unit_price_unit,
-                    stock, stock_qty, conditional_offer, seen_at, weighted
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                    stock, stock_qty, conditional_offer, seen_at, weighted, promotion_ends_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                 ON CONFLICT (product_key, store_id) DO UPDATE SET price = EXCLUDED.price,
                     old_price = EXCLUDED.old_price, unit_price = EXCLUDED.unit_price,
                     unit_price_unit = EXCLUDED.unit_price_unit, stock = EXCLUDED.stock,
                     stock_qty = EXCLUDED.stock_qty, conditional_offer = EXCLUDED.conditional_offer,
-                    seen_at = EXCLUDED.seen_at, weighted = EXCLUDED.weighted, not_found_since = NULL
+                    seen_at = EXCLUDED.seen_at, weighted = EXCLUDED.weighted,
+                    promotion_ends_at = EXCLUDED.promotion_ends_at, not_found_since = NULL
                 WHERE offers.seen_at <= EXCLUDED.seen_at
                   AND (offers.not_found_since IS NULL OR offers.not_found_since <= EXCLUDED.seen_at)
                 """, offer.product_key, offer.store_id, offer.price, offer.old_price, offer.unit_price,
                 offer.unit_price_unit, offer.stock, offer.stock_qty, offer.conditional_offer, now, offer.weighted,
+                offer.promotion_ends_at,
             )
             await connection.execute("""
-                INSERT INTO prices (product_key, scope_id, day, price, old_price, seen_at)
-                VALUES ($1, $2, $3, $4, $5, $6)
+                INSERT INTO prices (product_key, scope_id, day, price, old_price, seen_at, from_mcp)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
                 ON CONFLICT (product_key, scope_id, day) DO UPDATE SET
-                    price = EXCLUDED.price, old_price = EXCLUDED.old_price, seen_at = EXCLUDED.seen_at
-                WHERE prices.seen_at <= EXCLUDED.seen_at
-                """, offer.product_key, scope_id, day, offer.price, offer.old_price, now,
+                    price = EXCLUDED.price, old_price = EXCLUDED.old_price, seen_at = EXCLUDED.seen_at,
+                    from_mcp = EXCLUDED.from_mcp
+                WHERE (prices.from_mcp AND NOT EXCLUDED.from_mcp)
+                   OR (prices.from_mcp = EXCLUDED.from_mcp AND prices.seen_at <= EXCLUDED.seen_at)
+                """, offer.product_key, scope_id, day, offer.price, offer.old_price, now, from_mcp,
             )
+        return offer
 
     async def record_availability(self, store_id: str, stocks: Mapping[str, tuple[Stock, Decimal | None]],
                                   started: datetime) -> None:
@@ -420,52 +441,124 @@ class Database:
     async def _lock_watch_lifecycle(self, connection: asyncpg.Connection) -> None:
         await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('watches'))", self._schema)
 
-    async def import_receipt(self, receipt: Receipt) -> tuple[str, bool, Sequence[ReceiptItem]]:
+    async def recent_receipts(self, since: date, today: date) -> list[dict]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT r.source, r.chain, r.store_id, p.day,
+                       jsonb_agg(jsonb_build_object(
+                           'title', p.title, 'qty', p.qty, 'price', p.price, 'total', p.total,
+                           'product_key', p.product_key, 'chain_product_id', p.chain_product_id
+                       ) ORDER BY p.line_no) AS items
+                FROM purchases p JOIN receipts r ON r.id = p.receipt_id
+                WHERE p.day BETWEEN $1 AND $2
+                GROUP BY r.id, p.day
+                ORDER BY p.day DESC, r.imported_at DESC, r.id
+                """, since, today)
+        return [{**row, "day": row["day"].isoformat()} for row in rows]
+
+    async def import_receipt(
+        self, receipt: Receipt, *, source: str = "text", receipt_url: str | None = None,
+    ) -> tuple[str, bool, Sequence[ReceiptItem]]:
+        return await self._import_receipt(receipt, source, checkbox_receipt_id(receipt_url))
+
+    async def import_account_receipt(self, receipt: AccountReceipt) -> tuple[str, bool, Sequence[ReceiptItem]]:
+        return await self._import_receipt(receipt, f"account:{receipt.chain}", checkbox_receipt_id(receipt.receipt_url))
+
+    async def _import_receipt(
+        self, receipt: Receipt | AccountReceipt, source: str, checkbox_id: str | None,
+    ) -> tuple[str, bool, Sequence[ReceiptItem]]:
         now = self._clock.now()
         today = now.astimezone(KYIV).date()
+        if isinstance(receipt, AccountReceipt):
+            chain, store_id, external_id = receipt.chain, receipt.store_id, receipt.external_id
+            fiscal_key = receipt.fiscal_key.strip().upper() if receipt.fiscal_key else None
+            receipt_id = f"fiscal:{fiscal_key}" if fiscal_key else f"{source}:{external_id}"
+            digest = None
+        else:
+            chain = store_id = None
+            external_id = checkbox_id
+            receipt_id, fiscal_key, digest = receipt.id, receipt.fiscal_key, receipt.hash
+        aliases = []
+        if external_id is not None:
+            aliases.append((source, external_id))
+        if checkbox_id is not None and source != "checkbox":
+            aliases.append(("checkbox", checkbox_id))
+
         async with self._connection() as connection, connection.transaction():
             await self._lock_watch_lifecycle(connection)
-            receipt_id = await connection.fetchval("""
-                INSERT INTO receipts (id, fiscal_key, hash, imported_at, store_text)
-                VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING id
-                """, receipt.id, receipt.fiscal_key, receipt.hash, now, receipt.store_text)
-            if receipt_id is None:
-                existing = await connection.fetchval("""
-                    SELECT id FROM receipts WHERE id = $1 OR fiscal_key = $2 OR hash = $3
-                    ORDER BY (id = $1) DESC, id LIMIT 1
-                    """, receipt.id, receipt.fiscal_key, receipt.hash)
+            existing = await connection.fetchval("""
+                SELECT id FROM (
+                    SELECT receipt_id AS id, 0 AS priority FROM receipt_external_ids
+                    WHERE (source = $4 AND external_id = $5) OR (source = 'checkbox' AND external_id = $6)
+                    UNION ALL
+                    SELECT id, 1 FROM receipts WHERE id = $1 OR fiscal_key = $2 OR hash = $3
+                ) matches
+                ORDER BY priority, (id = $1) DESC, id LIMIT 1
+                """, receipt_id, fiscal_key, digest, source, external_id, checkbox_id)
+            if existing is None:
+                await connection.execute("""
+                    INSERT INTO receipts (id, fiscal_key, hash, imported_at, store_text,
+                                          source, chain, store_id, external_id)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                    """, receipt_id, fiscal_key, digest, now, receipt.store_text, source, chain, store_id, external_id)
+            elif fiscal_key is not None or digest is not None:
+                # Нове джерело може доповнити ключі, яких перше джерело не мало.
+                await connection.execute("""
+                    UPDATE receipts r SET fiscal_key = COALESCE(r.fiscal_key, $2), hash = COALESCE(r.hash, $3)
+                    WHERE r.id = $1
+                      AND ((r.fiscal_key IS NULL AND $2::text IS NOT NULL) OR (r.hash IS NULL AND $3::text IS NOT NULL))
+                      AND NOT EXISTS (SELECT FROM receipts other WHERE other.id <> $1
+                                      AND (other.fiscal_key = $2 OR other.hash = $3))
+                    """, existing, fiscal_key, digest)
+            if aliases:
+                await connection.executemany("""
+                    INSERT INTO receipt_external_ids (source, external_id, receipt_id)
+                    VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+                    """, ((alias_source, alias_id, existing or receipt_id) for alias_source, alias_id in aliases))
+            if existing is not None:
                 rows = await connection.fetch("""
                     SELECT title, qty, price, total FROM purchases WHERE receipt_id = $1 ORDER BY line_no
                     """, existing)
                 return existing, True, [ReceiptItem(*row) for row in rows]
 
-            needs = [NeedQuery(title) for title, in await connection.fetch("""
-                SELECT title FROM watches w WHERE kind = 'need'
-                  AND (dismissed OR EXISTS (SELECT FROM watch_sources WHERE watch_id = w.id))
-                """)]
-            products = {}
-            for key, title in await connection.fetch("""
-                SELECT DISTINCT p.product_key, p.title FROM watch_products wp
-                JOIN products p USING (product_key) JOIN watches w ON w.id = wp.watch_id
-                WHERE w.kind = 'product' AND NOT w.dismissed AND wp.role <> 'excluded'
-                  AND EXISTS (SELECT FROM watch_sources WHERE watch_id = w.id)
-                ORDER BY p.product_key
-                """):
-                products.setdefault(title_key(title), key)
+            exact = {}
+            if isinstance(receipt, AccountReceipt):
+                skus = {item.chain_product_id for item in receipt.items if item.chain_product_id is not None}
+                if skus:
+                    exact = dict(await connection.fetch("""
+                        SELECT product_id, product_key FROM products
+                        WHERE chain = $1 AND product_id = ANY($2::text[])
+                        """, chain, list(skus)))
+            needs, products = [], {}
+            if any(not isinstance(item, AccountItem) or item.chain_product_id not in exact for item in receipt.items):
+                needs = [NeedQuery(title) for title, in await connection.fetch("""
+                    SELECT title FROM watches w WHERE kind = 'need'
+                      AND (dismissed OR EXISTS (SELECT FROM watch_sources WHERE watch_id = w.id))
+                    """)]
+                for key, title in await connection.fetch("""
+                    SELECT DISTINCT p.product_key, p.title FROM watch_products wp
+                    JOIN products p USING (product_key) JOIN watches w ON w.id = wp.watch_id
+                    WHERE w.kind = 'product' AND NOT w.dismissed AND wp.role <> 'excluded'
+                      AND EXISTS (SELECT FROM watch_sources WHERE watch_id = w.id)
+                    ORDER BY p.product_key
+                    """):
+                    products.setdefault(title_key(title), key)
 
             day = receipt.day or today
             positions = []
             unmatched = {}
             for index, item in enumerate(receipt.items):
                 normalized, need = title_key(item.title), purchase_name(item.title)
-                key = products.get(normalized)
+                sku = item.chain_product_id if isinstance(item, AccountItem) else None
+                key = exact.get(sku) or products.get(normalized)
                 positions.append((receipt_id, index, day, item.title, normalized, need.normalized,
-                                  item.qty, item.price, item.total, key))
+                                  item.qty, item.price, item.total, key, sku))
                 if key is None and need.normalized and not any(n.matches(item.title) for n in needs):
                     unmatched[need.normalized] = need
             await connection.executemany("""
-                INSERT INTO purchases (receipt_id, line_no, day, title, title_norm, title_key, qty, price, total, product_key)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                INSERT INTO purchases (receipt_id, line_no, day, title, title_norm, title_key,
+                                       qty, price, total, product_key, chain_product_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 """, positions)
             cutoff = today - timedelta(days=LEARNING_DAYS)
             if unmatched and cutoff <= day <= today:
@@ -757,7 +850,7 @@ class Database:
                 SELECT w.id, w.kind, w.title, w.product_key, source_set.sources,
                     p.chain, p.product_id, p.brand, p.size_value, p.size_unit, p.ean, p.url, p.image, p.category,
                     o.store_id, o.price, o.old_price, o.unit_price, o.unit_price_unit, o.stock, o.stock_qty,
-                    o.conditional_offer, o.seen_at, o.not_found_since,
+                    o.conditional_offer, o.seen_at, o.not_found_since, o.promotion_ends_at,
                     winners.payload AS winners,
                     ARRAY(
                         SELECT jsonb_build_object('product_key', cp.product_key, 'title', cp.title, 'brand', cp.brand,
@@ -798,7 +891,8 @@ class Database:
             best = winners.get("best")
             if best is None and row["store_id"] is not None:
                 best = {key: row[key] for key in row.keys()
-                        if key not in ("id", "kind", "sources", "winners", "alternatives")}
+                        if key not in ("id", "kind", "sources", "winners", "alternatives")
+                        and (key != "promotion_ends_at" or row[key] is not None)}
             result.append({**{key: row[key] for key in watch_fields}, "best": best,
                            "best_habitual": winners.get("best_habitual"),
                            ("candidates" if row["kind"] == "need" else "matches"): row["alternatives"]})
@@ -854,7 +948,7 @@ class Database:
                        s.store_id, s.price_scope, s.pickup_mode, o.price, o.old_price, o.unit_price, o.unit_price_unit,
                        CASE WHEN o.store_id = s.store_id THEN o.stock ELSE 'unknown' END AS stock,
                        CASE WHEN o.store_id = s.store_id THEN o.stock_qty END AS stock_qty,
-                       o.conditional_offer, o.seen_at, o.weighted
+                       o.conditional_offer, o.seen_at, o.weighted, o.promotion_ends_at
                 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) s(chain, store_id, price_scope, pickup_mode)
                 JOIN products p ON p.chain = s.chain
                 CROSS JOIN LATERAL (
@@ -961,6 +1055,7 @@ class Database:
         oldest_day = now.astimezone(KYIV).date() - retention
         async with self._connection() as connection, connection.transaction():
             await connection.execute("DELETE FROM prices WHERE day <= $1", oldest_day)
+            await connection.execute("DELETE FROM account_request_limits WHERE day < $1", now.astimezone(KYIV).date())
             await connection.execute("DELETE FROM deal_snapshots WHERE last_seen < $1", now - DEAL_RETENTION)
             await connection.execute("DELETE FROM plans WHERE created_at <= $1", now - PLAN_RETENTION)
             await connection.execute("""
