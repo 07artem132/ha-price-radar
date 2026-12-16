@@ -263,6 +263,13 @@ class AtbProvider:
         return next((offer for offer in await self.search(store, product_ref, 20)
                      if offer.product_id == product_ref), None)
 
+    def availability_until(self, store: Store, product_ref: str) -> datetime | None:
+        if not self._cities:
+            return None
+        city_id, _, _ = self._select_city((store.lat, store.lon), store.city)
+        cached = self._stock.get((city_id, product_ref))
+        return cached[0] if cached else None
+
     async def availability(self, store: Store, offers: Sequence[Offer]) -> dict[str, Stock]:
         if not offers:
             return {}
