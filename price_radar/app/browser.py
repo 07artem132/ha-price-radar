@@ -158,6 +158,9 @@ class AbHost:
                 welcome = (await host._read_frame()).get("welcome") or {}
             if welcome.get("revision", 0) < MIN_REVISION:
                 raise BrowserCrashed(f"ABHost revision {welcome.get('revision', 0)} < {MIN_REVISION}")
+        except asyncio.CancelledError:
+            await host.close()
+            raise
         except (asyncio.IncompleteReadError, ConnectionError, TimeoutError, ValueError) as exc:
             await host.close()
             raise BrowserCrashed(f"ABHost не стартував: {exc}") from exc
@@ -199,15 +202,16 @@ class AbHost:
         if not self.alive:
             raise BrowserCrashed("ABHost завершився")
         self._next_id += 1
+        request_id = self._next_id
         future = asyncio.get_running_loop().create_future()
-        self._pending[self._next_id] = future
+        self._pending[request_id] = future
         try:
-            self._write({"id": self._next_id, "browser": {"op": op, **fields}})
+            self._write({"id": request_id, "browser": {"op": op, **fields}})
             answer = await future
         except ConnectionError as exc:
             raise BrowserCrashed(str(exc)) from exc
         finally:
-            self._pending.pop(self._next_id, None)
+            self._pending.pop(request_id, None)
         if "error" in answer:
             error = answer["error"]
             raise BrowserCallError(error.get("kind", "failed"), error.get("message", ""))

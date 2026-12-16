@@ -10,6 +10,10 @@ boot: auto
 discovery: [price_radar]
 homeassistant_api: true
 homeassistant: "2026.10.0"
+ingress: true
+ingress_port: 8099
+panel_title: Ціновий радар
+panel_icon: mdi:tag-search
 map:
   - type: homeassistant_config
     read_only: false
