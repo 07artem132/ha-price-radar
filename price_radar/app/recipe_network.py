@@ -77,7 +77,7 @@ async def decompress_recipe_chunks(
 async def challenge_checked_chunks(chunks: AsyncIterable[bytes]) -> AsyncIterator[bytes]:
     overlap = b""
     async for chunk in chunks:
-        if _CHALLENGE.search(overlap + chunk if overlap else chunk):
+        if _CHALLENGE.search(chunk) or (overlap and _CHALLENGE.search(overlap + chunk[:256])):
             raise RecipeChallenge
         overlap = chunk[-256:] if len(chunk) >= 256 else (overlap + chunk)[-256:]
         yield chunk

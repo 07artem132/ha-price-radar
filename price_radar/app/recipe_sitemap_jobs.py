@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from .clock import Clock
 from .db import Database, DatabaseUnavailable
@@ -63,6 +64,7 @@ class _Refresh:
     message: str | None = None
     until: datetime | None = None
     paused: bool = False
+    job_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -92,13 +94,17 @@ class SitemapJobs:
             if not job.task.cancelling() and not self._active(job.profile, job.settings):
                 job.task.cancel()
 
-    async def cancel(self, host: str) -> bool:
+    async def cancel(self, host: str, job_id: str | None = None) -> bool:
         job = self._jobs.get(host)
         if job is None or job.task.done():
             return False
-        job.task.cancel()
+        if job_id is not None and (not job.outcome.done() or job.outcome.result().job_id != job_id):
+            return False
+        cancelled = not job.task.cancelling()
+        if cancelled:
+            job.task.cancel()
         await asyncio.gather(job.task, return_exceptions=True)
-        return True
+        return cancelled
 
     async def remove_source(self, host: str) -> None:
         """Після вилучення профілю прибрати його кеш правил і карт, не зачіпаючи бібліотеку."""
@@ -141,7 +147,9 @@ class SitemapJobs:
         refresh = await asyncio.shield(job.outcome)
         if refresh.until is not None and not refresh.paused and self._clock.now() >= refresh.until:
             await asyncio.wait((job.task,))
-            if not job.task.cancelled():
+            if job.task.cancelled():
+                refresh = _Refresh(refresh.declarations, "Оновлення карти скасовано")
+            else:
                 refresh = job.task.result()
         if not self._active(profile, settings):
             return {"status": "error", "results": [], "message": str(_Expired())}
@@ -161,8 +169,8 @@ class SitemapJobs:
             status = "deferred"
         elif message:
             status = "error"
-        if message and status == "error" and coverage == "missing_sitemap":
-            message += ". Вставте посилання на рецепт."
+        if message and coverage == "missing_sitemap":
+            message += ". Попередніх даних карти немає. Вставте посилання на рецепт."
         if not message:
             if coverage == "missing_sitemap":
                 message = "Немає доступної карти рецептів. Вставте посилання на рецепт."
@@ -174,6 +182,8 @@ class SitemapJobs:
                   "stale": read_at is not None and refresh.message is not None}
         if refresh.until is not None:
             result["until"] = refresh.until.isoformat()
+        if refresh.job_id is not None:
+            result["job_id"] = refresh.job_id
         if read_at is not None:
             result["read_at"] = read_at.isoformat()
         return result
@@ -227,9 +237,12 @@ class SitemapJobs:
                                               addresses, digest, fetch, check_current)
                 except _OutsideWindow as exc:
                     if waited:
-                        break  # Робота не переноситься вдруге, навіть якщо змінилося вікно.
+                        message = "Вікно відвідування сайту змінилося"
+                        break
                     waited = True
-                    outcome.set_result(_Refresh(addresses, "Оновлення відкладено до годин відвідування сайту", exc.until))
+                    outcome.set_result(_Refresh(
+                        addresses, "Оновлення відкладено до годин відвідування сайту", exc.until, job_id=uuid4().hex,
+                    ))
                     await self._clock.sleep((exc.until - self._clock.now()).total_seconds())
         except HostPaused as exc:
             message, until, paused = "Сайт тимчасово призупинено", exc.until, True

@@ -254,8 +254,8 @@ class RecipeSearch:
                     task.cancel()
             await asyncio.gather(watcher, *tasks, return_exceptions=True)
 
-    async def cancel_sitemap(self, host: str) -> bool:
-        return await self._sitemaps.cancel(host)
+    async def cancel_sitemap(self, host: str, job_id: str) -> bool:
+        return await self._sitemaps.cancel(host, job_id)
 
     async def _search_site(self, profile: RecipeSiteProfile, query: str, settings: RecipeSearchSettings) -> dict:
         site = {"source": profile.source.host, "name": profile.name}

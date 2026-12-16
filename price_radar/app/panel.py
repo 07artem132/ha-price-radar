@@ -111,9 +111,10 @@ def create_panel(
             payload = await request.json()
         except (ValueError, RecursionError, LookupError):
             raise web.HTTPBadRequest(text="Некоректний запит скасування") from None
-        if not isinstance(payload, dict) or not isinstance(host := payload.get("source"), str):
-            raise web.HTTPBadRequest(text="Виберіть сайт для скасування")
-        return web.json_response({"cancelled": await recipe_search.cancel_sitemap(host)})
+        if (not isinstance(payload, dict) or not isinstance(host := payload.get("source"), str)
+                or not isinstance(job_id := payload.get("job_id"), str)):
+            raise web.HTTPBadRequest(text="Виберіть оновлення для скасування")
+        return web.json_response({"cancelled": await recipe_search.cancel_sitemap(host, job_id)})
 
     async def compare_recipe_sku(request: web.Request) -> web.Response:
         if matching is None or not recipe_settings().enabled:

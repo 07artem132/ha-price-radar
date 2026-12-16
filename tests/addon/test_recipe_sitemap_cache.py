@@ -57,7 +57,8 @@ async def test_index_refresh_retains_unchanged_sections_and_prunes_only_removed(
     gz = compress(sitemap(1))
     responses = {ROBOTS: robots(INDEX), INDEX: index(*maps),
                  FIRST: ReplayResponse(200, {"Content-Type": "application/gzip"}, (gz[:1], gz[1:])),
-                 SECOND: HttpResponse(200, sitemap(2), XML), THIRD: HttpResponse(200, sitemap(3), XML)}
+                 SECOND: HttpResponse(200, compress(sitemap(2)), {**XML, "Content-Encoding": "gzip"}),
+                 THIRD: HttpResponse(200, sitemap(3), XML)}
     replay = ReplayTransport(responses)
     _, panel, browser = await recipe_panel(replay, settings=settings)
     result = await search(clock, panel)
@@ -182,6 +183,49 @@ async def test_failed_robots_stops_xml_and_marks_cache_stale(recipe_panel, clock
     assert not browser.requests
 
 
+async def test_xml_budget_is_shared_before_and_after_deferral(recipe_panel, clock):
+    clock.advance(timedelta(hours=17, minutes=59))  # 23:59 UTC
+    staged, resume = asyncio.Event(), asyncio.Event()
+
+    async def tail():
+        staged.set()
+        await resume.wait()
+        return b"</sitemapindex>"
+
+    body = index((FIRST, "2025-01-20"), (SECOND, "2025-01-19"), (THIRD, "")).body
+    responses = {ROBOTS: robots(INDEX, visit="Visit-time: 2355-0000\nVisit-time: 0005-0100\n"),
+                 INDEX: ReplayResponse(200, XML, (body.removesuffix(b"</sitemapindex>"), tail())),
+                 FIRST: HttpResponse(200, sitemap(1), XML), SECOND: HttpResponse(200, sitemap(2), XML),
+                 THIRD: HttpResponse(200, sitemap(3), XML)}
+    replay = ReplayTransport(responses)
+    api, panel, _ = await recipe_panel(replay, settings=settings)
+    query = asyncio.create_task(panel.post("/recipes/search", json=INPUT))
+    try:
+        async with asyncio.timeout(12):
+            # Рухаємо час лише після запису robots.txt, поки інтервал блокує перший XML.
+            async with api.app[DATABASE].acquire() as conn:
+                while not await conn.fetchval("SELECT EXISTS (SELECT 1 FROM recipe_robots)"):
+                    await asyncio.sleep(0.01)
+            clock.advance(timedelta(seconds=58))
+            await staged.wait()
+            clock.advance(timedelta(seconds=2))
+            resume.set()
+            response = await query
+        source, = (await response.json())["sources"]
+        assert source["status"] == "deferred" and source["until"].endswith("00:05:00+00:00")
+        assert replay.requests == [ROBOTS, INDEX]
+        # Дочекатися завершення саме початкової дії, не запускаючи новий пошук.
+        job = api.app[SITEMAP_JOBS]._jobs["shuba.life"].task
+        clock.advance(timedelta(minutes=5))
+        await finish(clock, job, timeout=12)
+        assert replay.requests == [ROBOTS, INDEX, FIRST, SECOND]
+    finally:
+        resume.set()
+        if not query.done():
+            query.cancel()
+            await asyncio.gather(query, return_exceptions=True)
+
+
 async def test_window_started_before_midnight_stays_open_after_midnight(recipe_panel, clock):
     clock.advance(timedelta(hours=18, minutes=5))
     responses = {ROBOTS: robots(FIRST, visit="Visit-time: 2355-0010\n"),
@@ -202,13 +246,22 @@ async def test_one_visit_time_job_across_midnight(recipe_panel, clock, outcome):
     config = replace(settings(), robots_ttl=timedelta(minutes=10))
     replay = ReplayTransport(responses)
     api, panel, _ = await recipe_panel(replay, settings=lambda: config)
-    for query in ("борщ", "Гарбуз"):
-        reply = await search(clock, panel, query=query)
+    first = await search(clock, panel)
+    second = await search(clock, panel, query="Гарбуз")
+    for reply in (first, second):
         assert reply["status"] == "deferred" and reply["until"].endswith("00:05:00+00:00")
+    assert first["job_id"] == second["job_id"]
     assert replay.requests == [ROBOTS]
     if outcome == "cancel":
-        cancel = await panel.post("/recipes/sitemap/cancel", json={"source": "shuba.life"})
-        assert cancel.status == 200 and await cancel.json() == {"cancelled": True}
+        async def cancel(job):
+            response = await panel.post("/recipes/sitemap/cancel", json={"source": "shuba.life", "job_id": job})
+            assert response.status == 200
+            return (await response.json())["cancelled"]
+
+        assert await cancel(first["job_id"])
+        latest = await search(clock, panel)
+        assert not await cancel(first["job_id"])
+        assert await cancel(latest["job_id"])
     elif outcome == "changed_rules":
         responses[ROBOTS] = robots(INDEX, visit="Visit-time: 0200-0300\n")
     elif outcome == "changed_profile":
