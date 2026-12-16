@@ -11,6 +11,7 @@ from aiohttp import ClientError
 from ..clock import Clock
 from ..db import Database, DatabaseUnavailable
 from ..http import HostBlocked, HostPaused, http_attempt_budget
+from ..settings import ACCOUNT_SYNC_DAYS, ACCOUNT_SYNC_OFF, PolicyRegistry
 from . import CHAINS, AccountReason
 from .adapters import AccountFailure, SessionExpired, SyncAdapter
 from .budget import BudgetExhausted, RequestBudget
@@ -38,16 +39,48 @@ class AccountSync:
             raise ValueError("Невідома мережа")
         self._adapters[chain] = adapter, prepare
 
+    def supports(self, chain: str) -> bool:
+        return chain in self._adapters
+
     def _start(self, row: dict) -> None:
         chain = row["chain"]
         if chain not in self._tasks:
             self._tasks[chain] = asyncio.create_task(self._run(row))
 
-    async def start_connected(self, chains: Collection[str]) -> None:
+    async def start_scheduled(self, chains: Collection[str], registry: PolicyRegistry) -> None:
+        if not self._adapters.keys() & chains:
+            return
+        today = self._clock.today()
         async with self._manual:
             try:
+                discovery, policy = await self._db.settings_state()
+                values = policy.get("values", {})
                 for row in await self._store.list():
-                    if row["chain"] in chains and row["chain"] in self._adapters and can_use_account(row):
+                    chain = row["chain"]
+                    if chain not in chains or not self.supports(chain):
+                        continue
+                    interval = registry.resolve(ACCOUNT_SYNC_DAYS, values, discovery, chain)["value"]
+                    available = can_use_account(row) and chain not in self._tasks and interval != ACCOUNT_SYNC_OFF
+                    days = interval if available else None
+                    connected = datetime.fromisoformat(row["connected_at"]) if available else None
+                    # Позначаємо перший успішний скан незалежно від дозволу на спробу,
+                    # а саму спробу — до запуску запитів, навіть якщо вони не вдадуться.
+                    async with self._db.acquire() as connection:
+                        claimed = await connection.fetchval("""
+                            INSERT INTO account_auto_sync (chain, scan_day, attempt_day)
+                            VALUES ($1, $2::date, CASE WHEN $3::int IS NOT NULL AND EXISTS (
+                                SELECT 1 FROM chain_accounts WHERE chain = $1 AND connected_at = $4
+                            ) THEN $2 END)
+                            ON CONFLICT (chain) DO UPDATE
+                            SET scan_day = excluded.scan_day, attempt_day = CASE
+                                WHEN excluded.attempt_day IS NOT NULL
+                                    AND (account_auto_sync.attempt_day IS NULL
+                                         OR excluded.scan_day - account_auto_sync.attempt_day >= $3)
+                                THEN excluded.attempt_day ELSE account_auto_sync.attempt_day END
+                            WHERE account_auto_sync.scan_day < excluded.scan_day
+                            RETURNING attempt_day = $2
+                            """, chain, today, days, connected)
+                    if claimed:
                         self._start(row)
             except DatabaseUnavailable:
                 _LOGGER.warning("Синхронізацію акаунтів пропущено: PostgreSQL недоступний")
@@ -55,7 +88,7 @@ class AccountSync:
     async def start_manual(self, chain: str) -> tuple[str, int]:
         if chain not in CHAINS:
             return "unknown_chain", 404
-        if chain not in self._adapters:
+        if not self.supports(chain):
             return "unsupported", 501
         async with self._manual:
             now = self._clock.now()

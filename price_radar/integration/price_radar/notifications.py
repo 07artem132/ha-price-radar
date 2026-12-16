@@ -9,15 +9,18 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .client import AddonClient
-from .const import CONF_NOTIFY_TARGET, CONF_QUIET_HOURS, DEFAULT_QUIET_HOURS, DOMAIN, NAME
+from .const import (
+    CONF_NOTIFY_REPEAT_DAYS, CONF_NOTIFY_TARGET, CONF_QUIET_HOURS, DEFAULT_NOTIFY_REPEAT_DAYS,
+    DEFAULT_QUIET_HOURS, DOMAIN, MAX_NOTIFY_REPEAT_DAYS, NAME,
+)
 from .media import async_sign_media_path, card_path, chart_path
 from .notify_send import async_notify, render
 
 _DEFAULT_TARGET = "notify.rozumnii_dim"
 _NOTIFICATION_ID = "price_radar_deals"
 _DEAL_EVENT = "price_radar_deal"
-_RENEW_AFTER = timedelta(days=7)
-_KEEP_FOR = timedelta(days=30)
+_KEEP_FOR = timedelta(days=MAX_NOTIFY_REPEAT_DAYS)
+_MEDIA_LINK_TTL = timedelta(days=30)
 
 
 def default_notify_target(hass: HomeAssistant) -> str:
@@ -51,6 +54,7 @@ class RadarNotifications:
 
     def apply_options(self, options: dict) -> None:
         self._target = options.get(CONF_NOTIFY_TARGET)
+        self._renew_after = timedelta(days=options.get(CONF_NOTIFY_REPEAT_DAYS, DEFAULT_NOTIFY_REPEAT_DAYS))
         hours = {**DEFAULT_QUIET_HOURS, **options.get(CONF_QUIET_HOURS, {})}
         self._start = time.fromisoformat(hours["start"])
         self._end = time.fromisoformat(hours["end"])
@@ -86,12 +90,12 @@ class RadarNotifications:
             seen = {
                 deal_id: {"at": record["at"], "absent": True}
                 for deal_id, record in last_seen.items()
-                if deal_id not in visible and scan - datetime.fromisoformat(record["at"]) < _KEEP_FOR
+                if deal_id not in visible and scan - datetime.fromisoformat(record["at"]) <= _KEEP_FOR
             }
             for deal_id, deal in visible.items():
                 record = last_seen.get(deal_id)
                 if (deal_id in pending or record is None
-                        or record["absent"] and scan - datetime.fromisoformat(record["at"]) >= _RENEW_AFTER):
+                        or record["absent"] and scan - datetime.fromisoformat(record["at"]) >= self._renew_after):
                     pending[deal_id] = deal
                 seen[deal_id] = {"at": last_scan, "absent": False}
             state[kind] = {"seen": seen, "pending": pending if quiet else {}}
@@ -107,12 +111,12 @@ class RadarNotifications:
     async def _async_deliver(self, deals: list[dict], fakes: list[dict]) -> None:
         paragraphs = []
         for deal in deals:
-            path = async_sign_media_path(self._hass, deal["card_path"], _KEEP_FOR)
+            path = async_sign_media_path(self._hass, deal["card_path"], _MEDIA_LINK_TTL)
             paragraphs.append(f"![Картка пропозиції]({path})\n\n{render(deal, markdown=True)}")
         if fakes:
             paragraphs.append("**Не ведіться**")
             for fake in fakes:
-                path = async_sign_media_path(self._hass, fake["chart_path"], _KEEP_FOR)
+                path = async_sign_media_path(self._hass, fake["chart_path"], _MEDIA_LINK_TTL)
                 paragraphs.append(f"{render(fake, markdown=True)}\n\n[графік ціни]({path})")
         persistent_notification.async_create(
             self._hass, "\n\n".join(paragraphs), _summary_title(len(deals)), _NOTIFICATION_ID,

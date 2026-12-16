@@ -59,7 +59,6 @@ class Scheduler:
         self._schedule_start = clock.now()
         self._generation = 0
         self._pending: set[str] = set()
-        self._pending_sync: set[str] = set()
         self._accounts, self._sync, self._silpo_prices = accounts, sync, silpo_prices
         self.price_diagnostics: dict[str, dict] = {}
         self._lock = asyncio.Lock()
@@ -79,7 +78,6 @@ class Scheduler:
             self._times = schedules
             self._generation += 1
             self._pending.clear()
-            self._pending_sync.clear()
             self._changed.set()
 
     @property
@@ -128,11 +126,7 @@ class Scheduler:
             if due:
                 self._pending.update(due)
                 for chain in due:
-                    times = self._times[chain]
-                    first = next_run(runs[chain] - timedelta(microseconds=1), (min(times),))
-                    if first <= now:
-                        self._pending_sync.add(chain)
-                    runs[chain] = next_run(now, times)
+                    runs[chain] = next_run(now, self._times[chain])
                 if not self.running:
                     await self._lock.acquire()
                     self._task = asyncio.create_task(self._scan_locked(manual=False))
@@ -171,36 +165,38 @@ class Scheduler:
                         manual, self._follow_up = self._follow_up, False
                         continue
                 generation = self._generation
-                chains, self._pending = self._pending, set()
-                sync, self._pending_sync = self._pending_sync, set()
-                if await self._scan_once(None if manual else chains):
-                    if sync:
-                        await self._sync.start_connected(sync)
-                elif generation == self._generation:
-                    self._pending.update(chains)
-                    self._pending_sync.update(sync)
+                if manual:
+                    await self._scan_once(None)
+                else:
+                    chains, self._pending = self._pending, set()
+                    succeeded = await self._scan_once(chains)
+                    if succeeded:
+                        await self._sync.start_scheduled(succeeded, self._discovery.policy)
+                    elif succeeded is None and generation == self._generation:
+                        self._pending.update(chains)
                 manual, self._follow_up = self._follow_up, False
         finally:
             self._lock.release()
 
-    async def _scan_once(self, chains: set[str] | None) -> bool:
+    async def _scan_once(self, chains: set[str] | None) -> set[str] | None:
         started = perf_counter()
         _LOGGER.info("Початок скану")
         try:
             if not await self._db.check_ready():
                 _LOGGER.warning("Скан пропущено: PostgreSQL недоступний")
-                return False
+                return None
             enabled = set(await self._discovery.enabled_chains())
             scanned = enabled if chains is None else enabled & chains
             for chain in scanned:
                 self.price_diagnostics.pop(chain, None)
             if not scanned:
                 _LOGGER.info("Скан пропущено: немає увімкнених мереж")
-                return True
+                return scanned
             active = await self._db.active_watch_products()
             due = await self._matching.due_needs(scanned)
             observed = []
             stores_scanned = 0
+            failed = set()
             if active or due:
                 stores = await self._discovery.selected_stores(refresh=True, chains=scanned)
                 if stores and due:
@@ -213,7 +209,6 @@ class Scheduler:
                                                  for store in stores if store.chain in products),
                                                return_exceptions=True)
                 stores_scanned = len(results)
-                failed = set()
                 for result in results:
                     if isinstance(result, BaseException):
                         raise result
@@ -239,12 +234,12 @@ class Scheduler:
             await self._db.finish_scan(now, snapshots, best, best_habitual, scanned=scanned, enabled=enabled)
         except DatabaseUnavailable:
             _LOGGER.warning("Скан перервано: PostgreSQL недоступний")
-            return False
+            return None
         if _LOGGER.isEnabledFor(logging.INFO):
             deals = sum(item["evaluation"]["verdict"] in ("good", "great") for item in snapshots)
             _LOGGER.info("Скан завершено за %.2f с: магазинів %d, товарів %d, вигідних пропозицій %d",
                          perf_counter() - started, stores_scanned, len(watches), deals)
-        return True
+        return scanned - failed if failed else scanned
 
     async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, dict[int, str | None]],
                          scanned: set[str]) -> tuple[list[dict], dict[int, dict], dict[int, dict]]:
