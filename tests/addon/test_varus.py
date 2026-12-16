@@ -69,6 +69,17 @@ async def test_varus_city_pickup_and_darkhub(city, home):
     assert (store.lat, store.lon) == pytest.approx((STORE.lat, STORE.lon), abs=0.00001)
 
 
+@pytest.mark.parametrize("coordinates", [{"lat": None, "long": "30.52"}, {"lat": "північ", "long": "30.52"}, {}])
+async def test_varus_rejects_unknown_city_coordinates(coordinates):
+    cities = document("cities")
+    cities["hits"]["hits"].append({"_source": {"id": 100, "name": "Тестове місто", **coordinates}})
+    provider, clock = provider_for({
+        catalog_route("tms_city", size=100, _source_include="id,name,lat,long"): replay_json(200, cities),
+    })
+    with pytest.raises(ProviderError, match="format_changed"):
+        await run_with_clock(provider.stores((CENTER["latitude"], CENTER["longitude"]), "Київ"), clock)
+
+
 async def test_varus_search_uses_only_selected_shop_and_preserves_ranking():
     products = document("products")
     first, second, third = products["hits"]["hits"]
