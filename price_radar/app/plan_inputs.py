@@ -276,6 +276,9 @@ async def prepare_plan_inputs(
         await asyncio.gather(deadline, work, return_exceptions=True)
 
     offers_by_key = _known_offers(shops)
+    keys = set(offers_by_key)
+    keys.update(key for shop in shops for found in shop.searches.values() for key in found)
+    personal = await database.personal_offers(keys)
     positions = []
     for index, (item, (kind, value)) in enumerate(zip(items, selectors, strict=True)):
         is_tracked = index in tracked
@@ -287,10 +290,9 @@ async def prepare_plan_inputs(
         candidates = []
         for offer in offers:
             previous = evaluated.get(index, {}).get((offer.store_id, offer.product_key))
-            if previous is not None and previous[0] == offer:
-                result = previous[1]
-                candidates.append(PlanCandidate(offer, result.verdict, result.ref_price))
-            else:
-                candidates.append(PlanCandidate(offer))
+            result = previous[1] if previous is not None and previous[0] == offer else None
+            if rows := personal.for_offer(offer.product_key, offer.store_id, offer.seen_at, offer.card_price):
+                offer = replace(offer, personal=rows)
+            candidates.append(PlanCandidate(offer, result.verdict, result.ref_price) if result else PlanCandidate(offer))
         positions.append(PlanPosition(item, tuple(candidates), is_tracked))
     return PlanInputs(clock.now(), tuple(positions), tuple(store for shop in shops if (store := shop.plan_store()) is not None))

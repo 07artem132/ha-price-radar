@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 from typing import Literal, Protocol
 
+from ..personal_offers import PersonalOffer
 from ..receipts import AccountReceipt
 from . import AccountReason
 
@@ -24,7 +25,7 @@ class SyncAdapter(Protocol):
 
     async def bonuses(self) -> dict | None: ...
 
-    async def personal_prices(self, product_ids: Sequence[str]) -> list[dict]: ...
+    async def personal_prices(self, product_ids: Sequence[str]) -> list[tuple[str, PersonalOffer]]: ...
 
 
 class AccountAdapter(SyncAdapter, Protocol):

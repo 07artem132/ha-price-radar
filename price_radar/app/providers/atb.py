@@ -139,9 +139,10 @@ def _offer(card: _Card, store: Store, now: datetime) -> Offer:
     if not code.isascii() or not code.isdecimal() or not card.title or not card.href.startswith("/product/") or price is None:
         raise ProviderError("format_changed")
     unit = card.unit.casefold().removeprefix("/").replace(" ", "")
-    weighted = unit in {"кг", "100г", "100гр"}
+    per_100g = unit in {"100г", "100гр"}
+    weighted = per_100g or unit == "кг"
     item = normalize(card.title, price, old_price=_money(card.old_price), weighted=weighted,
-                     price_weight_g=100 if unit in {"100г", "100гр"} else 1000)
+                     price_weight_g=100 if per_100g else 1000)
     card_price = _money(card.card_price)
     image = urljoin(_ROOT, card.image) if card.image else None
     if image is not None and urlsplit(image).hostname != "src.zakaz.atbmarket.com":
@@ -151,7 +152,7 @@ def _offer(card: _Card, store: Store, now: datetime) -> Offer:
                  size_value=item.size_value, size_unit=item.size_unit, unit_price=item.unit_price,
                  unit_price_unit=item.unit_price_unit, image=image,
                  category=card.product.get("data-category") or None,
-                 weighted=weighted,
+                 weighted=weighted, card_price=card_price * 10 if card_price is not None and per_100g else card_price,
                  conditional_offer=f"З карткою АТБ — {card_price:.2f} ₴" if card_price is not None else None)
 
 

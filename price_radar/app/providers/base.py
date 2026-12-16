@@ -6,6 +6,8 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Protocol
 
+from ..personal_offers import PersonalOffer
+
 Coordinates = tuple[float, float]
 Stock = Literal["in_stock", "running_out", "out_of_stock", "unknown"]
 PriceScope = Literal["store", "chain"]
@@ -63,6 +65,8 @@ class Offer:
     pickup_mode: PickupMode = "shelf"
     weighted: bool = False
     promotion_ends_at: datetime | None = None
+    card_price: Decimal | None = None
+    personal: tuple[PersonalOffer, ...] = ()
 
     @property
     def product_key(self) -> str:

@@ -5,12 +5,14 @@ from uuid import uuid4
 import pytest
 
 from price_radar.app.http import HttpResponse, ReplayTransport
+from price_radar.app.server import ACCOUNTS, DATABASE
 
 import test_atb as atb
 import test_avrora as avrora
 import test_eva as eva
 from test_price_collection import wait_for_scan
 from test_providers import replay_json
+from test_silpo import LOCAL, OTHER, catalog, catalog_ready, control, fixture, search_route
 from test_six_chains import ATB_DETAIL, ATB_KEY, rescan, watch
 from test_store_discovery import CENTER, body, drive, open_ready
 
@@ -47,6 +49,52 @@ async def test_plan_checks_atb_stock_and_survives_restart(open_client, postgres_
     error = {"error": "План не знайдено або він застарів"}
     for unknown in (path, f"/api/plan/{uuid4()}", "/api/plan/невідомий"):
         assert await body(client, "GET", unknown, status=404) == error
+
+
+async def test_card_price_changes_store_selection_without_changing_public_evaluation(open_client, postgres_dsn, clock):
+    _, _, routes, stock_url = atb.replay(clock)
+    card = routes[ATB_DETAIL].body.replace(b"69.50", b"49.90").replace(b"65.96", b"45.90")
+    routes[ATB_DETAIL] = routes[("GET", atb.search_url("молоко"))] = HttpResponse(200, card, {})
+    routes[("GET", stock_url.replace("97606", "135089"))] = replay_json(200, [])
+    milk = {**fixture("product"), "title": "Молоко згущене 300 г", "displayRatio": "300г",
+            "price": 47.90, "stock": 10}
+    routes.update({
+        **catalog(), control(LOCAL): catalog_ready(LOCAL), control(OTHER): catalog_ready(OTHER),
+        search_route(LOCAL, "молоко", 20): replay_json(200, {"items": [milk]}),
+        search_route(LOCAL, "молоко ічня", 20): replay_json(200, {"items": []}),
+    })
+    client = await open_client(postgres_dsn, transport=ReplayTransport(routes), scan_times=("01:00",))
+    async with asyncio.timeout(10):
+        await client.app[DATABASE].wait_ready()
+    await drive(clock, body(client, "POST", "/api/settings", json={
+        **CENTER, "chains": ["atb", "silpo"], "store_overrides": {"atb": "1262", "silpo": LOCAL},
+    }))
+    last = await wait_for_scan(client, clock=clock)
+    await watch(client, clock, ATB_KEY, "молоко")
+    await rescan(client, clock, last)
+    params = {"items": [{"query": "молоко", "amount": 2}], "criteria": {"mode": "cheapest"}}
+
+    async def pickup():
+        return await drive(clock, body(client, "POST", "/api/plan", json=params))
+
+    public = await pickup()
+    store, = public["stores"]
+    assert store["store"]["chain"] == "silpo" and public["total"] == 95.80
+    (before,) = await body(client, "GET", "/api/watchlist")
+
+    await client.app[ACCOUNTS].connect("atb", {"session": "synthetic"}, "АТБ", None)
+    (after,) = await body(client, "GET", "/api/watchlist")
+    assert after["best"]["evaluation"] == before["best"]["evaluation"]
+    assert after["best"]["price"] == 49.90
+    card_offer, = after["best"]["personal"]
+    assert (card_offer["kind"], card_offer["price"], card_offer["auto_applied"]) == ("card", 45.90, True)
+    result = await pickup()
+    store, = result["stores"]
+    row, = store["items"]
+    assert store["store"]["chain"] == "atb"
+    assert (row["price"], row["public_price"], row["personal"], row["sum"], result["total"]) == (
+        45.90, 49.90, True, 91.80, 91.80,
+    )
 
 
 @pytest.mark.parametrize("times_out", [False, True], ids=["оновлення", "дедлайн"])

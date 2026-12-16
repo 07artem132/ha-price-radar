@@ -29,6 +29,7 @@ class PriceMcpServer:
         self.requests = []
         self.searches = []
         self.offers = []
+        self.offer_payloads = {}
         self.items = []
 
     async def handle(self, request):
@@ -57,7 +58,7 @@ class PriceMcpServer:
                     payload = {"orders": []}
                 elif name in OFFER_TOOLS:
                     self.offers.append(name)
-                    payload = {"items": []}
+                    payload = self.offer_payloads.get(name, {"items": []})
                 else:
                     assert name == TOOL
                     args = message["params"]["arguments"]
@@ -129,6 +130,21 @@ class PriceScan:
 
     async def diagnostics(self):
         return (await health(self.client))["providers"].get("silpo", {})
+
+    async def sync(self):
+        previous = next(row["last_sync"] for row in await body(self.client, "GET", "/api/accounts")
+                        if row["chain"] == "silpo")
+
+        async def completed():
+            async with self.client.post("/api/accounts/silpo/sync") as result:
+                assert result.status == 202, await result.text()
+            while True:
+                account = next(row for row in await body(self.client, "GET", "/api/accounts") if row["chain"] == "silpo")
+                if account["last_sync"] != previous:
+                    return account
+                await asyncio.sleep(0.01)
+
+        return await run(self.clock, completed())
 
     async def restart(self):
         await self.client.close()
@@ -243,6 +259,69 @@ async def test_unlabelled_mcp_price_does_not_enter_public_history(prices):
     assert await prices.history() == []
     assert (await prices.diagnostics()).get("source") != "mcp"
     assert len(prices.mcp.searches) == 1
+    async with prices.client.app[DATABASE].acquire() as connection:
+        personal = await connection.fetchrow(
+            "SELECT kind, price, auto_applied FROM personal_offers WHERE product_key = $1", PRODUCT_KEY,
+        )
+        assert (personal["kind"], float(personal["price"]), personal["auto_applied"]) == ("personal", 49.90, False)
+
+
+async def test_coupons_and_promos_are_separate_from_verdict_and_expire(prices):
+    await prices.connect()
+    prices.provider(price=49.90, stock=10)
+    await prices.scan()
+    watch, = await body(prices.client, "GET", "/api/watchlist")
+    baseline = watch["best"]["evaluation"]
+    valid_until = (prices.clock.now() + timedelta(hours=1)).isoformat()
+    promos, coupons = OFFER_TOOLS
+    prices.mcp.offer_payloads[promos] = {"items": [
+        {"lagerId": int(PRODUCT_ID), "price": 45.90, "active": True},
+        {"lagerId": 123456, "price": 1, "active": True},
+    ]}
+    prices.mcp.offer_payloads[coupons] = {"items": [
+        {"lagerId": PRODUCT_ID, "conditions": "−20 % після активації", "validUntil": valid_until},
+    ]}
+    await prices.sync()
+    watch, = await body(prices.client, "GET", "/api/watchlist")
+    personal = {row["kind"]: row for row in watch["best"]["personal"]}
+    assert (personal["personal"]["price"], personal["personal"]["auto_applied"]) == (45.90, True)
+    coupon = personal["coupon"]
+    assert coupon["conditions"] == "−20 % після активації" and not coupon["auto_applied"]
+    assert watch["best"]["evaluation"] == baseline
+    assert await prices.history() == [49.90]
+    async with prices.client.app[DATABASE].acquire() as connection:
+        assert await connection.fetchval("SELECT count(*) FROM personal_offers") == 2
+
+    prices.clock.advance(timedelta(hours=2))
+    watch, = await body(prices.client, "GET", "/api/watchlist")
+    assert [row["kind"] for row in watch["best"]["personal"]] == ["personal"]
+
+    prices.mcp.offer_payloads[promos] = {"unknown": True}
+    prices.mcp.offer_payloads[coupons] = {"items": []}
+    assert (await prices.sync())["reason"] == "format_changed"
+    prices.clock.advance(timedelta(days=3))
+    watch, = await body(prices.client, "GET", "/api/watchlist")
+    assert watch["best"]["personal"] == []
+    assert watch["best"]["evaluation"] == baseline
+
+
+async def test_inactive_coupon_is_a_plan_option_but_not_counted(prices):
+    await prices.connect()
+    prices.provider(price=49.90, stock=10)
+    await prices.scan()
+    prices.mcp.offer_payloads[OFFER_TOOLS[1]] = {"items": [
+        {"lagerId": int(PRODUCT_ID), "price": 39.90, "active": True, "conditions": "Активувати купон"},
+    ]}
+    await prices.sync()
+    result = await body(prices.client, "POST", "/api/plan", json={
+        "items": [{"product_key": PRODUCT_KEY, "amount": 2}],
+    })
+    store, = result["stores"]
+    row, = store["items"]
+    assert (row["price"], row["sum"], result["total"]) == (49.90, 99.80, 99.80)
+    option, = row["personal_options"]
+    assert (option["kind"], option["price"], option["auto_applied"]) == ("coupon", 39.90, False)
+    assert not row.get("personal")
 
 
 async def test_price_budget_survives_restart_and_reopens_at_kyiv_midnight(prices):
