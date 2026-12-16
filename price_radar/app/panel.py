@@ -14,11 +14,15 @@ from .accounts.browser_login import LoginBusy, LoginManager
 from .accounts.flows import LoginNeedsLogout, LoginResult
 from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
+from .clock import Clock
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
 from .matching import Matching
 from .needs import NeedQuery
 from .payloads import offer_payload, personalize_payload
+from .plan_inputs import prepare_plan_inputs
+from .planning import PlanCriteria
+from .recipe_inputs import RecipeNeed
 from .recipe_library import RecipeLibraryError
 from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError, RecipeSearchSettings
 from .recipe_settings import RecipePolicies
@@ -42,7 +46,7 @@ def create_panel(
     manager: LoginManager, store: AccountStore, database: Database, *, allowed_peer: str = INGRESS_PEER,
     recipe_search: RecipeSearch | None = None, matching: Matching | None = None,
     recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
-    recipe_policies: RecipePolicies | None = None, discovery: Discovery | None = None,
+    recipe_policies: RecipePolicies | None = None, discovery: Discovery | None = None, clock: Clock | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
 
@@ -120,6 +124,62 @@ def create_panel(
             return web.json_response(await library().get(request.match_info["id"]))
         except RecipeLibraryError as exc:
             return library_error(exc)
+
+    async def change_ingredient_query(request: web.Request) -> web.Response:
+        try:
+            recipe = await library().change_query(request.match_info["id"], request.match_info["ingredient_id"],
+                                                  await recipe_json(request))
+            return web.json_response(recipe)
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
+    async def ingredient_alternatives(request: web.Request) -> web.Response:
+        if recipe_search is None or matching is None or discovery is None or clock is None:
+            raise web.HTTPForbidden(text="Пошук товарів для рецептів недоступний")
+
+        def unavailable(status: str, message: str) -> dict:
+            return {"status": status, "offers": [], "chains": [], "message": message}
+
+        async def collect() -> dict:
+            query = await library().ingredient_query(recipe_id, ingredient_id, data)
+            if query is None:
+                return unavailable("complete", "Спочатку виберіть товарний відповідник")
+            policy = recipe_policies.current if recipe_policies is not None else None
+            chains = policy.chains if policy is not None else None
+            revision = (recipe_id, ingredient_id, data["revision"], data["memory_revision"], chains)
+            snapshot = await prepare_plan_inputs((), PlanCriteria(), database=database, discovery=discovery,
+                                                 matching=matching, clock=clock, recipes=(RecipeNeed(ingredient_id, query),),
+                                                 recipe_chains=chains, recipe_revision=revision)
+            await library().ingredient_query(recipe_id, ingredient_id, data)
+            if snapshot.status == "error":
+                return unavailable("error", "Не вдалося перевірити ціни чи наявність у магазинах")
+            if snapshot.status == "incomplete" or (snapshot.valid_until is not None
+                    and not await snapshot.is_current(database, clock, revision=revision)):
+                return unavailable("incomplete", "Не вдалося завершити перевірку. Спробуйте ще раз")
+            if recipe_policies is not None and recipe_policies.current is not policy:
+                return unavailable("incomplete", "Налаштування рецептів змінилися. Перевірте варіанти ще раз")
+            if not snapshot.rows:
+                return unavailable("complete", "Немає вибраних магазинів для перевірки")
+            reasons = set().union(*(row.reasons for row in snapshot.rows))
+            message = ("Наявність частини товарів або умови видачі не підтверджені"
+                       if reasons & {"unknown_stock", "pickup_unknown"} else
+                       "Для частини товарів немає актуальної ціни" if reasons & {"stale", "no_price"} else None)
+            offers = [{"product_key": candidate.offer.product_key, "title": candidate.offer.title,
+                       "store_name": row.store.name, "price": float(candidate.price)}
+                      for row in snapshot.rows for candidate in row.candidates if candidate.purchasable]
+            return {"status": "complete", "offers": offers,
+                    "chains": list(dict.fromkeys(row.store.chain for row in snapshot.rows)),
+                    "message": message or (None if offers else "Доступних відповідних товарів не знайдено")}
+
+        try:
+            generation = recipe_search.require_enabled()
+            recipe_id, ingredient_id = request.match_info["id"], request.match_info["ingredient_id"]
+            data = await recipe_json(request)
+            return web.json_response(await recipe_search.while_enabled(collect, generation))
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+        except RecipeSearchDisabled:
+            raise web.HTTPForbidden(text="Рецепти вимкнено") from None
 
     async def delete_recipe(request: web.Request) -> web.Response:
         try:
@@ -202,10 +262,10 @@ def create_panel(
             raise web.HTTPForbidden(text="Рецепти вимкнено") from None
 
     async def compare_recipe_sku(request: web.Request) -> web.Response:
-        def check_enabled(generation: int | None = None) -> int | None:
+        def check_enabled() -> int | None:
             try:
                 if recipe_search is not None:
-                    return recipe_search.require_enabled(generation)
+                    return recipe_search.require_enabled()
                 if not recipe_settings().enabled:
                     raise RecipeSearchDisabled
             except RecipeSearchDisabled:
@@ -229,22 +289,34 @@ def create_panel(
                 or (chains is not None and (not isinstance(chains, list) or len(chains) > 16
                     or any(not isinstance(chain, str) or not re.fullmatch(r"[a-z]{1,24}", chain) for chain in chains)))):
             raise web.HTTPBadRequest(text="Некоректний товар, складник або мережа")
-        check_enabled(generation)
-        if recipe_policies is not None and (policy_chains := recipe_policies.current.chains) is not None:
-            chains = policy_chains if chains is None else recipe_policies.current.chains_for(chains)
-        result = await matching.compare(query="", key=key, need=NeedQuery(query), chains=chains)
-        check_enabled(generation)
-        if result is None:
-            raise web.HTTPNotFound(text="Відповідний товар не знайдено")
-        offers, errors = result
-        personal = await database.personal_offers(tuple(offer.product_key for offer in offers), for_recipe=True)
-        payload = []
-        for offer in offers:
-            row = offer_payload(offer)
-            personalize_payload(row, personal)
-            payload.append(row)
-        check_enabled(generation)
-        return web.json_response({"offers": payload, "errors": errors})
+        policy = recipe_policies.current if recipe_policies is not None else None
+        if policy is not None and policy.chains is not None:
+            chains = policy.chains if chains is None else policy.chains_for(chains)
+
+        async def compare() -> dict:
+            result = await matching.compare(query="", key=key, need=NeedQuery(query), chains=chains)
+            if result is None:
+                raise web.HTTPNotFound(text="Відповідний товар не знайдено")
+            offers, errors = result
+            personal = await database.personal_offers(tuple(offer.product_key for offer in offers), for_recipe=True)
+            if recipe_policies is not None and recipe_policies.current is not policy:
+                raise web.HTTPConflict(text="Налаштування рецептів змінилися. Перевірте варіанти ще раз")
+            payload = []
+            for offer in offers:
+                row = offer_payload(offer)
+                personalize_payload(row, personal)
+                payload.append(row)
+            return {"offers": payload, "errors": errors}
+
+        try:
+            if recipe_search is not None:
+                result = await recipe_search.while_enabled(compare, generation)
+            else:
+                result = await compare()
+                check_enabled()
+            return web.json_response(result)
+        except RecipeSearchDisabled:
+            raise web.HTTPForbidden(text="Рецепти вимкнено") from None
 
     async def prevent_recipe_caching(request: web.Request, response: web.StreamResponse) -> None:
         if _is_recipe_path(request.path):
@@ -336,6 +408,8 @@ def create_panel(
         web.post(f"{_RECIPES_PATH}/import/confirm", confirm_recipe),
         web.get(f"{_RECIPES_PATH}/import/{{preview_id}}/{{dish_key}}/photo", recipe_photo, allow_head=False),
         web.get(f"{_RECIPES_PATH}/{{id}}", recipe_details),
+        web.post(f"{_RECIPES_PATH}/{{id}}/ingredients/{{ingredient_id}}/correspondence", change_ingredient_query),
+        web.post(f"{_RECIPES_PATH}/{{id}}/ingredients/{{ingredient_id}}/alternatives", ingredient_alternatives),
         web.post(f"{_RECIPES_PATH}/{{id}}/delete", delete_recipe),
         web.get(f"{_RECIPES_PATH}/{{id}}/photo", recipe_photo, allow_head=False),
         web.get("/api/accounts", accounts),

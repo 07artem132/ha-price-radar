@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from html.parser import HTMLParser
@@ -189,6 +189,7 @@ class RecipeSearch:
         self._network, self._settings, self._clock, self._sitemaps = network, settings, clock, sitemaps
         self.library = RecipeLibrary(network, settings, clock, database)
         self._running: dict[asyncio.Task, tuple[RecipeSiteProfile, set[str]]] = {}
+        self._recipe_operations: set[asyncio.Task] = set()
         self._disabled_generation = 0
 
     def catalog(self) -> dict:
@@ -203,6 +204,20 @@ class RecipeSearch:
             raise RecipeSearchDisabled
         return self._disabled_generation
 
+    async def while_enabled[T](self, operation: Callable[[], Awaitable[T]], generation: int) -> T:
+        self.require_enabled(generation)
+        task = asyncio.current_task()
+        self._recipe_operations.add(task)
+        try:
+            result = await operation()
+            self.require_enabled(generation)
+            return result
+        except asyncio.CancelledError:
+            self.require_enabled(generation)
+            raise
+        finally:
+            self._recipe_operations.remove(task)
+
     def settings_changed(self) -> None:
         """Викликати синхронно після застосування нової політики."""
         self._sitemaps.reconcile()
@@ -210,6 +225,9 @@ class RecipeSearch:
         settings = self._settings()
         if not settings.enabled:
             self._disabled_generation += 1
+            for task in self._recipe_operations:
+                if not task.cancelling():
+                    task.cancel()
         enabled = {profile.source.host: profile for profile in settings.profiles if profile.enabled}
         for task, (profile, invalidated) in self._running.items():
             host = profile.source.host
