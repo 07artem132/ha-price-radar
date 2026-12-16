@@ -221,6 +221,32 @@ async def test_policy_change_cancels_pending_import(recipe_panel, clock, on_robo
     assert replay.requests == ([ROBOTS] if on_robots else [ROBOTS, PAGE])
 
 
+async def test_source_policy_change_cancels_save_waiting_for_page_lock(recipe_panel, clock):
+    replay = ReplayTransport({ROBOTS: NOT_FOUND, PAGE: page("2 яйця")})
+    current = settings()
+    api, panel, _ = await recipe_panel(replay, settings=lambda: current)
+    data = await preview(panel, clock, replay)
+
+    async with asyncio.TaskGroup() as tasks, api.app[DATABASE].acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", URL)
+        pending = tasks.create_task(panel.post(CONFIRM, json=selection(data)))
+        async with asyncio.timeout(5):
+            while not await conn.fetchval("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_locks waiting
+                    JOIN pg_locks held USING (locktype, database, classid, objid, objsubid)
+                    WHERE held.locktype='advisory' AND held.pid=pg_backend_pid() AND held.granted AND NOT waiting.granted
+                )
+            """):
+                await asyncio.sleep(0.01)
+            current = settings(replace(SMACHNO, revision=SMACHNO.revision + 1))
+            api.app[RECIPE_SEARCH].settings_changed()
+            assert (await pending).status == 409
+
+    assert await (await panel.get("/recipes")).json() == []
+    assert replay.requests == [ROBOTS, PAGE]
+
+
 @pytest.mark.parametrize(("response", "status"), [
     (HttpResponse(301, b"", {"Location": "https://unknown.example/"}), 502),
     (HttpResponse(503, b"", HTML), 502),
