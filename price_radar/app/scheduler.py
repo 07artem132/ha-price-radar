@@ -292,6 +292,8 @@ class Scheduler:
                 with http_attempt_budget(budget.charge):
                     result = await overlay_price(self._silpo_prices, store, key, offer, failure, now,
                                                  product_title=product["title"], product_url=product["url"])
+                if result.personal is not None:
+                    await self._db.record_personal_offer(store.chain, key, result.personal, now, silpo["connected_at"])
                 offer, from_mcp = result.offer, result.from_mcp
                 divergences += result.divergence
                 used_fallback |= result.source == "mcp"

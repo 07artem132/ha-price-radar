@@ -1,4 +1,4 @@
-"""Доповнення цін вибраного магазину Сільпо через MCP."""
+"""Зіставлення персональних і публічних цін Сільпо з MCP."""
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 from ..clock import KYIV
 from ..normalize import normalize
+from ..personal_offers import OfferKind, PersonalOffer
 from ..providers.base import Offer, ProviderError, Stock, Store
 from .adapters import AccountFailure
 from .budget import BudgetExhausted
@@ -24,16 +25,9 @@ class _PriceMcp(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
-class PersonalPrice:
-    price: Decimal
-    conditions: str | None
-    valid_until: datetime | None
-
-
-@dataclass(frozen=True, slots=True)
 class PriceOverlay:
     offer: Offer | None
-    personal: PersonalPrice | None = None
+    personal: PersonalOffer | None = None
     divergence: bool = False
     from_mcp: bool = False
     source: Literal["mcp"] | None = None
@@ -61,6 +55,32 @@ def _timestamp(value: object) -> datetime | None:
     except ValueError:
         return None
     return timestamp if timestamp.tzinfo is not None else None
+
+
+def parse_personal_prices(payload: object, tracked: set[str], kind: OfferKind) -> list[tuple[str, PersonalOffer]]:
+    if not isinstance(payload, dict) or not isinstance(items := payload.get("items"), list):
+        raise AccountFailure("format_changed")
+    offers: dict[str, PersonalOffer] = {}
+    for item in items:
+        if not isinstance(item, dict) or type(article := item.get("lagerId")) not in (int, str):
+            continue
+        product_id = str(article)
+        if product_id not in tracked:
+            continue
+        price, conditions = _price(item.get("price")), _text(item.get("conditions"))
+        if conditions is None and (percent := _price(item.get("discountPercent"))) is not None and percent <= 100:
+            conditions = f"−{percent.normalize():f} %"
+        if price is None and conditions is None:
+            continue
+        until = _timestamp(item.get("validUntil"))
+        if item.get("validUntil") is not None and until is None:
+            raise AccountFailure("format_changed")
+        auto_applied = kind == "personal" and item.get("active") is True and price is not None
+        offer = PersonalOffer(kind, price, auto_applied, conditions, until)
+        if product_id in offers and offers[product_id] != offer:
+            raise AccountFailure("format_changed")
+        offers[product_id] = offer
+    return list(offers.items())
 
 
 def _search_arguments(branch_id: str, product_id: str, now: datetime) -> dict:
@@ -108,9 +128,13 @@ async def overlay_price(
     base_price = _price(row.get("basePrice"))
     personal_price = _price(row.get("personalPrice"))
     if personal_price is None and base_price is None:
-        personal_price = _price(row.get("price"))
-    personal = PersonalPrice(personal_price, _text(row.get("personalConditions")),
-                             _timestamp(row.get("personalValidUntil"))) if personal_price is not None else None
+        personal_price = _price(row.get("price")) or _price(row.get("displayPrice"))
+    personal = None
+    if personal_price is not None:
+        until = _timestamp(row.get("personalValidUntil"))
+        if until is not None or row.get("personalValidUntil") is None:
+            personal = PersonalOffer("personal", personal_price, False, _text(row.get("personalConditions")), until,
+                                     store.store_id)
     conditions = _text(row.get("promotionConditions"))
     ends_at = _timestamp(row.get("promotionEndsAt"))
     available = row.get("available")

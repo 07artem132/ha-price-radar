@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -18,6 +19,7 @@ from .analysis import PricePoint
 from .clock import KYIV, Clock
 from .http import HostPause
 from .needs import NeedQuery
+from .personal_offers import PERSONAL_AGE, PersonalOffer, PersonalOffers
 from .product_identity import ProductIdentity
 from .providers.base import Offer, PriceScope, Stock, Store
 from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
@@ -34,6 +36,29 @@ DEAL_RETENTION = timedelta(days=30)
 PLAN_RETENTION = timedelta(days=7)
 CONNECTION_ERRORS = (OSError, TimeoutError, asyncpg.PostgresConnectionError,
                      asyncpg.CannotConnectNowError, asyncpg.InvalidAuthorizationSpecificationError)
+
+_PERSONAL_UPSERT = """
+    INSERT INTO personal_offers (chain, product_key, kind, price, auto_applied, conditions, valid_until, fetched_at, store_id)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    ON CONFLICT (chain, product_key, kind) DO UPDATE SET
+        price = EXCLUDED.price, auto_applied = EXCLUDED.auto_applied, conditions = EXCLUDED.conditions,
+        valid_until = EXCLUDED.valid_until, fetched_at = EXCLUDED.fetched_at, store_id = EXCLUDED.store_id
+    WHERE EXCLUDED.store_id IS NULL OR personal_offers.store_id IS NOT NULL
+        OR personal_offers.fetched_at < $8 - $10::interval OR personal_offers.valid_until <= $8
+"""
+
+
+def _personal_values(chain: str, key: str, offer: PersonalOffer, now: datetime) -> tuple:
+    return (chain, key, offer.kind, offer.price, offer.auto_applied, offer.conditions, offer.valid_until,
+            now, offer.store_id, PERSONAL_AGE)
+
+
+async def _same_account(connection: asyncpg.Connection, chain: str, connected_at: str) -> bool:
+    return bool(await connection.fetchval("""
+        SELECT true FROM chain_accounts
+        WHERE chain = $1 AND connected_at = $2 AND secret IS NOT NULL AND state IN ('connected', 'error')
+        FOR UPDATE
+        """, chain, datetime.fromisoformat(connected_at)))
 
 
 async def _configure_connection(connection: asyncpg.Connection) -> None:
@@ -360,19 +385,19 @@ class Database:
             await connection.execute("""
                 INSERT INTO offers (
                     product_key, store_id, price, old_price, unit_price, unit_price_unit,
-                    stock, stock_qty, conditional_offer, seen_at, weighted, promotion_ends_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                    stock, stock_qty, conditional_offer, seen_at, weighted, promotion_ends_at, card_price
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                 ON CONFLICT (product_key, store_id) DO UPDATE SET price = EXCLUDED.price,
                     old_price = EXCLUDED.old_price, unit_price = EXCLUDED.unit_price,
                     unit_price_unit = EXCLUDED.unit_price_unit, stock = EXCLUDED.stock,
                     stock_qty = EXCLUDED.stock_qty, conditional_offer = EXCLUDED.conditional_offer,
                     seen_at = EXCLUDED.seen_at, weighted = EXCLUDED.weighted,
-                    promotion_ends_at = EXCLUDED.promotion_ends_at, not_found_since = NULL
+                    promotion_ends_at = EXCLUDED.promotion_ends_at, card_price = EXCLUDED.card_price, not_found_since = NULL
                 WHERE offers.seen_at <= EXCLUDED.seen_at
                   AND (offers.not_found_since IS NULL OR offers.not_found_since <= EXCLUDED.seen_at)
                 """, offer.product_key, offer.store_id, offer.price, offer.old_price, offer.unit_price,
                 offer.unit_price_unit, offer.stock, offer.stock_qty, offer.conditional_offer, now, offer.weighted,
-                offer.promotion_ends_at,
+                offer.promotion_ends_at, offer.card_price,
             )
             await connection.execute("""
                 INSERT INTO prices (product_key, scope_id, day, price, old_price, seen_at, from_mcp)
@@ -385,6 +410,47 @@ class Database:
                 """, offer.product_key, scope_id, day, offer.price, offer.old_price, now, from_mcp,
             )
         return offer
+
+    async def record_personal_offer(self, chain: str, key: str, offer: PersonalOffer,
+                                    now: datetime, connected_at: str) -> None:
+        async with self._connection() as connection, connection.transaction():
+            if await _same_account(connection, chain, connected_at):
+                await connection.execute(_PERSONAL_UPSERT, *_personal_values(chain, key, offer, now))
+
+    async def replace_personal_offers(self, chain: str, offers: Collection[tuple[str, PersonalOffer]],
+                                      now: datetime, connected_at: str) -> None:
+        async with self._connection() as connection, connection.transaction():
+            if not await _same_account(connection, chain, connected_at):
+                return
+            await connection.execute("DELETE FROM personal_offers WHERE chain = $1 AND store_id IS NULL", chain)
+            if offers:
+                await connection.executemany(_PERSONAL_UPSERT, (_personal_values(chain, key, offer, now)
+                                                               for key, offer in offers))
+
+    async def personal_offers(self, keys: Collection[str]) -> PersonalOffers:
+        now = self._clock.now()
+        cutoff = now - PERSONAL_AGE
+        if not keys:
+            return PersonalOffers(cutoff, frozenset(), {})
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT a.chain, a.state, p.product_key, p.kind, p.price, p.auto_applied, p.conditions, p.valid_until, p.store_id
+                FROM chain_accounts a
+                LEFT JOIN personal_offers p ON p.chain = a.chain AND p.product_key = ANY($1::text[])
+                    AND p.fetched_at >= $2 AND (p.valid_until IS NULL OR p.valid_until > $3)
+                WHERE a.secret IS NOT NULL AND a.state IN ('connected', 'error')
+                ORDER BY p.kind
+                """, keys, cutoff, now)
+        connected = set()
+        offers = defaultdict(list)
+        for row in rows:
+            active = row["state"] == "connected"
+            if active:
+                connected.add(row["chain"])
+            if (key := row["product_key"]) is not None:
+                offers[key].append(PersonalOffer(row["kind"], row["price"], active and row["auto_applied"],
+                                                row["conditions"], row["valid_until"], row["store_id"]))
+        return PersonalOffers(cutoff, frozenset(connected), offers)
 
     async def record_availability(self, store_id: str, stocks: Mapping[str, tuple[Stock, Decimal | None]],
                                   started: datetime) -> None:
@@ -850,7 +916,7 @@ class Database:
                 SELECT w.id, w.kind, w.title, w.product_key, source_set.sources,
                     p.chain, p.product_id, p.brand, p.size_value, p.size_unit, p.ean, p.url, p.image, p.category,
                     o.store_id, o.price, o.old_price, o.unit_price, o.unit_price_unit, o.stock, o.stock_qty,
-                    o.conditional_offer, o.seen_at, o.not_found_since, o.promotion_ends_at,
+                    o.conditional_offer, o.seen_at, o.not_found_since, o.promotion_ends_at, o.card_price,
                     winners.payload AS winners,
                     ARRAY(
                         SELECT jsonb_build_object('product_key', cp.product_key, 'title', cp.title, 'brand', cp.brand,
@@ -948,7 +1014,7 @@ class Database:
                        s.store_id, s.price_scope, s.pickup_mode, o.price, o.old_price, o.unit_price, o.unit_price_unit,
                        CASE WHEN o.store_id = s.store_id THEN o.stock ELSE 'unknown' END AS stock,
                        CASE WHEN o.store_id = s.store_id THEN o.stock_qty END AS stock_qty,
-                       o.conditional_offer, o.seen_at, o.weighted, o.promotion_ends_at
+                       o.conditional_offer, o.seen_at, o.weighted, o.promotion_ends_at, o.card_price
                 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) s(chain, store_id, price_scope, pickup_mode)
                 JOIN products p ON p.chain = s.chain
                 CROSS JOIN LATERAL (
@@ -1056,6 +1122,8 @@ class Database:
         async with self._connection() as connection, connection.transaction():
             await connection.execute("DELETE FROM prices WHERE day <= $1", oldest_day)
             await connection.execute("DELETE FROM account_request_limits WHERE day < $1", now.astimezone(KYIV).date())
+            await connection.execute("DELETE FROM personal_offers WHERE fetched_at < $1 OR valid_until <= $2",
+                                     now - PERSONAL_AGE, now)
             await connection.execute("DELETE FROM deal_snapshots WHERE last_seen < $1", now - DEAL_RETENTION)
             await connection.execute("DELETE FROM plans WHERE created_at <= $1", now - PLAN_RETENTION)
             await connection.execute("""

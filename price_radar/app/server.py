@@ -18,7 +18,7 @@ from .accounts.cart import CartApi
 from .accounts.silpo import SilpoAdapter
 from .accounts.silpo_cart import SilpoCart
 from .accounts.silpo_mcp import SilpoMcp
-from .accounts.silpo_oauth import SILPO_BASE_URL, SilpoOAuth
+from .accounts.silpo_oauth import CALLBACK_PATH, SILPO_BASE_URL, SilpoLoginFlow, SilpoOAuth
 from .accounts.store import AccountStore
 from .accounts.sync import AccountSync
 from .accounts.vault import Vault
@@ -30,9 +30,10 @@ from .discovery import Discovery, InvalidSettings
 from .http import AiohttpTransport, HostBlocked, HostPaused, HttpClient, Transport
 from .matching import Matching
 from .media import ImageCache
+from .messages import personal_message_parts
 from .needs import NeedQuery
 from .panel import PANEL_PORT, create_panel
-from .payloads import evaluation_payload, json_fields, offer_payload
+from .payloads import evaluation_payload, json_fields, offer_payload, personalize_payload
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria, PlanItem, plan
 from .providers import create_registry
@@ -193,6 +194,7 @@ async def _search(request: web.Request) -> web.Response:
     matching = request.app[MATCHING]
     offers, errors = await matching.search(query, frozenset(chains))
     payload = [offer_payload(offer) for offer in offers]
+    await _personalize(request.app[DATABASE], payload)
     if offers and request.query.get("evaluate") == "true":
         evaluated = await matching.evaluate_groups({index: [offer] for index, offer in enumerate(offers)})
         for index, row in enumerate(payload):
@@ -216,8 +218,16 @@ async def _compare(request: web.Request) -> web.Response:
         return web.json_response({"error": "product_not_found"}, status=404)
     offers, errors = found
     evaluated = (await matching.evaluate_groups({0: offers}))[0] if offers else []
-    return web.json_response({"offers": [{**offer_payload(offer), "evaluation": evaluation_payload(evaluation)}
-                                         for offer, evaluation in evaluated], "errors": errors})
+    payload = [{**offer_payload(offer), "evaluation": evaluation_payload(evaluation)}
+               for offer, evaluation in evaluated]
+    await _personalize(request.app[DATABASE], payload)
+    return web.json_response({"offers": payload, "errors": errors})
+
+
+async def _personalize(database: Database, offers: list[dict]) -> None:
+    personal = await database.personal_offers({row["product_key"] for row in offers})
+    for row in offers:
+        personalize_payload(row, personal)
 
 
 async def _availability(request: web.Request) -> web.Response:
@@ -283,6 +293,7 @@ async def _watchlist(request: web.Request) -> web.Response:
     database, today = request.app[DATABASE], request.app[CLOCK].today()
     rows = await database.watchlist(await discovery.enabled_chains())
     purchases = await database.purchases_for([row["id"] for row in rows], today)
+    offers = []
     for watch in rows:
         bought = purchases.get(watch["id"], ())
         stats = purchase_stats(bought, today)
@@ -303,6 +314,8 @@ async def _watchlist(request: web.Request) -> web.Response:
                 best = watch[slot] = json_fields(watch[slot])
                 best["price_scope"] = discovery.registry[best["chain"]].price_scope
                 best["last_seen"] = best["seen_at"]
+                offers.append(best)
+    await _personalize(database, offers)
     return web.json_response(rows)
 
 
@@ -585,7 +598,15 @@ async def _deal_card(request: web.Request) -> web.Response:
 
 async def _deals(request: web.Request) -> web.Response:
     deals, fakes = [], []
-    for entry in await request.app[DATABASE].latest_deals():
+    database = request.app[DATABASE]
+    entries = await database.latest_deals()
+    personal = await database.personal_offers({entry["offer"]["product_key"] for entry in entries})
+    for entry in entries:
+        rows = personalize_payload(entry["offer"], personal)
+        if rows:
+            parts = entry["message_parts"]
+            parts[1:1] = personal_message_parts(rows)
+            entry["message"] = "".join(part["text"] for part in parts)
         (fakes if entry["evaluation"]["verdict"] == "fake" else deals).append(entry)
     return web.json_response({"deals": deals, "fakes": fakes})
 
@@ -609,6 +630,14 @@ async def _require_database(request: web.Request, handler):
         return await handler(request)
     except DatabaseUnavailable:
         return web.json_response({"error": "database_unavailable"}, status=503)
+
+
+async def _silpo_callback(request: web.Request) -> web.Response:
+    if request.remote not in {"127.0.0.1", "::1"}:
+        raise web.HTTPForbidden()
+    # Справжність повернення перевіряє потік входу за URL у вбудованому браузері.
+    return web.Response(text="Перевірте стан входу в панелі «Ціновий радар».",
+                        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
 def create_app(
@@ -657,7 +686,8 @@ def create_app(
                 if transport is None:
                     configure(app, AiohttpTransport(session), engine_browser)
                 if panel_port is not None:
-                    app[LOGIN_MANAGER] = LoginManager(engine, app[ACCOUNTS], clock, data_dir)
+                    manager = app[LOGIN_MANAGER] = LoginManager(engine, app[ACCOUNTS], clock, data_dir)
+                    manager.register_flow("silpo", lambda: SilpoLoginFlow(app[SILPO_OAUTH]))
                 try:
                     yield
                 finally:
@@ -681,6 +711,7 @@ def create_app(
                 await runner.cleanup()
 
         app.cleanup_ctx.append(_panel_context)
+        app.router.add_get(CALLBACK_PATH, _silpo_callback)
     app.add_routes([
         web.get("/health", _health),
         web.get("/api/chains", _chains),

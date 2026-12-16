@@ -174,6 +174,7 @@ class DealCountSensor(DashboardSensor):
 
 class WatchSensor(DashboardSensor):
     _dashboard_kind = "watch"
+    _unrecorded_attributes = frozenset({"personal_price"})
     _attr_device_class = SensorDeviceClass.MONETARY
     _attr_native_unit_of_measurement = "UAH"
 
@@ -218,6 +219,8 @@ class WatchSensor(DashboardSensor):
             if product_key := best.get("product_key"):
                 attributes["chart_path"] = chart_path(product_key, best["store_id"])
             attributes["price_label"] = PRICE_LABEL
+            if personal := best.get("personal"):
+                attributes["personal_price"] = personal
             if evaluation := best.get("evaluation"):
                 for key in ("verdict", "flags", "reasons", "score", "ref_price", "min_price_90d",
                             "pre_promo_min", "real_pct", "claimed_pct", "history_days"):

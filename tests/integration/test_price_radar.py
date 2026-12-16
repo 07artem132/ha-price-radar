@@ -1592,6 +1592,23 @@ async def test_assistant_api_lifetime_and_admin(hass, addon, hass_admin_user, ha
     assert api_id not in {api.id for api in llm.async_get_apis(hass)}
 
 
+async def test_personal_offers_surface_in_watched_sensor_and_llm(hass, addon, hass_admin_user):
+    card = {"kind": "card", "price": 85.25, "auto_applied": True, "conditions": "з карткою"}
+    coupon = {"kind": "coupon", "price": None, "auto_applied": False, "conditions": "−20 % після активації"}
+    addon.watches[0]["best"]["personal"] = [card, coupon]
+    _, entity_id = await install(hass)
+    sensor = hass.states.get(entity_id)
+    assert sensor.state == "90.0"
+    assert list(sensor.attributes["personal_price"]) == [card, coupon]
+
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    api = await llm.async_get_api(hass, f"{DOMAIN}-{entry.entry_id}", assistant_context(hass_admin_user))
+    response = await call_tool(api, "get_watchlist")
+    (watched,) = response.data["watches"]
+    assert watched["best"]["personal"] == [{**card, "price": "85.25"}, coupon]
+    assert "personal_options" in api.api_prompt and "public_price" in api.api_prompt
+
+
 async def test_assistant_changes_and_errors(hass, addon, hass_admin_user):
     await install(hass)
     entry, = hass.config_entries.async_entries(DOMAIN)

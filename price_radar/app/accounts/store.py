@@ -60,6 +60,10 @@ class AccountStore:
             rows = {row["chain"]: row for row in await connection.fetch(f"SELECT {_PUBLIC_FIELDS} FROM chain_accounts")}
         return [_public_account(chain, rows.get(chain)) for chain in CHAINS]
 
+    async def state(self, chain: str) -> AccountState:
+        async with self._pool.acquire() as connection:
+            return await connection.fetchval("SELECT state FROM chain_accounts WHERE chain = $1", chain) or "needs_login"
+
     async def get_secret(self, chain: str) -> dict | None:
         async with self._pool.acquire() as connection:
             encrypted = await connection.fetchval("SELECT secret FROM chain_accounts WHERE chain = $1", chain)
@@ -68,7 +72,7 @@ class AccountStore:
     async def connect(self, chain: str, secret: dict, label: str, expires_at: datetime | None) -> None:
         async with self._locks[chain]:
             encrypted = self._vault.encrypt(secret)
-            async with self._pool.acquire() as connection:
+            async with self._pool.acquire() as connection, connection.transaction():
                 await connection.execute("""
                     INSERT INTO chain_accounts (chain, state, label, secret, expires_at, connected_at)
                     VALUES ($1, 'connected', $2, $3, $4, $5)
@@ -76,6 +80,7 @@ class AccountStore:
                         state = 'connected', label = EXCLUDED.label, secret = EXCLUDED.secret,
                         expires_at = EXCLUDED.expires_at, connected_at = EXCLUDED.connected_at, reason = NULL
                     """, chain, label, encrypted, expires_at, self._clock.now())
+                await connection.execute("DELETE FROM personal_offers WHERE chain = $1", chain)
 
     async def update_secret(self, chain: str, secret: dict, expires_at: datetime | None) -> None:
         async with self._locks[chain]:
@@ -128,16 +133,18 @@ class AccountStore:
                     except (ClientError, OSError, HostBlocked, HostPaused):
                         # Виняток мережі може містити секрет із запиту або відповіді.
                         LOGGER.warning("Не вдалося відкликати сесію акаунта %s.", chain)
-            async with self._pool.acquire() as connection:
+            async with self._pool.acquire() as connection, connection.transaction():
                 row = await connection.fetchrow(f"""
                     UPDATE chain_accounts SET {_CLEAR_ACCOUNT} WHERE chain = $1
                     RETURNING {_PUBLIC_FIELDS}
                     """, chain)
+                await connection.execute("DELETE FROM personal_offers WHERE chain = $1", chain)
             with suppress(FileNotFoundError):
                 await asyncio.to_thread(shutil.rmtree, self._accounts_dir / chain / "profile")
         return _public_account(chain, row)
 
     async def reconcile_key(self) -> None:
         if not self._vault.has_key():
-            async with self._pool.acquire() as connection:
+            async with self._pool.acquire() as connection, connection.transaction():
                 await connection.execute(f"UPDATE chain_accounts SET {_CLEAR_ACCOUNT} WHERE secret IS NOT NULL")
+                await connection.execute("DELETE FROM personal_offers")

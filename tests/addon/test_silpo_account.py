@@ -2,19 +2,22 @@ import asyncio
 import base64
 import hashlib
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
-from aiohttp import web
-from aiohttp.test_utils import TestServer
+from aiohttp import WSServerHandshakeError, WSMsgType, web
+from aiohttp.test_utils import TestClient, TestServer
 
 from price_radar.app.accounts.adapters import SessionExpired
-
-from price_radar.app.server import ACCOUNTS, DATABASE, SILPO_MCP, SILPO_OAUTH
 from price_radar.app.accounts.silpo_mcp import ToolsChanged
 from price_radar.app.accounts.silpo_oauth import CALLBACK_URL, InvalidOAuthCallback
+from price_radar.app.panel import create_panel
+from price_radar.app.server import ACCOUNTS, DATABASE, LOGIN_MANAGER, PORT, SILPO_MCP, SILPO_OAUTH, create_app
+
+from test_account_panel import POINT, challenge_frame, click
 
 PROFILE = "silpo_get_my_profile"
 LOYALTY = "silpo_get_loyalty_info"
@@ -35,6 +38,9 @@ CHECKOUT_URL = "https://silpo.ua/checkout"
 class Shop:
     def __init__(self):
         self.authorization = None
+        self.authorize_with_click = False
+        self.foreign_state = False
+        self.phone = "+380501234512"
         self.tokens = []
         self.registration = []
         self.revocations = []
@@ -127,7 +133,17 @@ class Shop:
 
     async def authorize(self, request):
         self.authorization = request.query
-        raise web.HTTPFound(f"{self.authorization['redirect_uri']}?state={self.authorization['state']}&code=fixture-code")
+        if self.authorize_with_click and request.method == "GET":
+            return web.Response(content_type="text/html", text="""
+                <form method="post">
+                  <button style="position:absolute;left:8px;top:8px;width:105px;height:48px;
+                                 appearance:none;border:0;background:#00c000">
+                    Увійти
+                  </button>
+                </form>
+            """)
+        state = "foreign" if self.foreign_state else self.authorization["state"]
+        raise web.HTTPFound(f"{self.authorization['redirect_uri']}?state={state}&code=fixture-code")
 
     async def token(self, request):
         data = dict(await request.post())
@@ -135,7 +151,7 @@ class Shop:
         if self.reject_refresh:
             return web.json_response({"error": "invalid_grant"}, status=400)
         return web.json_response({"token_type": "Bearer", "access_token": f"fixture-access-{len(self.tokens)}",
-                                  "refresh_token": "fixture-refresh", "expires_in": 3600})
+                                  "refresh_token": f"fixture-refresh-{len(self.tokens)}", "expires_in": 3600})
 
     async def revoke(self, request):
         self.revocations.append(dict(await request.post()))
@@ -166,7 +182,7 @@ class Shop:
         assert method == "tools/call"
         params = msg["params"]
         self.calls.append((params["name"], params["arguments"]))
-        reads = {PROFILE: {"phone": "+380501234512"}, LOYALTY: {"balance": {"total": 152.40}},
+        reads = {PROFILE: {"phone": self.phone}, LOYALTY: {"balance": {"total": 152.40}},
                  OFFLINE: {"orders": self.orders}, ONLINE: {"orders": self.online_orders}}
         name = params["name"]
         result = reads[name] if name in reads else self.cart_call(name, params["arguments"])
@@ -182,16 +198,22 @@ class Shop:
         return response
 
 
-@pytest.fixture
-async def shop(open_client, postgres_dsn, clock, tmp_path):
+@asynccontextmanager
+async def serve_silpo():
     fake = Shop()
     app = web.Application()
     app.add_routes([web.get("/.well-known/oauth-authorization-server", fake.metadata),
                     web.get("/.well-known/oauth-protected-resource/mcp", fake.resource),
                     web.post("/register", fake.register), web.get("/authorize", fake.authorize),
+                    web.post("/authorize", fake.authorize),
                     web.post("/token", fake.token), web.post("/revoke", fake.revoke), web.post("/mcp", fake.mcp)])
     async with TestServer(app) as site:
-        base_url = str(site.make_url("")).rstrip("/")
+        yield fake, str(site.make_url("")).rstrip("/")
+
+
+@pytest.fixture
+async def shop(socket_enabled, open_client, postgres_dsn, tmp_path):
+    async with serve_silpo() as (fake, base_url):
         client = await open_client(postgres_dsn, data_dir=tmp_path, browser_fallback=False, silpo_base_url=base_url)
         async with asyncio.timeout(10):
             await client.app[DATABASE].wait_ready()
@@ -200,6 +222,12 @@ async def shop(open_client, postgres_dsn, clock, tmp_path):
         finally:
             fake.keep_stream_open.set()
             await client.close()
+
+
+@pytest.fixture
+async def silpo_site(socket_enabled):
+    async with serve_silpo() as site:
+        yield site
 
 
 async def run(clock, operation):
@@ -233,6 +261,76 @@ async def account(client):
     async with client.get("/api/accounts") as response:
         assert response.status == 200
         return (await response.json())[0]
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("scenario", ["valid-state", "foreign-state", "same-account", "other-account", "missing-phone"])
+async def test_silpo_login_in_ingress(silpo_site, postgres_dsn, schema, clock, abkit_host, tmp_path, scenario):
+    fake, base_url = silpo_site
+    app = create_app(postgres_dsn, schema=schema, clock=clock, data_dir=tmp_path, abkit_host=abkit_host,
+                     browser_fallback=False, panel_port=0, silpo_base_url=base_url)
+    callback = asyncio.get_running_loop().create_future()
+
+    async def observe_callback(request, response):
+        if request.rel_url.path == urlsplit(CALLBACK_URL).path and not callback.done():
+            callback.set_result(response.status)
+
+    app.on_response_prepare.append(observe_callback)
+    async with TestClient(TestServer(app, port=PORT)) as client:
+        async with asyncio.timeout(10):
+            await app[DATABASE].wait_ready()
+        panel_app = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], app[DATABASE], allowed_peer="127.0.0.1")
+        async with TestClient(TestServer(panel_app)) as panel:
+            reauth = {"same-account": "0501234512", "other-account": "+380671234512", "missing-phone": None}
+            if scenario in reauth:
+                await login(client, clock)
+                for state in ("connected", "error"):
+                    await app[ACCOUNTS].set_state("silpo", state)
+                    with pytest.raises(WSServerHandshakeError) as conflict:
+                        await panel.ws_connect("/api/accounts/silpo/login")
+                    assert conflict.value.status == 409
+                await app[ACCOUNTS].set_state("silpo", "expired")
+                fake.phone = reauth[scenario]
+            fake.authorize_with_click = True
+            fake.foreign_state = scenario == "foreign-state"
+            previous = await app[ACCOUNTS].get_secret("silpo")
+            token_count, call_count = len(fake.tokens), len(fake.calls)
+            before = await account(panel)
+            assert before["chain"] == "silpo"
+            assert before["login_supported"] is True
+            async with panel.ws_connect("/api/accounts/silpo/login") as socket:
+                await run(clock, challenge_frame(socket))
+                assert not callback.done()
+                assert len(fake.tokens) == token_count
+                await click(socket, *POINT)
+
+                async def result():
+                    assert await callback == 200
+                    while (message := await socket.receive()).type == WSMsgType.BINARY:
+                        pass
+                    return message.json()
+
+                status = await run(clock, result())
+                expected = {"foreign-state": "idle", "other-account": "logout_first",
+                            "missing-phone": "logout_first"}.get(scenario, "connected")
+                assert status == {"status": expected}
+
+            after = await account(panel)
+            if scenario == "foreign-state":
+                assert not fake.tokens
+                assert after == before
+                return
+            assert fake.tokens[-1]["grant_type"] == "authorization_code"
+            assert fake.tokens[-1]["redirect_uri"] == CALLBACK_URL
+            assert fake.calls[call_count:] == [(PROFILE, {})]
+            current = await app[ACCOUNTS].get_secret("silpo")
+            if scenario in ("other-account", "missing-phone"):
+                assert after == before
+                assert current == previous
+                assert [grant["token"] for grant in fake.revocations] == ["fixture-refresh-2"]
+            else:
+                assert (after["state"], after["label"]) == ("connected", "+380•••••12")
+                assert current["access_token"] == f"fixture-access-{token_count + 1}"
 
 
 async def cart_request(client, method, path="", *, status=200, chain="silpo", **kwargs):
@@ -374,7 +472,7 @@ async def test_login_pkce_profile_and_revoke(shop, clock):
     await run(clock, client.app[SILPO_OAUTH].begin())
     assert len(fake.registration) == 1
     assert (await run(clock, client.delete("/api/accounts/silpo"))).status == 200
-    assert fake.revocations[0]["token"] == "fixture-refresh"
+    assert fake.revocations[0]["token"] == "fixture-refresh-1"
     assert (await account(client))["state"] == "needs_login"
 
 
