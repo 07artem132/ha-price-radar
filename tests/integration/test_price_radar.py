@@ -1387,6 +1387,54 @@ async def test_discount_options_reject_a_stale_form_until_resubmitted(hass, addo
     assert "min_real_discount" not in entry.options
 
 
+async def test_recipe_options_share_revision_and_keep_sensor_local(hass, addon):
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["values"]["recipe_servings"] = 6
+    addon.policy["global"]["recipe_servings"] = {"value": 6, "source": "ha_global"}
+    addon.policy["recipe_private"] = {
+        "recipe_sites": {"count": 2, "source": "ha_global", "host": "private.example"},
+        "recipe_have_by_default": {"count": True, "source": "ha_global"},
+        "recipe_measure_overrides": {"count": 7, "source": "ha_chain"},
+    }
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+
+    async def recipe_option(step):
+        menu = await open_options(hass, "settings")
+        menu = await select_step(hass, menu, next_step_id="recipes")
+        return await select_step(hass, menu, next_step_id=step)
+
+    form = await recipe_option("recipe_servings")
+    assert form["description_placeholders"]["current"] == "6"
+    form = await select_step(hass, form, recipe_servings=6.5, inherit=False)
+    assert form["errors"] == {"recipe_servings": "invalid_recipe_value"}
+    assert not addon.policy_changes
+    addon.policy = {**addon.policy, "revision": addon.policy["revision"] + 1}
+    form = await select_step(hass, form, inherit=True)
+    assert form["errors"] == {"base": "stale_settings"}
+    assert addon.policy_changes == [{"recipe_servings": None}]
+    assert (await select_step(hass, form, inherit=True))["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes == [{"recipe_servings": None}] * 2
+    assert "recipe_servings" not in entry.options
+
+    form = await recipe_option("recipe_panel")
+    assert form["description_placeholders"]["panel_url"] == "/app/local_price_radar/recipe-settings"
+    form = await recipe_option("recipe_sensor")
+    assert (await select_step(hass, form, recipe_sensor=True))["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options["recipe_sensor"] is True
+    assert addon.policy_changes == [{"recipe_servings": None}] * 2
+    diagnostics = importlib.import_module("custom_components.price_radar.diagnostics")
+    result = await diagnostics.async_get_config_entry_diagnostics(hass, entry)
+    assert result["local"]["recipe_sensor"] == {"value": True, "source": "ha_global"}
+    assert result["addon"]["recipe_private"] == {"recipe_sites": {"count": 2, "source": "ha_global"}}
+    assert "private.example" not in str(result)
+
+    addon.policy = None
+    form = await recipe_option("recipe_servings")
+    assert form["errors"] == {"base": "unsupported_settings"}
+    assert addon.policy_changes == [{"recipe_servings": None}] * 2
+
+
 async def test_modern_addon_keeps_chain_radius_out_of_ha_options(hass, addon):
     addon.policy = golden("settings-policy")["policy"]
     addon.stores["stores"][0]["chain"] = "metro"

@@ -10,7 +10,12 @@
     "pickup_plan_value": {"options": {
       "cheapest": "Cheapest", "deals_first": "Deals first", "unlimited": "Unlimited"
     }},
-    "account_sync_mode": {"options": {"inherit": "Inherit", "interval": "Set interval", "off": "Off"}}
+    "account_sync_mode": {"options": {"inherit": "Inherit", "interval": "Set interval", "off": "Off"}},
+    "recipe_value": {"options": {
+      "on": "On", "off": "Off",
+      "checkout": "Checkout total", "unit_with_pantry": "Unit cost with pantry",
+      "inherit_chains": "All active chains", "no_chains": "No chains"
+    }}
   },
   "config": {
     "flow_title": "{name}",
@@ -124,7 +129,73 @@
         "title": "Price Radar settings",
         "menu_options": {"scanning": "Scanning", "discounts": "Discount analysis", "pickup_plan": "Pickup plan",
                          "notifications": "Notifications", "retention": "Retention", "account_settings": "Accounts",
-                         "reset_settings": "Reset to defaults", "settings_back": "Back to the main menu"}
+                         "recipes": "Recipes", "reset_settings": "Reset to defaults",
+                         "settings_back": "Back to the main menu"}
+      },
+      "recipes": {
+        "title": "Recipes",
+        "menu_options": {
+          "recipes_enabled": "Enable recipes", "recipe_robots_ttl_hours": "Robots.txt cache lifetime",
+          "recipe_sitemap_refresh_days": "Sitemap cache lifetime", "recipe_servings": "Default servings",
+          "recipe_suggestion_count": "Number of suggestions", "recipe_round_packages": "Round up to whole packages",
+          "recipe_criterion": "Price comparison criterion", "recipe_chains": "Retail chains",
+          "recipe_pantry_enabled": "Use pantry", "recipe_sensor": "Home Assistant recipe sensor",
+          "recipe_panel": "Sites, pantry defaults, and conversions", "settings": "Back to settings"
+        }
+      },
+      "recipes_enabled": {
+        "title": "Enable recipes",
+        "description": "Current value: {current} ({source}). You can still edit these settings when recipes are disabled.",
+        "data": {"recipes_enabled": "Enable recipes", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_robots_ttl_hours": {
+        "title": "Robots.txt cache lifetime",
+        "description": "Current value: {current} ({source}). Enter 1–24 hours from the last successful read.",
+        "data": {"recipe_robots_ttl_hours": "Cache lifetime (hours)", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_sitemap_refresh_days": {
+        "title": "Sitemap cache lifetime",
+        "description": "Current value: {current} ({source}). Enter 1–90 days from the last successful read.",
+        "data": {"recipe_sitemap_refresh_days": "Cache lifetime (days)", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_servings": {
+        "title": "Default servings",
+        "description": "Current value: {current} ({source}). Enter 1–24 servings.",
+        "data": {"recipe_servings": "Servings", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_suggestion_count": {
+        "title": "Number of suggestions",
+        "description": "Current value: {current} ({source}). Enter 1–10 suggestions.",
+        "data": {"recipe_suggestion_count": "Suggestions", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_round_packages": {
+        "title": "Round up to whole packages",
+        "description": "Current value: {current} ({source}).",
+        "data": {"recipe_round_packages": "Round up to whole packages", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_criterion": {
+        "title": "Price comparison criterion",
+        "description": "Current value: {current} ({source}). The unit cost criterion applies only when the pantry is enabled.",
+        "data": {"recipe_criterion": "Criterion", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_chains": {
+        "title": "Retail chains",
+        "description": "Current value: {current} ({source}). An explicit empty selection uses no chains; inheritance uses all active chains unless the add-on sets a subset.",
+        "data": {"recipe_chains": "Retail chains", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_pantry_enabled": {
+        "title": "Use pantry",
+        "description": "Current value: {current} ({source}). Turning the pantry off keeps its contents but excludes them from calculations.",
+        "data": {"recipe_pantry_enabled": "Use pantry", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_sensor": {
+        "title": "Home Assistant recipe sensor",
+        "description": "Enabling the sensor option does not search for or import recipes.",
+        "data": {"recipe_sensor": "Enable recipe sensor"}
+      },
+      "recipe_panel": {
+        "title": "Sites, pantry defaults, and conversions",
+        "description": "[Open recipe settings in the Price Radar panel]({panel_url}) to edit sites, default pantry ingredients, measurement conversions and produce weights."
       },
       "reset_settings": {
         "title": "Reset settings to defaults",
@@ -281,6 +352,7 @@
       "invalid_scan_times": "Enter 1–12 distinct HH:MM times.",
       "invalid_poll_interval": "Enter a whole number from 5 to 120.",
       "invalid_retention_days": "Enter a whole number within this field's limits.",
+      "invalid_recipe_value": "Enter a value of the specified type within the field's limits.",
       "invalid_policy_value": "Enter a value within the stated bounds. Days, candidates, and stores must be whole numbers.",
       "invalid_notify_repeat_days": "Enter a whole number from 1 to 30.",
       "invalid_account_sync_days": "Enter a whole number from 1 to 30.",

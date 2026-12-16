@@ -195,16 +195,17 @@ const recipeFilter = document.querySelector("#recipes-filter");
 const recipeRetry = document.querySelector("#recipes-retry");
 const recipeLibrary = document.querySelector("#recipe-library");
 const recipeAvailability = document.querySelector("#recipe-availability");
+const recipeSettingsAction = document.querySelector("#recipe-settings-action");
 const recipeSearch = document.querySelector("#recipe-search");
 const recipeQuery = document.querySelector("#recipe-query");
 const recipeSources = document.querySelector("#recipe-sources");
 const searchStatus = document.querySelector("#recipe-search-status");
 const searchResults = document.querySelector("#recipe-results");
 let searchRequest = null;
-let loadingSources = false;
+let sourcesRequest = null;
 let sourceRevisions = new Map();
 let savedRecipes = null;
-let loadingRecipes = false;
+let libraryRequest = null;
 let refreshRecipes = false;
 const recipePaste = document.querySelector("#recipe-paste");
 const recipeUrl = document.querySelector("#recipe-url");
@@ -457,24 +458,26 @@ function filterRecipes() {
 }
 
 async function loadRecipes() {
-  if (loadingRecipes) {
+  if (libraryRequest) {
     refreshRecipes = true;
     return;
   }
-  loadingRecipes = true;
+  const request = new AbortController();
+  libraryRequest = request;
   savedRecipes = null;
   recipeRetry.hidden = true;
   recipeList.replaceChildren();
   recipeStatus.textContent = "Завантаження…";
   try {
-    const response = await fetch("recipes", {cache: "no-store"});
+    const response = await fetch("recipes", {cache: "no-store", signal: request.signal});
+    if (request !== libraryRequest) return;
     if (response.status === 403) {
       disableRecipes();
       return;
     }
     if (!response.ok) throw new Error();
     const rows = await response.json();
-    if (recipeLibrary.hidden) return;
+    if (request !== libraryRequest || recipeLibrary.hidden) return;
     savedRecipes = rows.map(row => {
       const item = recipeCard(row);
       const details = recipeElement("div");
@@ -485,13 +488,16 @@ async function loadRecipes() {
     });
     filterRecipes();
   } catch {
+    if (request !== libraryRequest) return;
     recipeStatus.textContent = "Не вдалося прочитати збережені рецепти.";
     recipeRetry.hidden = false;
   } finally {
-    loadingRecipes = false;
-    if (refreshRecipes) {
-      refreshRecipes = false;
-      if (!recipeLibrary.hidden) void loadRecipes();
+    if (request === libraryRequest) {
+      libraryRequest = null;
+      if (refreshRecipes) {
+        refreshRecipes = false;
+        if (!recipeLibrary.hidden) void loadRecipes();
+      }
     }
   }
 }
@@ -504,9 +510,19 @@ function clearSearch() {
   searchResults.replaceChildren();
 }
 
+function hideRecipeLibrary() {
+  libraryRequest?.abort();
+  libraryRequest = null;
+  refreshRecipes = false;
+  savedRecipes = null;
+  recipeLibrary.hidden = true;
+  recipeList.replaceChildren();
+}
+
 function disableRecipes() {
   recipeAvailability.textContent = "Рецепти вимкнено";
-  recipeLibrary.hidden = true;
+  recipeSettingsAction.hidden = false;
+  hideRecipeLibrary();
   recipeSearch.hidden = true;
   recipePaste.hidden = true;
   recipeUrl.value = "";
@@ -514,8 +530,6 @@ function disableRecipes() {
   recipeQuery.value = "";
   recipeSources.querySelectorAll("label").forEach(label => label.remove());
   sourceRevisions.clear();
-  savedRecipes = null;
-  recipeList.replaceChildren();
   clearSearch();
 }
 
@@ -524,18 +538,19 @@ function selectedRecipeSources() {
 }
 
 async function loadRecipeSources() {
-  if (loadingSources) return;
-  loadingSources = true;
+  if (sourcesRequest) return;
+  const request = new AbortController();
+  sourcesRequest = request;
   try {
-    const response = await fetch("recipes/sources", {cache: "no-store"});
+    const response = await fetch("recipes/sources", {cache: "no-store", signal: request.signal});
     if (!response.ok) throw new Error();
     const {enabled, sources} = await response.json();
+    if (request !== sourcesRequest) return;
     if (!enabled) {
       disableRecipes();
       return;
     }
     recipeLibrary.hidden = false;
-    const selected = new Set(selectedRecipeSources());
     const active = sources.filter(source => source.enabled);
     const revisions = new Map(active.map(site => [site.source, site.revision]));
     const policyChanged = host => sourceRevisions.get(host) !== revisions.get(host);
@@ -543,27 +558,33 @@ async function loadRecipeSources() {
       void loadRecipes();
     }
     if (activePreview && policyChanged(activePreview.source)) closeRecipePreview();
-    sourceRevisions = revisions;
-    recipeSources.querySelectorAll("label").forEach(label => label.remove());
-    for (const {source, name} of active) {
-      const label = document.createElement("label");
-      const input = document.createElement("input");
-      input.type = "checkbox";
-      input.value = source;
-      input.checked = selected.has(source);
-      label.append(input, ` ${name} (${source})`);
-      recipeSources.append(label);
-    }
-    recipeSearch.hidden = recipePaste.hidden = active.length === 0;
-    recipeAvailability.textContent = active.length ? "" : sources.length ? "Увімкніть сайт" : "Додайте сайт";
-    if (active.length === 0 || searchRequest?.sources.some(host => !revisions.has(host)) ||
-        [...searchResults.children].some(group => !revisions.has(group.dataset.source))) {
+    if (active.length === 0 || searchRequest?.sources.some(policyChanged) ||
+        [...searchResults.children].some(group => policyChanged(group.dataset.source))) {
       clearSearch();
     }
+    sourceRevisions = revisions;
+    const labels = recipeSources.querySelectorAll("label");
+    if (labels.length !== active.length || active.some(({source, name}, index) =>
+      labels[index].firstChild.value !== source || labels[index].textContent !== ` ${name} (${source})`)) {
+      const selected = new Set(selectedRecipeSources());
+      labels.forEach(label => label.remove());
+      for (const {source, name} of active) {
+        const label = document.createElement("label");
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = source;
+        input.checked = selected.has(source);
+        label.append(input, ` ${name} (${source})`);
+        recipeSources.append(label);
+      }
+    }
+    recipeSearch.hidden = recipePaste.hidden = active.length === 0;
+    recipeSettingsAction.hidden = !recipeSearch.hidden;
+    recipeAvailability.textContent = active.length ? "" : sources.length ? "Увімкніть сайт" : "Додайте сайт";
   } catch {
-    recipeAvailability.textContent = "Не вдалося прочитати налаштування сайтів.";
+    if (request === sourcesRequest) recipeAvailability.textContent = "Не вдалося прочитати налаштування сайтів.";
   } finally {
-    loadingSources = false;
+    if (request === sourcesRequest) sourcesRequest = null;
   }
 }
 
@@ -677,7 +698,283 @@ recipeSearch.addEventListener("submit", async event => {
   }
 });
 
+const recipeSettingsSection = document.querySelector("#recipe-settings");
+const recipeSettingsTitle = document.querySelector("#recipe-settings-title");
+const recipeSettingsForm = document.querySelector("#recipe-settings-form");
+const recipeSettingsOpen = document.querySelector("#recipe-settings-open");
+const recipeSettingsBack = document.querySelector("#recipe-settings-back");
+const recipeSettingsStatus = document.querySelector("#recipe-settings-status");
+const recipeSettingsError = document.querySelector("#recipe-settings-error");
+const recipeSettingsReload = document.querySelector("#recipe-settings-reload");
+const recipeSettingsSave = document.querySelector("#recipe-settings-save");
+const recipeSettingsReset = document.querySelector("#recipe-settings-reset");
+const recipeBuiltinSites = document.querySelector("#recipe-setting-builtins");
+const recipeCustomSites = document.querySelector("#recipe-setting-custom-sites");
+const recipeSettingsSchema = 1;
+const recipeSettingsFields = new Map();
+let recipeSettingsRequest = null;
+let recipeSettingsSnapshot = null;
+let recipeSettingsSaving = false;
+let recipeSettingsStale = false;
+let recipeSettingsTrigger = null;
+
+for (const group of recipeSettingsForm.querySelectorAll("[data-recipe-setting]")) {
+  const key = group.dataset.recipeSetting;
+  const control = group.querySelector("[data-value]") ?? recipeCustomSites;
+  const inherit = document.createElement("input");
+  inherit.type = "checkbox";
+  inherit.id = `${control.id}-inherit`;
+  const label = document.createElement("label");
+  label.append(inherit, " Успадковувати");
+  const source = document.createElement("span");
+  const mode = document.createElement("p");
+  mode.append(label, source);
+  group.append(mode);
+  const field = {group, control, inherit, source, dirty: false};
+  recipeSettingsFields.set(key, field);
+  group.addEventListener("input", event => {
+    if (!event.target.matches("input, select, textarea")) return;
+    if (event.target !== inherit) inherit.checked = false;
+    control.removeAttribute("aria-invalid");
+    field.dirty = true;
+    recipeSettingsStatus.textContent = "Є незбережені зміни.";
+  });
+}
+
+function showRecipeBuiltinSites(builtins, sites) {
+  const configured = new Map(sites.map(site => [site.host, site]));
+  for (const {host, name} of builtins) {
+    const site = configured.get(host);
+    const added = document.createElement("input");
+    added.type = "checkbox";
+    added.dataset.builtinHost = host;
+    added.checked = site !== undefined;
+    const enabled = document.createElement("input");
+    enabled.type = "checkbox";
+    enabled.dataset.builtinEnabled = host;
+    enabled.checked = site?.enabled !== false;
+    enabled.disabled = !added.checked;
+    const addLabel = document.createElement("label");
+    addLabel.append(added, ` Додати ${name} (${host})`);
+    const enabledLabel = document.createElement("label");
+    enabledLabel.append(enabled, " Увімкнено");
+    enabled.setAttribute("aria-label", `Увімкнено: ${name} (${host})`);
+    const row = document.createElement("li");
+    row.append(addLabel, " — ", enabledLabel);
+    added.addEventListener("input", () => { enabled.disabled = !added.checked; });
+    recipeBuiltinSites.append(row);
+    configured.delete(host);
+  }
+  recipeCustomSites.value = JSON.stringify([...configured.values()], null, 2);
+}
+
+function renderRecipeSettings(snapshot) {
+  if (snapshot.schema_version !== recipeSettingsSchema) throw new Error("unsupported_policy_schema");
+  document.querySelector("#recipe-setting-known-chains").textContent = snapshot.chains.join(", ");
+  document.querySelector("#recipe-setting-measure-version").textContent = snapshot.catalogs.measures;
+  document.querySelector("#recipe-setting-weights-version").textContent = snapshot.catalogs.produce_weights;
+  recipeBuiltinSites.replaceChildren();
+  for (const [key, field] of recipeSettingsFields) {
+    const {value, source} = snapshot.effective[key];
+    field.dirty = false;
+    field.inherit.checked = !Object.hasOwn(snapshot.values, key);
+    field.source.textContent = field.inherit.checked
+      ? (source === "addon" ? " — зараз діє значення додатка" : " — зараз діє типове значення")
+      : " — зараз діє власне значення";
+    field.control.removeAttribute("aria-invalid");
+    if (key === "recipe_sites") showRecipeBuiltinSites(snapshot.builtins, value);
+    else if (field.control.type === "checkbox") field.control.checked = value;
+    else if (field.control.dataset.json) field.control.value = JSON.stringify(value, null, 2);
+    else field.control.value = value;
+  }
+  recipeSettingsSnapshot = snapshot;
+}
+
+const recipeSettingsErrors = {
+  invalid_json: "Некоректний запит налаштувань.",
+  invalid_policy: "Некоректний запит налаштувань.",
+  unsupported_policy_schema: "Версія налаштувань не підтримується. Оновіть сторінку.",
+  invalid_policy_revision: "Некоректна версія даних. Відкрийте налаштування знову.",
+  unknown_policy_field: "Це поле не підтримується.",
+  invalid_policy_value: "Значення неприпустиме. Перевірте тип і допустимі межі.",
+  invalid_recipe_sites: "Перевірте формат профілів, унікальність хостів і псевдонімів та ліміт у 16 сайтів.",
+  invalid_recipe_chains: "Укажіть список відомих кодів мереж без повторів.",
+  invalid_recipe_criterion: "Виберіть доступний критерій.",
+  invalid_recipe_pantry: "Перевірте список канонічних назв складників.",
+  invalid_recipe_measures: "Перевірте групи, ключі та значення мір.",
+  invalid_recipe_produce_weights: "Перевірте назви складників і значення маси.",
+};
+
+function setRecipeSettingsError(message, field) {
+  const label = field?.group.querySelector("legend").textContent;
+  recipeSettingsError.textContent = label ? `${label}: ${message}` : message;
+  if (field) {
+    field.control.setAttribute("aria-invalid", "true");
+    field.control.focus();
+  }
+}
+
+async function loadRecipeSettings(notice = "", restoreFocus = null) {
+  recipeSettingsRequest?.abort();
+  const request = new AbortController();
+  recipeSettingsRequest = request;
+  recipeSettingsSnapshot = null;
+  recipeSettingsStale = false;
+  lockRecipeSettings(false);
+  recipeSettingsForm.hidden = true;
+  recipeSettingsReload.hidden = true;
+  recipeSettingsError.textContent = "";
+  recipeSettingsStatus.textContent = notice ? `${notice} Оновлення…` : "Завантаження налаштувань…";
+  recipeSettingsSection.setAttribute("aria-busy", "true");
+  try {
+    const response = await fetch("recipes/settings", {mode: "same-origin", cache: "no-store", signal: request.signal});
+    if (!response.ok) throw new Error();
+    const snapshot = await response.json();
+    if (request !== recipeSettingsRequest) return;
+    renderRecipeSettings(snapshot);
+    recipeSettingsForm.hidden = false;
+    if (restoreFocus && document.activeElement === document.body) restoreFocus.focus();
+  } catch (error) {
+    if (request !== recipeSettingsRequest) return;
+    const message = error.message === "unsupported_policy_schema" ? recipeSettingsErrors.unsupported_policy_schema
+      : "Не вдалося прочитати налаштування рецептів.";
+    setRecipeSettingsError(message);
+    recipeSettingsReload.hidden = false;
+    if (restoreFocus && document.activeElement === document.body) recipeSettingsReload.focus();
+  } finally {
+    if (request === recipeSettingsRequest) {
+      recipeSettingsRequest = null;
+      recipeSettingsSection.removeAttribute("aria-busy");
+      recipeSettingsStatus.textContent = notice;
+    }
+  }
+}
+
+function readSettingJson(control, kind, nullable = false) {
+  let parsed;
+  try {
+    parsed = JSON.parse(control.value);
+  } catch {
+    throw new Error("Некоректний JSON. Перевірте лапки, коми та дужки.");
+  }
+  if (nullable && parsed === null) return parsed;
+  if (kind === "array" ? !Array.isArray(parsed) : parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(kind === "array" ? "Потрібен масив JSON у квадратних дужках." : "Потрібен об’єкт JSON у фігурних дужках.");
+  }
+  return parsed;
+}
+
+function readRecipeSetting(key, control) {
+  if (key === "recipe_sites") {
+    const custom = readSettingJson(control, "array");
+    const sites = [];
+    const builtins = new Set();
+    for (const added of recipeBuiltinSites.querySelectorAll("[data-builtin-host]")) {
+      const host = added.dataset.builtinHost;
+      builtins.add(host);
+      if (added.checked) sites.push({host, enabled: added.closest("li").querySelector("[data-builtin-enabled]").checked});
+    }
+    if (custom.some(site => builtins.has(site?.host))) {
+      throw new Error("Готові профілі додаються прапорцями, а не через JSON.");
+    }
+    return sites.concat(custom);
+  }
+  if (control.dataset.json) return readSettingJson(control, control.dataset.json, key === "recipe_chains");
+  if (control.type === "checkbox") return control.checked;
+  if (control.type === "number") {
+    if (!control.validity.valid) throw new Error(`Укажіть ціле число від ${control.min} до ${control.max}.`);
+    return control.valueAsNumber;
+  }
+  return control.value;
+}
+
+function refreshRecipePane() {
+  sourcesRequest?.abort();
+  sourcesRequest = null;
+  hideRecipeLibrary();
+  clearSearch();
+  closeRecipePreview();
+  recipeSearch.hidden = recipePaste.hidden = true;
+  recipeSettingsAction.hidden = true;
+  recipeAvailability.textContent = "Оновлення…";
+  void loadRecipeSources();
+}
+
+function lockRecipeSettings(locked) {
+  recipeSettingsSaving = locked;
+  for (const {group} of recipeSettingsFields.values()) group.disabled = locked;
+  recipeSettingsSave.disabled = locked || recipeSettingsStale;
+  recipeSettingsReset.disabled = locked || recipeSettingsStale;
+  recipeSettingsForm.setAttribute("aria-busy", String(locked));
+}
+
+async function saveRecipeSettings(values, reset, trigger) {
+  const {revision} = recipeSettingsSnapshot;
+  lockRecipeSettings(true);
+  recipeSettingsStatus.textContent = reset ? "Скидання…" : "Збереження…";
+  recipeSettingsError.textContent = "";
+  let notice = "";
+  let fieldError;
+  let requestError;
+  try {
+    const response = await fetch("recipes/settings", {
+      method: "POST", mode: "same-origin", headers: {"Content-Type": "application/json"}, cache: "no-store",
+      body: JSON.stringify(reset ? {schema_version: recipeSettingsSchema, revision, values, reset: true}
+        : {schema_version: recipeSettingsSchema, revision, values}),
+    });
+    if (response.status === 409) {
+      recipeSettingsStale = true;
+      refreshRecipePane();
+    } else if (response.ok) {
+      notice = reset ? "Налаштування скинуто." : "Налаштування збережено.";
+      refreshRecipePane();
+    } else {
+      const result = await response.json();
+      fieldError = recipeSettingsFields.get(result.field);
+      if (Object.hasOwn(recipeSettingsErrors, result.error)) requestError = recipeSettingsErrors[result.error];
+      else if (fieldError && result.error === `invalid_${result.field}`) requestError = recipeSettingsErrors.invalid_policy_value;
+      else throw new Error();
+    }
+  } catch {
+    requestError = "Не вдалося зберегти налаштування рецептів. Спробуйте ще раз.";
+  } finally {
+    lockRecipeSettings(false);
+  }
+  if (recipeSettingsSection.hidden) return;
+  recipeSettingsStatus.textContent = "";
+  if (notice) {
+    await loadRecipeSettings(notice, trigger);
+  } else if (recipeSettingsStale) {
+    setRecipeSettingsError("Налаштування вже змінено в іншому місці. Ваші правки не збережено. Завантажте актуальні значення, перш ніж продовжити.");
+    recipeSettingsReload.hidden = false;
+    recipeSettingsReload.focus();
+  } else {
+    setRecipeSettingsError(requestError, fieldError);
+    if (!fieldError && document.activeElement === document.body) trigger.focus();
+  }
+}
+
+function openRecipeSettings(event) {
+  recipeSettingsTrigger = event?.currentTarget ?? recipeSettingsOpen;
+  clearSearch();
+  accountSection.hidden = true;
+  recipeSection.hidden = true;
+  showAccounts.setAttribute("aria-pressed", "false");
+  showRecipes.setAttribute("aria-pressed", "true");
+  recipeSettingsSection.hidden = false;
+  if (location.hash !== "#recipe-settings") history.replaceState(null, "", "#recipe-settings");
+  recipeSettingsTitle.focus();
+  if (!recipeSettingsSaving) void loadRecipeSettings();
+}
+
 function selectRecipes(selected) {
+  if (location.hash === "#recipe-settings") history.replaceState(null, "", location.pathname + location.search);
+  if (!recipeSettingsSection.hidden) {
+    recipeSettingsSection.hidden = true;
+    recipeSettingsRequest?.abort();
+    recipeSettingsRequest = null;
+    recipeSettingsSection.removeAttribute("aria-busy");
+  }
   accountSection.hidden = selected;
   recipeSection.hidden = !selected;
   showAccounts.setAttribute("aria-pressed", String(!selected));
@@ -687,6 +984,48 @@ function selectRecipes(selected) {
 
 showAccounts.addEventListener("click", () => selectRecipes(false));
 showRecipes.addEventListener("click", () => selectRecipes(true));
+recipeSettingsOpen.addEventListener("click", openRecipeSettings);
+recipeSettingsAction.addEventListener("click", openRecipeSettings);
+recipeSettingsBack.addEventListener("click", () => {
+  selectRecipes(true);
+  (recipeSettingsTrigger?.hidden ? recipeSettingsOpen : recipeSettingsTrigger).focus();
+});
+recipeSettingsReload.addEventListener("click", () => {
+  if (recipeSettingsStale && !window.confirm("Завантажити актуальні налаштування й відкинути незбережені правки?")) return;
+  recipeSettingsTitle.focus();
+  void loadRecipeSettings();
+});
+recipeSettingsForm.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!recipeSettingsSnapshot || recipeSettingsSaving || recipeSettingsStale) return;
+  const values = {};
+  const previous = recipeSettingsSnapshot.values;
+  recipeSettingsError.textContent = "";
+  for (const [key, field] of recipeSettingsFields) {
+    if (!field.dirty) continue;
+    if (field.inherit.checked) {
+      if (Object.hasOwn(previous, key)) values[key] = null;
+    } else {
+      try {
+        const value = readRecipeSetting(key, field.control);
+        if (value === null ? Object.hasOwn(previous, key) : JSON.stringify(previous[key]) !== JSON.stringify(value)) {
+          values[key] = value;
+        }
+      } catch (error) {
+        setRecipeSettingsError(error.message, field);
+        return;
+      }
+    }
+  }
+  if (Object.keys(values).length) void saveRecipeSettings(values, false, recipeSettingsSave);
+  else recipeSettingsStatus.textContent = "Немає змін для збереження.";
+});
+recipeSettingsReset.addEventListener("click", () => {
+  if (!recipeSettingsSnapshot || recipeSettingsSaving || recipeSettingsStale) return;
+  if (window.confirm("Скинути всі налаштування рецептів і відкинути незбережені правки? Бібліотека й запаси залишаться.")) {
+    void saveRecipeSettings({}, true, recipeSettingsReset);
+  }
+});
 recipeFilter.addEventListener("input", filterRecipes);
 recipeRetry.addEventListener("click", () => void loadRecipes());
 window.addEventListener("focus", () => {
@@ -701,3 +1040,19 @@ window.addEventListener("pagehide", () => {
   clearSearch();
   closeRecipePreview();
 });
+window.addEventListener("hashchange", () => {
+  if (location.hash === "#recipe-settings") openRecipeSettings();
+});
+if (location.hash === "#recipe-settings") {
+  openRecipeSettings();
+} else if (window.parent !== window) {
+  let recipeSettingsRoute = false;
+  window.addEventListener("message", event => {
+    if (event.source !== window.parent || event.origin !== location.origin ||
+        event.data?.type !== "home-assistant/properties") return;
+    const selected = event.data.route?.path === "/recipe-settings";
+    if (selected && !recipeSettingsRoute && recipeSettingsSection.hidden) openRecipeSettings();
+    recipeSettingsRoute = selected;
+  });
+  window.parent.postMessage({type: "home-assistant/subscribe-properties"}, location.origin);
+}

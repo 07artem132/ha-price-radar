@@ -7,6 +7,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from yarl import URL
 
+from .settings import RECIPE_POLICY_FIELDS
+
 
 class AddonError(Exception):
     """Add-on недоступний або повернув некоректну відповідь."""
@@ -103,7 +105,9 @@ class AddonClient:
         expected = {key: value for key, value in expected.items() if value is not None}
         confirmed = await self._submit_policy(policy, changes, confirm_retention=confirm_retention)
         actual = {key: value for key, value in intended(confirmed).items() if value is not None}
-        if confirmed["revision"] < policy["revision"] or actual != expected:
+        if (confirmed["revision"] < policy["revision"] or actual != expected
+                or any(key in RECIPE_POLICY_FIELDS and key in actual and not RECIPE_POLICY_FIELDS[key].accepts(actual[key])
+                       for key in changes)):
             raise AddonError("unconfirmed_settings")
         return confirmed
 
