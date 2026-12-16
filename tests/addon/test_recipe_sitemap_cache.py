@@ -78,6 +78,29 @@ async def test_index_refresh_retains_unchanged_sections_and_prunes_only_removed(
     assert not browser.requests
 
 
+async def test_direct_map_honors_index_lastmod_and_survives_removal_from_index(recipe_panel, clock):
+    responses = {ROBOTS: robots(INDEX, FIRST), INDEX: index((FIRST, "2025-01-10"), (SECOND, "2025-01-12")),
+                 FIRST: HttpResponse(200, sitemap(1), XML), SECOND: HttpResponse(200, sitemap(2), XML)}
+    replay = ReplayTransport(responses)
+    _, panel, _ = await recipe_panel(replay, settings=settings)
+    assert len((await search(clock, panel))["results"]) == 2
+    await search(clock, panel)  # Зафіксувати початкове значення lastmod з прочитаного індексу.
+    calls = len(replay.requests)
+
+    clock.advance(timedelta(days=1))
+    responses[INDEX] = index((FIRST, "2025-01-19"))
+    responses[FIRST] = HttpResponse(200, sitemap(3), XML)
+    result = await search(clock, panel)
+    assert [row["url"] for row in result["results"]] == [ROOT + "/recipes/3-borshch"]
+    assert replay.requests[calls:] == [ROBOTS, INDEX, FIRST]
+
+    clock.advance(timedelta(days=1))
+    responses[INDEX] = index()
+    result = await search(clock, panel)
+    assert [row["url"] for row in result["results"]] == [ROOT + "/recipes/3-borshch"]
+    assert replay.requests[calls + 3:] == [ROBOTS, INDEX]
+
+
 @pytest.mark.parametrize("broken", ["gzip", "xml", "truncated-gzip", "waf"])
 async def test_failed_stream_stops_and_preserves_the_last_good_section(recipe_panel, clock, broken):
     responses = {ROBOTS: robots(FIRST), FIRST: HttpResponse(200, sitemap(1), XML)}

@@ -24,6 +24,8 @@ _INDEX_TTL = timedelta(days=1)
 
 
 def _next_window(now: datetime, rules: RobotsRules) -> datetime | None:
+    if not rules.visit_times:
+        return None
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     minute = now.hour * 60 + now.minute
     upcoming = []
@@ -263,6 +265,7 @@ class SitemapJobs:
         now = self._clock.now()
         best = priority = None
         indexes = []
+        excluded = list(attempted)
 
         def consider(candidate: SitemapTarget):
             nonlocal best, priority
@@ -273,6 +276,7 @@ class SitemapJobs:
         for url, target in declared.items():
             row = metadata.get(url)
             if row is not None and row["kind"] == "sitemapindex":
+                excluded.append(url)
                 if row["declarations"] == digest and now - row["read_at"] < _INDEX_TTL:
                     indexes.append(row["id"])
                     continue
@@ -281,8 +285,11 @@ class SitemapJobs:
             if url not in attempted:
                 consider(SitemapTarget(target, None, 0))
         async for url, lastmod in self._cache.stale_sections(
-            profile.source.host, profile.revision, indexes, [*declared, *attempted], now - refresh,
+            profile.source.host, profile.revision, indexes, excluded, now - refresh,
         ):
-            target = validate_recipe_url(url, profile.source, profile.sitemap_policy)
-            consider(SitemapTarget(target, lastmod, 1))
+            if (direct := declared.get(url)) is not None:
+                consider(SitemapTarget(direct, lastmod, 0))
+            else:
+                target = validate_recipe_url(url, profile.source, profile.sitemap_policy)
+                consider(SitemapTarget(target, lastmod, 1))
         return best
