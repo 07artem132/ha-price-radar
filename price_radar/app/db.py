@@ -307,8 +307,8 @@ class Database:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'discovery'") or {}
 
-    async def settings_state(self) -> tuple[dict, dict]:
-        async with self._connection() as connection:
+    async def settings_state(self, *, initializing: bool = False) -> tuple[dict, dict]:
+        async with (self.acquire() if initializing else self._connection()) as connection:
             return await self._settings_state(connection)
 
     @staticmethod

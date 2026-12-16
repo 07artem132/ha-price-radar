@@ -19,13 +19,13 @@ from .client import AddonClient, AddonError, AddonResponseError, addon_url, asyn
 from .const import (
     CONF_CHAINS, CONF_CITY_OVERRIDE, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_REPEAT_DAYS, CONF_NOTIFY_TARGET,
     CONF_PICKUP_TODO_ENTITY, CONF_POLL_INTERVAL, CONF_QUIET_HOURS, CONF_RADIUS_KM, CONF_RADIUS_OVERRIDES,
-    CONF_STORE_OVERRIDES, CONF_TODO_ENTITY, DEFAULT_NOTIFY_REPEAT_DAYS, DEFAULT_POLL_MINUTES, DEFAULT_QUIET_HOURS,
-    DEFAULT_SETTINGS, DISCOVERY_OPTIONS, DOMAIN, MAX_NOTIFY_REPEAT_DAYS, NAME,
+    CONF_RECIPE_SENSOR, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY, DEFAULT_NOTIFY_REPEAT_DAYS, DEFAULT_POLL_MINUTES,
+    DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DISCOVERY_OPTIONS, DOMAIN, MAX_NOTIFY_REPEAT_DAYS, NAME,
 )
 from .notifications import default_notify_target
 from .settings import (
-    ADDON_FIELDS, LOCAL_FIELDS, RETENTION_LIMITS as _RETENTION_LIMITS, chain_rows, effective_rows,
-    local_settings, pending_days,
+    ADDON_FIELDS, CHAINS, LOCAL_FIELDS, RECIPE_CRITERIA, RECIPE_INTEGER_LIMITS, RECIPE_POLICY_FIELDS,
+    RETENTION_LIMITS as _RETENTION_LIMITS, chain_rows, effective_rows, local_settings, pending_days,
 )
 
 
@@ -162,6 +162,7 @@ SETTINGS_GROUPS = {
     "notifications": (),
     "retention": (),
     "account_settings": ("account_sync_global", "account_sync_chain", "accounts"),
+    "recipes": (*RECIPE_POLICY_FIELDS, CONF_RECIPE_SENSOR, "recipe_panel"),
 }
 _POLICY_NUMBERS = {
     "min_real_discount": (0, 100, "any", "%"),
@@ -187,6 +188,20 @@ def _days_selector(maximum: int) -> selector.NumberSelector:
 
 def _whole_days(value: object, maximum: int) -> bool:
     return type(value) in (int, float) and 1 <= value <= maximum and int(value) == value
+
+
+def _recipe_display(key, value, selectors):
+    if type(value) is bool:
+        label = "on" if value else "off"
+    elif key == "recipe_chains":
+        if value:
+            return ", ".join(value)
+        label = "inherit_chains" if value is None else "no_chains"
+    elif key == "recipe_criterion":
+        label = value
+    else:
+        return str(value)
+    return selectors[f"component.{DOMAIN}.selector.recipe_value.options.{label}"]
 
 
 def _alternatives(watch: dict) -> list[dict]:
@@ -311,6 +326,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         def display(value, *, key):
             if key == CONF_QUIET_HOURS:
                 return f"{value['start']}–{value['end']}"
+            if key == CONF_RECIPE_SENSOR or key in RECIPE_POLICY_FIELDS:
+                return _recipe_display(key, value, selectors)
             if key == "plan_mode" or (key == "plan_max_distance_km" and value is None):
                 return selectors[f"{source_prefix}pickup_plan_value.options.{value or 'unlimited'}"]
             if key == "account_sync_days" and value == "off":
@@ -323,7 +340,7 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         current = local_settings(self._reset_local)
         for key in self._reset_local:
             field = LOCAL_FIELDS[key]
-            step = "poll_interval" if key == CONF_POLL_INTERVAL else field.group
+            step = key if key in (CONF_POLL_INTERVAL, CONF_RECIPE_SENSOR) else field.group
             label = strings.get(f"{prefix}{step}.data.{key}",
                                 strings.get(f"{prefix}{step}.sections.{key}.name", key))
             before = display(current[key]["value"], key=key) if key in current else "—"
@@ -473,6 +490,158 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_pickup_plan(self, user_input=None):
         return self.async_show_menu(step_id="pickup_plan", menu_options=[*_PLAN_STEPS, "settings"])
+
+    async def async_step_recipes(self, user_input=None):
+        return self.async_show_menu(step_id="recipes", menu_options=[*SETTINGS_GROUPS["recipes"], "settings"])
+
+    async def async_step_recipe_panel(self, user_input=None):
+        if user_input is not None:
+            return await self.async_step_recipes()
+        return self.async_show_form(
+            step_id="recipe_panel", description_placeholders={
+                "panel_url": f"{account_panel_url(self.config_entry)}/recipe-settings",
+            },
+        )
+
+    async def async_step_recipe_sensor(self, user_input=None):
+        errors = {}
+        field = LOCAL_FIELDS[CONF_RECIPE_SENSOR]
+        if user_input is not None:
+            value = user_input.get(CONF_RECIPE_SENSOR)
+            if field.accepts(value):
+                return self._save_options(**{CONF_RECIPE_SENSOR: value})
+            errors[CONF_RECIPE_SENSOR] = "invalid_recipe_value"
+        current = local_settings(self.config_entry.options).get(CONF_RECIPE_SENSOR)
+        default = current["value"] if current is not None else field.default
+        return self.async_show_form(
+            step_id=CONF_RECIPE_SENSOR,
+            data_schema=vol.Schema({vol.Required(CONF_RECIPE_SENSOR, default=default): selector.BooleanSelector()}),
+            errors=errors,
+        )
+
+    async def async_step_recipes_enabled(self, user_input=None):
+        return await self._recipe_policy_form("recipes_enabled", user_input)
+
+    async def async_step_recipe_robots_ttl_hours(self, user_input=None):
+        return await self._recipe_policy_form("recipe_robots_ttl_hours", user_input)
+
+    async def async_step_recipe_sitemap_refresh_days(self, user_input=None):
+        return await self._recipe_policy_form("recipe_sitemap_refresh_days", user_input)
+
+    async def async_step_recipe_servings(self, user_input=None):
+        return await self._recipe_policy_form("recipe_servings", user_input)
+
+    async def async_step_recipe_suggestion_count(self, user_input=None):
+        return await self._recipe_policy_form("recipe_suggestion_count", user_input)
+
+    async def async_step_recipe_round_packages(self, user_input=None):
+        return await self._recipe_policy_form("recipe_round_packages", user_input)
+
+    async def async_step_recipe_criterion(self, user_input=None):
+        return await self._recipe_policy_form("recipe_criterion", user_input)
+
+    async def async_step_recipe_chains(self, user_input=None):
+        return await self._recipe_policy_form("recipe_chains", user_input)
+
+    async def async_step_recipe_pantry_enabled(self, user_input=None):
+        return await self._recipe_policy_form("recipe_pantry_enabled", user_input)
+
+    _recipe_policy = None
+
+    async def _recipe_policy_form(self, key, user_input):
+        errors = {}
+        field = RECIPE_POLICY_FIELDS[key]
+        limits = RECIPE_INTEGER_LIMITS.get(key)
+
+        async def read():
+            try:
+                policy = await self._client.async_settings()
+                effective = effective_rows(policy["global"]).get(key)
+                if effective is None:
+                    raise AddonError("unsupported_settings")
+                return key, policy, effective
+            except AddonError as error:
+                unsupported = str(error) == "unsupported_settings" or (
+                    isinstance(error, AddonResponseError) and error.status in (404, 405)
+                )
+                errors.setdefault("base", "unsupported_settings" if unsupported else "cannot_confirm_settings")
+                return None
+
+        previous = self._recipe_policy
+        cached = user_input is not None and previous is not None and previous[0] == key
+        self._recipe_policy = previous if cached else await read()
+        if self._recipe_policy is None:
+            return self.async_show_form(step_id=key, errors=errors,
+                                        description_placeholders={"current": "—", "source": "—"})
+
+        _, policy, effective = self._recipe_policy
+        inherit = policy["values"].get(key) is None
+        suggested = effective["value"]
+        if cached:
+            proposed_inherit = user_input.get("inherit", False)
+            value = user_input.get(key)
+            if (limits is not None and type(value) is float and limits[0] <= value <= limits[1]
+                    and value.is_integer()):
+                value = int(value)
+            if type(proposed_inherit) is not bool:
+                errors["inherit"] = "invalid_recipe_value"
+            else:
+                inherit = proposed_inherit
+                if not inherit and (value is None or not field.accepts(value)):
+                    errors[key] = "invalid_recipe_value"
+                else:
+                    if inherit:
+                        value = None
+                    elif key == "recipe_chains":
+                        value = sorted(value)
+                    try:
+                        await self._client.async_write_policy(policy, {key: value})
+                    except AddonError as error:
+                        status = error.status if isinstance(error, AddonResponseError) else None
+                        if status == 400:
+                            errors[key] = "invalid_recipe_value"
+                        else:
+                            errors["base"] = ("stale_settings" if status == 409 else "unsupported_settings"
+                                              if status in (404, 405) else "cannot_confirm_settings")
+                            self._recipe_policy = await read()
+                            if self._recipe_policy is None:
+                                return self.async_show_form(
+                                    step_id=key, errors=errors,
+                                    description_placeholders={"current": "—", "source": "—"},
+                                )
+                            _, policy, effective = self._recipe_policy
+                            inherit = policy["values"].get(key) is None
+                            suggested = effective["value"]
+                    else:
+                        return self.async_create_entry(data=None)
+
+        strings = await translation.async_get_translations(self.hass, self.hass.config.language, "selector", [DOMAIN])
+        if limits is not None:
+            control = selector.NumberSelector(selector.NumberSelectorConfig(
+                min=limits[0], max=limits[1], step=1, mode=selector.NumberSelectorMode.BOX,
+            ))
+        elif key == "recipe_criterion":
+            control = selector.SelectSelector(selector.SelectSelectorConfig(
+                options=list(RECIPE_CRITERIA), translation_key="recipe_value", mode=selector.SelectSelectorMode.DROPDOWN,
+            ))
+        elif key == "recipe_chains":
+            control = selector.SelectSelector(selector.SelectSelectorConfig(
+                options=sorted(CHAINS), multiple=True, mode=selector.SelectSelectorMode.DROPDOWN,
+            ))
+            if suggested is None:
+                suggested = []
+        else:
+            control = selector.BooleanSelector()
+        fields = vol.Schema({
+            vol.Optional(key, description={"suggested_value": suggested}): control,
+            vol.Optional("inherit", default=inherit): selector.BooleanSelector(),
+        })
+        return self.async_show_form(
+            step_id=key, data_schema=fields, errors=errors, description_placeholders={
+                "current": _recipe_display(key, effective["value"], strings),
+                "source": strings[f"component.{DOMAIN}.selector.settings_source.options.{effective['source']}"],
+            },
+        )
 
     async def async_step_discount_global(self, user_input=None):
         return await self._policy_form("discount_global", "min_real_discount", user_input, legacy=True)

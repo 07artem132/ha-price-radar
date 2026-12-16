@@ -45,6 +45,7 @@ class PolicyField:
     discovery_key: str | None = None
     discovery_overrides: str | None = None
     effective_value: Callable[[Any], Any] = lambda value: value
+    count: Callable[[Any], int] | None = None
 
     @property
     def overrides(self) -> str:
@@ -305,8 +306,14 @@ class PolicyRegistry:
             if shortenings:
                 public_pending = {"revision": pending["revision"], "shortenings": shortenings,
                                   "values": {key: pending["values"][key] for key in shortenings}}
+        recipe_counts = {}
+        for field in self.fields.values():
+            if not field.public and field.group == "recipes" and field.count is not None:
+                effective = self.resolve(field.key, values, discovery)
+                recipe_counts[field.key] = {"count": field.count(effective["value"]), "source": effective["source"]}
         return {
             "schema_version": SCHEMA_VERSION, "revision": policy.get("revision", 0),
+            **({"recipe_private": recipe_counts} if recipe_counts else {}),
             "pending_retention": public_pending,
             "reset": self._reset_preview(values, pending, discovery),
             "values": {key: value for key, value in values.items()
