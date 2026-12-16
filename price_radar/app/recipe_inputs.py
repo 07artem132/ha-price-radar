@@ -81,10 +81,19 @@ class RecipeInputs:
     _keys: tuple[str, ...]
     _chains: tuple[str, ...]
     _queries: tuple[str, ...]
+    coherent: bool = True
 
-    async def is_current(self, database: Database, clock: Clock, *, revision: object) -> bool:
-        if (self.status != "complete" or self.revision != revision or self.valid_until is None
-                or clock.now() >= self.valid_until):
+    @property
+    def expires_at(self) -> datetime:
+        return self.valid_until or self.now + PRICE_AGE
+
+    async def matches_source(self, database: Database, clock: Clock, *, revision: object) -> bool:
+        """Повторний перегляд не потребує повноти збору, але потребує тих самих джерел."""
+        if not self.coherent or self.revision != revision or clock.now() >= self.expires_at:
             return False
         current = await database.recipe_input_revision(self._keys, self._chains, self._queries)
-        return current == self._database_revision and clock.now() < self.valid_until
+        return current == self._database_revision and clock.now() < self.expires_at
+
+    async def is_current(self, database: Database, clock: Clock, *, revision: object) -> bool:
+        return (self.status == "complete" and self.valid_until is not None
+                and await self.matches_source(database, clock, revision=revision))
