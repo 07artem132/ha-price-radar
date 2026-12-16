@@ -12,6 +12,9 @@ from uuid import UUID, uuid4
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
 
+from .accounts import CHAINS
+from .accounts.store import AccountStore
+from .accounts.vault import Vault
 from .analysis import history_summary
 from .browser import BrowserEngine, BrowserTransport
 from .clock import Clock
@@ -34,6 +37,7 @@ from .scheduler import Scheduler
 API_VERSION = 1
 PORT = 8097
 DATABASE = web.AppKey("database", Database)
+ACCOUNTS = web.AppKey("accounts", AccountStore)
 DISCOVERY = web.AppKey("discovery", Discovery)
 MATCHING = web.AppKey("matching", Matching)
 SCHEDULER = web.AppKey("scheduler", Scheduler)
@@ -60,7 +64,7 @@ async def _renders_context(app: web.Application):
 
 
 async def _database_context(app: web.Application):
-    task = asyncio.create_task(app[DATABASE].run())
+    task = asyncio.create_task(app[DATABASE].run(before_ready=app[ACCOUNTS].reconcile_key))
     try:
         yield
     finally:
@@ -110,6 +114,17 @@ async def _health(request: web.Request) -> web.Response:
 async def _chains(request: web.Request) -> web.Response:
     return web.json_response([{"id": chain.id, "name": chain.name}
                               for chain in request.app[DISCOVERY].registry.values()])
+
+
+async def _accounts(request: web.Request) -> web.Response:
+    return web.json_response(await request.app[ACCOUNTS].list())
+
+
+async def _logout_account(request: web.Request) -> web.Response:
+    chain = request.match_info["chain"]
+    if chain not in CHAINS:
+        return web.json_response({"error": "unknown_chain"}, status=404)
+    return web.json_response(await request.app[ACCOUNTS].logout(chain))
 
 
 async def _settings(request: web.Request) -> web.Response:
@@ -552,6 +567,7 @@ def create_app(
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
     database = app[DATABASE] = Database(database_url, clock, schema=schema, migrations=migrations)
+    app[ACCOUNTS] = AccountStore(database, Vault(data_dir / "accounts.key"), clock, data_dir)
     app[RENDERS] = RenderCache(data_dir / "cards", database, clock)
 
     def configure(app: web.Application, transport: Transport, browser: BrowserTransport | None) -> None:
@@ -586,6 +602,8 @@ def create_app(
     app.add_routes([
         web.get("/health", _health),
         web.get("/api/chains", _chains),
+        web.get("/api/accounts", _accounts),
+        web.delete("/api/accounts/{chain}", _logout_account),
         web.post("/api/settings", _settings),
         web.get("/api/stores", _stores),
         web.get("/api/search", _search),
