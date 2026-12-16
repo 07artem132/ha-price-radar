@@ -101,9 +101,37 @@ class AddonClient:
 
         expected = intended(policy) | changes
         expected = {key: value for key, value in expected.items() if value is not None}
+        confirmed = await self._submit_policy(policy, changes, confirm_retention=confirm_retention)
+        actual = {key: value for key, value in intended(confirmed).items() if value is not None}
+        if confirmed["revision"] < policy["revision"] or actual != expected:
+            raise AddonError("unconfirmed_settings")
+        return confirmed
+
+    async def async_reset_policy(self, policy: dict) -> dict:
+        reset = policy["reset"]
+        confirmed = await self._submit_policy(policy, {}, confirm_retention=reset["shortenings"], reset=True)
+        remaining = confirmed.get("reset")
+        if (not isinstance(remaining, dict) or remaining.get("changed") is not False
+                or confirmed["revision"] < policy["revision"] + int(reset["changed"])):
+            raise AddonError("unconfirmed_settings")
+        pending = confirmed.get("pending_retention")
+        for key, target in reset["shortenings"].items():
+            if confirmed["global"].get(key) == reset["global"].get(key):
+                continue  # Скан міг вже застосувати скорочення.
+            if not (isinstance(pending, dict) and isinstance(pending.get("values"), dict)
+                    and isinstance(pending.get("shortenings"), dict)
+                    and key in pending["values"] and pending["values"][key] is None
+                    and pending["shortenings"].get(key) == target):
+                raise AddonError("unconfirmed_settings")
+        return confirmed
+
+    async def _submit_policy(self, policy: dict, changes: dict, *,
+                             confirm_retention: dict | None = None, reset: bool = False) -> dict:
         section = {"schema_version": policy["schema_version"], "revision": policy["revision"], "values": changes}
         if confirm_retention is not None:
             section["confirm_retention"] = confirm_retention
+        if reset:
+            section["reset"] = True
         try:
             await self._request("POST", "/api/settings", payload={"policy": section}, timeout=60)
         except AddonResponseError as error:
@@ -112,11 +140,7 @@ class AddonClient:
         except AddonError:
             # Відповідь могла загубитися після запису; не повторюємо POST.
             pass
-        confirmed = await self.async_settings()
-        actual = {key: value for key, value in intended(confirmed).items() if value is not None}
-        if confirmed["revision"] < policy["revision"] or actual != expected:
-            raise AddonError("unconfirmed_settings")
-        return confirmed
+        return await self.async_settings()
 
     async def async_sync_shopping(self, items: list[dict[str, str | None]]) -> None:
         await self._request("POST", "/api/shopping", payload={"items": items}, expected_status=204)

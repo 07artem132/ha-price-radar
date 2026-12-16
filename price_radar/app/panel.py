@@ -18,6 +18,7 @@ from .db import Database, DatabaseUnavailable
 from .matching import Matching
 from .needs import NeedQuery
 from .payloads import offer_payload, personalize_payload
+from .recipe_library import RecipeLibraryError
 from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError, RecipeSearchSettings
 
 PANEL_PORT = 8099
@@ -66,16 +67,68 @@ def create_panel(
     async def javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "panel.js")
 
+    async def recipe_json(request: web.Request) -> dict:
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            payload = await request.json()
+        except (ValueError, RecursionError, LookupError):
+            raise web.HTTPBadRequest(text="Некоректний запит рецепта") from None
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Некоректний запит рецепта")
+        return payload
+
+    def library():
+        if recipe_search is None:
+            raise web.HTTPForbidden(text="Імпорт рецептів недоступний")
+        return recipe_search.library
+
+    def library_error(error: RecipeLibraryError) -> web.Response:
+        return web.json_response({"message": str(error), **error.details}, status=error.status)
+
     async def recipes(_: web.Request) -> web.Response:
         try:
-            if recipe_search is not None:
-                recipe_search.require_enabled()
-            rows = await database.list_recipes()
-            if recipe_search is not None:
-                recipe_search.require_enabled()
-        except RecipeSearchDisabled:
-            raise web.HTTPForbidden(text="Рецепти вимкнено") from None
-        return web.json_response(rows)
+            return web.json_response(await (database.list_recipes() if recipe_search is None else library().list()))
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
+    async def preview_recipe(request: web.Request) -> web.Response:
+        try:
+            return web.json_response(await library().preview(await recipe_json(request)))
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
+    async def confirm_recipe(request: web.Request) -> web.Response:
+        try:
+            status, recipe = await library().confirm(await recipe_json(request))
+            return web.json_response(recipe, status=status)
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
+    async def recipe_details(request: web.Request) -> web.Response:
+        try:
+            return web.json_response(await library().get(request.match_info["id"]))
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
+    async def delete_recipe(request: web.Request) -> web.Response:
+        try:
+            await library().delete(request.match_info["id"], await recipe_json(request))
+            return web.Response(status=204)
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
+    async def recipe_photo(request: web.Request) -> web.Response:
+        try:
+            if "id" in request.match_info:
+                url = (await library().get(request.match_info["id"]))["photo_url"]
+            else:
+                url = library().preview_photo(request.match_info["preview_id"], request.match_info["dish_key"])
+            if url is None:
+                raise RecipeLibraryError(404, "Фото джерела недоступне")
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+        return web.Response(status=303, headers={"Location": url, "Referrer-Policy": "no-referrer"})
 
     async def recipe_sources(_: web.Request) -> web.Response:
         return web.json_response(recipe_search.catalog() if recipe_search is not None else {
@@ -231,6 +284,12 @@ def create_panel(
         web.post(f"{_RECIPES_PATH}/search", search_recipes),
         web.post(f"{_RECIPES_PATH}/sitemap/cancel", cancel_sitemap),
         web.post(f"{_RECIPES_PATH}/compare", compare_recipe_sku),
+        web.post(f"{_RECIPES_PATH}/import", preview_recipe),
+        web.post(f"{_RECIPES_PATH}/import/confirm", confirm_recipe),
+        web.get(f"{_RECIPES_PATH}/import/{{preview_id}}/{{dish_key}}/photo", recipe_photo, allow_head=False),
+        web.get(f"{_RECIPES_PATH}/{{id}}", recipe_details),
+        web.post(f"{_RECIPES_PATH}/{{id}}/delete", delete_recipe),
+        web.get(f"{_RECIPES_PATH}/{{id}}/photo", recipe_photo, allow_head=False),
         web.get("/api/accounts", accounts),
         web.delete("/api/accounts/{chain}", logout),
         web.get("/api/accounts/{chain}/login", login, allow_head=False),

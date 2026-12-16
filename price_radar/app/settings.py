@@ -31,6 +31,8 @@ def scan_times(value: object) -> list[str]:
 
 @dataclass(frozen=True, slots=True)
 class PolicyField:
+    """Поле add-on’а; public дозволяє сирі й чинні значення у версійному API."""
+
     key: str
     group: str
     parse: Callable[[object], Any]
@@ -164,12 +166,25 @@ class PolicyRegistry:
         self.addon_values = addon_values
         fields = (*fields, *extra_fields)
         self.fields = {field.key: field for field in fields}
-        self._writable = {key: field for field in fields if field.discovery_key is None
-                          for key in ((field.key, field.overrides) if field.per_chain else (field.key,))}
+        writable = [(key, field) for field in fields if field.discovery_key is None
+                    for key in ((field.key, field.overrides) if field.per_chain else (field.key,))]
+        self._writable = dict(writable)
+        if (len(self.fields) != len(fields) or len(self._writable) != len(writable)
+                or any(self.fields.get(key, field) is not field for key, field in writable)):
+            raise ValueError("Повторний ключ політики налаштувань")
+        if any(field.apply == "confirmed_shortening" and not any(field is item for item in RETENTION_FIELDS)
+               for field in fields):
+            raise ValueError("Підтверджені скорочення підтримує лише вбудована політика зберігання")
+
+    def _reset_keys(self, values: dict, pending: dict | None) -> dict:
+        queued = pending["values"] if pending else {}
+        return {key: None for key, field in self._writable.items() if field.resettable
+                and queued.get(key, values.get(key)) is not None}
 
     def patch(self, current: dict, section: object, *, legacy: Mapping[str, Any] | None = None) -> dict:
         required = {"schema_version", "revision", "values"}
-        if not isinstance(section, dict) or not required <= section.keys() <= required | {"confirm_retention"}:
+        allowed = required | {"confirm_retention", "reset"}
+        if not isinstance(section, dict) or not required <= section.keys() <= allowed:
             raise InvalidSettings("invalid_policy", field="policy")
         if type(section["schema_version"]) is not int or section["schema_version"] != SCHEMA_VERSION:
             raise InvalidSettings("unsupported_policy_schema", field="schema_version")
@@ -182,8 +197,12 @@ class PolicyRegistry:
         if not isinstance(update, dict):
             raise InvalidSettings("invalid_policy", field="values")
         previous = current.get("values", {})
-        values = previous.copy()
         pending = current.get("pending_retention")
+        if "reset" in section:
+            if section["reset"] is not True or update or legacy:
+                raise InvalidSettings("invalid_policy", field="reset")
+            update = self._reset_keys(previous, pending)
+        values = previous.copy()
         queued = pending["values"].copy() if pending else {}
         confirmed = pending["shortenings"].copy() if pending else {}
         shortenings = {}
@@ -193,7 +212,7 @@ class PolicyRegistry:
                 raise InvalidSettings("unknown_policy_field", field=key)
             try:
                 if value is None:
-                    if key == field.key and not field.resettable:
+                    if not field.resettable:
                         raise ValueError("policy_not_resettable")
                     values.pop(key, None)
                 elif key == field.key:
@@ -253,12 +272,43 @@ class PolicyRegistry:
             return {"value": self.addon_values[field.key], "source": "addon"}
         return {"value": field.default, "source": "default"}
 
+    def _reset_preview(self, values: dict, pending: dict | None, discovery: dict) -> dict:
+        keys = self._reset_keys(values, pending)
+        target = {key: value for key, value in values.items() if key not in keys} if keys else values
+        global_changes, chains, shortenings = {}, {}, {}
+        private = False
+        for key in keys:
+            field = self._writable[key]
+            if not field.public:
+                private = True
+                continue
+            if key == field.key:
+                projected = self.resolve(key, target, discovery)
+                global_changes[key] = projected
+                if (field.apply == "confirmed_shortening"
+                        and projected["value"] < self.resolve(key, values, discovery)["value"]):
+                    shortenings[key] = projected["value"]
+            else:
+                for slug in values[key]:
+                    chains.setdefault(slug, {})[field.key] = self.resolve(field.key, target, discovery, slug)
+        return {"changed": bool(keys), "private": private, "global": global_changes, "chains": chains,
+                "shortenings": shortenings}
+
     def response(self, policy: dict, discovery: dict) -> dict:
         fields = [field for field in self.fields.values() if field.public]
         values = policy.get("values", {})
+        pending = policy.get("pending_retention")
+        public_pending = None
+        if pending:
+            shortenings = {key: days for key, days in pending["shortenings"].items()
+                           if (field := self.fields.get(key)) is not None and field.public}
+            if shortenings:
+                public_pending = {"revision": pending["revision"], "shortenings": shortenings,
+                                  "values": {key: pending["values"][key] for key in shortenings}}
         return {
             "schema_version": SCHEMA_VERSION, "revision": policy.get("revision", 0),
-            "pending_retention": policy.get("pending_retention"),
+            "pending_retention": public_pending,
+            "reset": self._reset_preview(values, pending, discovery),
             "values": {key: value for key, value in values.items()
                        if (field := self._writable.get(key)) is not None and field.public},
             "global": {field.key: self.resolve(field.key, values, discovery) for field in fields},

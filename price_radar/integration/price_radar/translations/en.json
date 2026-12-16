@@ -124,7 +124,12 @@
         "title": "Price Radar settings",
         "menu_options": {"scanning": "Scanning", "discounts": "Discount analysis", "pickup_plan": "Pickup plan",
                          "notifications": "Notifications", "retention": "Retention", "account_settings": "Accounts",
-                         "settings_back": "Back to the main menu"}
+                         "reset_settings": "Reset to defaults", "settings_back": "Back to the main menu"}
+      },
+      "reset_settings": {
+        "title": "Reset settings to defaults",
+        "description": "**Add-on:** {addon_state}\n\n{addon_changes}\n\n**Home Assistant** (only after the add-on confirms):\n\n{local_changes}\n\n**Already scheduled reductions:**\n\n{pending}\n\n**Permanent reductions to confirm for the next scan:**\n\n{reductions}\n\nDeleted data cannot be restored. Chains, stores, radii, lists, and the notification target are kept.",
+        "data": {"confirm": "Confirm reset and the listed permanent deletions", "back": "Back to settings without saving"}
       },
       "scanning": {
         "title": "Scanning",
@@ -282,7 +287,12 @@
       "unsupported_settings": "This add-on version does not support saving these settings. Update the add-on and try again.",
       "unsupported_account_settings": "Automatic sync settings are unavailable for this add-on version or chain.",
       "stale_settings": "Settings changed in another form. Review the current values and save again.",
-      "cannot_confirm_settings": "Could not confirm the save. Check the add-on connection and try again."
+      "cannot_confirm_settings": "Could not confirm the save. Check the add-on connection and try again.",
+      "reset_local_stale": "The add-on confirmed the reset, but Home Assistant settings changed. Review them again.",
+      "reset_addon_done": "Reset confirmed",
+      "reset_addon_ready": "Current preview",
+      "reset_addon_unknown": "Reset not confirmed; Home Assistant settings are unchanged",
+      "reset_hidden": "- Other policy settings (values not shown)"
     },
     "abort": {
       "cannot_connect": "Could not connect to the Price Radar add-on.",
