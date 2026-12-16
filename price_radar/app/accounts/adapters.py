@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
+from decimal import Decimal
 from typing import Literal, Protocol
 
 from ..receipts import AccountReceipt
@@ -27,8 +28,23 @@ class SyncAdapter(Protocol):
     async def personal_prices(self, product_ids: Sequence[str]) -> list[dict]: ...
 
 
-class AccountAdapter(SyncAdapter, Protocol):
+CartMode = Literal["merge", "replace"]
 
+
+class CartRejected(Exception):
+    def __init__(self, status: int, error: str, **details: object) -> None:
+        super().__init__(error)
+        self.status = status
+        self.payload = {"error": error, **details}
+
+
+class CartAdapter(Protocol):
     async def cart_view(self) -> dict: ...
 
-    async def cart_prepare(self, store: str, items: Sequence[dict], mode: Literal["merge", "replace"] | None) -> dict: ...
+    async def cart_prepare(self, store: str, items: Sequence[dict], mode: CartMode | None) -> dict: ...
+
+    async def cart_apply_bonuses(self, amount: Decimal) -> dict: ...
+
+
+class AccountAdapter(SyncAdapter, CartAdapter, Protocol):
+    pass

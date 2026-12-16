@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 import pytest
 from aiohttp import WSMsgType, web
@@ -25,6 +26,13 @@ ONLINE = "silpo_get_my_online_orders"
 ADD = "silpo_add_cart_products"
 UPDATE = "silpo_update_cart_products"
 UPSERT = "silpo_add_or_update_cart_products"
+VIEW = "silpo_get_my_shopping_cart"
+SLOTS = "silpo_get_time_slots"
+CREATE = "silpo_create_shopping_cart"
+REMOVE = "silpo_remove_cart_products"
+BONUSES = "silpo_apply_cart_bonuses"
+CHECKOUT = "silpo_checkout"
+CHECKOUT_URL = "https://silpo.ua/checkout"
 
 
 class Shop:
@@ -48,6 +56,65 @@ class Shop:
         self.keep_stream_open = asyncio.Event()
         self.stream_response_sent = asyncio.Event()
         self.hold_stream = False
+        self.cart = None
+        self.prices = {"101": 80, "102": 160, "103": 120, "104": 200, "900": 25}
+        self.sold_out = set()
+        self.slots = []
+        self.applied = 0
+
+    def cart_tools(self, *, split=False, bonuses=True):
+        self.tools.update({
+            VIEW: [], SLOTS: ["branchId", "deliveryType"], CREATE: ["branchId", "deliveryType", "timeslot"],
+            REMOVE: ["cartId", "productIds"], CHECKOUT: [],
+        })
+        if split:
+            del self.tools[UPSERT]
+            self.tools.update({ADD: ["cartId", "products"], UPDATE: ["cartId", "products"]})
+        else:
+            self.tools[UPSERT] = ["cartId", "products"]
+        if bonuses:
+            self.tools[BONUSES] = ["cartId", "amount"]
+
+    def cart_result(self, validations=()):
+        if self.cart is None:
+            return None
+        total = sum(item["price"] * item["quantity"] for item in self.cart["products"])
+        return {**self.cart, "calculation": {"totalAfterDiscounts": total - self.applied, "minimumOrderAmount": 199,
+                                            "appliedBonuses": self.applied, "maxBonusAmount": 120},
+                "checkoutWebLink": CHECKOUT_URL, "validations": list(validations)}
+
+    def cart_call(self, name, args):
+        if name == VIEW:
+            return self.cart_result()
+        if name == SLOTS:
+            assert args["deliveryType"] == "SelfPickup"
+            return {"slots": self.slots}
+        if name == CREATE:
+            assert args["deliveryType"] == "SelfPickup"
+            self.cart = {"id": "fixture-cart", **args, "products": []}
+            return self.cart_result()
+        assert args["cartId"] == self.cart["id"]
+        products = {item["productId"]: item for item in self.cart["products"]}
+        validations = []
+        if name == REMOVE:
+            for key in args["productIds"]:
+                del products[key]
+        elif name in (ADD, UPDATE, UPSERT):
+            for item in args["products"]:
+                key = item["productId"]
+                if name == ADD:
+                    assert key not in products
+                elif name == UPDATE:
+                    assert key in products
+                if key in self.sold_out:
+                    validations.append({"productId": key, "reason": "Немає в наявності"})
+                else:
+                    products[key] = {**item, "name": f"Товар {key}", "price": self.prices[key]}
+        else:
+            assert name == BONUSES
+            self.applied = args["amount"]
+        self.cart["products"] = list(products.values())
+        return self.cart_result(validations)
 
     async def metadata(self, request):
         base = f"{request.scheme}://{request.host}"
@@ -114,8 +181,10 @@ class Shop:
         assert method == "tools/call"
         params = msg["params"]
         self.calls.append((params["name"], params["arguments"]))
-        result = {PROFILE: {"phone": "+380501234512"}, LOYALTY: {"balance": {"total": 152.40}},
-                  OFFLINE: {"orders": self.orders}, ONLINE: {"orders": self.online_orders}}[params["name"]]
+        reads = {PROFILE: {"phone": "+380501234512"}, LOYALTY: {"balance": {"total": 152.40}},
+                 OFFLINE: {"orders": self.orders}, ONLINE: {"orders": self.online_orders}}
+        name = params["name"]
+        result = reads[name] if name in reads else self.cart_call(name, params["arguments"])
         payload = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"structuredContent": result}})
         event = f": heartbeat\n\nevent: message\ndata: {payload}\n\n".encode()
         if not self.hold_stream:
@@ -240,6 +309,128 @@ async def test_silpo_login_in_ingress(silpo_site, postgres_dsn, schema, clock, a
                 assert fake.tokens[0]["grant_type"] == "authorization_code"
                 assert fake.tokens[0]["redirect_uri"] == CALLBACK_URL
                 assert fake.calls == [(PROFILE, {})]
+
+
+async def cart_request(client, method, path="", *, status=200, chain="silpo", **kwargs):
+    async with client.request(method, f"/api/cart/{chain}{path}", **kwargs) as response:
+        assert response.status == status, await response.text()
+        return await response.json()
+
+
+async def save_cart_plan(client, clock, ids, *, store="55", chain="silpo"):
+    plan_id = uuid4()
+    items = [{"product_key": f"{chain}:{sku}", "title": f"Товар {sku}", "packs": packs} for sku, packs in ids]
+    await client.app[DATABASE].save_plan(plan_id, {
+        "stores": [{"store": {"chain": chain, "store_id": store}, "items": items}],
+    }, clock.now())
+    return str(plan_id)
+
+
+def cart_slots(fake, clock):
+    def slot(hours, available=True):
+        start = clock.now() + timedelta(hours=hours)
+        return {"start": start.isoformat(), "end": (start + timedelta(hours=1)).isoformat(),
+                "available": available}
+    fake.slots = [slot(3), slot(1, False), slot(2), slot(-3)]
+    return fake.slots[2]
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["upsert", "add-update"])
+async def test_prepare_and_view_cart(shop, clock, split):
+    client, fake, _ = shop
+    fake.cart_tools(split=split)
+    slot = cart_slots(fake, clock)
+    plan_id = await save_cart_plan(client, clock, [("101", 2), ("102", 1), ("103", 1), ("104", 1)])
+    payload = {"plan_id": plan_id}
+    denied = await cart_request(client, "POST", "/prepare", status=409, json=payload)
+    assert denied["state"] == "needs_login"
+    async with client.get(f"/api/plan/{plan_id}") as response:
+        assert (await response.json())["stores"][0]["store"]["account"] == "needs_login"
+    await login(client, clock)
+    async with client.get(f"/api/plan/{plan_id}") as response:
+        assert (await response.json())["stores"][0]["store"]["account"] == "connected"
+    result = await run(clock, cart_request(client, "POST", "/prepare", json=payload))
+    assert {row["product_id"]: row["quantity"] for row in result["added"]} == {
+        "101": 2, "102": 1, "103": 1, "104": 1,
+    }
+    assert result["total"] == 640 and result["minimum_order"] == 199
+    assert result["checkout_url"] == CHECKOUT_URL
+    assert not result["unavailable"] and result["applied_bonuses"] == 0
+    assert fake.cart["timeslot"] == {"start": slot["start"], "end": slot["end"]}
+    view = await run(clock, cart_request(client, "GET"))
+    assert (view["store_id"], view["delivery_type"], view["total"]) == ("55", "SelfPickup", result["total"])
+    assert view["items"] == result["added"]
+    assert {name for name, _ in fake.calls} <= {PROFILE, VIEW, SLOTS, CREATE, ADD if split else UPSERT}
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["upsert", "add-update"])
+async def test_cart_merge_replace_and_unavailable(shop, clock, split):
+    client, fake, _ = shop
+    fake.cart_tools(split=split)
+    cart_slots(fake, clock)
+    await login(client, clock)
+    first = await save_cart_plan(client, clock, [("101", 1), ("900", 1)])
+    await run(clock, cart_request(client, "POST", "/prepare", json={"plan_id": first}))
+
+    plan_id = await save_cart_plan(client, clock, [("101", 2), ("102", 1), ("103", 1)])
+    payload = {"plan_id": plan_id}
+    start = len(fake.calls)
+    conflict = await run(clock, cart_request(client, "POST", "/prepare", status=409, json=payload))
+    assert {item["product_id"] for item in conflict["items"]} == {"101", "900"}
+    assert [name for name, _ in fake.calls[start:]] == [VIEW]
+
+    fake.sold_out.add("103")
+    merged = await run(clock, cart_request(client, "POST", "/prepare", json={**payload, "mode": "merge"}))
+    assert {item["product_id"]: item["quantity"] for item in merged["items"]} == {"101": 3, "102": 1, "900": 1}
+    assert {item["product_id"]: item["quantity"] for item in merged["added"]} == {"101": 2, "102": 1}
+    assert merged["unavailable"] == [{"product_id": "103", "reason": "Немає в наявності"}]
+    if split:
+        assert any(name == UPDATE and args["products"] == [{"productId": "101", "quantity": 3}]
+                   for name, args in fake.calls)
+
+    replaced = await run(clock, cart_request(client, "POST", "/prepare", json={**payload, "mode": "replace"}))
+    assert {item["product_id"]: item["quantity"] for item in replaced["items"]} == {"101": 2, "102": 1}
+    names = [name for name, _ in fake.calls]
+    assert names.index(REMOVE) < len(names) - 1 - names[::-1].index(ADD if split else UPSERT)
+
+
+@pytest.mark.parametrize("supported", [False, True])
+async def test_bonus_amounts_and_cancellation(shop, clock, supported):
+    client, fake, _ = shop
+    fake.cart_tools(bonuses=supported)
+    cart_slots(fake, clock)
+    await login(client, clock)
+    plan_id = await save_cart_plan(client, clock, [("101", 8)])
+    await run(clock, cart_request(client, "POST", "/prepare", json={"plan_id": plan_id}))
+    assert fake.applied == 0 and not any(name == BONUSES for name, _ in fake.calls)
+    if not supported:
+        assert await run(clock, cart_request(
+            client, "POST", "/bonuses", status=501, json={"amount": 100},
+        )) == {"error": "unsupported"}
+        assert fake.applied == 0
+        return
+
+    result = await run(clock, cart_request(client, "POST", "/bonuses", json={"amount": 100}))
+    assert result["total"] == 540 and result["applied_bonuses"] == 100
+    for amount in (200, 125, -1, True, "10"):
+        await run(clock, cart_request(client, "POST", "/bonuses", status=400, json={"amount": amount}))
+        assert fake.applied == 100
+    cancelled = await run(clock, cart_request(client, "POST", "/bonuses", json={"amount": 0}))
+    assert cancelled["total"] == 640 and cancelled["applied_bonuses"] == 0
+    assert [args["amount"] for name, args in fake.calls if name == BONUSES] == [100, 0]
+    assert not any(name == CHECKOUT for name, _ in fake.calls)
+
+
+async def test_unsupported_carts_and_plan_without_chain_items(shop, clock):
+    client, fake, _ = shop
+    for chain in ("atb", "varus"):
+        for method, path in [("GET", ""), ("POST", "/prepare"), ("POST", "/bonuses")]:
+            assert await cart_request(client, method, path, chain=chain, status=501) == {"error": "unsupported"}
+    await login(client, clock)
+    plan_id = await save_cart_plan(client, clock, [("101", 1)], chain="atb")
+    start = len(fake.calls)
+    result = await cart_request(client, "POST", "/prepare", status=400, json={"plan_id": plan_id})
+    assert result["error"] == "no_chain_items" and len(fake.calls) == start
 
 
 async def test_login_pkce_profile_and_revoke(shop, clock):
