@@ -5,7 +5,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -336,11 +336,26 @@ class Database:
             async with self._connection() as connection:
                 await connection.executemany(_PRODUCT_UPSERT, (_product_values(o, o.seen_at, complete=False) for o in offers))
 
-    async def record_observation(self, offer: Offer, now: datetime, *, from_mcp: bool = False) -> None:
+    async def record_observation(self, offer: Offer, now: datetime, *, from_mcp: bool = False) -> Offer:
         scope_id = offer.store_id if offer.price_scope == "store" else "*"
         day = now.astimezone(KYIV).date()
         async with self._connection() as connection, connection.transaction():
-            if not from_mcp:
+            if from_mcp:
+                public = await connection.fetchrow("""
+                    SELECT p.price, p.old_price, o.unit_price, o.unit_price_unit, o.weighted,
+                           o.stock, o.stock_qty, o.conditional_offer, o.promotion_ends_at
+                    FROM prices p JOIN offers o ON o.product_key = p.product_key AND o.store_id = $4
+                    WHERE p.product_key = $1 AND p.scope_id = $2 AND p.day = $3 AND NOT p.from_mcp
+                    """, offer.product_key, scope_id, day, offer.store_id)
+                if public is not None:
+                    offer = replace(
+                        offer, price=public["price"], old_price=public["old_price"], unit_price=public["unit_price"],
+                        unit_price_unit=public["unit_price_unit"], weighted=public["weighted"],
+                        stock=public["stock"] if offer.stock == "unknown" else offer.stock, stock_qty=public["stock_qty"],
+                        conditional_offer=offer.conditional_offer or public["conditional_offer"],
+                        promotion_ends_at=offer.promotion_ends_at or public["promotion_ends_at"],
+                    )
+            else:
                 await connection.execute(_PRODUCT_UPSERT, *_product_values(offer, now, complete=True))
             await connection.execute("""
                 INSERT INTO offers (
@@ -369,6 +384,7 @@ class Database:
                    OR (prices.from_mcp = EXCLUDED.from_mcp AND prices.seen_at <= EXCLUDED.seen_at)
                 """, offer.product_key, scope_id, day, offer.price, offer.old_price, now, from_mcp,
             )
+        return offer
 
     async def record_availability(self, store_id: str, stocks: Mapping[str, tuple[Stock, Decimal | None]],
                                   started: datetime) -> None:
@@ -424,6 +440,21 @@ class Database:
 
     async def _lock_watch_lifecycle(self, connection: asyncpg.Connection) -> None:
         await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('watches'))", self._schema)
+
+    async def recent_receipts(self, since: date) -> list[dict]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT r.source, r.chain, r.store_id, r.store_text, p.day,
+                       jsonb_agg(jsonb_build_object(
+                           'title', p.title, 'qty', p.qty, 'price', p.price, 'total', p.total,
+                           'product_key', p.product_key, 'chain_product_id', p.chain_product_id
+                       ) ORDER BY p.line_no) AS items
+                FROM purchases p JOIN receipts r ON r.id = p.receipt_id
+                WHERE p.day >= $1
+                GROUP BY r.id, p.day
+                ORDER BY p.day DESC, r.imported_at DESC, r.id
+                """, since)
+        return [{**row, "day": row["day"].isoformat()} for row in rows]
 
     async def import_receipt(
         self, receipt: Receipt, *, source: str = "text", receipt_url: str | None = None,

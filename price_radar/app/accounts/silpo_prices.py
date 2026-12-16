@@ -14,7 +14,7 @@ from .budget import BudgetExhausted
 
 _SEARCH = "silpo_find_products_batch"
 _REQUIRED = frozenset({"branchId", "deliveryType", "timeslotStart", "timeslotEnd", "products"})
-_FALLBACK_ERRORS = frozenset({"blocked", "format_changed", "unavailable"})
+_FALLBACK_ERRORS = frozenset({"blocked", "paused", "format_changed", "unavailable"})
 _CENT = Decimal("0.01")
 _PRICE_LIMIT = Decimal("100000000")  # numeric(10,2)
 

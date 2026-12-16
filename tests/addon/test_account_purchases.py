@@ -8,7 +8,7 @@ import pytest
 from price_radar.app.http import HttpResponse, ReplayTransport
 from price_radar.app.server import DATABASE
 
-from test_price_collection import scan
+from test_silpo_account_prices import wait_for_scan
 from test_providers import replay_json
 from test_receipt_import import PUBLIC, REMOTE, UUID, receipt
 from test_silpo import LOCAL, catalog, catalog_ready, control, detail_route, fixture, search_route
@@ -132,13 +132,18 @@ async def test_account_offline_and_online_purchases_learn_without_changing_publi
         search_route(LOCAL, "гречка", 20): replay_json(200, {"items": [product]}),
         detail_route(LOCAL, sku): replay_json(200, product),
     })
-    await run(clock, body(public, "POST", "/api/settings", json={**CENTER, "chains": ["silpo"]}))
+    await run(clock, body(public, "POST", "/api/settings", json={
+        **CENTER, "chains": ["silpo"], "store_overrides": {"silpo": LOCAL},
+    }))
+    initial_scan = await run(clock, wait_for_scan(public))
     found = await run(clock, body(public, "GET", "/api/search",
                                   params={"q": "гречка", "chain": "silpo", "limit": 20}))
     offer, = found["offers"]
     key = offer["product_key"]
     await body(public, "POST", "/api/watchlist", json={"product_key": key})
-    await run(clock, scan(public, clock, None))
+    clock.advance(timedelta(seconds=1))
+    assert await body(public, "POST", "/api/scan") == {"started": True}
+    await run(clock, wait_for_scan(public, initial_scan))
     history_params = {"product_key": key, "store_id": LOCAL}
     points = [{"day": today.isoformat(), "price": 49.90, "old_price": None}]
     assert (await body(public, "GET", "/api/history", params=history_params))["points"] == points
@@ -153,6 +158,15 @@ async def test_account_offline_and_online_purchases_learn_without_changing_publi
     fake.orders = [order(today - timedelta(days=14), "order-1", item(9876, kefir, 70))]
     fake.online_orders = [order(today, "order-1", item(sku, "Акційна крупа", 39.90), item(9876, kefir, 82))]
     await sync(client, clock)
+
+    online, offline = await body(client, "GET", "/api/receipts")
+    assert (online["day"], online["source"], online["chain"], online["store_id"]) == (
+        today.isoformat(), "account:silpo", "silpo", LOCAL,
+    )
+    assert [(row["product_key"], row["price"]) for row in online["items"]] == [(key, 39.90), (None, 82)]
+    assert offline["day"] == (today - timedelta(days=14)).isoformat()
+    assert (await run(clock, client.delete("/api/accounts/silpo"))).status == 200
+    assert await body(client, "GET", "/api/receipts") == [online, offline]
 
     assert [tuple(row) for row in await purchase_db.fetch("""
         SELECT source, chain, store_id, store_text, external_id, day, chain_product_id, product_key, price, total

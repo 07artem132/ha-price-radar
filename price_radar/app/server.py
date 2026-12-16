@@ -293,6 +293,11 @@ async def _watchlist(request: web.Request) -> web.Response:
     return web.json_response(rows)
 
 
+async def _list_receipts(request: web.Request) -> web.Response:
+    since = request.app[CLOCK].today() - timedelta(days=90)
+    return web.json_response(await request.app[DATABASE].recent_receipts(since))
+
+
 async def _import_receipt(request: web.Request) -> web.Response:
     try:
         data = await request.json()
@@ -642,6 +647,7 @@ def create_app(
         web.post("/api/watchlist", _add_watch),
         web.post("/api/watchlist/{id}/reject", _reject_watch_match),
         web.post("/api/shopping", _shopping),
+        web.get("/api/receipts", _list_receipts),
         web.post("/api/receipts", _import_receipt),
         web.delete("/api/watchlist/{id}", _delete_watch),
         web.get("/api/history", _history),

@@ -283,8 +283,10 @@ class Scheduler:
                 used_fallback |= result.source == "mcp"
             if offer is not None:
                 answered = True
-                await self._db.record_observation(offer, now, from_mcp=from_mcp)
-                observed.append((offer, store))
+                observed_offer = await self._db.record_observation(offer, now, from_mcp=from_mcp)
+                if from_mcp and abs(offer.price - observed_offer.price) > observed_offer.price / 100:
+                    divergences += 1
+                observed.append((observed_offer, store))
             elif failure is None:
                 await self._db.mark_not_found(key, store.store_id, now)
         if budget is not None:

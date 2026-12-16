@@ -9,7 +9,7 @@ from aiohttp.test_utils import TestServer
 from price_radar.app.http import AiohttpTransport, ReplayTransport
 from price_radar.app.server import ACCOUNTS, DATABASE
 
-from test_price_collection import scan, wait_for_scan
+from test_silpo_account import run
 from test_providers import replay_json
 from test_silpo import LOCAL, OTHER, catalog, catalog_ready, control, detail_route, fixture, search_route
 from test_store_discovery import CENTER, body, drive, health
@@ -89,6 +89,12 @@ class ProviderReplay(ReplayTransport):
         return await transport.request(method, url, headers=headers, data=data, read_body=read_body)
 
 
+async def wait_for_scan(client, previous=None):
+    while not (last := (await health(client))["last_scan"]) or last == previous:
+        await asyncio.sleep(0.01)
+    return last
+
+
 class PriceScan:
     def __init__(self, clock, mcp, responses, row, start):
         self.clock = clock
@@ -96,6 +102,7 @@ class PriceScan:
         self.responses = responses
         self.row = row
         self.start = start
+        self.last = None
 
     async def connect(self):
         await self.client.app[ACCOUNTS].connect("silpo", {
@@ -105,8 +112,16 @@ class PriceScan:
     def provider(self, status=200, **fields):
         self.responses[detail_route(LOCAL, PRODUCT_ID)] = replay_json(status, {**self.row, **fields})
 
+    async def wait_for_scan(self):
+        self.last = await wait_for_scan(self.client, self.last)
+
     async def scan(self):
-        self.last = await drive(self.clock, scan(self.client, self.clock, self.last))
+        async def completed():
+            self.clock.advance(timedelta(seconds=1))
+            assert await body(self.client, "POST", "/api/scan") == {"started": True}
+            await self.wait_for_scan()
+
+        await run(self.clock, completed())
 
     async def history(self):
         history = await body(self.client, "GET", "/api/history", params={"product_key": PRODUCT_KEY, "store_id": LOCAL})
@@ -145,7 +160,7 @@ async def prices(open_client, postgres_dsn, clock, tmp_path):
             **CENTER, "chains": ["silpo"], "store_overrides": {"silpo": LOCAL},
         }))
         assert settings["stores"][0]["store_id"] == LOCAL
-        scenario.last = await wait_for_scan(scenario.client)
+        await run(clock, scenario.wait_for_scan())
         found = await drive(clock, body(scenario.client, "GET", "/api/search?q=гречка&chain=silpo&limit=20"))
         assert found["offers"][0]["product_key"] == PRODUCT_KEY
         await body(scenario.client, "POST", "/api/watchlist", json={"kind": "product", "product_key": PRODUCT_KEY})
@@ -182,7 +197,7 @@ async def test_provider_failure_marks_usable_mcp_source(prices, status):
     prices.provider(status, price=None)
     prices.mcp.items = [prices.mcp.matching(basePrice=64.90, price=19.90, available=True)]
     await prices.scan()
-    assert await prices.history() == [64.90]
+    assert await prices.history() == [64.90], (await prices.diagnostics(), len(prices.mcp.requests))
     assert (await prices.diagnostics())["source"] == "mcp"
 
 
@@ -212,9 +227,12 @@ async def test_same_day_mcp_fallback_does_not_overwrite_public_history(prices):
     assert await prices.history() == [58.90]
 
     prices.provider(503)
-    prices.mcp.items = [prices.mcp.matching(basePrice=63.99)]
+    prices.mcp.items = [prices.mcp.matching(basePrice=63.99, available=True)]
     await prices.scan()
     assert await prices.history() == [58.90]
+    watch, = await body(prices.client, "GET", "/api/watchlist")
+    assert watch["best"]["price"] == 58.90
+    assert (await prices.diagnostics())["price_divergences"] == 1
 
 
 async def test_unlabelled_mcp_price_does_not_enter_public_history(prices):
