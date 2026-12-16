@@ -6,7 +6,7 @@ from datetime import timedelta
 
 from .analysis import DEFAULT_MIN_REAL_DISCOUNT, Evaluation, evaluate
 from .clock import Clock
-from .db import Database
+from .db import Database, DueNeed
 from .discovery import Discovery
 from .needs import NeedQuery
 from .normalize import gtin13
@@ -175,27 +175,26 @@ class Matching:
         await self._db.remember_products(offers)
         return sorted(offers, key=lambda o: (o.unit_price is None, o.unit_price, o.price, o.product_key)), errors
 
-    async def due_needs(self) -> list[tuple[int, str, str | None, list[str]]]:
+    async def due_needs(self) -> list[DueNeed]:
         return await self._db.due_needs(self._clock.now() - MATCH_INTERVAL)
 
-    async def refresh_needs(self, stores: Sequence[Store],
-                            due: Sequence[tuple[int, str, str | None, list[str]]]) -> None:
+    async def refresh_needs(self, stores: Sequence[Store], due: Sequence[DueNeed]) -> None:
         today = self._clock.today()
-        purchases = await self._db.purchases_for([watch_id for watch_id, *_ in due], today)
-        for watch_id, title, old_unit, rejected in due:
-            need = NeedQuery(title)
+        purchases = await self._db.purchases_for([check.watch_id for check in due], today)
+        for check in due:
+            need = NeedQuery(check.title)
             errors = {}
             groups = await self._search_selected(stores, need.search_query, errors)
             if len(errors) == len(stores):
                 continue
-            habit = Habit(purchases.get(watch_id, ()), today)
-            unit, offers = need.select((offer for group in groups for offer in group), set(rejected),
+            habit = Habit(purchases.get(check.watch_id, ()), today)
+            unit, offers = need.select((offer for group in groups for offer in group), set(check.rejected),
                                        habitual=habit.matches)
             if unit is None and errors:
-                unit = old_unit
+                unit = check.unit
             # Невідповідь не означає, що кандидати магазину зникли.
-            preserve = errors.keys() if unit == old_unit else ()
-            await self._db.replace_need_candidates(watch_id, unit, offers, preserve, self._clock.now())
+            preserve = errors.keys() if unit == check.unit else ()
+            await self._db.replace_need_candidates(check, unit, offers, preserve, self._clock.now())
 
     async def refresh(self, stores: Sequence[Store], observed: list[tuple[Offer, Store]],
                       failed: set[str]) -> None:
