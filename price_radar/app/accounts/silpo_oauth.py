@@ -19,7 +19,8 @@ from .flows import LoginPage, LoginResult
 from .store import AccountStore
 
 SILPO_BASE_URL = "https://mcp.silpo.ua"
-CALLBACK_URL = "http://localhost:8097/oauth/silpo/callback"
+CALLBACK_PATH = "/oauth/silpo/callback"
+CALLBACK_URL = f"http://localhost:8097{CALLBACK_PATH}"
 CHAIN = "silpo"
 
 
