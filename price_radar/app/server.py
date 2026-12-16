@@ -4,7 +4,7 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -27,7 +27,7 @@ from .browser import BrowserEngine, BrowserTransport
 from .clock import Clock
 from .db import HISTORY_DAYS, MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery
-from .http import AiohttpTransport, HostBlocked, HostPaused, HttpClient, Transport
+from .http import AiohttpTransport, HostBlocked, HostPaused, HttpClient, Transport, public_https_session
 from .matching import Matching
 from .media import ImageCache
 from .messages import personal_message_parts
@@ -666,10 +666,13 @@ def create_app(
     cart = app[CART] = CartApi(database, accounts, clock)
     app[RENDERS] = RenderCache(data_dir / "cards", database, clock)
 
-    def configure(app: web.Application, transport: Transport, browser: BrowserTransport | None) -> None:
+    def configure(
+        app: web.Application, transport: Transport, browser: BrowserTransport | None, recipe_transport: Transport,
+    ) -> None:
         if browser is not None:
             app[BROWSER] = browser
-        http = app[HTTP] = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser)
+        http = app[HTTP] = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser,
+                                      recipe_transport=recipe_transport)
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
         registry = create_registry(http, clock, product_codes=database)
         addon_values = {SCAN_TIMES.key: sorted(set(scan_times))} if scan_times else {}
@@ -688,11 +691,13 @@ def create_app(
         discovery.on_settings_changed = scheduler.apply_settings
 
     if transport is not None:
-        configure(app, transport, browser)
+        configure(app, transport, browser, transport)
 
     if transport is None or panel_port is not None:
         async def _transport_context(app: web.Application):
-            async with ClientSession(timeout=ClientTimeout(total=10), cookie_jar=DummyCookieJar()) as session:
+            async with AsyncExitStack() as stack:
+                session = await stack.enter_async_context(ClientSession(timeout=ClientTimeout(total=10),
+                                                                       cookie_jar=DummyCookieJar()))
                 engine = None
                 use_fallback = transport is None and browser is None and browser_fallback
                 if panel_port is not None or use_fallback:
@@ -701,7 +706,8 @@ def create_app(
                 if use_fallback:
                     engine_browser = BrowserTransport(engine, data_dir / "abkit-profile")
                 if transport is None:
-                    configure(app, AiohttpTransport(session), engine_browser)
+                    recipe_session = await stack.enter_async_context(public_https_session())
+                    configure(app, AiohttpTransport(session), engine_browser, AiohttpTransport(recipe_session))
                 if panel_port is not None:
                     manager = app[LOGIN_MANAGER] = LoginManager(engine, app[ACCOUNTS], clock, data_dir)
                     manager.register_flow("silpo", lambda: SilpoLoginFlow(app[SILPO_OAUTH]))
