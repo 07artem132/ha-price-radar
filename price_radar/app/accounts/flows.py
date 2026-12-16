@@ -2,6 +2,10 @@ from datetime import datetime
 from typing import Any, NamedTuple, Protocol
 
 
+class LoginNeedsLogout(Exception):
+    pass
+
+
 class LoginResult(NamedTuple):
     secret: dict
     label: str

@@ -10,7 +10,8 @@ from aiohttp import WSMsgType, web
 
 from .accounts import CHAINS
 from .accounts.browser_login import LoginBusy, LoginManager
-from .accounts.flows import LoginResult
+from .accounts.flows import LoginNeedsLogout, LoginResult
+from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
 from .db import Database, DatabaseUnavailable
 
@@ -89,6 +90,8 @@ def create_panel(
         socket = web.WebSocketResponse(autoclose=False, max_msg_size=16384)
         try:
             async with manager.session(chain) as session:
+                if chain == SILPO_CHAIN and await store.state(chain) in ("connected", "error"):
+                    raise web.HTTPConflict(text="Спершу вийдіть з поточного акаунта.")
                 await socket.prepare(request)
                 sockets.add(socket)
                 try:
@@ -98,6 +101,8 @@ def create_panel(
                         status = "connected"
                     else:
                         status = result
+                except LoginNeedsLogout:
+                    status = "logout_first"
                 except Exception as exc:
                     # Винятки браузера або потоку входу можуть містити секрети й введені дані.
                     _LOGGER.warning("Сесія входу %s перервалась (%s).", chain, type(exc).__name__)
