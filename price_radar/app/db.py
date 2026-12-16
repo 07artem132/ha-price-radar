@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -125,7 +125,7 @@ class Database:
                 self.schema_version = version
         return True
 
-    async def _connect(self) -> None:
+    async def _connect(self, before_ready: Callable[[], Awaitable[None]] | None) -> None:
         try:
             if urlsplit(self._dsn).scheme not in ("postgresql", "postgres"):
                 raise ValueError
@@ -142,9 +142,11 @@ class Database:
 
         try:
             if await self._migrate(self._pool):
+                if before_ready is not None:
+                    await before_ready()
                 self.state = "ok"
                 self._ready.set()
-        except CONNECTION_ERRORS:
+        except (*CONNECTION_ERRORS, DatabaseUnavailable):
             self._mark_unavailable()
         except (asyncpg.PostgresError, UnicodeError):
             self.state = "migration_failed"
@@ -161,13 +163,13 @@ class Database:
             self._pool.terminate()
             self._pool = None
 
-    async def run(self) -> None:
+    async def run(self, *, before_ready: Callable[[], Awaitable[None]] | None = None) -> None:
         """Утримує пул і відновлює підключення незалежно від HTTP-запитів."""
         delay = 5
         try:
             while True:
                 self._reconnect.clear()
-                await self._connect()
+                await self._connect(before_ready)
                 if self.state == "ok":
                     delay = 5
                     await self._reconnect.wait()
@@ -200,10 +202,16 @@ class Database:
             return False
         return pool is self._pool and self.state == "ok"
 
-    @asynccontextmanager
-    async def _connection(self):
-        pool = self._pool
+    def _connection(self):
         if self.state != "ok":
+            raise DatabaseUnavailable
+        return self.acquire()
+
+    @asynccontextmanager
+    async def acquire(self):
+        """Підключення для сховищ і ініціалізації після міграцій."""
+        pool = self._pool
+        if pool is None:
             raise DatabaseUnavailable
         try:
             async with pool.acquire(timeout=ACQUIRE_TIMEOUT) as connection:
