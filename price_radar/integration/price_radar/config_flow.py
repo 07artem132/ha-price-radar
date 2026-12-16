@@ -171,11 +171,12 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
         await self._refresh_data()
         return self.async_create_entry(data=None)
 
-    def _select(self, step, field, choices, *, default=vol.UNDEFINED, errors=None):
+    def _select(self, step, field, choices, *, default=vol.UNDEFINED, errors=None, description_placeholders=None):
         schema = vol.Schema({vol.Required(field, default=default): selector.SelectSelector(
             selector.SelectSelectorConfig(options=choices, mode=selector.SelectSelectorMode.DROPDOWN),
         )})
-        return self.async_show_form(step_id=step, data_schema=schema, errors=errors)
+        return self.async_show_form(step_id=step, data_schema=schema, errors=errors,
+                                    description_placeholders=description_placeholders)
 
     async def async_step_init(self, user_input=None):
         return self.async_show_menu(
@@ -367,11 +368,17 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
             stores = (await self._client.async_stores(chain=self._chain, all_stores=True))["stores"]
         except AddonError:
             return self.async_abort(reason="cannot_connect")
-        choices = [_choice(_NEAREST, "Найближчий")]
+        radius = self.config_entry.options.get(CONF_RADIUS_KM, DEFAULT_SETTINGS[CONF_RADIUS_KM])
+        placeholders = {"radius_km": f"{radius:g}"}
+        # `missing` не описує радіус: ручний вибір може бути поза ним, а `all=true` не заповнює це поле.
+        label = "nearest" if any(store["distance_km"] <= radius for store in stores) else "nearest_unavailable"
+        strings = await translation.async_get_translations(self.hass, self.hass.config.language, "selector", [DOMAIN])
+        auto_label = strings[f"component.{DOMAIN}.selector.store_selection.options.{label}"].format(**placeholders)
+        choices = [_choice(_NEAREST, auto_label)]
         selected = _NEAREST
         for store in stores:
             store_id = f"store:{store['store_id']}"
             choices.append(_choice(store_id, f"{store['name']} — {store['address']} ({store['distance_km']:.2f} км)"))
             if store["manual"]:
                 selected = store_id
-        return self._select("choose_store", "store_id", choices, default=selected)
+        return self._select("choose_store", "store_id", choices, default=selected, description_placeholders=placeholders)
