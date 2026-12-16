@@ -1,3 +1,5 @@
+import asyncio
+import shutil
 from datetime import timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -7,12 +9,13 @@ import test_atb as atb
 import test_silpo as silpo
 from yarl import URL
 
+from price_radar.app.db import MIGRATIONS
 from price_radar.app.http import ReplayTransport
 from price_radar.app.needs import NeedQuery
 from price_radar.app.providers.base import Offer
 from price_radar.app.server import DATABASE
 from test_media import NO_PHOTO, photo, png
-from test_price_collection import METRO, fixture, request, scan, wait_for_scan
+from test_price_collection import MEGAMARKET, METRO, OTHER, Catalogue, fixture, request, scan, wait_for_scan
 from test_providers import ROOT, replay_json
 from test_receipt_import import receipt
 from test_store_discovery import CENTER, LOCAL, drive, open_ready
@@ -40,6 +43,188 @@ def test_need_words(query, title, expected):
 
 def search_route(store, query):
     return "GET", f"{ROOT}{store}/products/search/?{urlencode({'q': query})}"
+
+
+NEED = {"kind": "need", "query": "гречка"}
+WATCHLIST = "/api/watchlist"
+
+
+@pytest.fixture
+def need_catalog():
+    catalog = Catalogue()
+    title = "Крупа гречана Metro Chef 1 кг"
+    for store in (METRO, OTHER, MEGAMARKET):
+        catalog.responses[catalog.search_route(store)] = replay_json(200, {
+            "results": [{**fixture("search-first"), "title": title}],
+        })
+        catalog.offer(store, title=title)
+    return catalog
+
+
+def empty_search(catalog, store):
+    route = catalog.search_route(store)
+    response = catalog.responses[route]
+    catalog.responses[route] = replay_json(200, {"results": []})
+    return response
+
+
+async def todo_need(client, *, present):
+    await request(client, "POST", "/api/shopping", status=204,
+                  json={"items": [{"summary": NEED["query"]}] if present else []})
+
+
+@pytest.mark.parametrize("source", ["manual", "todo", "dismissed-todo"])
+async def test_need_searches_again_on_reactivation(open_client, postgres_dsn, clock, need_catalog, source):
+    catalog = need_catalog
+    found = empty_search(catalog, METRO)
+    client = await open_ready(open_client, postgres_dsn, catalog.transport, scan_times=("01:00",))
+    await catalog.settings(client)
+    last = await wait_for_scan(client)
+
+    if source == "manual":
+        await request(client, "POST", WATCHLIST, json=NEED)
+    else:
+        await todo_need(client, present=True)
+    last = await drive(clock, scan(client, clock, last))
+    watched, = await request(client, "GET", WATCHLIST)
+    assert watched["candidates"] == []
+
+    if source in ("manual", "dismissed-todo"):
+        await request(client, "DELETE", f"{WATCHLIST}/{watched['id']}", status=204)
+    if source != "manual":
+        await todo_need(client, present=False)
+    assert await request(client, "GET", WATCHLIST) == []
+
+    catalog.responses[catalog.search_route(METRO)] = found
+    if source == "manual":
+        await request(client, "POST", WATCHLIST, json=NEED)
+    else:
+        await todo_need(client, present=True)
+    await drive(clock, scan(client, clock, last))
+    active, = await request(client, "GET", WATCHLIST)
+    assert active["id"] == watched["id"]
+    assert active["best"]["product_key"] == f"metro:{catalog.ean}"
+
+
+@pytest.mark.parametrize(("initial", "previous_store", "update", "expected_store"), [
+    ({}, METRO, {"store_overrides": {"metro": OTHER}}, OTHER),
+    ({}, METRO, {"chains": ["metro", "megamarket"]}, MEGAMARKET),
+    ({"chains": ["metro", "megamarket"], "radius_km": 5}, MEGAMARKET, {"radius_km": 10}, METRO),
+])
+async def test_need_searches_again_when_selected_stores_change(
+    open_client, postgres_dsn, clock, need_catalog, initial, previous_store, update, expected_store,
+):
+    catalog = need_catalog
+    empty_search(catalog, previous_store)
+    client = await open_ready(open_client, postgres_dsn, catalog.transport, scan_times=("01:00",))
+    settings = await catalog.settings(client, **initial)
+    assert [store["store_id"] for store in settings["stores"]] == [previous_store]
+    last = await wait_for_scan(client)
+    await request(client, "POST", WATCHLIST, json=NEED)
+    last = await drive(clock, scan(client, clock, last))
+    watched, = await request(client, "GET", WATCHLIST)
+    assert watched["candidates"] == []
+
+    await drive(clock, request(client, "POST", "/api/settings", json=update))
+    await drive(clock, scan(client, clock, last))
+    active, = await request(client, "GET", WATCHLIST)
+    assert active["best"]["store_id"] == expected_store
+
+
+async def test_need_search_interval_survives_unchanged_stores_and_extra_source(
+    open_client, postgres_dsn, clock, need_catalog,
+):
+    catalog = need_catalog
+    found = empty_search(catalog, METRO)
+    client = await open_ready(open_client, postgres_dsn, catalog.transport, scan_times=("01:00",))
+    await catalog.settings(client)
+    last = await wait_for_scan(client)
+    await request(client, "POST", WATCHLIST, json=NEED)
+    last = await drive(clock, scan(client, clock, last))
+
+    catalog.responses[catalog.search_route(METRO)] = found
+    await todo_need(client, present=True)
+    await request(client, "POST", "/api/settings", json={
+        "min_real_discount": 20, "radius_km": 11, "store_overrides": {"metro": METRO},
+    })
+    await drive(clock, scan(client, clock, last))
+    active, = await request(client, "GET", WATCHLIST)
+    assert active["sources"] == ["manual", "todo"]
+    assert active["candidates"] == []
+
+
+async def test_need_searches_again_after_matcher_upgrade(open_client, postgres_dsn, clock, need_catalog, tmp_path):
+    old_migrations = tmp_path / "old"
+    old_migrations.mkdir()
+    for migration in MIGRATIONS.glob("*.sql"):
+        if int(migration.name[:4]) <= 16:
+            shutil.copyfile(migration, old_migrations / migration.name)
+
+    catalog = need_catalog
+    options = {"scan_times": ("01:00",)}
+    old = await open_ready(open_client, postgres_dsn, catalog.transport, migrations=old_migrations, **options)
+    # Стан після успішного пошуку без кандидатів попереднім алгоритмом.
+    now = clock.now()
+    async with old.app[DATABASE].acquire() as connection, connection.transaction():
+        await connection.execute("""
+            INSERT INTO settings (key, value) VALUES ('discovery', $1)
+            """, {**CENTER, "radius_km": 10, "city_override": None, "chains": ["metro"]})
+        await connection.execute("""
+            INSERT INTO stores (chain, store_id, name, address, lat, lon, city, pickup_mode, refreshed_at)
+            VALUES ('metro', $1, 'Metro', 'Тестова', 50.4501, 30.5234, 'Київ', 'shelf', $2);
+            """, METRO, now)
+        await connection.execute("""
+            INSERT INTO store_selection (chain, store_id, manual, selected_at) VALUES ('metro', $1, false, $2)
+            """, METRO, now)
+        await connection.execute("INSERT INTO store_catalogs (catalog, refreshed_at) VALUES ('zakaz', $1)", now)
+        watch_id = await connection.fetchval("""
+            WITH checked AS (
+                INSERT INTO watches (kind, title, query_norm, created_at, candidates_checked_at)
+                VALUES ('need', 'гречка', 'гречка', $1, $1) RETURNING id
+            )
+            INSERT INTO watch_sources (watch_id, source, ref, added_at)
+            SELECT id, 'manual', '', $1 FROM checked RETURNING watch_id
+            """, now)
+    await old.close()
+
+    upgraded = await open_ready(open_client, postgres_dsn, catalog.transport, **options)
+    await drive(clock, scan(upgraded, clock, None))
+    active, = await request(upgraded, "GET", WATCHLIST)
+    assert active["id"] == watch_id
+    assert active["best"]["product_key"] == f"metro:{catalog.ean}"
+
+
+async def test_need_search_using_old_store_does_not_cancel_refresh(open_client, postgres_dsn, clock, need_catalog):
+    catalog = need_catalog
+    route = catalog.search_route(METRO)
+    empty = replay_json(200, {"results": []})
+    client = await open_ready(open_client, postgres_dsn, catalog.transport, scan_times=("01:00",))
+    await catalog.settings(client)
+    await wait_for_scan(client)
+    await request(client, "POST", WATCHLIST, json=NEED)
+
+    pending = asyncio.get_running_loop().create_future()
+    catalog.responses[route] = pending
+    assert await request(client, "POST", "/api/scan") == {"started": True}
+    try:
+        async with asyncio.timeout(3):
+            while route not in catalog.transport.requests:
+                clock.advance(timedelta(seconds=1))
+                await asyncio.sleep(0.01)
+        settings = await request(client, "POST", "/api/settings?scan=true", json={
+            "store_overrides": {"metro": OTHER},
+        })
+        assert settings["scan_pending"]
+    finally:
+        if not pending.done():
+            pending.set_result(empty)
+
+    async with asyncio.timeout(3):
+        while (await request(client, "GET", "/api/scan"))["running"]:
+            clock.advance(timedelta(seconds=1))
+            await asyncio.sleep(0.01)
+    active, = await request(client, "GET", WATCHLIST)
+    assert active["best"]["store_id"] == OTHER
 
 
 @pytest.mark.parametrize(("query", "key", "price"), [

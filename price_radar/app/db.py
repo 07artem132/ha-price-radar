@@ -77,6 +77,25 @@ class StoreSelection:
     manual: bool
 
 
+@dataclass(frozen=True, slots=True)
+class DueNeed:
+    watch_id: int
+    title: str
+    unit: str | None
+    rejected: list[str]
+    revision: int
+
+
+_NEED_WAS_INACTIVE = """
+    watches.dismissed OR NOT EXISTS (SELECT FROM watch_sources WHERE watch_id = watches.id)
+"""
+_REACTIVATE_NEED = f"""
+    dismissed = false, dismissed_in_todo = NULL,
+    candidates_checked_at = CASE WHEN {_NEED_WAS_INACTIVE} THEN NULL ELSE watches.candidates_checked_at END,
+    candidate_revision = watches.candidate_revision + ({_NEED_WAS_INACTIVE})::int
+"""
+
+
 _PRODUCT_UPSERT = """
     INSERT INTO products (
         chain, product_id, title, title_norm, norm_version, brand, ean, size_value, size_unit,
@@ -303,6 +322,7 @@ class Database:
 
     async def save_discovery(
         self, settings: dict | None, selections: Mapping[str, StoreSelection | None], now: datetime,
+        *, stores_changed: bool,
     ) -> None:
         async with self._connection() as connection, connection.transaction():
             if settings is not None:
@@ -322,6 +342,14 @@ class Database:
                     """, ((chain, choice.store_id, choice.manual, now)
                           for chain, choice in selections.items() if choice is not None),
                 )
+            if stores_changed:
+                await self._lock_watch_lifecycle(connection)
+                await connection.execute("""
+                    UPDATE watches w
+                    SET candidates_checked_at = NULL, candidate_revision = candidate_revision + 1
+                    WHERE w.kind = 'need' AND NOT w.dismissed
+                      AND EXISTS (SELECT FROM watch_sources WHERE watch_id = w.id)
+                    """)
 
     async def selected_stores(self, chains: Collection[str]) -> list[Store]:
         async with self._connection() as connection:
@@ -495,10 +523,10 @@ class Database:
     async def add_need_watch(self, title: str, query_norm: str, now: datetime) -> dict:
         async with self._connection() as connection, connection.transaction():
             await self._lock_watch_lifecycle(connection)
-            watch = await connection.fetchrow("""
+            watch = await connection.fetchrow(f"""
                 INSERT INTO watches (kind, title, query_norm, created_at)
                 VALUES ('need', $1, $2, $3)
-                ON CONFLICT (query_norm) DO UPDATE SET dismissed = false, dismissed_in_todo = NULL
+                ON CONFLICT (query_norm) DO UPDATE SET {_REACTIVATE_NEED}
                 RETURNING id, kind, title, product_key
                 """, title, query_norm, now,
             )
@@ -693,12 +721,12 @@ class Database:
                 """, queries,
             )
             if needs:
-                await connection.execute("""
+                await connection.execute(f"""
                     WITH active AS (
                         INSERT INTO watches (kind, title, query_norm, created_at)
                         SELECT 'need', title, query, $3
                         FROM unnest($1::text[], $2::text[]) AS incoming(query, title)
-                        ON CONFLICT (query_norm) DO UPDATE SET dismissed = false, dismissed_in_todo = NULL
+                        ON CONFLICT (query_norm) DO UPDATE SET {_REACTIVATE_NEED}
                         WHERE NOT watches.dismissed OR watches.dismissed_in_todo IS FALSE
                         RETURNING id
                     )
@@ -707,12 +735,12 @@ class Database:
                     """, queries, list(needs.values()), now,
                 )
 
-    async def due_needs(self, before: datetime) -> list[tuple[int, str, str | None, list[str]]]:
+    async def due_needs(self, before: datetime) -> list[DueNeed]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
                 SELECT w.id, w.title, w.candidate_unit, ARRAY(
                     SELECT wp.product_key FROM watch_products wp WHERE wp.watch_id = w.id AND wp.role = 'excluded'
-                )
+                ), w.candidate_revision
                 FROM watches w
                 WHERE w.kind = 'need' AND NOT w.dismissed
                   AND (w.candidates_checked_at IS NULL OR w.candidates_checked_at <= $1)
@@ -720,17 +748,19 @@ class Database:
                 ORDER BY w.id
                 """, before,
             )
-        return [tuple(row) for row in rows]
+        return [DueNeed(*row) for row in rows]
 
-    async def replace_need_candidates(self, watch_id: int, unit: str | None, offers: Sequence[Offer],
+    async def replace_need_candidates(self, need: DueNeed, unit: str | None, offers: Sequence[Offer],
                                       preserve_chains: Collection[str], now: datetime) -> None:
+        watch_id = need.watch_id
         async with self._connection() as connection, connection.transaction():
+            # Пошук, розпочатий до зміни магазинів чи джерел, не скасовує новий підбір.
             updated = await connection.fetchval("""
                 UPDATE watches SET candidates_checked_at = $3, candidate_unit = $2
-                WHERE id = $1 AND NOT dismissed
+                WHERE id = $1 AND candidate_revision = $4 AND NOT dismissed
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = watches.id)
                 RETURNING id
-                """, watch_id, unit, now,
+                """, watch_id, unit, now, need.revision,
             )
             if updated is None:
                 return
