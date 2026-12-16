@@ -1027,13 +1027,57 @@ async def test_options_send_updated_settings(hass, addon):
     discount = {"min_real_discount": 32}
     assert (await select_step(hass, result, **discount))["type"] is FlowResultType.CREATE_ENTRY
     result = await open_options(hass, "settings")
-    result = await select_step(hass, result, next_step_id="legacy_notifications")
+    result = await select_step(hass, result, next_step_id="notifications")
     notify = {"notify_target": "", "quiet_hours": {"start": "23:30:00", "end": "07:30:00"}}
     assert (await select_step(hass, result, **notify))["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done(wait_background_tasks=True)
     assert addon.settings[-1] == {**network, **discount, "latitude": 50.4501, "longitude": 30.5234}
-    assert entry.options == {**network, **discount, **notify}
+    assert entry.options == {**network, **discount, **notify, "notify_repeat_days": 7}
     assert entry.runtime_data is coordinator
+
+
+async def test_account_sync_options_only_offer_supported_chains(hass, addon):
+    hass.config.language = "uk"
+    addon.policy = golden("settings-policy")["policy"]
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    coordinator = entry.runtime_data
+    groups = await open_options(hass, "settings")
+    strings = await translation.async_get_translations(hass, "uk", "options", [DOMAIN])
+    prefix = f"component.{DOMAIN}.options.step"
+    assert strings[f"{prefix}.settings.menu_options.account_settings"] == "Акаунти"
+    menu = await select_step(hass, groups, next_step_id="account_settings")
+    form = await select_step(hass, menu, next_step_id="account_sync_chain")
+    choices, = form["data_schema"].schema.values()
+    assert choices.config["options"] == [{"value": "silpo", "label": "Сільпо"}]
+    form = await select_step(hass, form, chain="silpo")
+    assert form["description_placeholders"]["current"] == "1"
+    assert form["description_placeholders"]["chain"] == "Сільпо"
+    result = await select_step(hass, form, sync_mode="off")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"account_sync_days_overrides": {"silpo": "off"}}
+
+    addon.policy["values"]["account_sync_days_overrides"] = {"silpo": "off"}
+    addon.policy["chains"]["silpo"]["account_sync_days"] = {"value": "off", "source": "ha_chain"}
+    groups = await open_options(hass, "settings")
+    menu = await select_step(hass, groups, next_step_id="account_settings")
+    form = await select_step(hass, menu, next_step_id="account_sync_chain")
+    form = await select_step(hass, form, chain="silpo")
+    assert form["description_placeholders"]["current"] == "Вимкнено"
+    result = await select_step(hass, form, sync_mode="inherit")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"account_sync_days_overrides": {}}
+
+    groups = await open_options(hass, "settings")
+    menu = await select_step(hass, groups, next_step_id="account_settings")
+    form = await select_step(hass, menu, next_step_id="account_sync_global")
+    invalid = await select_step(hass, form, sync_mode="interval", account_sync_days=1.5)
+    assert invalid["errors"] == {"account_sync_days": "invalid_account_sync_days"}
+    result = await select_step(hass, invalid, sync_mode="interval", account_sync_days=3)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"account_sync_days": 3}
+    assert entry.runtime_data is coordinator
+    assert "account_sync_days" not in entry.options
 
 
 async def test_schedule_options_show_source_reject_failed_save_and_reset(hass, addon):
@@ -1496,6 +1540,52 @@ async def test_quiet_hours_queue_survives_reload_and_batches_at_end(hass, addon,
     assert len(sent) == 1 and "entity_id" not in sent[0]
     assert "79.90 ₴" in sent[0]["message"] and "74.90 ₴" in sent[0]["message"]
     assert len(events) == 2 and {event["id"] for event in events} == {deal["id"], second["id"]}
+
+
+async def test_live_notification_options_keep_queue_history_and_entities(hass, addon, frozen, notices):
+    frozen.move_to("2025-01-21T23:00:00Z")
+    old, new = [], []
+    hass.services.async_register("notify", "old", lambda call: old.append(dict(call.data)))
+    hass.services.async_register("notify", "new", lambda call: new.append(dict(call.data)))
+    events = listen_to_deals(hass)
+    deal, = golden("deals")["deals"]
+    fake = {**deal, "id": "fake", "message_parts": [{"style": "plain", "text": "нечесна знижка"}]}
+    snapshot(addon, deals=[deal], fakes=[fake])
+    registry, _ = await install(hass, notify_target="notify.old")
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    coordinator = entry.runtime_data
+    entity_id = registry.async_get_entity_id("sensor", DOMAIN, "fake_discounts")
+    entity = registry.async_get(entity_id)
+    assert old == new == events == []
+    assert "price_radar_deals" not in notices
+
+    groups = await open_options(hass, "settings")
+    form = await select_step(hass, groups, next_step_id="notifications")
+    proposed = {"notify_target": "notify.new", "quiet_hours": {"start": "10:00:00", "end": "10:00:00"}}
+    invalid = await select_step(hass, form, **proposed, notify_repeat_days=1.5)
+    assert invalid["errors"] == {"notify_repeat_days": "invalid_notify_repeat_days"}
+    assert entry.options["notify_target"] == "notify.old"
+    result = await select_step(hass, invalid, **proposed, notify_repeat_days=1)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert old == new == events == []
+    assert entry.runtime_data is coordinator
+    assert registry.async_get(entity_id) is entity
+
+    await tick(hass, frozen, 30)
+    assert old == [] and len(new) == len(events) == 1
+    assert "нечесна знижка" in notices["price_radar_deals"]["message"]
+    assert "нечесна знижка" not in new[0]["message"]
+    await tick(hass, frozen, 2 * 24 * 60)
+    snapshot(addon, deals=[deal])
+    await tick(hass, frozen, 30)
+    assert len(new) == len(events) == 1  # Безперервна пропозиція не повторюється.
+    snapshot(addon)
+    await tick(hass, frozen, 30)
+    await tick(hass, frozen, 24 * 60)
+    snapshot(addon, deals=[deal])
+    await tick(hass, frozen, 30)
+    assert old == [] and len(new) == len(events) == 2
 
 
 async def test_delivers_pre_media_pending_deal_when_offer_is_no_longer_visible(hass, addon, frozen, notices):
