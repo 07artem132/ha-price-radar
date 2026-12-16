@@ -46,7 +46,7 @@ from .recipe_search import RecipeSearch, RecipeSearchSettings
 from .recipe_sitemap_jobs import SitemapJobs
 from .render_cache import RenderCache
 from .scheduler import Scheduler
-from .settings import SCAN_TIMES, InvalidSettings, PolicyRegistry
+from .settings import SCAN_TIMES, InvalidSettings, PolicyRegistry, account_sync_field
 
 API_VERSION = 1
 PORT = 8097
@@ -687,9 +687,6 @@ def create_app(
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
         registry = create_registry(http, clock, product_codes=database)
         addon_values = {SCAN_TIMES.key: sorted(set(scan_times))} if scan_times else {}
-        policy = PolicyRegistry(registry.keys(), addon_values)
-        discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
-        matching = app[MATCHING] = Matching(database, discovery, clock)
         oauth = app[SILPO_OAUTH] = SilpoOAuth(http, accounts, clock, silpo_base_url)
         mcp = app[SILPO_MCP] = SilpoMcp(http, oauth, accounts)
         sync = app[ACCOUNT_SYNC] = AccountSync(database, accounts, clock)
@@ -697,6 +694,9 @@ def create_app(
         silpo = SilpoAdapter(mcp)
         sync.register_adapter("silpo", silpo, prepare=silpo.prepare_sync)
         cart.register_adapter("silpo", SilpoCart(mcp, clock, silpo.bonuses))
+        policy = PolicyRegistry(registry.keys(), addon_values, extra_fields=(account_sync_field(sync.supports),))
+        discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
+        matching = app[MATCHING] = Matching(database, discovery, clock)
         scheduler = app[SCHEDULER] = Scheduler(database, discovery, matching, clock,
                                                accounts, sync, SilpoMcp(http, oauth, accounts))
         discovery.on_settings_changed = scheduler.apply_settings
@@ -743,7 +743,8 @@ def create_app(
     app.cleanup_ctx.append(_recipe_context)
     if panel_port is not None:
         async def _panel_context(app: web.Application):
-            panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH])
+            panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH],
+                                 matching=app[MATCHING], recipe_settings=recipe_settings)
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:

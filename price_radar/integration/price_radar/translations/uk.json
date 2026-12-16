@@ -6,7 +6,8 @@
     }},
     "settings_source": {"options": {
       "default": "типове", "addon": "add-on", "ha_global": "глобальне HA", "ha_chain": "мережеве HA"
-    }}
+    }},
+    "account_sync_mode": {"options": {"inherit": "Успадковувати", "interval": "Задати інтервал", "off": "Вимкнено"}}
   },
   "config": {
     "flow_title": "{name}",
@@ -122,7 +123,8 @@
       "settings": {
         "title": "Налаштування Цінового радара",
         "menu_options": {"scanning": "Сканування", "legacy_discount": "Аналіз знижок",
-                         "legacy_notifications": "Сповіщення", "settings_back": "До головного меню"}
+                         "notifications": "Сповіщення", "account_settings": "Акаунти",
+                         "settings_back": "До головного меню"}
       },
       "scanning": {
         "title": "Сканування",
@@ -158,12 +160,31 @@
         "data_description": {"todo_entity": "Порожнє поле вимикає синхронізацію.", "pickup_todo_entity": "Типово — список покупок."}
       },
       "legacy_discount": {"title": "Аналіз знижок", "data": {"min_real_discount": "Мінімальна реальна знижка"}},
-      "legacy_notifications": {
+      "notifications": {
         "title": "Сповіщення",
-        "data": {"notify_target": "Месенджер"},
-        "data_description": {"notify_target": "Оберіть сутність або дію notify, або «—», щоб вимкнути месенджер."},
+        "data": {"notify_target": "Месенджер", "notify_repeat_days": "Інтервал повтору, днів"},
+        "data_description": {"notify_target": "Оберіть сутність або дію notify, або «—», щоб вимкнути месенджер.",
+                             "notify_repeat_days": "Від 1 до 30, типово 7. Лише для пропозицій, які зникли й з’явилися знову."},
         "sections": {"quiet_hours": {"name": "Тихі години", "description": "За місцевим часом HA. Однакові початок і кінець вимикають тихі години.",
                                      "data": {"start": "Початок", "end": "Кінець"}}}
+      },
+      "account_settings": {
+        "title": "Акаунти",
+        "menu_options": {"account_sync_global": "Загальна автосинхронізація", "account_sync_chain": "Автосинхронізація мережі",
+                         "accounts": "Акаунти мереж", "settings": "До груп налаштувань"}
+      },
+      "account_sync_global": {
+        "title": "Загальна автосинхронізація акаунтів",
+        "description": "Чинне значення: {current} ({source}). Типово щодня, після першого успішного планового скану за київським часом. Вимкнення не забороняє ручну синхронізацію.",
+        "data": {"sync_mode": "Режим", "account_sync_days": "Інтервал, днів"},
+        "data_description": {"account_sync_days": "Від 1 до 30; враховується лише в режимі «Задати інтервал»."}
+      },
+      "account_sync_chain": {"title": "Вибрати мережу з автосинхронізацією", "data": {"chain": "Мережа"}},
+      "account_sync_chain_days": {
+        "title": "Автосинхронізація мережі",
+        "description": "{chain}: {current} ({source}). Виберіть окремий інтервал, вимкніть автоматичні спроби або поверніть загальне значення.",
+        "data": {"sync_mode": "Режим", "account_sync_days": "Інтервал, днів"},
+        "data_description": {"account_sync_days": "Від 1 до 30; враховується лише в режимі «Задати інтервал»."}
       }
     },
     "error": {
@@ -174,7 +195,10 @@
       "cannot_update_watch": "Не вдалося змінити стеження. Спробуйте ще раз або відкрийте форму заново.",
       "invalid_scan_times": "Введіть 1–12 різних годин у форматі HH:MM.",
       "invalid_poll_interval": "Введіть ціле число від 5 до 120.",
-      "unsupported_settings": "Ця версія add-on'а не підтримує збереження розкладу. Оновіть add-on і спробуйте знову.",
+      "invalid_notify_repeat_days": "Введіть ціле число від 1 до 30.",
+      "invalid_account_sync_days": "Введіть ціле число від 1 до 30.",
+      "unsupported_settings": "Ця версія add-on'а не підтримує збереження цих налаштувань. Оновіть add-on і спробуйте знову.",
+      "unsupported_account_settings": "Налаштування автосинхронізації недоступні для цієї версії add-on’а або мережі.",
       "stale_settings": "Налаштування змінено в іншій формі. Перевірте чинні значення й повторіть збереження.",
       "cannot_confirm_settings": "Не вдалося підтвердити збереження. Перевірте з’єднання з add-on'ом і спробуйте знову."
     },
