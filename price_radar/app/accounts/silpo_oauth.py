@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -15,12 +16,14 @@ from yarl import URL
 from ..clock import Clock
 from ..http import HostBlocked, HostPaused, HttpClient
 from .adapters import AccountFailure, SessionExpired
-from .flows import LoginPage, LoginResult
+from .flows import LoginNeedsLogout, LoginPage, LoginResult
 from .store import AccountStore
 
 SILPO_BASE_URL = "https://mcp.silpo.ua"
-CALLBACK_URL = "http://localhost:8097/oauth/silpo/callback"
+CALLBACK_PATH = "/oauth/silpo/callback"
+CALLBACK_URL = f"http://localhost:8097{CALLBACK_PATH}"
 CHAIN = "silpo"
+_LOGGER = logging.getLogger(__name__)
 
 
 class InvalidOAuthCallback(ValueError):
@@ -155,7 +158,7 @@ class SilpoOAuth:
             refresh_at = now + timedelta(seconds=0.8 * duration)
         except OverflowError:
             raise AccountFailure("format_changed") from None
-        return ({"client_id": previous["client_id"], "access_token": access, "refresh_token": refresh,
+        return ({**previous, "access_token": access, "refresh_token": refresh,
                  "refresh_at": refresh_at.isoformat()}, expires)
 
     async def complete(self, callback_url: str) -> LoginResult:
@@ -178,11 +181,20 @@ class SilpoOAuth:
         except ToolsChanged:
             profile = None
         phone = profile.get("phone") if isinstance(profile, dict) else None
-        label = "Картка Сільпо"
-        if isinstance(phone, str):
-            digits = "".join(char for char in phone if char in "0123456789")
-            if len(digits) in (10, 12):
-                label = f"+380•••••{digits[-2:]}"
+        digits = "".join(char for char in phone if char in "0123456789") if isinstance(phone, str) else ""
+        if len(digits) == 10 and digits.startswith("0"):
+            digits = f"38{digits}"
+        phone = digits if len(digits) == 12 and digits.startswith("380") else None
+        previous = await self._store.get_secret(CHAIN)
+        if previous is not None and (phone is None or phone != previous.get("phone")):
+            try:
+                await self.revoke(secret)
+            except ClientError:
+                _LOGGER.warning("Не вдалося відкликати відхилену сесію Сільпо.")
+            raise LoginNeedsLogout
+        if phone is not None:
+            secret["phone"] = phone
+        label = f"+380•••••{phone[-2:]}" if phone else "Картка Сільпо"
         return LoginResult(secret, label, expires)
 
     async def access_token(self) -> str:

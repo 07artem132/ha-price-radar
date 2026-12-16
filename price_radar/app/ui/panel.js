@@ -11,6 +11,7 @@ const states = {connected: "Підключено", needs_login: "Не підкл
 const messages = {
   connected: "Вхід успішний.",
   idle: "Сесію входу завершено через бездіяльність.",
+  logout_first: "Спершу вийдіть з поточного акаунта.",
   error: "Не вдалося завершити вхід. Спробуйте ще раз.",
 };
 const keys = new Set();
@@ -36,10 +37,12 @@ async function refresh() {
       const row = document.createElement("li");
       const {chain, state, label, login_supported: supported} = account;
       const busy = socket !== null || pending;
+      const logoutFirst = supported && chain === "silpo" && (state === "connected" || state === "error");
       row.textContent = `${names[chain]}: ${states[state]}${label ? ` (${label})` : ""}`;
-      row.append(button("Увійти", () => login(chain), busy || !supported));
+      row.append(button("Увійти", () => login(chain), busy || !supported || logoutFirst));
       row.append(button("Вийти", () => logout(chain), busy || state === "needs_login"));
       if (!supported) row.append(" — Вхід ще не підтримується");
+      else if (logoutFirst) row.append(` — ${messages.logout_first}`);
       return row;
     }));
   } catch {
