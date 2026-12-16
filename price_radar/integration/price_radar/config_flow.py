@@ -8,10 +8,11 @@ from homeassistant.components.todo.const import DOMAIN as TODO_DOMAIN
 from homeassistant.const import CONF_URL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import section
-from homeassistant.helpers import selector
+from homeassistant.helpers import selector, translation
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from yarl import URL
 
+from .accounts import ACCOUNT_CHAINS, CONF_ADDON_SLUG, account_panel_url
 from .client import AddonClient, AddonError, addon_url, async_get_client
 from .const import (
     CONF_CHAINS, CONF_CITY_OVERRIDE, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_TARGET, CONF_PICKUP_TODO_ENTITY,
@@ -67,6 +68,7 @@ class PriceRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Налаштовує один екземпляр Цінового радара."""
 
     VERSION = 1
+    _addon_slug: str | None = None
 
     async def async_step_user(self, user_input=None):
         if self._async_current_entries():
@@ -96,6 +98,7 @@ class PriceRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(DOMAIN)
         self._abort_if_unique_id_configured()
         self._url = str(URL.build(scheme="http", host=discovery_info.config["host"], port=discovery_info.config["port"]))
+        self._addon_slug = discovery_info.slug
         self.context["title_placeholders"] = {"name": NAME}
         return await self.async_step_hassio_confirm()
 
@@ -118,7 +121,10 @@ class PriceRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_settings(self, user_input=None):
         if user_input is not None:
             self._abort_if_unique_id_configured()
-            return self.async_create_entry(title=NAME, data={CONF_URL: self._url}, options=user_input)
+            data = {CONF_URL: self._url}
+            if self._addon_slug:
+                data[CONF_ADDON_SLUG] = self._addon_slug
+            return self.async_create_entry(title=NAME, data=data, options=user_input)
         return self.async_show_form(step_id="settings", data_schema=_settings_schema(self.hass, self._chains, {}))
 
     @staticmethod
@@ -174,7 +180,25 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
     async def async_step_init(self, user_input=None):
         return self.async_show_menu(
             step_id="init",
-            menu_options=["add_watch", "remove_watch", "reject_match", "import_receipt", "stores", "settings"],
+            menu_options=["add_watch", "remove_watch", "reject_match", "import_receipt", "stores", "accounts", "settings"],
+        )
+
+    async def async_step_accounts(self, user_input=None):
+        if user_input is not None:
+            return self.async_create_entry(data=None)
+        try:
+            states = {account["chain"]: account["state"] for account in await self._client.async_accounts()}
+        except AddonError:
+            return self.async_abort(reason="cannot_connect")
+
+        strings = await translation.async_get_translations(self.hass, self.hass.config.language, "entity", [DOMAIN])
+        placeholders = {"panel_url": account_panel_url(self.config_entry)}
+        for chain in ACCOUNT_CHAINS:
+            state = states.get(chain, "needs_login")
+            placeholders[chain] = strings[f"component.{DOMAIN}.entity.sensor.account.state.{state}"]
+        return self.async_show_form(
+            step_id="accounts", last_step=True,
+            description_placeholders=placeholders,
         )
 
     async def async_step_settings(self, user_input=None):

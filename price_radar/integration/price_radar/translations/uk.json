@@ -50,8 +50,13 @@
           "reject_match": "Прибрати хибний відповідник",
           "import_receipt": "Імпорт чека",
           "stores": "Магазини",
+          "accounts": "Акаунти мереж",
           "settings": "Налаштування"
         }
+      },
+      "accounts": {
+        "title": "Акаунти мереж",
+        "description": "- Сільпо: {silpo}\n- АТБ: {atb}\n- Varus: {varus}\n\n[Відкрити панель акаунтів]({panel_url})"
       },
       "add_watch": {
         "title": "Додати товар",
@@ -142,7 +147,17 @@
   "entity": {"sensor": {
     "last_scan": {"name": "Останній скан"},
     "deals": {"name": "Вигідні пропозиції"},
-    "fake_discounts": {"name": "Оманливі знижки"}
+    "fake_discounts": {"name": "Оманливі знижки"},
+    "account": {
+      "name": "{chain}: стан акаунта",
+      "state": {
+        "needs_login": "Потрібен вхід",
+        "connected": "Підключено",
+        "expired": "Сеанс завершився",
+        "error": "Помилка"
+      }
+    },
+    "bonuses": {"name": "{chain}: баланс бонусів"}
   }},
   "services": {
     "search": {
@@ -189,6 +204,10 @@
     "action_failed": {"message": "Не вдалося виконати дію Цінового радара. Перевірте дані дії та стан add-on'а."}
   },
   "issues": {
+    "account_expired": {
+      "title": "Увійдіть у {chain} знову",
+      "description": "Сеанс акаунта завершився. Відкрийте панель акаунтів і ввійдіть знову."
+    },
     "api_version_unsupported": {
       "title": "Інтеграція Ціновий радар потребує оновлення",
       "description": "Add-on використовує новішу версію API. Оновіть інтеграцію Ціновий радар і перезапустіть Home Assistant."

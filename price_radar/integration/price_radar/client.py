@@ -63,6 +63,15 @@ class AddonClient:
     async def async_chains(self) -> list[dict]:
         return await self._request("GET", "/api/chains")
 
+    async def async_accounts(self) -> list[dict]:
+        try:
+            return await self._request("GET", "/api/accounts")
+        except AddonResponseError as error:
+            if error.status != 404:
+                raise
+            # Старі add-on'и з тією самою версією API ще не мають акаунтів.
+            return []
+
     async def async_set_settings(self, settings: dict) -> None:
         await self._request("POST", "/api/settings", payload=settings, timeout=60)
 

@@ -8,6 +8,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.dt import parse_datetime
 
 from . import RadarConfigEntry
+from .accounts import ACCOUNT_CHAINS, ACCOUNT_STATES
 from .const import DOMAIN, PRICE_LABEL
 from .coordinator import RadarCoordinator
 from .entity import RadarEntity
@@ -46,12 +47,80 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry, async_
         DealCountSensor(coordinator, "deals", "deals"),
         DealCountSensor(coordinator, "fake_discounts", "fakes"),
     ])
-    sync_watches()
-    entry.async_on_unload(coordinator.async_add_listener(sync_watches))
+    added_accounts: set[str] = set()
+
+    @callback
+    def sync_sensors() -> None:
+        sync_watches()
+        if coordinator.data is None:
+            return
+        for chain, name in ACCOUNT_CHAINS.items():
+            account = coordinator.data.accounts.get(chain)
+            if chain not in added_accounts and account and account["ever_connected"]:
+                added_accounts.add(chain)
+                async_add_entities([
+                    AccountStateSensor(coordinator, chain, name),
+                    AccountBonusesSensor(coordinator, chain, name),
+                ])
+
+    sync_sensors()
+    entry.async_on_unload(coordinator.async_add_listener(sync_sensors))
 
 
 def _watch_id(watch_id: int) -> str:
     return f"{_WATCH_PREFIX}{watch_id}"
+
+
+class AccountSensor(RadarEntity, SensorEntity):
+    def __init__(self, coordinator: RadarCoordinator, chain: str, name: str) -> None:
+        super().__init__(coordinator)
+        self._chain = chain
+        self._attr_unique_id = f"{self._attr_translation_key}_{chain}"
+        self._attr_translation_placeholders = {"chain": name}
+
+    @property
+    def _account(self) -> dict | None:
+        return self.coordinator.data.accounts.get(self._chain)
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._account is not None
+
+
+class AccountStateSensor(AccountSensor):
+    _attr_translation_key = "account"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ACCOUNT_STATES
+
+    @property
+    def native_value(self) -> str | None:
+        return account["state"] if (account := self._account) else None
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        if account := self._account:
+            return {attr: account[attr] for attr in ("label", "last_sync", "reason")}
+        return None
+
+
+class AccountBonusesSensor(AccountSensor):
+    _attr_translation_key = "bonuses"
+
+    @property
+    def _bonuses(self) -> dict | None:
+        return account["bonuses"] if (account := self._account) else None
+
+    @property
+    def native_value(self) -> float | None:
+        return bonuses["amount"] if (bonuses := self._bonuses) else None
+
+    @property
+    def native_unit_of_measurement(self) -> str | None:
+        return bonuses["unit"] if (bonuses := self._bonuses) else None
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        return {"card": bonuses["card"]} if (bonuses := self._bonuses) else None
 
 
 class LastScanSensor(RadarEntity, SensorEntity):
