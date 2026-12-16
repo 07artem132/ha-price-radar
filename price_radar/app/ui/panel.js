@@ -184,3 +184,70 @@ document.querySelector("#cancel").addEventListener("click", () => {
 });
 window.addEventListener("pagehide", () => socket?.close());
 window.addEventListener("pageshow", () => void refresh());
+
+const accountSection = document.querySelector("#account-section");
+const recipeSection = document.querySelector("#recipe-section");
+const showAccounts = document.querySelector("#show-accounts");
+const showRecipes = document.querySelector("#show-recipes");
+const recipeList = document.querySelector("#recipes-list");
+const recipeStatus = document.querySelector("#recipes-status");
+const recipeFilter = document.querySelector("#recipes-filter");
+const recipeRetry = document.querySelector("#recipes-retry");
+let savedRecipes = null;
+let loadingRecipes = false;
+
+function filterRecipes() {
+  if (savedRecipes === null) return;
+  const query = recipeFilter.value.trim().toLocaleLowerCase("uk");
+  let matched = false;
+  for (const [item, text] of savedRecipes) {
+    item.hidden = !text.includes(query);
+    matched ||= !item.hidden;
+  }
+  recipeStatus.textContent = savedRecipes.length === 0 ? "Збережених рецептів ще немає."
+    : matched ? "" : "Нічого не знайдено. Змініть запит.";
+}
+
+async function loadRecipes() {
+  if (loadingRecipes) return;
+  loadingRecipes = true;
+  savedRecipes = null;
+  recipeRetry.hidden = true;
+  recipeList.replaceChildren();
+  recipeStatus.textContent = "Завантаження…";
+  try {
+    const response = await fetch("recipes", {cache: "no-store"});
+    if (!response.ok) throw new Error();
+    const rows = await response.json();
+    savedRecipes = rows.map(({title, site_name, source_url}) => {
+      const item = document.createElement("li");
+      const source = document.createElement("a");
+      source.href = source_url;
+      source.target = "_blank";
+      source.rel = "noreferrer";
+      source.textContent = site_name;
+      item.append(`${title} — `, source);
+      recipeList.append(item);
+      return [item, `${title}\n${site_name}`.toLocaleLowerCase("uk")];
+    });
+    filterRecipes();
+  } catch {
+    recipeStatus.textContent = "Не вдалося прочитати збережені рецепти.";
+    recipeRetry.hidden = false;
+  } finally {
+    loadingRecipes = false;
+  }
+}
+
+function selectRecipes(selected) {
+  accountSection.hidden = selected;
+  recipeSection.hidden = !selected;
+  showAccounts.setAttribute("aria-pressed", String(!selected));
+  showRecipes.setAttribute("aria-pressed", String(selected));
+  if (selected && savedRecipes === null) void loadRecipes();
+}
+
+showAccounts.addEventListener("click", () => selectRecipes(false));
+showRecipes.addEventListener("click", () => selectRecipes(true));
+recipeFilter.addEventListener("input", filterRecipes);
+recipeRetry.addEventListener("click", () => void loadRecipes());
