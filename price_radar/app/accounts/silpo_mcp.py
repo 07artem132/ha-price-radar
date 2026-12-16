@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from functools import partial
 
 from aiohttp import ClientError
@@ -23,9 +23,14 @@ SEARCH = "silpo_find_products_batch"
 _ADD_OR_UPDATE = "silpo_add_or_update_cart_products"
 _ADD = "silpo_add_cart_products"
 _UPDATE = "silpo_update_cart_products"
+CART_VIEW = "silpo_get_my_shopping_cart"
+CART_CREATE = "silpo_create_shopping_cart"
+CART_SLOTS = "silpo_get_time_slots"
+CART_REMOVE = "silpo_remove_cart_products"
+CART_BONUSES = "silpo_apply_cart_bonuses"
 ALLOWED_TOOLS = frozenset({PROFILE, LOYALTY, OFFLINE_ORDERS, ONLINE_ORDERS, PROMOS, COUPONS, SEARCH,
-                           _ADD_OR_UPDATE, _ADD, _UPDATE, "silpo_get_stores", "silpo_get_time_slots",
-                           "silpo_get_my_shopping_cart", "silpo_create_shopping_cart", "silpo_remove_cart_products"})
+                           _ADD_OR_UPDATE, _ADD, _UPDATE, "silpo_get_stores", CART_SLOTS, CART_VIEW,
+                           CART_CREATE, CART_REMOVE, CART_BONUSES})
 _PROTOCOL = "2025-03-26"
 _INVALID_TOKEN = re.compile(r'\berror\s*=\s*"?invalid_token\b', re.IGNORECASE)
 
@@ -216,6 +221,28 @@ class SilpoMcp:
             await self._tools_changed()
         return await self._execute(inspect)
 
+    def _accepts(self, name: str, fields: Collection[str], required: frozenset[str]) -> bool:
+        schema = self._tools.get(name, {})
+        properties, declared = schema.get("properties", {}), schema.get("required", [])
+        return (schema.get("type") == "object" and isinstance(properties, dict) and isinstance(declared, list)
+                and required <= properties.keys() and all(field in fields for field in required)
+                and all(isinstance(field, str) and field in fields and field in properties for field in declared))
+
+    async def check_cart_tools(self, tools: dict[str, frozenset[str]]) -> None:
+        async def check():
+            if self._tools is None:
+                await self._load_tools()
+            if not all(self._accepts(name, fields, fields) for name, fields in tools.items()):
+                await self._tools_changed()
+        await self._execute(check)
+
+    async def supports_cart_bonuses(self, fields: frozenset[str]) -> bool:
+        async def check():
+            if self._tools is None:
+                await self._load_tools()
+            return self._accepts(CART_BONUSES, fields, fields)
+        return await self._execute(check)
+
     async def call_tool(self, name: str, arguments: dict, *, required: frozenset[str] = frozenset()) -> object:
         if name not in ALLOWED_TOOLS:
             raise ValueError("Інструмент MCP не дозволено")
@@ -223,11 +250,7 @@ class SilpoMcp:
         async def call():
             if self._tools is None:
                 await self._load_tools()
-            schema = self._tools.get(name, {})
-            properties, fields = schema.get("properties", {}), schema.get("required", [])
-            if (schema.get("type") != "object" or not isinstance(properties, dict) or not isinstance(fields, list)
-                    or not required <= properties.keys() or not required <= arguments.keys()
-                    or any(not isinstance(field, str) or field not in arguments or field not in properties for field in fields)):
+            if not self._accepts(name, arguments.keys(), required):
                 await self._tools_changed()
             result, _ = await self._send("tools/call", self._session_token, {"name": name, "arguments": arguments})
             if result.get("isError"):
