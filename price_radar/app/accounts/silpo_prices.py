@@ -171,6 +171,6 @@ async def overlay_price(
         chain=store.chain, store_id=store.store_id, price_scope="store", product_id=product_id, title=title,
         price=base_price, url=url, stock=stock, seen_at=now, pickup_mode=store.pickup_mode, weighted=weighted,
         size_value=item.size_value, size_unit=item.size_unit, unit_price=item.unit_price, unit_price_unit=item.unit_price_unit,
-        conditional_offer=conditions, promotion_ends_at=ends_at,
+        conditional_offer=conditions, promotion_ends_at=ends_at, sale_kind=item.sale_kind, pack_count=item.pack_count,
     )
     return PriceOverlay(offer, personal, from_mcp=True, source="mcp" if provider_error is not None else None)
