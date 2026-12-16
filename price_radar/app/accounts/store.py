@@ -90,6 +90,12 @@ class AccountStore:
             await connection.execute("UPDATE chain_accounts SET state = $2, reason = $3 WHERE chain = $1",
                                      chain, state, reason)
 
+    async def set_session_state(self, chain: str, state: AccountState, reason: AccountReason | None = None) -> None:
+        async with self._pool.acquire() as connection:
+            await connection.execute("""
+                UPDATE chain_accounts SET state = $2, reason = $3 WHERE chain = $1 AND secret IS NOT NULL
+                """, chain, state, reason)
+
     async def mark_synced(self, chain: str, at: datetime) -> None:
         async with self._pool.acquire() as connection:
             await connection.execute("UPDATE chain_accounts SET last_sync = $2 WHERE chain = $1", chain, at)

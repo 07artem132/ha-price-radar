@@ -80,7 +80,7 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     icon = row.get("icon")
     price = _quantity(row["price"])
     old_price = _quantity(row["oldPrice"]) if row.get("oldPrice") is not None else None
-    stock_qty = _quantity(row["stock"])
+    stock_qty = _quantity(stock) if (stock := row.get("stock")) is not None else None
     # Ціна вагового товару вже за кг; displayRatio описує показ ціни за 100 г.
     weighted = row.get("weighted") is True or row.get("ratio") == "кг"
     ratio = row.get("displayRatio")
@@ -95,7 +95,8 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     return Offer(
         chain="silpo", store_id=store.store_id, price_scope="store", product_id=str(product_id), title=title,
         price=item.price, old_price=item.old_price, brand=row.get("brandTitle"), ean=ean,
-        stock="in_stock" if stock_qty else "out_of_stock", stock_qty=stock_qty, seen_at=seen_at,
+        stock="unknown" if stock_qty is None else "in_stock" if stock_qty else "out_of_stock",
+        stock_qty=stock_qty, seen_at=seen_at,
         size_value=item.size_value, size_unit=item.size_unit, unit_price=item.unit_price,
         weighted=weighted,
         unit_price_unit=item.unit_price_unit, category=row.get("sectionSlug"), conditional_offer=_conditional_offer(row),

@@ -21,7 +21,8 @@ def json_fields(payload: dict) -> dict:
 
 
 def offer_payload(offer: Offer) -> dict:
-    payload = {field.name: json_value(getattr(offer, field.name)) for field in fields(offer)}
+    payload = {field.name: json_value(getattr(offer, field.name)) for field in fields(offer)
+               if field.name != "promotion_ends_at" or offer.promotion_ends_at is not None}
     payload.update(product_key=offer.product_key, last_seen=payload["seen_at"])
     return payload
 

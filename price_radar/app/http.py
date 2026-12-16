@@ -2,7 +2,9 @@
 
 import asyncio
 import json
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
@@ -17,6 +19,17 @@ USER_AGENT = "PriceRadar (+https://github.com/07artem132/ha-price-radar)"
 PAUSE_HOURS = (1, 2, 4, 6)
 BROWSER_TTL = timedelta(hours=24)
 
+_attempt_budget: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("http_attempt_budget", default=None)
+
+
+@contextmanager
+def http_attempt_budget(charge: Callable[[], Awaitable[None]]):
+    token = _attempt_budget.set(charge)
+    try:
+        yield
+    finally:
+        _attempt_budget.reset(token)
+
 
 @dataclass(frozen=True, slots=True)
 class HttpResponse:
@@ -29,9 +42,12 @@ class HttpResponse:
         return json.loads(self.body)
 
 
+ResponseReader = Callable[[aiohttp.ClientResponse], Awaitable[bytes]]
+
+
 class Transport(Protocol):
     async def request(
-        self, method: str, url: str, *, headers: Mapping[str, str], data=None,
+        self, method: str, url: str, *, headers: Mapping[str, str], data=None, read_body: ResponseReader | None = None,
     ) -> HttpResponse: ...
 
 
@@ -39,9 +55,10 @@ class AiohttpTransport:
     def __init__(self, session: aiohttp.ClientSession) -> None:
         self._session = session
 
-    async def request(self, method, url, *, headers, data=None) -> HttpResponse:
+    async def request(self, method, url, *, headers, data=None, read_body=None) -> HttpResponse:
         async with self._session.request(method, url, headers=headers, data=data, allow_redirects=False) as response:
-            return HttpResponse(response.status, await response.read(), response.headers, response.cookies)
+            body = await response.read() if read_body is None else await read_body(response)
+            return HttpResponse(response.status, body, response.headers, response.cookies)
 
 
 class ReplayTransport:
@@ -50,7 +67,7 @@ class ReplayTransport:
         self.requests: list[tuple[str, str]] = []
         self.request_headers: list[Mapping[str, str]] = []
 
-    async def request(self, method, url, *, headers, data=None) -> HttpResponse:
+    async def request(self, method, url, *, headers, data=None, read_body=None) -> HttpResponse:
         key = method, url
         self.requests.append(key)
         self.request_headers.append(headers)
@@ -160,7 +177,7 @@ class HttpClient:
 
     async def request(
         self, method: str, url: str, *, params=None, headers=None, data=None,
-        cookies: aiohttp.CookieJar | None = None, browser_fallback: bool = True,
+        cookies: aiohttp.CookieJar | None = None, browser_fallback: bool = True, read_body: ResponseReader | None = None,
     ) -> HttpResponse:
         target = URL(url).extend_query(params) if params is not None else URL(url)
         host = target.host
@@ -186,13 +203,18 @@ class HttpClient:
                     delay = 1 - (self._clock.now() - state.last_start).total_seconds()
                     if delay > 0:
                         await self._clock.sleep(delay)
+                if (charge := _attempt_budget.get()) is not None:
+                    await charge()
                 state.last_start = self._clock.now()
                 transport = self._browser if browser else self._transport
                 request_headers = headers
                 if cookies is not None and not browser and (filtered := cookies.filter_cookies(target)):
                     request_headers = {**headers, "Cookie": filtered.output(header="", sep=";").strip()}
                 try:
-                    response = await transport.request(method, url, headers=request_headers, data=data)
+                    if read_body is None or browser:
+                        response = await transport.request(method, url, headers=request_headers, data=data)
+                    else:
+                        response = await transport.request(method, url, headers=request_headers, data=data, read_body=read_body)
                 except TimeoutError:
                     attempt += 1
                     if attempt == 3:

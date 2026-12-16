@@ -286,7 +286,7 @@ class BrowserTransport:
                 self._host = await AbHost.start(await self.engine.host(), self._profile)
             return self._host
 
-    async def request(self, method, url, *, headers, data=None) -> HttpResponse:
+    async def request(self, method, url, *, headers, data=None, read_body=None) -> HttpResponse:
         self._active += 1
         if self._idle is not None:
             self._idle.cancel()
