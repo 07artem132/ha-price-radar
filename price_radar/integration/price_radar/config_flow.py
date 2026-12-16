@@ -308,16 +308,16 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         labels = {key: strings.get(f"{prefix}{field.step}.data.{key}", key)
                   for key, field in ADDON_FIELDS.items()}
 
-        def display(value, *, key=None):
-            if isinstance(value, list):
-                return ", ".join(value)
-            if isinstance(value, dict):
+        def display(value, *, key):
+            if key == CONF_QUIET_HOURS:
                 return f"{value['start']}–{value['end']}"
-            if value is None or key == "plan_mode":
+            if key == "plan_mode" or (key == "plan_max_distance_km" and value is None):
                 return selectors[f"{source_prefix}pickup_plan_value.options.{value or 'unlimited'}"]
-            if value == "off":
+            if key == "account_sync_days" and value == "off":
                 return selectors[f"{source_prefix}account_sync_mode.options.off"]
-            return str(value)
+            if isinstance(value, list):
+                return ", ".join(map(str, value))
+            return "—" if value is None else str(value)
 
         local_changes = []
         current = local_settings(self._reset_local)
@@ -326,8 +326,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             step = "poll_interval" if key == CONF_POLL_INTERVAL else field.group
             label = strings.get(f"{prefix}{step}.data.{key}",
                                 strings.get(f"{prefix}{step}.sections.{key}.name", key))
-            before = display(current[key]["value"]) if key in current else "—"
-            local_changes.append(f"- {label}: {before} → {display(field.default)}")
+            before = display(current[key]["value"], key=key) if key in current else "—"
+            local_changes.append(f"- {label}: {before} → {display(field.default, key=key)}")
 
         addon_changes, reductions, queued = [], [], []
         fields = {vol.Optional("back", default=False): selector.BooleanSelector()}
