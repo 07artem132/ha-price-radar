@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
@@ -127,8 +128,8 @@ class Shop:
         return response
 
 
-@pytest.fixture
-async def silpo_site(socket_enabled):
+@asynccontextmanager
+async def serve_silpo():
     fake = Shop()
     app = web.Application()
     app.add_routes([web.get("/.well-known/oauth-authorization-server", fake.metadata),
@@ -137,23 +138,26 @@ async def silpo_site(socket_enabled):
                     web.post("/authorize", fake.authorize),
                     web.post("/token", fake.token), web.post("/revoke", fake.revoke), web.post("/mcp", fake.mcp)])
     async with TestServer(app) as site:
-        try:
-            yield fake, str(site.make_url("")).rstrip("/")
-        finally:
-            fake.keep_stream_open.set()
+        yield fake, str(site.make_url("")).rstrip("/")
 
 
 @pytest.fixture
-async def shop(silpo_site, open_client, postgres_dsn, tmp_path):
-    fake, base_url = silpo_site
-    client = await open_client(postgres_dsn, data_dir=tmp_path, browser_fallback=False, silpo_base_url=base_url)
-    async with asyncio.timeout(10):
-        await client.app[DATABASE].wait_ready()
-    try:
-        yield client, fake, base_url
-    finally:
-        fake.keep_stream_open.set()
-        await client.close()
+async def shop(socket_enabled, open_client, postgres_dsn, tmp_path):
+    async with serve_silpo() as (fake, base_url):
+        client = await open_client(postgres_dsn, data_dir=tmp_path, browser_fallback=False, silpo_base_url=base_url)
+        async with asyncio.timeout(10):
+            await client.app[DATABASE].wait_ready()
+        try:
+            yield client, fake, base_url
+        finally:
+            fake.keep_stream_open.set()
+            await client.close()
+
+
+@pytest.fixture
+async def silpo_site(socket_enabled):
+    async with serve_silpo() as site:
+        yield site
 
 
 async def run(clock, operation):
