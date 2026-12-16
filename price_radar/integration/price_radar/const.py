@@ -3,6 +3,8 @@
 DOMAIN = "price_radar"
 NAME = "Ціновий радар"
 API_VERSION = 1
+LEGACY_HISTORY_DAYS = 180
+MAX_HISTORY_DAYS = 365
 CONF_RADIUS_KM = "radius_km"
 CONF_RADIUS_OVERRIDES = "radius_overrides"
 CONF_CHAINS = "chains"

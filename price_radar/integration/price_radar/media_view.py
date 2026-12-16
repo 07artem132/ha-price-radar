@@ -5,7 +5,7 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
 from .client import AddonError
-from .const import DOMAIN
+from .const import DOMAIN, LEGACY_HISTORY_DAYS, MAX_HISTORY_DAYS
 from .media import ADDON_MEDIA, MEDIA_ROOT, addon_media_request
 
 
@@ -27,8 +27,14 @@ class MediaView(HomeAssistantView):
         params = None
         if kind == "chart":
             params = {key: request.query[key] for key in ("store_id", "days") if key in request.query}
+        client = entries[0].runtime_data.client
         try:
-            status, body = await entries[0].runtime_data.client.async_media(path, content_type, params=params)
+            status, body = await client.async_media(path, content_type, params=params)
+            if status == 400 and params is not None:
+                days = params.get("days", "")
+                if len(days) == 3 and days.isdecimal() and LEGACY_HISTORY_DAYS < int(days) <= MAX_HISTORY_DAYS:
+                    params["days"] = str(LEGACY_HISTORY_DAYS)
+                    status, body = await client.async_media(path, content_type, params=params)
         except AddonError as error:
             raise web.HTTPBadGateway from error
         if status != 200:

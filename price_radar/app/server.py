@@ -26,7 +26,7 @@ from .accounts.vault import Vault
 from .analysis import history_summary
 from .browser import BrowserEngine, BrowserTransport
 from .clock import Clock
-from .db import HISTORY_DAYS, MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
+from .db import MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery
 from .http import AiohttpTransport, HostBlocked, HostPaused, HttpClient, Transport, public_https_session
 from .matching import Matching
@@ -46,7 +46,7 @@ from .recipe_search import RecipeSearch, RecipeSearchSettings
 from .recipe_sitemap_jobs import SitemapJobs
 from .render_cache import RenderCache
 from .scheduler import Scheduler
-from .settings import PLAN_FIELDS, SCAN_TIMES, InvalidSettings, PolicyRegistry, account_sync_field
+from .settings import MAX_HISTORY_DAYS, PLAN_FIELDS, SCAN_TIMES, InvalidSettings, PolicyRegistry, account_sync_field
 
 API_VERSION = 1
 PORT = 8097
@@ -68,21 +68,6 @@ RECIPE_NETWORK = web.AppKey("recipe_network", RecipeNetwork)
 RECIPE_SEARCH = web.AppKey("recipe_search", RecipeSearch)
 SITEMAP_JOBS = web.AppKey("sitemap_jobs", SitemapJobs)
 RENDERS = web.AppKey("renders", RenderCache)
-
-
-async def _renders_context(app: web.Application):
-    async def prune():
-        while True:
-            await app[RENDERS].prune_cards()
-            await app[CLOCK].sleep(86400)
-
-    task = asyncio.create_task(prune())
-    try:
-        yield
-    finally:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
 
 
 async def _database_context(app: web.Application):
@@ -478,7 +463,7 @@ def _history_days(request: web.Request, default: int, minimum: int) -> int:
         days = int(request.query.get("days", default))
     except ValueError:
         return 0
-    return days if minimum <= days <= HISTORY_DAYS else 0
+    return days if minimum <= days <= MAX_HISTORY_DAYS else 0
 
 
 async def _history(request: web.Request) -> web.Response:
@@ -487,14 +472,14 @@ async def _history(request: web.Request) -> web.Response:
     registry = request.app[DISCOVERY].registry
     if not ref or chain not in registry:
         return web.json_response({"error": "invalid_product_key"}, status=400)
-    if not (days := _history_days(request, HISTORY_DAYS, 1)):
+    if not (days := _history_days(request, MAX_HISTORY_DAYS, 1)):
         return web.json_response({"error": "invalid_days"}, status=400)
     price_scope = registry[chain].price_scope
     if (scope_id := await _history_scope(request, chain, price_scope)) is None:
         return web.json_response({"error": "store_not_selected"}, status=404)
     today = request.app[CLOCK].today()
     database = request.app[DATABASE]
-    history = await database.history(product_key, scope_id, today)
+    history = await database.history(product_key, scope_id, today, max(days, 90))
     product = (await database.products_by_key([product_key])).get(product_key)
     cutoff = today - timedelta(days=days)
     return web.json_response({"product_key": product_key, "price_scope": price_scope, "scope_id": scope_id,
@@ -710,7 +695,7 @@ def create_app(
         discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
         matching = app[MATCHING] = Matching(database, discovery, clock)
         scheduler = app[SCHEDULER] = Scheduler(database, discovery, matching, clock,
-                                               accounts, sync, SilpoMcp(http, oauth, accounts))
+                                               accounts, sync, SilpoMcp(http, oauth, accounts), app[RENDERS])
         discovery.on_settings_changed = scheduler.apply_settings
 
     if transport is not None:
@@ -742,7 +727,6 @@ def create_app(
 
         app.cleanup_ctx.append(_transport_context)
     app.cleanup_ctx.append(_database_context)
-    app.cleanup_ctx.append(_renders_context)
     app.cleanup_ctx.append(_scheduler_context)
 
     async def _recipe_context(app: web.Application):

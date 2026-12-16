@@ -104,6 +104,24 @@ SCAN_TIMES = PolicyField("scan_times", "scanning", scan_times, DEFAULT_SCAN_TIME
                          "next_schedule", public=True, resettable=True, per_chain=True)
 MIN_REAL_DISCOUNT = PolicyField("min_real_discount", "discounts", _discount, DEFAULT_MIN_REAL_DISCOUNT,
                                 "next_evaluation", public=True, resettable=True, per_chain=True)
+
+MAX_HISTORY_DAYS = 365
+
+
+def _retention(key: str, default: int, minimum: int, maximum: int) -> PolicyField:
+    def parse(value: object) -> int:
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise ValueError("invalid_retention_days")
+        return value
+
+    return PolicyField(key, "retention", parse, default, "confirmed_shortening", public=True, resettable=True)
+
+
+HISTORY_RETENTION = _retention("history_retention_days", 180, 90, MAX_HISTORY_DAYS)
+DEAL_RETENTION = _retention("deal_retention_days", 30, 1, 90)
+PLAN_RETENTION = _retention("plan_retention_days", 7, 1, 30)
+RETENTION_FIELDS = (HISTORY_RETENTION, DEAL_RETENTION, PLAN_RETENTION)
+
 NEED_MATCH_INTERVAL_DAYS = PolicyField("need_match_interval_days", "scanning",
                                       _bounded("need_match_interval_days", 7, 30, integer=True), 7,
                                       "next_scan", public=True, resettable=True)
@@ -125,6 +143,7 @@ PLAN_FIELDS = (
       for key, lower, upper in (("store_penalty_uah", 0, 1000), ("deals_premium_pct", 0, 100),
                                 ("max_overbuy_ratio", 1, 5))),
 )
+
 DISCOVERY_FIELDS = (
     PolicyField("radius_km", "scanning", _radius, 5, "next_scan", public=True, resettable=False,
                 per_chain=True, discovery_key="radius_km", discovery_overrides="radius_overrides"),
@@ -138,7 +157,8 @@ class PolicyRegistry:
 
     def __init__(self, chains: Collection[str], addon_values: Mapping[str, Any],
                  fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, NEED_MATCH_INTERVAL_DAYS,
-                                                  NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, *DISCOVERY_FIELDS), *,
+                                                  NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, *DISCOVERY_FIELDS,
+                                                  *RETENTION_FIELDS), *,
                  extra_fields: Sequence[PolicyField] = ()) -> None:
         self.chains = chains
         self.addon_values = addon_values
@@ -148,7 +168,8 @@ class PolicyRegistry:
                           for key in ((field.key, field.overrides) if field.per_chain else (field.key,))}
 
     def patch(self, current: dict, section: object, *, legacy: Mapping[str, Any] | None = None) -> dict:
-        if not isinstance(section, dict) or section.keys() != {"schema_version", "revision", "values"}:
+        required = {"schema_version", "revision", "values"}
+        if not isinstance(section, dict) or not required <= section.keys() <= required | {"confirm_retention"}:
             raise InvalidSettings("invalid_policy", field="policy")
         if type(section["schema_version"]) is not int or section["schema_version"] != SCHEMA_VERSION:
             raise InvalidSettings("unsupported_policy_schema", field="schema_version")
@@ -162,6 +183,10 @@ class PolicyRegistry:
             raise InvalidSettings("invalid_policy", field="values")
         previous = current.get("values", {})
         values = previous.copy()
+        pending = current.get("pending_retention")
+        queued = pending["values"].copy() if pending else {}
+        confirmed = pending["shortenings"].copy() if pending else {}
+        shortenings = {}
         for key, value in ({**legacy, **update} if legacy else update).items():
             field = self._writable.get(key)
             if field is None:
@@ -181,7 +206,35 @@ class PolicyRegistry:
                     values[key] = {slug: field.parse(item) for slug, item in value.items()}
             except ValueError as error:
                 raise InvalidSettings(str(error), field=key) from error
-        return {"revision": revision + 1, "values": values} if values != previous else current
+            if field.apply == "confirmed_shortening":
+                target = self.resolve(key, values, {})["value"]
+                if target < self.resolve(key, previous, {})["value"]:
+                    shortenings[key] = confirmed[key] = target
+                    queued[key] = value
+                    if key in previous:
+                        values[key] = previous[key]
+                    else:
+                        values.pop(key)
+                else:
+                    queued.pop(key, None)
+                    confirmed.pop(key, None)
+        confirmation = section.get("confirm_retention", {})
+        if (not isinstance(confirmation, dict) or any(type(days) is not int for days in confirmation.values())
+                or confirmation != shortenings):
+            raise InvalidSettings("unconfirmed_retention", field="confirm_retention")
+        if queued != (pending["values"] if pending else {}):
+            pending = {"revision": revision, "values": queued, "shortenings": confirmed} if queued else None
+        if values == previous and pending == current.get("pending_retention"):
+            return current
+        return {"revision": revision + 1, "values": values, "pending_retention": pending}
+
+    def activate_retention(self, current: dict) -> dict:
+        if (pending := current.get("pending_retention")) is None:
+            return current
+        values = current["values"] | pending["values"]
+        return {"revision": current["revision"] + 1, "values": {key: value for key, value in values.items()
+                                                                 if value is not None},
+                "pending_retention": None}
 
     def resolve(self, key: str, values: dict, discovery: dict, chain: str | None = None) -> dict:
         field = self.fields[key]
@@ -205,6 +258,7 @@ class PolicyRegistry:
         values = policy.get("values", {})
         return {
             "schema_version": SCHEMA_VERSION, "revision": policy.get("revision", 0),
+            "pending_retention": policy.get("pending_retention"),
             "values": {key: value for key, value in values.items()
                        if (field := self._writable.get(key)) is not None and field.public},
             "global": {field.key: self.resolve(field.key, values, discovery) for field in fields},

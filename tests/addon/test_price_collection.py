@@ -206,7 +206,8 @@ async def test_chart_follows_selected_price_history_and_refreshes_after_scan(ope
     assert await read_png(client, path, (800, 400)) != first
     await read_png(client, path, (800, 400), params={"days": 14})
     await read_png(client, path, (800, 400), params={"days": 180})
-    for days in ("13", "181", "невідомо"):
+    await read_png(client, path, (800, 400), params={"days": 365})
+    for days in ("13", "366", "невідомо"):
         assert await request(client, "GET", path, params={"days": days}, status=400) == {"error": "invalid_days"}
 
 

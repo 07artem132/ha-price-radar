@@ -133,6 +133,11 @@ class Discovery:
         discovery, policy = await self._db.settings_state()
         return self.policy.response(policy, discovery)
 
+    async def prune(self, *, activate: bool = False) -> bool:
+        # Скорочення і запис політики мають той самий порядок навіть під час скану.
+        async with self._lock:
+            return await self._db.prune(self._clock.now(), self.policy, activate=activate)
+
     async def update(self, update: object, *, initialize: bool = False) -> tuple[dict, bool, bool]:
         if not isinstance(update, dict):
             raise InvalidSettings("invalid_settings")
