@@ -33,6 +33,7 @@ async def test_plan_checks_atb_stock_and_survives_restart(open_client, postgres_
     item, = store["items"]
     assert (item["product_key"], item["stock"], item["packs"], item["sum"]) == (ATB_KEY, "in_stock", 2, 139)
     assert store["store"]["site"] == atb.ROOT
+    assert store["store"]["account"] == "unsupported"
     assert "Самовивіз" in store["store"]["pickup_hint"]
     assert plan["total"] == 139 and not plan["stale"]
     assert replay.requests.count(stock) == 1
