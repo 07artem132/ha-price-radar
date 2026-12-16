@@ -12,10 +12,12 @@ from urllib.parse import urlencode
 from .clock import Clock
 from .http import HostPaused, RecipeConnectionError
 from .recipe_network import PAGE_BYTES, ROBOTS_TTL, RecipeNetwork, RecipeResourceError, recipe_body_reader
+from .recipe_sitemap_jobs import SitemapJobs
 from .recipe_urls import RecipeURL, RecipeURLPolicy, RecipeURLRejected, RecipeURLSource, validate_recipe_url
 
 _QUERY_POLICY = re.compile(r"[^\x00-\x1f\x7f-\x9f\ud800-\udfff]{1,150}")
 _HTML_READER = recipe_body_reader(frozenset({"text/html", "application/xhtml+xml"}), PAGE_BYTES)
+_SITEMAP_POLICY = RecipeURLPolicy(re.compile(r"/(?:[\w.-]+/)*[\w.-]+\.xml(?:\.gz)?"))
 _JSON_READER = recipe_body_reader(frozenset({"application/json"}), PAGE_BYTES)
 _TITLE_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 _LIMIT = 10
@@ -54,6 +56,7 @@ class RecipeSiteProfile:
     search_form: RecipeGetForm | RecipePostForm | RecipeJsonApi | None = None
     enabled: bool = True
     revision: int = 0
+    sitemap_policy: RecipeURLPolicy = _SITEMAP_POLICY
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +64,7 @@ class RecipeSearchSettings:
     enabled: bool = True
     profiles: tuple[RecipeSiteProfile, ...] = ()
     robots_ttl: timedelta = ROBOTS_TTL
+    sitemap_refresh_days: int = 7
 
 
 KLOPOTENKO = RecipeSiteProfile(
@@ -177,8 +181,9 @@ def _json_results(body: bytes, api: RecipeJsonApi, matches: _Matches) -> None:
 
 
 class RecipeSearch:
-    def __init__(self, network: RecipeNetwork, settings: Callable[[], RecipeSearchSettings], clock: Clock) -> None:
-        self._network, self._settings, self._clock = network, settings, clock
+    def __init__(self, network: RecipeNetwork, settings: Callable[[], RecipeSearchSettings], clock: Clock,
+                 sitemaps: SitemapJobs) -> None:
+        self._network, self._settings, self._clock, self._sitemaps = network, settings, clock, sitemaps
         self._running: dict[asyncio.Task, tuple[RecipeSiteProfile, set[str]]] = {}
         self._disabled_generation = 0
 
@@ -195,6 +200,7 @@ class RecipeSearch:
 
     def settings_changed(self) -> None:
         """Викликати синхронно після застосування нової політики."""
+        self._sitemaps.reconcile()
         settings = self._settings()
         if not settings.enabled:
             self._disabled_generation += 1
@@ -211,6 +217,7 @@ class RecipeSearch:
             self.settings_changed()
 
     async def search(self, query: object, sources: object) -> list[dict]:
+        self._sitemaps.reconcile()
         settings = self._settings()
         if not settings.enabled:
             raise RecipeSearchDisabled
@@ -224,7 +231,7 @@ class RecipeSearch:
             raise RecipeSearchInputError("Виберіть лише ввімкнені сайти")
         generation = self._disabled_generation
         invalidated: set[str] = set()
-        tasks = [asyncio.create_task(self._search_site(profiles[host], query, settings.robots_ttl)) for host in sources]
+        tasks = [asyncio.create_task(self._search_site(profiles[host], query, settings)) for host in sources]
         self._running.update((task, (profiles[host], invalidated)) for host, task in zip(sources, tasks, strict=True))
         watcher = asyncio.create_task(self._watch_settings())
         try:
@@ -247,11 +254,14 @@ class RecipeSearch:
                     task.cancel()
             await asyncio.gather(watcher, *tasks, return_exceptions=True)
 
-    async def _search_site(self, profile: RecipeSiteProfile, query: str, ttl: timedelta) -> dict:
+    async def cancel_sitemap(self, host: str, job_id: str) -> bool:
+        return await self._sitemaps.cancel(host, job_id)
+
+    async def _search_site(self, profile: RecipeSiteProfile, query: str, settings: RecipeSearchSettings) -> dict:
         site = {"source": profile.source.host, "name": profile.name}
         form = profile.search_form
         if form is None:
-            return {**site, "status": "unsupported", "results": [], "message": "Пошук на цьому сайті не налаштовано"}
+            return {**site, **await self._sitemaps.search(profile, settings, query)}
         path = re.compile(re.escape(form.path))
         url = f"https://{profile.source.host}{form.path}"
         fields = {form.query_field: query}
@@ -265,8 +275,10 @@ class RecipeSearch:
         try:
             target = validate_recipe_url(url, profile.source, policy)
             is_json = isinstance(form, RecipeJsonApi)
-            response = await self._network.request(method, target, profile.source, ttl=ttl, revision=profile.revision,
-                                                   data=data, read_body=_JSON_READER if is_json else _HTML_READER)
+            response = await self._network.request(
+                method, target, profile.source, ttl=settings.robots_ttl, revision=profile.revision,
+                data=data, read_body=_JSON_READER if is_json else _HTML_READER,
+            )
             matches = _Matches(profile, target)
             if isinstance(form, RecipeJsonApi):
                 _json_results(response.body, form, matches)

@@ -112,7 +112,8 @@ def public_https_session() -> aiohttp.ClientSession:
     # проходить ту саму перевірку; TLS звіряє ім’я з URL, а не числову адресу.
     connector = aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False, force_close=True, ssl=True)
     session = aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=RECIPE_TIMEOUT),
-                                    cookie_jar=aiohttp.DummyCookieJar(), trust_env=False)
+                                    cookie_jar=aiohttp.DummyCookieJar(), trust_env=False, auto_decompress=False,
+                                    headers={"Accept-Encoding": "gzip, deflate"})
     # aiohttp може повторити ідемпотентний запит навіть без пулу.
     session._retry_connection = False
     return session
@@ -347,12 +348,14 @@ class HttpClient:
     async def request_recipe(
         self, method: str, target: RecipeURL, *, data=None, read_body: ResponseReader | None = None,
         interval_from_response: Callable[[HttpResponse], float] | None = None,
+        before_start: Callable[[], None] | None = None,
     ) -> HttpResponse:
         if self._recipe_transport is None:
             raise RecipeConnectionError("Безпечний транспорт рецептів недоступний")
         try:
             return await self._request(method, target.url, self._recipe_transport, data=data, read_body=read_body,
-                                       recipe=True, interval_from_response=interval_from_response)
+                                       recipe=True, interval_from_response=interval_from_response,
+                                       before_start=before_start)
         except TimeoutError:
             raise RecipeConnectionError("Сайт не відповів за 10 секунд") from None
         except aiohttp.ClientConnectorCertificateError:
@@ -385,6 +388,7 @@ class HttpClient:
         cookies: aiohttp.CookieJar | None = None, browser_fallback: bool = False,
         read_body: ResponseReader | None = None, recipe: bool = False,
         interval_from_response: Callable[[HttpResponse], float] | None = None,
+        before_start: Callable[[], None] | None = None,
     ) -> HttpResponse:
         host = target.host
         if host is None:
@@ -409,6 +413,8 @@ class HttpClient:
                         await self._clock.sleep(delay)
                 if (charge := _attempt_budget.get()) is not None:
                     await charge()
+                if before_start is not None:
+                    before_start()
                 state.last_start = self._clock.now()
                 transport = self._browser if browser else plain_transport
                 request_headers = headers
