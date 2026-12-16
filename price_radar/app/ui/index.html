@@ -4,12 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="/">
-  <title>Ціновий радар — акаунти мереж</title>
+  <title>Ціновий радар</title>
   <style>
     :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
     main { max-width: 80rem; margin: 1rem auto; padding: 0 .75rem; }
     li { margin: .75rem 0; }
     button { margin-inline-start: .65rem; font: inherit; }
+    button[aria-pressed="true"] { font-weight: bold; }
+    #recipes-filter { max-width: 100%; font: inherit; }
     canvas { display: block; max-width: 100%; height: auto; background: white; touch-action: none; }
     #browser { position: relative; }
     #keyboard { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
@@ -18,15 +20,30 @@
 </head>
 <body>
   <main>
-    <h1>Акаунти мереж</h1>
-    <ul id="accounts"></ul>
-    <p id="status" role="status"></p>
-    <section id="browser" hidden aria-labelledby="browser-title">
-      <h2 id="browser-title">Вбудований браузер<button id="cancel" type="button">Закрити вхід</button></h2>
-      <p>Увійдіть на сторінці мережі. Перевірку, якщо вона з’явиться, пройдіть самостійно.</p>
-      <canvas id="screen" tabindex="0" aria-label="Сторінка входу мережі"></canvas>
-      <textarea id="keyboard" tabindex="-1" aria-label="Введення у вбудований браузер"
-                autocomplete="off" spellcheck="false" autocapitalize="off"></textarea>
+    <h1>Ціновий радар</h1>
+    <nav aria-label="Розділи панелі">
+      <button id="show-accounts" type="button" aria-controls="account-section" aria-pressed="true">Акаунти мереж</button>
+      <button id="show-recipes" type="button" aria-controls="recipe-section" aria-pressed="false">Рецепти</button>
+    </nav>
+    <section id="account-section" aria-labelledby="account-title">
+      <h2 id="account-title">Акаунти мереж</h2>
+      <ul id="accounts"></ul>
+      <p id="status" role="status"></p>
+      <section id="browser" hidden aria-labelledby="browser-title">
+        <h3 id="browser-title">Вбудований браузер<button id="cancel" type="button">Закрити вхід</button></h3>
+        <p>Увійдіть на сторінці мережі. Перевірку, якщо вона з’явиться, пройдіть самостійно.</p>
+        <canvas id="screen" tabindex="0" aria-label="Сторінка входу мережі"></canvas>
+        <textarea id="keyboard" tabindex="-1" aria-label="Введення у вбудований браузер"
+                  autocomplete="off" spellcheck="false" autocapitalize="off"></textarea>
+      </section>
+    </section>
+    <section id="recipe-section" aria-labelledby="saved-title" hidden>
+      <h2 id="saved-title">Збережені</h2>
+      <label for="recipes-filter">Фільтр за назвою страви або сайту</label>
+      <input id="recipes-filter" type="search" autocomplete="off">
+      <p id="recipes-status" role="status"></p>
+      <ul id="recipes-list"></ul>
+      <button id="recipes-retry" type="button" hidden>Спробувати ще раз</button>
     </section>
   </main>
 </body>

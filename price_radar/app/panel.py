@@ -1,4 +1,4 @@
-"""Панель акаунтів: окремий HTTP-сервер за ingress-проксі Supervisor."""
+"""Панель Цінового радара: окремий HTTP-сервер за ingress-проксі Supervisor."""
 
 import asyncio
 import json
@@ -21,6 +21,11 @@ _UI = Path(__file__).with_name("ui")
 _PREFIX = re.compile(r"(?:/[a-zA-Z0-9_-]+)*/?")
 _INPUT_TYPES = {"mouse", "wheel", "key", "text"}
 _LOGGER = logging.getLogger(__name__)
+_RECIPES_PATH = "/recipes"
+
+
+def _is_recipe_path(path: str) -> bool:
+    return path == _RECIPES_PATH or path.startswith(_RECIPES_PATH + "/")
 
 
 def create_panel(
@@ -35,7 +40,7 @@ def create_panel(
             raise web.HTTPForbidden()
         if request.headers.get("Sec-Fetch-Site") == "cross-site":
             raise web.HTTPForbidden()
-        if request.path.startswith("/api/") and database.state != "ok":
+        if database.state != "ok" and (request.path.startswith("/api/") or _is_recipe_path(request.path)):
             raise web.HTTPServiceUnavailable()
         try:
             return await handler(request)
@@ -52,6 +57,13 @@ def create_panel(
 
     async def javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "panel.js")
+
+    async def recipes(_: web.Request) -> web.Response:
+        return web.json_response(await database.list_recipes())
+
+    async def prevent_recipe_caching(request: web.Request, response: web.StreamResponse) -> None:
+        if _is_recipe_path(request.path):
+            response.headers["Cache-Control"] = "no-store"
 
     async def accounts(_: web.Request) -> web.Response:
         rows = await store.list()
@@ -123,10 +135,12 @@ def create_panel(
         await asyncio.gather(*(socket.close() for socket in sockets))
 
     app = web.Application(middlewares=[ingress_only])
+    app.on_response_prepare.append(prevent_recipe_caching)
     app.on_shutdown.append(shutdown)
     app.add_routes([
         web.get("/", index),
         web.get("/panel.js", javascript),
+        web.get(_RECIPES_PATH, recipes),
         web.get("/api/accounts", accounts),
         web.delete("/api/accounts/{chain}", logout),
         web.get("/api/accounts/{chain}/login", login, allow_head=False),

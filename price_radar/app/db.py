@@ -265,6 +265,15 @@ class Database:
                 self._mark_unavailable()
             raise DatabaseUnavailable from exc
 
+    async def list_recipes(self) -> list[dict]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT id::text, revision, title, site_name, source_url
+                FROM recipes
+                ORDER BY lower(title), id
+            """)
+        return [dict(row) for row in rows]
+
     async def discovery_settings(self) -> dict:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'discovery'") or {}
