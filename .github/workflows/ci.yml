@@ -49,6 +49,7 @@ jobs:
       - run: npm i -g @fission-ai/openspec@1.4.1
       - run: openspec validate add-price-radar --strict
       - run: openspec validate add-price-archive --strict
+      - run: openspec validate add-chain-accounts --strict
       - run: node --check price_radar/integration/price_radar/frontend/price-radar-card.js
       - run: python -m pip install -r requirements-dev.txt
       - uses: actions/cache@v4
