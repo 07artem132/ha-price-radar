@@ -1199,7 +1199,7 @@ async def test_settings_reset_keeps_local_options_until_confirmed_and_delivers_q
 
 
 @pytest.mark.parametrize("committed", [False, True])
-async def test_real_settings_client_confirms_reset_after_lost_reply(installation, committed):
+async def test_real_settings_client_confirms_reset_after_lost_reply(installation, socket_enabled, committed):
     client_module = importlib.import_module("custom_components.price_radar.client")
     current = golden("settings-policy")["policy"]
     current["global"]["history_retention_days"] = {"value": 240, "source": "ha_global"}
