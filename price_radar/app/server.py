@@ -18,7 +18,7 @@ from .accounts.cart import CartApi
 from .accounts.silpo import SilpoAdapter
 from .accounts.silpo_cart import SilpoCart
 from .accounts.silpo_mcp import SilpoMcp
-from .accounts.silpo_oauth import SILPO_BASE_URL, SilpoOAuth
+from .accounts.silpo_oauth import CALLBACK_PATH, SILPO_BASE_URL, SilpoLoginFlow, SilpoOAuth
 from .accounts.store import AccountStore
 from .accounts.sync import AccountSync
 from .accounts.vault import Vault
@@ -616,6 +616,14 @@ async def _require_database(request: web.Request, handler):
         return web.json_response({"error": "database_unavailable"}, status=503)
 
 
+async def _silpo_callback(request: web.Request) -> web.Response:
+    if request.remote not in {"127.0.0.1", "::1"}:
+        raise web.HTTPForbidden()
+    # Справжність повернення перевіряє потік входу за URL у вбудованому браузері.
+    return web.Response(text="Перевірте стан входу в панелі «Ціновий радар».",
+                        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
 def create_app(
     database_url: str, *, schema: str = "price_radar", clock: Clock | None = None,
     migrations: Path = MIGRATIONS, transport: Transport | None = None, browser: BrowserTransport | None = None,
@@ -662,7 +670,8 @@ def create_app(
                 if transport is None:
                     configure(app, AiohttpTransport(session), engine_browser)
                 if panel_port is not None:
-                    app[LOGIN_MANAGER] = LoginManager(engine, app[ACCOUNTS], clock, data_dir)
+                    manager = app[LOGIN_MANAGER] = LoginManager(engine, app[ACCOUNTS], clock, data_dir)
+                    manager.register_flow("silpo", lambda: SilpoLoginFlow(app[SILPO_OAUTH]))
                 try:
                     yield
                 finally:
@@ -686,6 +695,7 @@ def create_app(
                 await runner.cleanup()
 
         app.cleanup_ctx.append(_panel_context)
+        app.router.add_get(CALLBACK_PATH, _silpo_callback)
     app.add_routes([
         web.get("/health", _health),
         web.get("/api/chains", _chains),

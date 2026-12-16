@@ -116,12 +116,14 @@ class AccountSync:
                     raise
                 except AccountFailure as exc:
                     reasons.append(exc.reason)
-            if reasons:
-                await self._store.set_state(chain, "error", reasons[0])
-            else:
-                await self._store.set_state(chain, "connected")
-            if purchases_done:
-                await self._store.mark_synced(chain, began)
+            # Новий запуск має побачити завершену задачу після публікації результату.
+            async with self._manual:
+                if reasons:
+                    await self._store.set_state(chain, "error", reasons[0])
+                else:
+                    await self._store.set_state(chain, "connected")
+                if purchases_done:
+                    await self._store.mark_synced(chain, began)
         except SessionExpired:
             await self._store.set_state(chain, "expired")
         except AccountFailure as exc:

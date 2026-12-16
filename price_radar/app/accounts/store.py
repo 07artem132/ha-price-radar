@@ -60,6 +60,10 @@ class AccountStore:
             rows = {row["chain"]: row for row in await connection.fetch(f"SELECT {_PUBLIC_FIELDS} FROM chain_accounts")}
         return [_public_account(chain, rows.get(chain)) for chain in CHAINS]
 
+    async def state(self, chain: str) -> AccountState:
+        async with self._pool.acquire() as connection:
+            return await connection.fetchval("SELECT state FROM chain_accounts WHERE chain = $1", chain) or "needs_login"
+
     async def get_secret(self, chain: str) -> dict | None:
         async with self._pool.acquire() as connection:
             encrypted = await connection.fetchval("SELECT secret FROM chain_accounts WHERE chain = $1", chain)
