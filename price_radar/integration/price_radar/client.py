@@ -72,8 +72,9 @@ class AddonClient:
             # Старі add-on'и з тією самою версією API ще не мають акаунтів.
             return []
 
-    async def async_set_settings(self, settings: dict) -> None:
-        await self._request("POST", "/api/settings", payload=settings, timeout=60)
+    async def async_set_settings(self, settings: dict) -> bool:
+        result = await self._request("POST", "/api/settings", payload=settings, params={"scan": "true"}, timeout=60)
+        return result.get("scan_pending") is True
 
     async def async_sync_shopping(self, items: list[dict[str, str | None]]) -> None:
         await self._request("POST", "/api/shopping", payload={"items": items}, expected_status=204)
@@ -117,7 +118,7 @@ class AddonClient:
         return await self._request("GET", "/api/watchlist")
 
     async def async_add_watch(self, payload: dict) -> dict:
-        return await self._request("POST", "/api/watchlist", payload=payload)
+        return await self._request("POST", "/api/watchlist", payload=payload, params={"scan": "true"})
 
     async def async_remove_watch(self, watch_id: int) -> None:
         await self._request("DELETE", f"/api/watchlist/{watch_id}", expected_status=204)
@@ -128,6 +129,18 @@ class AddonClient:
 
     async def async_scan_now(self) -> None:
         await self._request("POST", "/api/scan")
+
+    async def async_scan_running(self) -> bool:
+        try:
+            status = await self._request("GET", "/api/scan")
+        except AddonResponseError as error:
+            if error.status not in (404, 405):
+                raise
+            # Старий add-on не повідомляє стан скану.
+            return False
+        if not isinstance(status, dict) or not isinstance(status.get("running"), bool):
+            raise AddonError("invalid_scan_status")
+        return status["running"]
 
     async def async_stores(self, *, chain: str | None = None, all_stores: bool = False) -> dict:
         params = {}

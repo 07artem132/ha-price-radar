@@ -243,7 +243,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
             key = user_input["product_key"]
             payload = {"kind": "need", "query": self._query} if key == _NEED else {"kind": "product", "product_key": key}
             try:
-                await self._client.async_add_watch(payload)
+                coordinator = getattr(self.config_entry, "runtime_data", None)
+                await (coordinator or self._client).async_add_watch(payload)
             except AddonError:
                 errors["base"] = "cannot_update_watch"
             else:
