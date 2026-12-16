@@ -1,5 +1,30 @@
 {
   "title": "Ціновий радар",
+  "options": {"step": {
+    "init": {"menu_options": {"accounts": "Акаунти мереж"}},
+    "accounts": {
+      "title": "Акаунти мереж",
+      "description": "- Сільпо: {silpo}\n- АТБ: {atb}\n- Varus: {varus}\n\n[Відкрити панель акаунтів]({panel_url})"
+    }
+  }},
+  "entity": {"sensor": {
+    "account": {
+      "name": "{chain}: стан акаунта",
+      "state": {
+        "needs_login": "Потрібен вхід",
+        "connected": "Підключено",
+        "expired": "Сеанс завершився",
+        "error": "Помилка"
+      }
+    },
+    "bonuses": {"name": "{chain}: баланс бонусів"}
+  }},
+  "issues": {
+    "account_expired": {
+      "title": "Увійдіть у {chain} знову",
+      "description": "Сеанс акаунта завершився. Відкрийте панель акаунтів і ввійдіть знову."
+    }
+  },
   "services": {
     "search": {
       "name": "Знайти товари",

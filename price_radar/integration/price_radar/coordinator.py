@@ -33,6 +33,7 @@ class RadarData:
     stores: dict[tuple[str, str], dict]
     deals: list[dict]
     fakes: list[dict]
+    accounts: dict[str, dict]
 
 
 def _deal_details(deal: dict, stores: dict[tuple[str, str], dict]) -> dict:
@@ -85,8 +86,9 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
                 self._settings_pending = False
             if self._shopping:
                 await self._shopping.async_sync()
-            watches, stores, snapshot = await asyncio.gather(
+            watches, stores, snapshot, accounts = await asyncio.gather(
                 self.client.async_watchlist(), self.client.async_stores(), self.client.async_deals(),
+                self.client.async_accounts(),
             )
         except AddonError as error:
             self.update_interval = RETRY_INTERVALS[self._retry]
@@ -103,5 +105,7 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         stores_by_id = {(store["chain"], store["store_id"]): store for store in stores["stores"]}
         deals = [_deal_details(deal, stores_by_id) for deal in snapshot["deals"]]
         fakes = [_deal_details(fake, stores_by_id) for fake in snapshot["fakes"]]
+        accounts_by_chain = {account["chain"]: account for account in accounts}
+        self.repairs.async_check_accounts(accounts_by_chain)
         await self._notifications.async_update(health.get("last_scan"), deals, fakes)
-        return RadarData(health, {watch["id"]: watch for watch in watches}, stores_by_id, deals, fakes)
+        return RadarData(health, {watch["id"]: watch for watch in watches}, stores_by_id, deals, fakes, accounts_by_chain)

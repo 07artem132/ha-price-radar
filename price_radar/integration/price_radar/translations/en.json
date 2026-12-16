@@ -47,8 +47,13 @@
           "reject_match": "Reject incorrect match",
           "import_receipt": "Import receipt",
           "stores": "Stores",
+          "accounts": "Retail accounts",
           "settings": "Settings"
         }
+      },
+      "accounts": {
+        "title": "Retail accounts",
+        "description": "- Silpo: {silpo}\n- ATB: {atb}\n- Varus: {varus}\n\n[Open the accounts panel]({panel_url})"
       },
       "add_watch": {
         "title": "Add product",
@@ -139,7 +144,17 @@
   "entity": {"sensor": {
     "last_scan": {"name": "Last scan"},
     "deals": {"name": "Deals"},
-    "fake_discounts": {"name": "Misleading discounts"}
+    "fake_discounts": {"name": "Misleading discounts"},
+    "account": {
+      "name": "{chain}: account status",
+      "state": {
+        "needs_login": "Sign-in required",
+        "connected": "Connected",
+        "expired": "Session expired",
+        "error": "Error"
+      }
+    },
+    "bonuses": {"name": "{chain}: rewards balance"}
   }},
   "services": {
     "search": {
@@ -186,6 +201,10 @@
     "action_failed": {"message": "The Price Radar action failed. Check the action data and the add-on status."}
   },
   "issues": {
+    "account_expired": {
+      "title": "Sign in to {chain} again",
+      "description": "The account session has expired. Open the accounts panel to sign in again."
+    },
     "api_version_unsupported": {
       "title": "Update the Price Radar integration",
       "description": "The add-on uses a newer API version. Update the Price Radar integration and restart Home Assistant."

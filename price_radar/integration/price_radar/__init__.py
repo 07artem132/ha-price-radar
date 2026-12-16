@@ -10,6 +10,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
 
+from .accounts import account_panel_url
 from .assistant import RadarAPI
 from .client import async_get_client
 from .const import DOMAIN, RESTART_NOTIFICATION
@@ -36,7 +37,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> bool:
     integration = await async_get_integration(hass, DOMAIN)
-    repairs = RadarRepairs(hass, entry.entry_id, integration.file_path / "manifest.json", integration.manifest["version"])
+    repairs = RadarRepairs(
+        hass, entry.entry_id, integration.file_path / "manifest.json", integration.manifest["version"],
+        account_panel_url(entry),
+    )
     await repairs.async_load()
     client = async_get_client(hass, entry.data[CONF_URL])
     notifications = RadarNotifications(hass, entry.entry_id, entry.options, client)
