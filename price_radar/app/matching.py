@@ -7,7 +7,7 @@ from collections.abc import Collection, Sequence
 from datetime import timedelta
 from time import perf_counter
 
-from .analysis import DEFAULT_MIN_REAL_DISCOUNT, Evaluation, evaluate
+from .analysis import Evaluation, evaluate
 from .clock import Clock
 from .db import Database, DueNeed
 from .discovery import Discovery
@@ -16,6 +16,7 @@ from .normalize import gtin13
 from .product_identity import ProductIdentity, brand_dictionary, fuzzy_score
 from .providers.base import Offer, ProviderError, Store
 from .purchases import Habit, PurchaseStats
+from .settings import MIN_REAL_DISCOUNT
 
 MATCH_INTERVAL = timedelta(days=7)
 SEARCH_LIMIT = 20
@@ -179,35 +180,45 @@ class Matching:
         await self._db.remember_products(offers)
         return sorted(offers, key=lambda o: (o.unit_price is None, o.unit_price, o.price, o.product_key)), errors
 
-    async def due_needs(self) -> list[DueNeed]:
-        return await self._db.due_needs(self._clock.now() - MATCH_INTERVAL)
+    async def due_needs(self, chains: Collection[str]) -> list[DueNeed]:
+        cutoff = self._clock.now() - MATCH_INTERVAL
+        return await self._db.due_needs(dict.fromkeys(chains, cutoff))
 
-    async def refresh_needs(self, stores: Sequence[Store], due: Sequence[DueNeed]) -> None:
+    async def refresh_needs(self, stores: Sequence[Store], due: Sequence[DueNeed], *,
+                            enabled: set[str]) -> None:
         started = perf_counter()
         _LOGGER.info("Початок підбору кандидатів: потреб %d, магазинів %d", len(due), len(stores))
         candidates = Counter()
         warned = set()
         today = self._clock.today()
         purchases = await self._db.purchases_for([check.watch_id for check in due], today)
+        locations = {store.chain: store for store in stores}
         for check in due:
+            requested = [locations[chain] for chain in check.chains if chain in locations]
+            if not requested:
+                continue
+            untouched = enabled - {store.chain for store in requested}
             need = NeedQuery(check.title)
             errors = {}
-            groups = await self._search_selected(stores, need.search_query, errors)
+            groups = await self._search_selected(requested, need.search_query, errors)
             for chain, error in errors.items():
                 key = chain, error["kind"]
                 if key not in warned:
                     _LOGGER.warning("Підбір кандидатів у мережі %s: помилка провайдера (%s)", *key)
                     warned.add(key)
-            if len(errors) == len(stores):
+            if len(errors) == len(requested):
                 continue
             habit = Habit(purchases.get(check.watch_id, ()), today)
-            unit, offers = need.select((offer for group in groups for offer in group), set(check.rejected),
-                                       habitual=habit.matches)
-            if unit is None and errors:
-                unit = check.unit
+            offers = (offer for group in groups for offer in group)
             # Невідповідь не означає, що кандидати магазину зникли.
-            preserve = errors.keys() if unit == check.unit else ()
-            await self._db.replace_need_candidates(check, unit, offers, preserve, self._clock.now())
+            keep = (untouched | errors.keys()).intersection(check.candidate_chains)
+            preserved_unit = check.unit if keep else None
+            unit, offers = need.select(offers, set(check.rejected), habitual=habit.matches,
+                                       preferred_unit=preserved_unit)
+            checked = {store.chain for store in requested} - errors.keys()
+            unit = unit or preserved_unit
+            await self._db.replace_need_candidates(check, unit, offers, keep, checked, self._clock.now(),
+                                                   complete=not untouched and not errors)
             candidates.update(offer.chain for offer in offers)
         for store in stores:
             _LOGGER.info("Підбір кандидатів у мережі %s: кандидатів %d", store.chain, candidates[store.chain])
@@ -262,8 +273,8 @@ class Matching:
                               purchases: dict[int, PurchaseStats] | None = None
                               ) -> dict[int, list[tuple[Offer, Evaluation]]]:
         today = self._clock.today()
-        settings = await self._db.discovery_settings()
-        threshold = settings.get("min_real_discount", DEFAULT_MIN_REAL_DISCOUNT)
+        discovery, policy = await self._db.settings_state()
+        threshold = self._discovery.policy.resolve(MIN_REAL_DISCOUNT.key, policy["values"], discovery)["value"]
         histories = {}
         results = {}
         for group, offers in groups.items():

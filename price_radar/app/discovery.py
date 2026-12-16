@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections import defaultdict
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -13,13 +13,16 @@ from .clock import Clock
 from .db import Database, StoreSelection
 from .geo import distance_km, home_city
 from .providers.base import Chain, Coordinates, ProviderError, Registry, Store
+from .settings import MIN_REAL_DISCOUNT, SCHEMA_VERSION, InvalidSettings, PolicyRegistry
 
 CATALOG_TTL = timedelta(hours=24)
 _LOGGER = logging.getLogger(__name__)
 
 
-class InvalidSettings(ValueError):
-    pass
+_DISCOVERY_KEYS = {
+    "latitude", "longitude", "radius_km", "chains", "city_override", "min_real_discount",
+    "radius_overrides", "store_overrides", "store_choice",
+}
 
 
 def _valid_radius(value: object) -> bool:
@@ -89,10 +92,12 @@ class _Candidate:
 
 
 class Discovery:
-    def __init__(self, database: Database, clock: Clock, registry: Registry) -> None:
+    def __init__(self, database: Database, clock: Clock, registry: Registry, policy: PolicyRegistry) -> None:
         self._db = database
         self._clock = clock
         self.registry = registry
+        self.policy = policy
+        self.on_settings_changed: Callable[[dict, dict], None] | None = None
         self._lock = asyncio.Lock()
         self._catalogs: dict[str, list[Chain]] = defaultdict(list)
         for chain in registry.values():
@@ -124,9 +129,67 @@ class Discovery:
         for chain in chains:
             self._errors.pop(chain, None)
 
-    async def update(self, update: object) -> tuple[dict, bool, bool]:
+    async def effective_settings(self) -> dict:
+        discovery, policy = await self._db.settings_state()
+        return self.policy.response(policy, discovery)
+
+    async def update(self, update: object, *, initialize: bool = False) -> tuple[dict, bool, bool]:
+        if not isinstance(update, dict):
+            raise InvalidSettings("invalid_settings")
         async with self._lock:
-            previous = await self._db.discovery_settings()
+            previous, current_policy = await self._db.settings_state()
+            versioned = "policy" in update
+            section = update.get("policy")
+            if initialize and previous:
+                # Чинні налаштування add-on'а мають перевагу над старою копією HA.
+                update = {key: value for key, value in update.items()
+                          if key in ("latitude", "longitude") or key in _DISCOVERY_KEYS - previous.keys()
+                          and key not in ("store_overrides", "store_choice")}
+                if all(previous.get(key) == value for key, value in update.items()):
+                    update = {}
+            legacy_policy = {}
+            if MIN_REAL_DISCOUNT.key in update and (not initialize or not previous
+                    and MIN_REAL_DISCOUNT.key not in current_policy["values"]):
+                try:
+                    legacy_policy[MIN_REAL_DISCOUNT.key] = MIN_REAL_DISCOUNT.parse(update[MIN_REAL_DISCOUNT.key])
+                except ValueError as error:
+                    raise InvalidSettings(str(error)) from error
+            if not versioned and legacy_policy:
+                section = {"schema_version": SCHEMA_VERSION, "revision": current_policy["revision"], "values": {}}
+            policy = (self.policy.patch(current_policy, section, legacy=legacy_policy)
+                      if versioned or legacy_policy else current_policy)
+            policy_update = policy if policy != current_policy else None
+            if (initialize and previous and not update) or (versioned and not _DISCOVERY_KEYS.intersection(update)):
+                if policy_update is not None:
+                    await self._db.save_discovery(None, {}, self._clock.now(), stores_changed=False,
+                                                  policy=policy_update, previous_policy=current_policy)
+                    if self.on_settings_changed:
+                        self.on_settings_changed(previous, policy)
+                result = {"stores": [], "missing": []}
+                if versioned:
+                    result["policy"] = self.policy.response(policy, previous)
+                if initialize:
+                    result["settings_schema_version"] = SCHEMA_VERSION
+                return result, False, False
+            if "store_choice" in update:
+                choice = update["store_choice"]
+                if (not isinstance(choice, dict) or choice.keys() != {"chain", "store_id", "radius_km"}
+                        or not isinstance(choice["chain"], str) or choice["chain"] not in self.registry
+                        or {"radius_overrides", "store_overrides"}.intersection(update)):
+                    raise InvalidSettings("invalid_store_choice", field="store_choice")
+                chain, store, radius = choice["chain"], choice["store_id"], choice["radius_km"]
+                selections = await self._db.store_selections()
+                radii = previous.get("radius_overrides", {}).copy()
+                manual = {slug: selection.store_id for slug, selection in selections.items() if selection.manual}
+                if store is None:
+                    manual.pop(chain, None)
+                else:
+                    manual[chain] = store
+                if radius is None:
+                    radii.pop(chain, None)
+                else:
+                    radii[chain] = radius
+                update = {**update, "radius_overrides": radii, "store_overrides": manual}
             settings, overrides = _settings(previous, update, self.registry)
             reselect: Collection[str] = ()
             if previous:
@@ -137,7 +200,14 @@ class Discovery:
             changed = settings != previous
             previous_enabled = (previous["chains"] or self.registry.keys()) if previous else ()
             result, stores_changed = await self._select(settings, store_settings=changed, overrides=overrides,
-                                                        reselect=reselect, previous_enabled=previous_enabled)
+                                                        reselect=reselect, previous_enabled=previous_enabled,
+                                                        policy=policy_update, previous_policy=current_policy)
+            if self.on_settings_changed and (changed or policy_update is not None):
+                self.on_settings_changed(settings, policy)
+            if versioned:
+                result["policy"] = self.policy.response(policy, settings)
+            if initialize:
+                result["settings_schema_version"] = SCHEMA_VERSION
             return result, not previous, changed or stores_changed
 
     def record_provider_result(self, chain: str, error: ProviderError | None) -> None:
@@ -150,14 +220,17 @@ class Discovery:
         settings = await self._db.discovery_settings()
         return (settings["chains"] or self.registry.keys()) if settings else ()
 
-    async def selected_stores(self, *, refresh: bool = False) -> list[Store]:
+    async def selected_stores(self, *, refresh: bool = False, chains: Collection[str] | None = None) -> list[Store]:
         async with self._lock:
             settings = await self._db.discovery_settings()
             if not settings:
                 return []
-            if refresh:
-                await self._select(settings)
-            return await self._db.selected_stores(settings["chains"] or self.registry.keys())
+            enabled = settings["chains"] or self.registry.keys()
+            if chains is not None:
+                enabled = [chain for chain in enabled if chain in chains]
+            if refresh and enabled:
+                await self._select(settings, refresh_chains=enabled)
+            return await self._db.selected_stores(enabled)
 
     async def report_scan(self, store: Store, error: ProviderError | None, *, failed: bool) -> None:
         self.record_provider_result(store.chain, error)
@@ -210,14 +283,15 @@ class Discovery:
     async def _select(
         self, settings: dict, *, chain: str | None = None, all_stores: bool = False,
         store_settings: bool = False, overrides: dict[str, str] | None = None, reselect: Collection[str] = (),
-        previous_enabled: Collection[str] | None = None,
+        previous_enabled: Collection[str] | None = None, policy: dict | None = None,
+        previous_policy: dict | None = None, refresh_chains: Collection[str] | None = None,
     ) -> tuple[dict, bool]:
         home = settings["latitude"], settings["longitude"]
         city = home_city(home, settings["city_override"])
         enabled = settings["chains"] or list(self.registry)
-        visible = [chain] if chain is not None else enabled
+        visible = [chain] if chain is not None else enabled if refresh_chains is None else refresh_chains
         consider = set(enabled) | set(visible) | (overrides.keys() if overrides is not None else set())
-        await self._refresh(consider, home, city)
+        await self._refresh(consider if refresh_chains is None else refresh_chains, home, city)
         candidates: dict[str, dict[str, _Candidate]] = defaultdict(dict)
         for store in await self._db.active_stores(consider):
             candidates[store.chain][store.store_id] = _Candidate(store, distance_km(home, (store.lat, store.lon)))
@@ -229,7 +303,9 @@ class Discovery:
             key: None for key, selection in selections.items()
             if key in reselect and key not in enabled and not selection.manual
         }
-        reconcile = enabled if overrides is None else selections.keys() | overrides.keys() | set(enabled)
+        reconcile = (enabled if refresh_chains is None else refresh_chains) if overrides is None else (
+            selections.keys() | overrides.keys() | set(enabled)
+        )
         for key in reconcile:
             previous = selections.get(key)
             options = candidates[key]
@@ -247,14 +323,15 @@ class Discovery:
                 choice = await self._nearest(key, options.values(), _radius_for(settings, key))
             if choice != previous:
                 updates[key] = choice
-        if store_settings or updates:
+        if store_settings or updates or policy is not None:
             def selected_ids(chains: Collection[str]) -> dict[str, str]:
                 return {key: choice.store_id for key in chains if (choice := selections.get(key)) is not None}
 
             before = selected_ids(enabled if previous_enabled is None else previous_enabled)
             selections.update(updates)
             await self._db.save_discovery(settings if store_settings else None, updates, self._clock.now(),
-                                          stores_changed=before != selected_ids(enabled))
+                                          stores_changed=before != selected_ids(enabled),
+                                          policy=policy, previous_policy=previous_policy)
 
         result = []
         missing = []

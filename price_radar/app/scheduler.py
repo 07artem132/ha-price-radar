@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
@@ -25,34 +25,62 @@ from .messages import deal_id, messages
 from .payloads import evaluation_payload, json_fields, offer_payload
 from .providers.base import Offer, ProviderError, Stock, Store
 from .purchases import Habit, PurchaseStats, purchase_stats
+from .settings import DEFAULT_SCAN_TIMES
 
-DEFAULT_TIMES = (time(8), time(18))
+DEFAULT_TIMES = tuple(map(time.fromisoformat, DEFAULT_SCAN_TIMES))
 _LOGGER = logging.getLogger(__name__)
 
 
 def next_run(now: datetime, scan_times: Sequence[time] = DEFAULT_TIMES) -> datetime:
-    today = now.astimezone(KYIV).date()
+    day = now.astimezone(KYIV).date()
     times = sorted(scan_times or DEFAULT_TIMES)
-    for hour in times:
-        scheduled = datetime.combine(today, hour, KYIV).astimezone(UTC)
-        if scheduled > now:
-            return scheduled
-    return datetime.combine(today + timedelta(days=1), times[0], KYIV).astimezone(UTC)
+    while True:
+        for hour in times:
+            local = datetime.combine(day, hour, KYIV)
+            scheduled = local.astimezone(UTC)
+            if scheduled > now and scheduled.astimezone(KYIV) == local:
+                return scheduled
+        day += timedelta(days=1)
+
+
+def next_runs(now: datetime, schedules: Mapping[str, Sequence[time]]) -> dict[str, datetime]:
+    return {chain: next_run(now, times) for chain, times in schedules.items()}
 
 
 class Scheduler:
     def __init__(self, database: Database, discovery: Discovery, matching: Matching, clock: Clock,
-                 scan_times: Sequence[str], accounts: AccountStore, sync: AccountSync, silpo_prices: SilpoMcp) -> None:
+                 accounts: AccountStore, sync: AccountSync, silpo_prices: SilpoMcp) -> None:
         self._db = database
         self._discovery = discovery
         self._matching = matching
         self._clock = clock
-        self._times = tuple(time.fromisoformat(value) for value in scan_times) or DEFAULT_TIMES
+        self._times: dict[str, tuple[time, ...]] = {}
+        self._changed = asyncio.Event()
+        self._schedule_start = clock.now()
+        self._generation = 0
+        self._pending: set[str] = set()
+        self._pending_sync: set[str] = set()
         self._accounts, self._sync, self._silpo_prices = accounts, sync, silpo_prices
         self.price_diagnostics: dict[str, dict] = {}
         self._lock = asyncio.Lock()
-        self._task: asyncio.Task[bool] | None = None
+        self._task: asyncio.Task[None] | None = None
         self._follow_up = False
+
+    def apply_settings(self, discovery: dict, policy: dict, *, initial: bool = False) -> None:
+        registry = self._discovery.policy
+        enabled = (discovery["chains"] or registry.chains) if discovery else ()
+        values = policy.get("values", {})
+        schedules = {chain: tuple(map(time.fromisoformat,
+                                      registry.resolve("scan_times", values, discovery, chain)["value"]))
+                     for chain in enabled}
+        if schedules != self._times:
+            if not initial:
+                self._schedule_start = self._clock.now()
+            self._times = schedules
+            self._generation += 1
+            self._pending.clear()
+            self._pending_sync.clear()
+            self._changed.set()
 
     @property
     def running(self) -> bool:
@@ -63,7 +91,7 @@ class Scheduler:
             self._follow_up |= follow_up
             return False
         await self._lock.acquire()
-        self._task = asyncio.create_task(self._scan_locked())
+        self._task = asyncio.create_task(self._scan_locked(manual=True))
         return True
 
     async def close(self) -> None:
@@ -80,17 +108,48 @@ class Scheduler:
 
     async def _run_scans(self) -> None:
         while True:
+            await self._db.wait_ready()
+            generation = self._generation
+            try:
+                discovery, policy = await self._db.settings_state()
+            except DatabaseUnavailable:
+                continue
+            if generation == self._generation:
+                self.apply_settings(discovery, policy, initial=True)
+            break
+        generation = -1
+        while True:
+            if generation != self._generation:
+                generation = self._generation
+                self._changed.clear()
+                runs = next_runs(self._schedule_start, self._times)
             now = self._clock.now()
-            scheduled = next_run(now, self._times)
-            await self._clock.sleep((scheduled - now).total_seconds())
-            # Один скан покриває всі планові запуски, пропущені до готовності БД.
-            while True:
-                await self._db.wait_ready()
-                await self.start()
-                if await asyncio.shield(self._task):
-                    if scheduled.astimezone(KYIV).time() == min(self._times):
-                        await self._sync.start_connected()
-                    break
+            due = {chain for chain, scheduled in runs.items() if scheduled <= now}
+            if due:
+                self._pending.update(due)
+                for chain in due:
+                    times = self._times[chain]
+                    first = next_run(runs[chain] - timedelta(microseconds=1), (min(times),))
+                    if first <= now:
+                        self._pending_sync.add(chain)
+                    runs[chain] = next_run(now, times)
+                if not self.running:
+                    await self._lock.acquire()
+                    self._task = asyncio.create_task(self._scan_locked(manual=False))
+            if not runs:
+                await self._changed.wait()
+            else:
+                timer = asyncio.create_task(self._sleep_until(min(runs.values())))
+                change = asyncio.create_task(self._changed.wait())
+                try:
+                    await asyncio.wait((timer, change), return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    timer.cancel()
+                    change.cancel()
+                    await asyncio.gather(timer, change, return_exceptions=True)
+
+    async def _sleep_until(self, deadline: datetime) -> None:
+        await self._clock.sleep((deadline - self._clock.now()).total_seconds())
 
     async def _run_prune(self) -> None:
         while True:
@@ -101,37 +160,51 @@ class Scheduler:
             except DatabaseUnavailable:
                 continue
             midnight = next_run(now, (time.min,))
-            await self._clock.sleep((midnight - self._clock.now()).total_seconds())
+            await self._sleep_until(midnight)
 
-    async def _scan_locked(self) -> bool:
+    async def _scan_locked(self, *, manual: bool) -> None:
         try:
-            while True:
-                self._follow_up = False
-                result = await self._scan_once()
-                if not self._follow_up:
-                    return result
+            while manual or self._pending:
+                if not manual:
+                    await self._db.wait_ready()
+                    if not self._pending:
+                        manual, self._follow_up = self._follow_up, False
+                        continue
+                generation = self._generation
+                chains, self._pending = self._pending, set()
+                sync, self._pending_sync = self._pending_sync, set()
+                if await self._scan_once(None if manual else chains):
+                    if sync:
+                        await self._sync.start_connected(sync)
+                elif generation == self._generation:
+                    self._pending.update(chains)
+                    self._pending_sync.update(sync)
+                manual, self._follow_up = self._follow_up, False
         finally:
             self._lock.release()
 
-    async def _scan_once(self) -> bool:
+    async def _scan_once(self, chains: set[str] | None) -> bool:
         started = perf_counter()
         _LOGGER.info("Початок скану")
         try:
             if not await self._db.check_ready():
                 _LOGGER.warning("Скан пропущено: PostgreSQL недоступний")
                 return False
-            self.price_diagnostics.clear()
-            if not await self._discovery.enabled_chains():
+            enabled = set(await self._discovery.enabled_chains())
+            scanned = enabled if chains is None else enabled & chains
+            for chain in scanned:
+                self.price_diagnostics.pop(chain, None)
+            if not scanned:
                 _LOGGER.info("Скан пропущено: немає увімкнених мереж")
                 return True
             active = await self._db.active_watch_products()
-            due = await self._matching.due_needs()
+            due = await self._matching.due_needs(scanned)
             observed = []
             stores_scanned = 0
             if active or due:
-                stores = await self._discovery.selected_stores(refresh=True)
+                stores = await self._discovery.selected_stores(refresh=True, chains=scanned)
                 if stores and due:
-                    await self._matching.refresh_needs(stores, due)
+                    await self._matching.refresh_needs(stores, due, enabled=enabled)
                     active = await self._db.active_watch_products()
                 products = defaultdict(list)
                 for chain, key, ref, _ in active:
@@ -154,8 +227,16 @@ class Scheduler:
             now = self._clock.now()
             await self._db.prune(now)
             watches = {key: units for _, key, _, units in active}
-            snapshots, best, best_habitual = await self._snapshots(observed, watches) if observed else ([], {}, {})
-            await self._db.finish_scan(now, snapshots, best, best_habitual)
+            if watches and (unscanned := enabled - scanned):
+                other_stores = await self._discovery.selected_stores(chains=unscanned)
+                by_location = {(store.chain, store.store_id): store for store in other_stores}
+                scopes = {store.chain: self._discovery.registry[store.chain].price_scope for store in other_stores}
+                latest = await self._db.plan_offers(list(watches), other_stores, scopes)
+                observed.extend((offer, by_location[chain, store_id]) for (chain, store_id, _), offer in latest.items())
+            snapshots, best, best_habitual = (
+                await self._snapshots(observed, watches, scanned) if observed else ([], {}, {})
+            )
+            await self._db.finish_scan(now, snapshots, best, best_habitual, scanned=scanned, enabled=enabled)
         except DatabaseUnavailable:
             _LOGGER.warning("Скан перервано: PostgreSQL недоступний")
             return False
@@ -165,8 +246,8 @@ class Scheduler:
                          perf_counter() - started, stores_scanned, len(watches), deals)
         return True
 
-    async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, dict[int, str | None]]
-                         ) -> tuple[list[dict], dict[int, dict], dict[int, dict]]:
+    async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, dict[int, str | None]],
+                         scanned: set[str]) -> tuple[list[dict], dict[int, dict], dict[int, dict]]:
         settings = await self._db.discovery_settings()
         home = (settings["latitude"], settings["longitude"])
         candidates: dict[int, list[Offer]] = defaultdict(list)
@@ -193,7 +274,7 @@ class Scheduler:
             offer, evaluation = item
             return {**offer_payload(offer), "evaluation": evaluation_payload(evaluation), "not_found_since": None}
 
-        for watch_id, evaluated in (await self._confirm_deal_stock(candidates, stores, purchases)).items():
+        for watch_id, evaluated in (await self._confirm_deal_stock(candidates, stores, purchases, scanned)).items():
             habit = Habit(bought.get(watch_id, ()), today) if watch_id in needs else None
             habitual = {offer.product_key for offer, _ in evaluated
                         if habit is not None and habit.matches(offer.title, offer.brand)}
@@ -203,10 +284,11 @@ class Scheduler:
                 habitual_best = best_offer(item for item in evaluated if item[0].product_key in habitual)
                 if habitual_best is not None and habitual_best != best:
                     habitual_winners[watch_id] = winner(habitual_best)
-            fake = max((item for item in evaluated if item[1].verdict == "fake"),
+            refreshed = [item for item in evaluated if item[0].chain in scanned]
+            fake = max((item for item in refreshed if item[1].verdict == "fake"),
                        key=lambda item: item[1].claimed_pct, default=None)
             selected = [fake] if fake else []
-            deals = [item for item in evaluated if item[1].verdict in ("great", "good")
+            deals = [item for item in refreshed if item[1].verdict in ("great", "good")
                      and item[0].stock in ("in_stock", "running_out")]
             available = best_offer(deals)
             if available is not None:
@@ -229,7 +311,8 @@ class Scheduler:
         return snapshots, winners, habitual_winners
 
     async def _confirm_deal_stock(self, candidates: dict[int, list[Offer]], stores: dict[tuple[str, str], Store],
-                                  purchases: dict[int, PurchaseStats]) -> dict[int, list[tuple[Offer, Evaluation]]]:
+                                  purchases: dict[int, PurchaseStats],
+                                  scanned: set[str]) -> dict[int, list[tuple[Offer, Evaluation]]]:
         evaluated = await self._matching.evaluate_groups(candidates, purchases)
         checked = set()
 
@@ -252,7 +335,8 @@ class Scheduler:
             for group in evaluated.values():
                 for offer, evaluation in group:
                     key = offer.product_key
-                    if offer.stock == "unknown" and evaluation.verdict in ("great", "good") and key not in checked:
+                    if (offer.chain in scanned and offer.stock == "unknown"
+                            and evaluation.verdict in ("great", "good") and key not in checked):
                         pending[(offer.chain, offer.store_id)].append(offer)
                         checked.add(key)
             if not pending:

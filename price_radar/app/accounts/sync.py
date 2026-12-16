@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from datetime import datetime, timedelta
 from time import perf_counter
 
@@ -43,11 +43,11 @@ class AccountSync:
         if chain not in self._tasks:
             self._tasks[chain] = asyncio.create_task(self._run(row))
 
-    async def start_connected(self) -> None:
+    async def start_connected(self, chains: Collection[str]) -> None:
         async with self._manual:
             try:
                 for row in await self._store.list():
-                    if row["chain"] in self._adapters and can_use_account(row):
+                    if row["chain"] in chains and row["chain"] in self._adapters and can_use_account(row):
                         self._start(row)
             except DatabaseUnavailable:
                 _LOGGER.warning("Синхронізацію акаунтів пропущено: PostgreSQL недоступний")

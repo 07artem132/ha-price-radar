@@ -1,8 +1,13 @@
 {
-  "selector": {"store_selection": {"options": {
-    "nearest": "Nearest within {radius_km} km",
-    "nearest_unavailable": "Nearest within {radius_km} km (no stores)"
-  }}},
+  "selector": {
+    "store_selection": {"options": {
+      "nearest": "Nearest within {radius_km} km",
+      "nearest_unavailable": "Nearest within {radius_km} km (no stores)"
+    }},
+    "settings_source": {"options": {
+      "default": "default", "addon": "add-on", "ha_global": "global HA", "ha_chain": "chain-specific HA"
+    }}
+  },
   "config": {
     "flow_title": "{name}",
     "step": {
@@ -113,25 +118,49 @@
       },
       "settings": {
         "title": "Price Radar settings",
-        "data": {
-          "radius_km": "Search radius", "chains": "Retail chains", "min_real_discount": "Minimum real discount",
-          "notify_target": "Messenger",
-          "todo_entity": "Shopping list",
-          "pickup_todo_entity": "Pickup list"
-        },
-        "data_description": {
-          "chains": "Leave empty to enable all chains.",
-          "notify_target": "Choose a notify entity or action, or select — to disable the messenger.",
-          "todo_entity": "Price Radar tracks unfinished items from this list. Leave empty to disable synchronization.",
-          "pickup_todo_entity": "Leave empty to use the shopping list for pickups."
-        },
-        "sections": {
-          "quiet_hours": {
-            "name": "Quiet hours",
-            "description": "Use Home Assistant local time. Set start and end to the same time to disable quiet hours.",
-            "data": {"start": "Start", "end": "End"}
-          }
-        }
+        "menu_options": {"scanning": "Scanning", "legacy_discount": "Discount analysis",
+                         "legacy_notifications": "Notifications", "settings_back": "Back to the main menu"}
+      },
+      "scanning": {
+        "title": "Scanning",
+        "menu_options": {"scan_global": "Global schedule", "scan_chain": "Chain schedule",
+                         "poll_interval": "HA polling interval", "scan_networks": "Chains and global radius",
+                         "stores": "City, stores, and chain radius", "local_lists": "Home Assistant lists",
+                         "settings": "Back to settings groups"}
+      },
+      "scan_global": {
+        "title": "Global scan schedule",
+        "description": "Current: {current} ({source}). Defaults are 08:00 and 18:00, or the add-on times. Enter 1–12 distinct HH:MM times separated by spaces or line breaks (Europe/Kyiv).",
+        "data": {"scan_times": "Scan times", "inherit": "Inherit the add-on schedule"}
+      },
+      "scan_chain": {"title": "Choose a chain", "data": {"chain": "Retail chain"}},
+      "scan_chain_times": {
+        "title": "Chain schedule",
+        "description": "{chain}: {current} ({source}). Enter 1–12 distinct HH:MM times (Europe/Kyiv) or use the global schedule.",
+        "data": {"scan_times": "Scan times", "inherit": "Inherit the global schedule"}
+      },
+      "poll_interval": {
+        "title": "HA polling interval",
+        "description": "Time between regular Home Assistant updates: 5–120 minutes, default 30. Does not affect the scan schedule or error retry interval.",
+        "data": {"poll_interval": "Interval, min"}
+      },
+      "scan_networks": {
+        "title": "Chains and global radius",
+        "data": {"radius_km": "Search radius", "chains": "Retail chains"},
+        "data_description": {"radius_km": "1–50 km, default 5 km.", "chains": "Leave empty to enable all chains."}
+      },
+      "local_lists": {
+        "title": "Home Assistant lists",
+        "data": {"todo_entity": "Shopping list", "pickup_todo_entity": "Pickup list"},
+        "data_description": {"todo_entity": "Leave empty to disable sync.", "pickup_todo_entity": "Defaults to the shopping list."}
+      },
+      "legacy_discount": {"title": "Discount analysis", "data": {"min_real_discount": "Minimum real discount"}},
+      "legacy_notifications": {
+        "title": "Notifications",
+        "data": {"notify_target": "Messenger"},
+        "data_description": {"notify_target": "Choose a notify entity or action, or — to disable the messenger."},
+        "sections": {"quiet_hours": {"name": "Quiet hours", "description": "Use HA local time. Equal start and end times disable quiet hours.",
+                                     "data": {"start": "Start", "end": "End"}}}
       }
     },
     "error": {
@@ -139,7 +168,12 @@
       "invalid_query": "Enter a product name or a general need.",
       "invalid_receipt_input": "Provide either the receipt text or the Checkbox link, not both.",
       "cannot_import_receipt": "Could not import the receipt. Check the text or Checkbox link and the add-on status.",
-      "cannot_update_watch": "Could not update the watch. Try again or reopen the form."
+      "cannot_update_watch": "Could not update the watch. Try again or reopen the form.",
+      "invalid_scan_times": "Enter 1–12 distinct HH:MM times.",
+      "invalid_poll_interval": "Enter a whole number from 5 to 120.",
+      "unsupported_settings": "This add-on version does not support saving schedules. Update the add-on and try again.",
+      "stale_settings": "Settings changed in another form. Review the current values and save again.",
+      "cannot_confirm_settings": "Could not confirm the save. Check the add-on connection and try again."
     },
     "abort": {
       "cannot_connect": "Could not connect to the Price Radar add-on.",

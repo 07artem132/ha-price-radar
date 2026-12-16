@@ -1,5 +1,6 @@
 """Виявлення add-on'а й налаштування підключення."""
 
+import re
 from string import punctuation
 
 import voluptuous as vol
@@ -13,11 +14,11 @@ from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from yarl import URL
 
 from .accounts import ACCOUNT_CHAINS, CONF_ADDON_SLUG, account_panel_url
-from .client import AddonClient, AddonError, addon_url, async_get_client
+from .client import AddonClient, AddonError, AddonResponseError, addon_url, async_get_client
 from .const import (
     CONF_CHAINS, CONF_CITY_OVERRIDE, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_TARGET, CONF_PICKUP_TODO_ENTITY,
-    CONF_QUIET_HOURS, CONF_RADIUS_KM, CONF_RADIUS_OVERRIDES, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY,
-    DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DOMAIN, NAME,
+    CONF_POLL_INTERVAL, CONF_QUIET_HOURS, CONF_RADIUS_KM, CONF_RADIUS_OVERRIDES, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY,
+    DEFAULT_POLL_MINUTES, DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DISCOVERY_OPTIONS, DOMAIN, NAME,
 )
 from .notifications import default_notify_target
 
@@ -136,6 +137,9 @@ class PriceRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 _NEED = "need"
 _NEAREST = "nearest"
 _RECEIPT_TITLE_ESCAPE = str.maketrans({symbol: f"\\{symbol}" for symbol in punctuation})
+_SCAN_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+SETTINGS_GROUPS = {"scanning": ("scan_global", "scan_chain", "poll_interval", "scan_networks", "stores", "local_lists"),
+                   "legacy_discount": (), "legacy_notifications": ()}
 
 
 def _choice(value: str, label: str) -> selector.SelectOptionDict:
@@ -151,7 +155,7 @@ def _watch_choice(watch: dict) -> selector.SelectOptionDict:
     return _choice(str(watch["id"]), f"{watch['title']} ({ref})")
 
 
-class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
+class PriceRadarOptionsFlow(config_entries.OptionsFlow):
     """Керує стеженнями, магазинами й налаштуваннями."""
 
     @property
@@ -203,17 +207,188 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
         )
 
     async def async_step_settings(self, user_input=None):
+        return self.async_show_menu(step_id="settings", menu_options=[*SETTINGS_GROUPS, "settings_back"])
+
+    async def async_step_settings_back(self, user_input=None):
+        return await self.async_step_init()
+
+    async def async_step_scanning(self, user_input=None):
+        return self.async_show_menu(step_id="scanning", menu_options=[*SETTINGS_GROUPS["scanning"], "settings"])
+
+    async def async_step_local_lists(self, user_input=None):
+        fields = (CONF_TODO_ENTITY, CONF_PICKUP_TODO_ENTITY)
+        options = self.config_entry.options
         if user_input is not None:
-            options = {key: value for key, value in self.config_entry.options.items()
-                       if key not in (CONF_TODO_ENTITY, CONF_PICKUP_TODO_ENTITY)}
-            return self.async_create_entry(data={**options, **user_input})
+            return self.async_create_entry(data={**{key: value for key, value in options.items() if key not in fields},
+                                                 **user_input})
+        schema = vol.Schema({_todo_selection(key, options.get(key)): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=TODO_DOMAIN),
+        ) for key in fields})
+        return self.async_show_form(step_id="local_lists", data_schema=schema)
+
+    async def async_step_poll_interval(self, user_input=None):
+        errors = {}
+        value = self.config_entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_MINUTES)
+        if user_input is not None:
+            value = user_input[CONF_POLL_INTERVAL]
+            if type(value) in (int, float) and 5 <= value <= 120 and int(value) == value:
+                return self._save_options(**{CONF_POLL_INTERVAL: int(value)})
+            errors[CONF_POLL_INTERVAL] = "invalid_poll_interval"
+        schema = vol.Schema({vol.Required(CONF_POLL_INTERVAL, default=value): selector.NumberSelector(
+            selector.NumberSelectorConfig(min=5, max=120, step=1, mode=selector.NumberSelectorMode.BOX,
+                                          unit_of_measurement="хв"),
+        )})
+        return self.async_show_form(step_id="poll_interval", data_schema=schema, errors=errors)
+
+    async def async_step_scan_global(self, user_input=None):
+        return await self._scan_schedule("scan_global", None, user_input)
+
+    async def async_step_scan_chain(self, user_input=None):
+        if user_input is not None:
+            self._scan_chain = user_input["chain"]
+            return await self.async_step_scan_chain_times()
         try:
             chains = await self._client.async_chains()
         except AddonError:
             return self.async_abort(reason="cannot_connect")
-        return self.async_show_form(
-            step_id="settings", data_schema=_settings_schema(self.hass, chains, self.config_entry.options),
-        )
+        return self._select("scan_chain", "chain", [_choice(chain["id"], chain["name"]) for chain in chains])
+
+    async def async_step_scan_chain_times(self, user_input=None):
+        return await self._scan_schedule("scan_chain_times", self._scan_chain, user_input)
+
+    async def _scan_schedule(self, step, chain, user_input):
+        errors = {}
+        policy = getattr(self, "_scan_policy", None)
+        try:
+            if user_input is None or policy is None:
+                policy = await self._client.async_settings()
+        except AddonResponseError as error:
+            errors["base"] = "unsupported_settings" if error.status in (404, 405) else "cannot_confirm_settings"
+        except AddonError as error:
+            errors["base"] = "unsupported_settings" if str(error) == "unsupported_settings" else "cannot_confirm_settings"
+        proposed = [] if user_input is None else user_input.get("scan_times", "").split()
+        inherit = user_input is not None and user_input.get("inherit", False)
+        if policy is not None and user_input is not None and not errors:
+            if not inherit and (not 1 <= len(proposed) <= 12 or len(proposed) != len(set(proposed))
+                                or not all(_SCAN_TIME.fullmatch(value) for value in proposed)):
+                errors["scan_times"] = "invalid_scan_times"
+            else:
+                values = sorted(proposed) if not inherit else None
+                if chain:
+                    overrides = policy["values"].get("scan_times_overrides", {}).copy()
+                    if inherit:
+                        overrides.pop(chain, None)
+                    else:
+                        overrides[chain] = values
+                    changes = {"scan_times_overrides": overrides}
+                else:
+                    changes = {"scan_times": values}
+                try:
+                    await self._client.async_write_policy(policy, changes)
+                except AddonError as error:
+                    errors["base"] = ("stale_settings" if isinstance(error, AddonResponseError) and error.status == 409
+                                      else "cannot_confirm_settings")
+                    # Наступна явна спроба використовує чинну версію та останню мапу мереж.
+                    try:
+                        policy = await self._client.async_settings()
+                    except AddonError:
+                        policy = None
+                else:
+                    return self.async_create_entry(data=None)
+        self._scan_policy = policy
+        if policy is not None:
+            effective = (policy["chains"][chain] if chain else policy["global"])["scan_times"]
+            explicit = (policy["values"].get("scan_times_overrides", {}).get(chain) if chain
+                        else policy["values"].get("scan_times"))
+            strings = await translation.async_get_translations(self.hass, self.hass.config.language,
+                                                                "selector", [DOMAIN])
+            source = strings[f"component.{DOMAIN}.selector.settings_source.options.{effective['source']}"]
+            current = ", ".join(effective["value"])
+        else:
+            explicit, source, current = None, "—", "—"
+        schema = vol.Schema({
+            vol.Optional("scan_times", default=" ".join(proposed if user_input is not None else explicit or ())):
+                selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
+            vol.Optional("inherit", default=inherit if user_input is not None else explicit is None):
+                selector.BooleanSelector(),
+        })
+        return self.async_show_form(step_id=step, data_schema=schema, errors=errors,
+                                    description_placeholders={"current": current, "source": source, "chain": chain or ""})
+
+    async def _read_discovery(self):
+        try:
+            return await self._client.async_settings()
+        except AddonResponseError as error:
+            if error.status in (404, 405):
+                return None
+            raise
+
+    def _legacy_discovery(self, changes):
+        options = self.config_entry.options
+        return {**DEFAULT_SETTINGS, **{key: options[key] for key in DISCOVERY_OPTIONS if key in options}, **changes}
+
+    async def _write_discovery(self, changes, legacy=None):
+        payload = changes if legacy is None else {
+            **legacy, "latitude": self.hass.config.latitude, "longitude": self.hass.config.longitude,
+        }
+        pending = await self._client.async_set_settings(payload)
+        if coordinator := getattr(self.config_entry, "runtime_data", None):
+            if pending:
+                coordinator.async_refresh_after_scan()
+            if legacy is not None:
+                coordinator.accept_legacy_discovery(legacy)
+            await coordinator.async_refresh()
+
+    async def async_step_scan_networks(self, user_input=None):
+        return await self._discovery_form("scan_networks", (CONF_RADIUS_KM, CONF_CHAINS), user_input)
+
+    async def async_step_legacy_discount(self, user_input=None):
+        return await self._discovery_form("legacy_discount", (CONF_MIN_REAL_DISCOUNT,), user_input)
+
+    async def async_step_legacy_notifications(self, user_input=None):
+        if user_input is not None:
+            return self._save_options(**user_input)
+        schema = _settings_schema(self.hass, [], self.config_entry.options)
+        return self.async_show_form(step_id="legacy_notifications", data_schema=vol.Schema({
+            key: validator for key, validator in schema.schema.items()
+            if key.schema in (CONF_NOTIFY_TARGET, CONF_QUIET_HOURS)
+        }))
+
+    async def _discovery_form(self, step, fields, user_input):
+        options = self.config_entry.options
+        current, chains, errors = options, [], {}
+        threshold = CONF_MIN_REAL_DISCOUNT in fields
+        policy = getattr(self, "_threshold_policy", None) if threshold and user_input is not None else None
+        try:
+            if CONF_CHAINS in fields:
+                chains = await self._client.async_chains()
+            if policy is None:
+                policy = await self._read_discovery()
+            if user_input is not None:
+                if policy is None:
+                    await self._write_discovery(user_input, self._legacy_discovery(user_input))
+                    return self._save_options(**user_input)
+                if threshold:
+                    await self._client.async_write_policy(policy, user_input)
+                else:
+                    await self._write_discovery(user_input)
+                return self.async_create_entry(data=None)
+        except AddonError as error:
+            errors["base"] = ("stale_settings" if isinstance(error, AddonResponseError) and error.status == 409
+                              else "cannot_confirm_settings")
+            if threshold:
+                try:
+                    policy = await self._read_discovery()
+                except AddonError:
+                    policy = None
+        if threshold:
+            self._threshold_policy = policy
+        if policy is not None:
+            current = {key: policy["global"][key]["value"] for key in fields}
+        schema = _settings_schema(self.hass, chains, current)
+        return self.async_show_form(step_id=step, errors=errors,
+                                    data_schema=vol.Schema({key: validator for key, validator in schema.schema.items()
+                                                            if key.schema in fields}))
 
     async def async_step_add_watch(self, user_input=None):
         errors = {}
@@ -336,14 +511,27 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
         return self.async_show_menu(step_id="stores", menu_options=["city", "store_chain"])
 
     async def async_step_city(self, user_input=None):
-        current = self.config_entry.options.get(CONF_CITY_OVERRIDE)
-        if user_input is not None:
-            city = user_input[CONF_CITY_OVERRIDE].strip() or None
-            if city != current:
-                return self._save_options(city_override=city, store_overrides={})
-            return self.async_create_entry(data=None)
+        options = self.config_entry.options
+        current = options.get(CONF_CITY_OVERRIDE)
+        errors = {}
+        try:
+            policy = await self._read_discovery()
+            if policy is not None:
+                current = await self._client.async_city_override()
+            if user_input is not None:
+                city = user_input[CONF_CITY_OVERRIDE].strip() or None
+                if city != current:
+                    changes = {CONF_CITY_OVERRIDE: city, CONF_STORE_OVERRIDES: {}}
+                    if policy is not None:
+                        await self._write_discovery(changes)
+                        return self.async_create_entry(data=None)
+                    await self._write_discovery(changes, self._legacy_discovery(changes))
+                    return self._save_options(**changes)
+                return self.async_create_entry(data=None)
+        except AddonError:
+            errors["base"] = "cannot_confirm_settings"
         schema = vol.Schema({vol.Optional(CONF_CITY_OVERRIDE, default=current or ""): selector.TextSelector()})
-        return self.async_show_form(step_id="city", data_schema=schema)
+        return self.async_show_form(step_id="city", data_schema=schema, errors=errors)
 
     async def async_step_store_chain(self, user_input=None):
         if user_input is not None:
@@ -358,7 +546,20 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
     async def async_step_choose_store(self, user_input=None):
         options = self.config_entry.options
         radius_overrides = options.get(CONF_RADIUS_OVERRIDES, {})
-        if user_input is not None:
+        errors = {}
+        try:
+            policy = await self._read_discovery()
+            if policy is not None and user_input is not None:
+                store = user_input["store_id"]
+                radius = user_input.get("chain_radius_km")
+                await self._write_discovery({"store_choice": {"chain": self._chain, "radius_km": radius,
+                                                              "store_id": None if store == _NEAREST
+                                                              else store.removeprefix("store:")}})
+                return self.async_create_entry(data=None)
+        except AddonError:
+            errors["base"] = "cannot_confirm_settings"
+            policy = None
+        if user_input is not None and not errors:
             overrides = options.get(CONF_STORE_OVERRIDES, {}).copy()
             store = user_input["store_id"]
             if store == _NEAREST:
@@ -374,13 +575,23 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
                 else:
                     updated_radii[self._chain] = radius
                 changes[CONF_RADIUS_OVERRIDES] = updated_radii
-            return self._save_options(**changes)
+            try:
+                await self._write_discovery(changes, self._legacy_discovery(changes))
+            except AddonError:
+                errors["base"] = "cannot_confirm_settings"
+            else:
+                return self._save_options(**changes)
         try:
             stores = (await self._client.async_stores(chain=self._chain, all_stores=True))["stores"]
         except AddonError:
             return self.async_abort(reason="cannot_connect")
-        override = radius_overrides.get(self._chain)
-        radius = override if override is not None else options.get(CONF_RADIUS_KM, DEFAULT_SETTINGS[CONF_RADIUS_KM])
+        if policy is not None:
+            effective = policy["chains"][self._chain][CONF_RADIUS_KM]
+            radius = effective["value"]
+            override = radius if effective["source"] == "ha_chain" else None
+        else:
+            override = radius_overrides.get(self._chain)
+            radius = override if override is not None else options.get(CONF_RADIUS_KM, DEFAULT_SETTINGS[CONF_RADIUS_KM])
         placeholders = {"radius_km": f"{radius:g}"}
         # `missing` не описує радіус: ручний вибір може бути поза ним, а `all=true` не заповнює це поле.
         label = "nearest" if any(store["distance_km"] <= radius for store in stores) else "nearest_unavailable"
@@ -402,4 +613,5 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
                     min=1, max=50, step="any", mode=selector.NumberSelectorMode.BOX,
                 )),
         })
-        return self.async_show_form(step_id="choose_store", data_schema=schema, description_placeholders=placeholders)
+        return self.async_show_form(step_id="choose_store", data_schema=schema, description_placeholders=placeholders,
+                                    errors=errors)
