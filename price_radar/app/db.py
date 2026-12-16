@@ -536,14 +536,15 @@ class Database:
                 await connection.executemany(_PERSONAL_UPSERT, (_personal_values(chain, key, offer, now)
                                                                for key, offer in offers))
 
-    async def personal_offers(self, keys: Collection[str]) -> PersonalOffers:
+    async def personal_offers(self, keys: Collection[str], *, for_recipe: bool = False) -> PersonalOffers:
         now = self._clock.now()
         cutoff = now - PERSONAL_AGE
         if not keys:
             return PersonalOffers(cutoff, frozenset(), {})
         async with self._connection() as connection:
             rows = await connection.fetch("""
-                SELECT a.chain, a.state, p.product_key, p.kind, p.price, p.auto_applied, p.conditions, p.valid_until, p.store_id
+                SELECT a.chain, a.state, a.expires_at, p.product_key, p.kind, p.price, p.auto_applied,
+                       p.conditions, p.valid_until, p.store_id, p.fetched_at
                 FROM chain_accounts a
                 LEFT JOIN personal_offers p ON p.chain = a.chain AND p.product_key = ANY($1::text[])
                     AND p.fetched_at >= $2 AND (p.valid_until IS NULL OR p.valid_until > $3)
@@ -551,15 +552,25 @@ class Database:
                 ORDER BY p.kind
                 """, keys, cutoff, now)
         connected = set()
+        expires = {}
         offers = defaultdict(list)
         for row in rows:
             active = row["state"] == "connected"
+            account_until = row["expires_at"] if for_recipe else None
+            if account_until is not None:
+                active = active and now < account_until
+                if active:
+                    expires[row["chain"]] = account_until
             if active:
                 connected.add(row["chain"])
             if (key := row["product_key"]) is not None:
+                until = row["valid_until"]
+                if for_recipe:
+                    until = min(bound for bound in (until, account_until, row["fetched_at"] + PERSONAL_AGE)
+                                if bound is not None)
                 offers[key].append(PersonalOffer(row["kind"], row["price"], active and row["auto_applied"],
-                                                row["conditions"], row["valid_until"], row["store_id"]))
-        return PersonalOffers(cutoff, frozenset(connected), offers)
+                                                row["conditions"], until, row["store_id"]))
+        return PersonalOffers(cutoff, frozenset(connected), offers, expires)
 
     async def record_availability(self, store_id: str, stocks: Mapping[str, tuple[Stock, Decimal | None]],
                                   started: datetime) -> None:
@@ -1137,6 +1148,49 @@ class Database:
                 """, queries, keys,
             )
         return {(kind, ref): tuple(found) for kind, ref, found in rows}
+
+    async def recipe_watch_products(self, queries: Sequence[str]) -> dict[str, dict[str, str]]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT w.query_norm, wp.product_key, wp.role
+                FROM watches w JOIN watch_products wp ON wp.watch_id = w.id
+                WHERE w.query_norm = ANY($1::text[]) AND NOT w.dismissed
+                    AND EXISTS (SELECT FROM watch_sources s WHERE s.watch_id = w.id)
+                """, queries)
+        result: dict[str, dict[str, str]] = defaultdict(dict)
+        for query, key, role in rows:
+            result[query][key] = role
+        return result
+
+    async def recipe_input_revision(self, keys: Sequence[str], chains: Sequence[str],
+                                    queries: Sequence[str]) -> tuple[str, ...]:
+        # Версії поточних рядків, не історія. Не читаємо облікові дані акаунтів.
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT token FROM (
+                    SELECT 'settings:' || key || ':' || xmin::text AS token FROM settings
+                    WHERE key IN ('discovery', 'policy_revision')
+                    UNION ALL
+                    SELECT 'store:' || chain || ':' || xmin::text FROM store_selection WHERE chain = ANY($2::text[])
+                    UNION ALL
+                    SELECT 'account:' || chain || ':' || xmin::text FROM chain_accounts WHERE chain = ANY($2::text[])
+                    UNION ALL
+                    SELECT 'product:' || product_key || ':' || md5((to_jsonb(p) - 'provider_data')::text)
+                    FROM products p WHERE product_key = ANY($1::text[])
+                    UNION ALL
+                    SELECT 'watch:' || w.id || ':' || w.xmin::text || ':' || coalesce(wp.product_key, '') ||
+                        ':' || coalesce(wp.xmin::text, '') || ':' || coalesce(ws.xmin::text, '')
+                    FROM watches w LEFT JOIN watch_products wp ON wp.watch_id = w.id
+                    LEFT JOIN watch_sources ws ON ws.watch_id = w.id WHERE w.query_norm = ANY($3::text[])
+                    UNION ALL
+                    SELECT 'offer:' || product_key || ':' || store_id || ':' || xmin::text
+                    FROM offers WHERE product_key = ANY($1::text[])
+                    UNION ALL
+                    SELECT 'personal:' || product_key || ':' || kind || ':' || coalesce(store_id, '') || ':' || xmin::text
+                    FROM personal_offers WHERE product_key = ANY($1::text[])
+                ) versions ORDER BY token
+                """, keys, chains, queries)
+        return tuple(row["token"] for row in rows)
 
     async def plan_offers(self, keys: Sequence[str], stores: Sequence[Store],
                           scopes: Mapping[str, PriceScope]) -> dict[tuple[str, str, str], Offer]:
