@@ -122,8 +122,6 @@ DEAL_RETENTION = _retention("deal_retention_days", 30, 1, 90)
 PLAN_RETENTION = _retention("plan_retention_days", 7, 1, 30)
 RETENTION_FIELDS = (HISTORY_RETENTION, DEAL_RETENTION, PLAN_RETENTION)
 
-
-
 NEED_MATCH_INTERVAL_DAYS = PolicyField("need_match_interval_days", "scanning",
                                       _bounded("need_match_interval_days", 7, 30, integer=True), 7,
                                       "next_scan", public=True, resettable=True)

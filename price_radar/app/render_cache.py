@@ -58,13 +58,13 @@ class RenderCache:
                                 pre_promo_min=summary["pre_promo_min"])
 
     async def card(self, deal_id: str, images: ImageCache) -> bytes | None:
-        digest = sha1(deal_id.encode(), usedforsecurity=False).hexdigest()
-        async with self._card_locks[int(digest[0], 16)]:
+        async with self._card_locks[hash(deal_id) % len(self._card_locks)]:
             snapshot = await self._database.card_snapshot(deal_id)
             if snapshot is None:
                 return None
+            first_seen, created, deal, retention_days = snapshot
+            digest = sha1(f"{deal_id}:{first_seen.isoformat()}".encode(), usedforsecurity=False).hexdigest()
             path = self._directory / f"{digest}.png"
-            created, deal, retention_days = snapshot
             if (body := await asyncio.to_thread(self._read_card, path, retention_days)) is not None:
                 return body
             today = created.astimezone(KYIV).date()

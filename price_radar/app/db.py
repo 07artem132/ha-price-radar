@@ -1297,15 +1297,15 @@ class Database:
                 """, now.isoformat(),
             )
 
-    async def card_snapshot(self, deal_id: str) -> tuple[datetime, dict, int] | None:
+    async def card_snapshot(self, deal_id: str) -> tuple[datetime, datetime, dict, int] | None:
         async with self._connection() as connection:
             row = await connection.fetchrow(f"""
-                SELECT scan_at, payload -> 0 AS deal, {_DEAL_DAYS_SQL} AS days
+                SELECT first_seen, scan_at, payload -> 0 AS deal, {_DEAL_DAYS_SQL} AS days
                 FROM deal_snapshots
                 WHERE deal_id = $1 AND last_seen >= $2::timestamptz - {_DEAL_DAYS_SQL} * interval '24 hours'
                 """, deal_id, self._clock.now(),
             )
-        return (row["scan_at"], row["deal"], row["days"]) if row else None
+        return (row["first_seen"], row["scan_at"], row["deal"], row["days"]) if row else None
 
     async def latest_deals(self) -> list[dict]:
         async with self._connection() as connection:

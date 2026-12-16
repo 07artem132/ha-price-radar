@@ -2097,8 +2097,14 @@ async def test_assistant_reads_live_addon_and_signs_chart(
         "/api/cart/varus/bonuses": {"amount": 100},
     }
 
+    legacy_addon = False
+
     async def payload(request):
-        if request.path in queries:
+        if request.path == "/api/history" and legacy_addon:
+            if request.query.get("days") == "365":
+                return web.json_response({"error": "invalid_days"}, status=400)
+            assert dict(request.query) == {**queries["/api/history"], "days": "180"}
+        elif request.path in queries:
             assert dict(request.query) == queries[request.path]
         if request.path in bodies:
             assert await request.json() == bodies[request.path]
@@ -2107,7 +2113,9 @@ async def test_assistant_reads_live_addon_and_signs_chart(
 
     async def chart(request):
         assert request.match_info["key"] == key
-        assert dict(request.query) == {"store_id": store_id, "days": "365"}
+        if legacy_addon and request.query.get("days") == "365":
+            return web.json_response({"error": "invalid_days"}, status=400)
+        assert dict(request.query) == {"store_id": store_id, "days": "180" if legacy_addon else "365"}
         return web.Response(body=PNG, content_type="image/png")
 
     server = web.Application()
@@ -2159,6 +2167,14 @@ async def test_assistant_reads_live_addon_and_signs_chart(
             frozen.tick(timedelta(hours=23))
             async with client.get(target) as response:
                 assert response.status == 200 and await response.read() == PNG
+
+            legacy_addon = True
+            legacy_history = (await call_tool(api, "get_price_history", product_key=key, store_id=store_id, days=365)).data
+            assert legacy_history["window_days"] == 180
+            assert "days=180" in legacy_history["chart_url"]
+            async with client.get(target) as response:
+                assert response.status == 200 and await response.read() == PNG
+
             frozen.tick(timedelta(hours=2))
             async with client.get(target) as response:
                 assert response.status == 401

@@ -142,7 +142,6 @@ async def test_deal_and_plan_reductions_expire_saved_data(open_client, postgres_
     deal, = (await request(client, "GET", "/api/deals"))["deals"]
     catalog.responses["GET", deal["offer"]["image"]] = HttpResponse(404, b"", {})
     card_path = f"/api/deals/{quote(deal['id'], safe='')}/card.png"
-    await read_png(client, card_path, (800, 420))
     plan = await drive(clock, request(client, "POST", "/api/plan", json={"items": [{"product_key": key, "amount": 1}]}))
     plan_path = f"/api/plan/{plan['plan_id']}"
     # Стара пропозиція не має повторно спостерігатися після видалення.
@@ -153,13 +152,20 @@ async def test_deal_and_plan_reductions_expire_saved_data(open_client, postgres_
     limits = {"deal_retention_days": 1, "plan_retention_days": 1}
     await patch(client, limits, confirmation=limits)
     assert (await request(client, "GET", "/api/deals"))["deals"] == [deal]
-    await read_png(client, card_path, (800, 420))
+    retired_card = await read_png(client, card_path, (800, 420))
     assert await request(client, "GET", plan_path) == plan
     assert await request(client, "POST", "/api/scan") == {"started": True}
-    await wait_for_scan(client, last, clock=clock)
+    last = await wait_for_scan(client, last, clock=clock)
     for increase in ({}, {"deal_retention_days": 30, "plan_retention_days": 7}):
         if increase:
             await patch(client, increase)
         assert (await request(client, "GET", "/api/deals"))["deals"] == []
         await request(client, "GET", card_path, status=404)
         await request(client, "GET", plan_path, status=404)
+
+    # A new scan can publish the same ID while the retired card file is still young.
+    catalog.offer(METRO, price=7990, title="Оновлена назва")
+    await scan(client, clock, last)
+    successor, = (await request(client, "GET", "/api/deals"))["deals"]
+    assert successor["id"] == deal["id"]
+    assert await read_png(client, card_path, (800, 420)) != retired_card

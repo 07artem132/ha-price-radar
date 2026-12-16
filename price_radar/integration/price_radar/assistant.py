@@ -14,7 +14,7 @@ from homeassistant.helpers import llm
 from homeassistant.helpers.network import NoURLAvailableError
 
 from .client import AddonError, AddonResponseError
-from .const import DOMAIN, MAX_HISTORY_DAYS, NAME, PLAN_MARKER
+from .const import DOMAIN, LEGACY_HISTORY_DAYS, MAX_HISTORY_DAYS, NAME, PLAN_MARKER
 from .coordinator import RadarCoordinator
 from .media import async_assistant_media_url, chart_path
 
@@ -208,7 +208,14 @@ class RadarAPI(llm.API):
         }
 
     async def _history(self, product_key: str, store_id: str | None = None, days: int | None = None) -> dict:
-        result = await self._client.async_history(product_key, store_id=store_id, days=days)
+        try:
+            result = await self._client.async_history(product_key, store_id=store_id, days=days)
+        except AddonResponseError as error:
+            if error.status != 400 or days is None or days <= LEGACY_HISTORY_DAYS:
+                raise
+            days = LEGACY_HISTORY_DAYS
+            result = await self._client.async_history(product_key, store_id=store_id, days=days)
+            result["window_days"] = days
         scope_store = result["scope_id"] if result["price_scope"] == "store" else None
         chain = product_key.partition(":")[0]
         store_id = scope_store or store_id
