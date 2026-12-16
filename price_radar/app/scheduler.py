@@ -1,11 +1,13 @@
 """Позачергові й планові скани активного стеження."""
 
 import asyncio
+import logging
 from collections import defaultdict
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
+from time import perf_counter
 
 from .accounts.budget import RequestBudget
 from .accounts.silpo_mcp import SilpoMcp
@@ -25,6 +27,7 @@ from .providers.base import Offer, ProviderError, Stock, Store
 from .purchases import Habit, PurchaseStats, purchase_stats
 
 DEFAULT_TIMES = (time(8), time(18))
+_LOGGER = logging.getLogger(__name__)
 
 
 def next_run(now: datetime, scan_times: Sequence[time] = DEFAULT_TIMES) -> datetime:
@@ -111,15 +114,20 @@ class Scheduler:
             self._lock.release()
 
     async def _scan_once(self) -> bool:
+        started = perf_counter()
+        _LOGGER.info("Початок скану")
         try:
             if not await self._db.check_ready():
+                _LOGGER.warning("Скан пропущено: PostgreSQL недоступний")
                 return False
             self.price_diagnostics.clear()
             if not await self._discovery.enabled_chains():
+                _LOGGER.info("Скан пропущено: немає увімкнених мереж")
                 return True
             active = await self._db.active_watch_products()
             due = await self._matching.due_needs()
             observed = []
+            stores_scanned = 0
             if active or due:
                 stores = await self._discovery.selected_stores(refresh=True)
                 if stores and due:
@@ -131,6 +139,7 @@ class Scheduler:
                 results = await asyncio.gather(*(self._scan_store(store, products[store.chain])
                                                  for store in stores if store.chain in products),
                                                return_exceptions=True)
+                stores_scanned = len(results)
                 failed = set()
                 for result in results:
                     if isinstance(result, BaseException):
@@ -148,7 +157,12 @@ class Scheduler:
             snapshots, best, best_habitual = await self._snapshots(observed, watches) if observed else ([], {}, {})
             await self._db.finish_scan(now, snapshots, best, best_habitual)
         except DatabaseUnavailable:
+            _LOGGER.warning("Скан перервано: PostgreSQL недоступний")
             return False
+        if _LOGGER.isEnabledFor(logging.INFO):
+            deals = sum(item["evaluation"]["verdict"] in ("good", "great") for item in snapshots)
+            _LOGGER.info("Скан завершено за %.2f с: магазинів %d, товарів %d, вигідних пропозицій %d",
+                         perf_counter() - started, stores_scanned, len(watches), deals)
         return True
 
     async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, dict[int, str | None]]
@@ -225,6 +239,7 @@ class Scheduler:
             try:
                 stocks = await provider.availability(store, offers)
             except ProviderError as exc:
+                _LOGGER.warning("Перевірка наявності в мережі %s: помилка провайдера (%s)", store.chain, exc.kind)
                 self._discovery.record_provider_result(store.chain, exc)
                 return {}
             await self._db.record_availability(store.store_id, {k: (s, None) for k, s in stocks.items()
@@ -259,6 +274,7 @@ class Scheduler:
         provider = self._discovery.registry[store.chain].provider
         observed = []
         error = None
+        warned = set()
         answered = False
         stop_provider = None
         budget = None
@@ -278,6 +294,9 @@ class Scheduler:
                     offer = await provider.fetch_offer(store, ref)
                 except ProviderError as exc:
                     failure = error = exc
+                    if exc.kind not in warned:
+                        _LOGGER.warning("Скан мережі %s: помилка провайдера (%s)", store.chain, exc.kind)
+                        warned.add(exc.kind)
                     if exc.kind in ("blocked", "paused"):
                         stop_provider = exc
             if budget is None and failure is not None:
@@ -310,4 +329,5 @@ class Scheduler:
                 "price_divergences": divergences, **({"source": "mcp"} if used_fallback else {}),
             }
         await self._discovery.report_scan(store, error, failed=not answered)
+        _LOGGER.info("Скан мережі %s: товарів %d, пропозицій %d", store.chain, len(products), len(observed))
         return observed, store.chain if error is not None else None
