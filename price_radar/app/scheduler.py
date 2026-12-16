@@ -25,6 +25,7 @@ from .messages import deal_id, messages
 from .payloads import evaluation_payload, json_fields, offer_payload
 from .providers.base import Offer, ProviderError, Stock, Store
 from .purchases import Habit, PurchaseStats, purchase_stats
+from .render_cache import RenderCache
 from .settings import DEFAULT_SCAN_TIMES
 
 DEFAULT_TIMES = tuple(map(time.fromisoformat, DEFAULT_SCAN_TIMES))
@@ -49,11 +50,12 @@ def next_runs(now: datetime, schedules: Mapping[str, Sequence[time]]) -> dict[st
 
 class Scheduler:
     def __init__(self, database: Database, discovery: Discovery, matching: Matching, clock: Clock,
-                 accounts: AccountStore, sync: AccountSync, silpo_prices: SilpoMcp) -> None:
+                 accounts: AccountStore, sync: AccountSync, silpo_prices: SilpoMcp, renders: RenderCache) -> None:
         self._db = database
         self._discovery = discovery
         self._matching = matching
         self._clock = clock
+        self._renders = renders
         self._times: dict[str, tuple[time, ...]] = {}
         self._changed = asyncio.Event()
         self._schedule_start = clock.now()
@@ -156,7 +158,8 @@ class Scheduler:
             await self._db.wait_ready()
             now = self._clock.now()
             try:
-                await self._db.prune(now)
+                await self._discovery.prune()
+                await self._renders.prune_cards()
             except DatabaseUnavailable:
                 continue
             midnight = next_run(now, (time.min,))
@@ -190,6 +193,8 @@ class Scheduler:
             if not await self._db.check_ready():
                 _LOGGER.warning("Скан пропущено: PostgreSQL недоступний")
                 return False
+            if await self._discovery.prune(activate=True):
+                await self._renders.prune_cards()
             enabled = set(await self._discovery.enabled_chains())
             scanned = enabled if chains is None else enabled & chains
             for chain in scanned:
@@ -225,7 +230,7 @@ class Scheduler:
                     await self._matching.refresh(stores, observed, failed)
                     active = await self._db.active_watch_products()
             now = self._clock.now()
-            await self._db.prune(now)
+            await self._discovery.prune()
             watches = {key: units for _, key, _, units in active}
             if watches and (unscanned := enabled - scanned):
                 other_stores = await self._discovery.selected_stores(chains=unscanned)

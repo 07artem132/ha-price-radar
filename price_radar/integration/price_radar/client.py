@@ -94,13 +94,18 @@ class AddonClient:
             raise AddonError("unsupported_settings")
         return policy
 
-    async def async_write_policy(self, policy: dict, changes: dict) -> dict:
-        expected = {**policy["values"], **changes}
+    async def async_write_policy(self, policy: dict, changes: dict, *, confirm_retention: dict | None = None) -> dict:
+        def intended(settings: dict) -> dict:
+            pending = settings.get("pending_retention")
+            return settings["values"] | (pending["values"] if pending else {})
+
+        expected = intended(policy) | changes
         expected = {key: value for key, value in expected.items() if value is not None}
+        section = {"schema_version": policy["schema_version"], "revision": policy["revision"], "values": changes}
+        if confirm_retention is not None:
+            section["confirm_retention"] = confirm_retention
         try:
-            await self._request("POST", "/api/settings", payload={"policy": {
-                "schema_version": policy["schema_version"], "revision": policy["revision"], "values": changes,
-            }}, timeout=60)
+            await self._request("POST", "/api/settings", payload={"policy": section}, timeout=60)
         except AddonResponseError as error:
             if error.status in (400, 404, 405, 409):
                 raise
@@ -108,7 +113,8 @@ class AddonClient:
             # Відповідь могла загубитися після запису; не повторюємо POST.
             pass
         confirmed = await self.async_settings()
-        if confirmed["revision"] < policy["revision"] or confirmed["values"] != expected:
+        actual = {key: value for key, value in intended(confirmed).items() if value is not None}
+        if confirmed["revision"] < policy["revision"] or actual != expected:
             raise AddonError("unconfirmed_settings")
         return confirmed
 

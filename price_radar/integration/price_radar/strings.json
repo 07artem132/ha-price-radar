@@ -2,6 +2,18 @@
   "title": "Ціновий радар",
   "options": {"step": {
     "init": {"menu_options": {"accounts": "Акаунти мереж"}},
+    "settings": {"menu_options": {"retention": "Зберігання"}},
+    "retention": {
+      "title": "Зберігання",
+      "description": "Чинні строки в днях (типові): історія цін {history_retention_days} (180), знімки й картки пропозицій {deal_retention_days} (30), плани самовивозу {plan_retention_days} (7).\n\nОчікують застосування, днів: {pending}. Збільшення діє одразу, але не повертає видалені дані. Щоб скасувати відкладене скорочення, знову введіть чинний строк.",
+      "data": {"history_retention_days": "Історія цін, днів", "deal_retention_days": "Знімки й картки пропозицій, днів",
+               "plan_retention_days": "Плани самовивозу, днів", "back": "До налаштувань без збереження"}
+    },
+    "retention_confirm": {
+      "title": "Підтвердити скорочення строків зберігання",
+      "description": "{reductions}\n\nНаступний скан остаточно видалить дані за межами цих строків. Видалені дані не можна відновити. Залиште підтвердження вимкненим, щоб повернутися без збереження.",
+      "data": {"confirm": "Підтверджую остаточне видалення"}
+    },
     "accounts": {
       "title": "Акаунти мереж",
       "description": "- Сільпо: {silpo}\n- АТБ: {atb}\n- Varus: {varus}\n\n[Відкрити панель акаунтів]({panel_url})"
@@ -12,7 +24,7 @@
       "data": {"store_id": "Магазин", "chain_radius_km": "Радіус для цієї мережі, км"},
       "data_description": {"chain_radius_km": "Залиште порожнім, щоб використовувати загальний радіус."}
     }
-  }},
+  }, "error": {"invalid_retention_days": "Введіть ціле число в межах, зазначених для цього поля."}},
   "selector": {"store_selection": {"options": {
     "nearest": "Найближчий у межах {radius_km} км",
     "nearest_unavailable": "Найближчий у межах {radius_km} км (немає магазинів)"

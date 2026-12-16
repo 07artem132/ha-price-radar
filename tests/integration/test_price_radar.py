@@ -115,8 +115,8 @@ class FakeAddonClient:
             raise self.response_error(404)
         return self.policy
 
-    async def async_write_policy(self, policy, changes):
-        self.policy_changes.append(changes)
+    async def async_write_policy(self, policy, changes, *, confirm_retention=None):
+        self.policy_changes.append(changes if confirm_retention is None else (changes, confirm_retention))
         if self.policy_error:
             raise self.policy_error
         if policy["revision"] != self.policy["revision"]:
@@ -1073,6 +1073,59 @@ async def test_schedule_options_show_source_reject_failed_save_and_reset(hass, a
     assert addon.policy_changes[-1] == {"scan_times_overrides": {"eva": ["15:00"]}}
 
 
+async def test_retention_preview_cancel_confirm_and_refresh_stale_revision(hass, addon):
+    addon.policy = golden("settings-policy")["policy"]
+    limits = {"history_retention_days": 180, "deal_retention_days": 30, "plan_retention_days": 7}
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    coordinator = entry.runtime_data
+    hass.config.language = "uk"
+    strings = await translation.async_get_translations(hass, "uk", "options", [DOMAIN])
+    prefix = f"component.{DOMAIN}.options.step"
+    assert strings[f"{prefix}.settings.menu_options.retention"] == "Зберігання"
+    assert "не можна відновити" in strings[f"{prefix}.retention_confirm.description"]
+
+    groups = await open_options(hass, "settings")
+    result = await select_step(hass, groups, next_step_id="retention")
+    back = await select_step(hass, result, back=True)
+    assert back["step_id"] == "settings"
+    result = await select_step(hass, back, next_step_id="retention")
+    invalid = await select_step(hass, result, history_retention_days=90.5, deal_retention_days=30,
+                                plan_retention_days=7)
+    assert invalid["errors"] == {"history_retention_days": "invalid_retention_days"}
+    changes = {**limits, "history_retention_days": 120}
+    preview = await select_step(hass, invalid, **changes)
+    assert preview["step_id"] == "retention_confirm"
+    assert "180" in preview["description_placeholders"]["reductions"]
+    assert "120" in preview["description_placeholders"]["reductions"]
+    assert not addon.policy_changes
+
+    result = await select_step(hass, preview, confirm=False)
+    assert result["step_id"] == "retention"
+    assert not addon.policy_changes
+    preview = await select_step(hass, result, **changes)
+    addon.policy = {**addon.policy, "revision": addon.policy["revision"] + 1,
+                    "global": {**addon.policy["global"],
+                               "history_retention_days": {"value": 210, "source": "ha_global"}}}
+    result = await select_step(hass, preview, confirm=True)
+    assert result["step_id"] == "retention"
+    assert result["errors"] == {"base": "stale_settings"}
+    assert "210" in result["description_placeholders"]["history_retention_days"]
+
+    preview = await select_step(hass, result, **changes)
+    assert "210" in preview["description_placeholders"]["reductions"]
+    result = await select_step(hass, preview, confirm=True)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == ({"history_retention_days": 120}, {"history_retention_days": 120})
+    addon.policy["pending_retention"] = {"revision": addon.policy["revision"],
+                                         "values": {"history_retention_days": 120},
+                                         "shortenings": {"history_retention_days": 120}}
+    groups = await open_options(hass, "settings")
+    result = await select_step(hass, groups, next_step_id="retention")
+    assert "120" in result["description_placeholders"]["pending"]
+    assert entry.runtime_data is coordinator
+
+
 async def test_discount_options_reject_a_stale_form_until_resubmitted(hass, addon):
     addon.policy = golden("settings-policy")["policy"]
     await install(hass)
@@ -1899,7 +1952,7 @@ async def test_assistant_reads_live_addon_and_signs_chart(
     queries = {
         "/api/search": {"q": "сир", "chains": "metro", "evaluate": "true"},
         "/api/compare": {"q": "сир"},
-        "/api/history": {"product_key": key, "store_id": store_id, "days": "30"},
+        "/api/history": {"product_key": key, "store_id": store_id, "days": "365"},
     }
     bodies = {
         "/api/availability": {"product_keys": [key]},
@@ -1918,7 +1971,7 @@ async def test_assistant_reads_live_addon_and_signs_chart(
 
     async def chart(request):
         assert request.match_info["key"] == key
-        assert dict(request.query) == {"store_id": store_id, "days": "30"}
+        assert dict(request.query) == {"store_id": store_id, "days": "365"}
         return web.Response(body=PNG, content_type="image/png")
 
     server = web.Application()
@@ -1960,7 +2013,7 @@ async def test_assistant_reads_live_addon_and_signs_chart(
 
         client = await hass_client_no_auth()
         with freeze_time("2026-10-11T12:00:00Z", real_asyncio=True) as frozen:
-            history = (await call_tool(api, "get_price_history", product_key=key, store_id=store_id, days=30)).data
+            history = (await call_tool(api, "get_price_history", product_key=key, store_id=store_id, days=365)).data
             assert (history["price_scope"], history["ref_price"], history["min_price_90d"], history["pre_promo_min"]) == (
                 "store", "100.00", "79.90", "85.00",
             )

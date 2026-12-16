@@ -1,9 +1,10 @@
 """Кеш графіків між сканами і дисковий кеш карток пропозицій."""
 
 import asyncio
+import logging
 import os
 from collections import OrderedDict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha1
 from pathlib import Path
@@ -11,12 +12,12 @@ from threading import Lock
 
 from .analysis import PricePoint, history_summary
 from .clock import KYIV, Clock
-from .db import DEAL_RETENTION, Database
+from .db import Database
 from .media import ImageCache
 from .render import render_card, render_chart
 
 CHART_LIMIT = 128
-CARD_AGE = DEAL_RETENTION.total_seconds()
+_LOGGER = logging.getLogger(__name__)
 
 
 class RenderCache:
@@ -27,21 +28,21 @@ class RenderCache:
         self._render_lock = Lock()
         self._chart_lock = asyncio.Lock()
         self._card_locks = tuple(asyncio.Lock() for _ in range(16))
-        self._chart_scan: str | None = None
+        self._chart_version: tuple[date, str | None, int | None] | None = None
         self._charts: OrderedDict[tuple[str, str, int], bytes] = OrderedDict()
 
     async def chart(self, product_key: str, scope_id: str, days: int) -> bytes | None:
         key = (product_key, scope_id, days)
         async with self._chart_lock:
-            scan = await self._database.last_scan()
-            if scan != self._chart_scan:
+            today = self._clock.today()
+            version = (today, *await self._database.chart_generation())
+            if version != self._chart_version:
                 self._charts.clear()
-                self._chart_scan = scan
+                self._chart_version = version
             if key in self._charts:
                 self._charts.move_to_end(key)
                 return self._charts[key]
-            today = self._clock.today()
-            history = await self._database.history(product_key, scope_id, today)
+            history = await self._database.history(product_key, scope_id, today, max(days, 90))
             if not history or (today - history[-1]["day"]).days >= days:
                 return None
             body = await asyncio.to_thread(self._draw_chart, history, today, days)
@@ -63,9 +64,9 @@ class RenderCache:
             if snapshot is None:
                 return None
             path = self._directory / f"{digest}.png"
-            if (body := await asyncio.to_thread(self._read_card, path)) is not None:
+            created, deal, retention_days = snapshot
+            if (body := await asyncio.to_thread(self._read_card, path, retention_days)) is not None:
                 return body
-            created, deal = snapshot
             today = created.astimezone(KYIV).date()
             offer = deal["offer"]
             scope_id = "*" if offer["price_scope"] == "chain" else offer["store_id"]
@@ -83,9 +84,9 @@ class RenderCache:
             photo = await images.get(source) if source else None
             return await asyncio.to_thread(self._draw_card, path, deal, history, photo, today)
 
-    def _read_card(self, path: Path) -> bytes | None:
+    def _read_card(self, path: Path, retention_days: int) -> bytes | None:
         try:
-            if self._clock.now().timestamp() - path.stat().st_mtime < CARD_AGE:
+            if path.stat().st_mtime > self._card_cutoff(retention_days):
                 return path.read_bytes()
         except FileNotFoundError:
             pass
@@ -102,12 +103,20 @@ class RenderCache:
             pending.replace(path)
             return body
 
-    async def prune_cards(self) -> None:
-        await asyncio.to_thread(self._prune_cards)
+    def _card_cutoff(self, retention_days: int) -> float:
+        return (self._clock.now() - timedelta(days=retention_days)).timestamp()
 
-    def _prune_cards(self) -> None:
+    async def prune_cards(self) -> None:
+        days = await self._database.deal_retention_days()
+        await asyncio.to_thread(self._prune_cards, self._card_cutoff(days))
+
+    def _prune_cards(self, cutoff: float) -> None:
         with self._render_lock:
-            cutoff = self._clock.now().timestamp() - CARD_AGE
             for path in self._directory.glob("*.png"):
-                if path.stat().st_mtime <= cutoff:
-                    path.unlink()
+                try:
+                    if path.stat().st_mtime <= cutoff:
+                        path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    _LOGGER.warning("Не вдалося видалити прострочену картку %s", path.name)

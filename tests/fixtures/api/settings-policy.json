@@ -2,12 +2,16 @@
   "policy": {
     "schema_version": 1,
     "revision": 1,
+    "pending_retention": null,
     "values": {"scan_times_overrides": {"metro": ["12:35"], "eva": ["15:00"]}},
     "global": {
       "scan_times": {"value": ["09:00", "21:00"], "source": "addon"},
       "radius_km": {"value": 5, "source": "default"},
       "chains": {"value": [], "source": "default"},
-      "min_real_discount": {"value": 15, "source": "default"}
+      "min_real_discount": {"value": 15, "source": "default"},
+      "history_retention_days": {"value": 180, "source": "default"},
+      "deal_retention_days": {"value": 30, "source": "default"},
+      "plan_retention_days": {"value": 7, "source": "default"}
     },
     "chains": {
       "metro": {"scan_times": {"value": ["12:35"], "source": "ha_chain"}, "radius_km": {"value": 5, "source": "default"}},

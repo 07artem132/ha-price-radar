@@ -14,7 +14,7 @@ from homeassistant.helpers import llm
 from homeassistant.helpers.network import NoURLAvailableError
 
 from .client import AddonError, AddonResponseError
-from .const import DOMAIN, NAME, PLAN_MARKER
+from .const import DOMAIN, MAX_HISTORY_DAYS, NAME, PLAN_MARKER
 from .coordinator import RadarCoordinator
 from .media import async_assistant_media_url, chart_path
 
@@ -134,7 +134,7 @@ class RadarAPI(llm.API):
                   {p.Optional("verdict"): p.Any(*_VERDICTS)}, self._deals),
             _Tool("get_price_history", "Показати історію, звичну ціну й мінімум за 90 днів для товару.",
                   {p.Required("product_key"): _PRODUCT_KEY, p.Optional("store_id"): _TEXT,
-                   p.Optional("days"): p.All(int, p.Range(min=1, max=180))}, self._history),
+                   p.Optional("days"): p.All(int, p.Range(min=1, max=MAX_HISTORY_DAYS))}, self._history),
             _Tool("get_watchlist", "Показати стеження, їхні джерела й частоту покупок.", {}, self._watchlist),
             _Tool("plan_pickup", "Розрахувати і зберегти план самовивозу, не змінюючи списків чи кошика.",
                   {p.Required("items"): p.All([{

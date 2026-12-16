@@ -24,6 +24,7 @@ from .product_identity import ProductIdentity
 from .providers.base import Offer, PriceScope, Stock, Store
 from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
 from .receipts import AccountItem, AccountReceipt, Receipt, ReceiptItem, checkbox_receipt_id
+from .settings import DEAL_RETENTION, HISTORY_RETENTION, PLAN_RETENTION, PolicyField, PolicyRegistry
 
 LOGGER = logging.getLogger(__name__)
 MIGRATIONS = Path(__file__).with_name("migrations")
@@ -31,11 +32,18 @@ CONNECT_TIMEOUT = 5
 COMMAND_TIMEOUT = 15
 ACQUIRE_TIMEOUT = 3
 CLOSE_TIMEOUT = 5
-HISTORY_DAYS = 180
-DEAL_RETENTION = timedelta(days=30)
-PLAN_RETENTION = timedelta(days=7)
 CONNECTION_ERRORS = (OSError, TimeoutError, asyncpg.PostgresConnectionError,
                      asyncpg.CannotConnectNowError, asyncpg.InvalidAuthorizationSpecificationError)
+
+
+def _retention_days_sql(field: PolicyField) -> str:
+    # Лише константи реєстру, не дані запиту; підзапит читається зі знімка основного SELECT.
+    return f"COALESCE((SELECT value::int FROM settings WHERE key = 'policy.{field.key}'), {field.default})"
+
+
+_HISTORY_DAYS_SQL = _retention_days_sql(HISTORY_RETENTION)
+_DEAL_DAYS_SQL = _retention_days_sql(DEAL_RETENTION)
+_PLAN_DAYS_SQL = _retention_days_sql(PLAN_RETENTION)
 
 _PERSONAL_UPSERT = """
     INSERT INTO personal_offers (chain, product_key, kind, price, auto_applied, conditions, valid_until, fetched_at, store_id)
@@ -301,15 +309,41 @@ class Database:
 
     async def settings_state(self) -> tuple[dict, dict]:
         async with self._connection() as connection:
-            rows = await connection.fetch("""
-                SELECT key, value FROM settings
-                WHERE key IN ('discovery', 'policy_revision') OR key LIKE 'policy.%'
-                """)
-        rows = dict(rows)
+            return await self._settings_state(connection)
+
+    @staticmethod
+    async def _settings_state(connection: asyncpg.Connection) -> tuple[dict, dict]:
+        rows = dict(await connection.fetch("""
+            SELECT key, value FROM settings
+            WHERE key IN ('discovery', 'policy_revision', 'pending_retention') OR key LIKE 'policy.%'
+            """))
         return rows.get("discovery", {}), {
             "revision": rows.get("policy_revision", 0),
             "values": {key.removeprefix("policy."): value for key, value in rows.items() if key.startswith("policy.")},
+            "pending_retention": rows.get("pending_retention"),
         }
+
+    @staticmethod
+    async def _save_policy(connection: asyncpg.Connection, policy: dict, previous_policy: dict) -> None:
+        values = policy["values"]
+        previous = previous_policy["values"]
+        removed = [f"policy.{key}" for key in previous.keys() - values.keys()]
+        pending = policy.get("pending_retention")
+        updated = [("policy_revision", policy["revision"]), *(
+            (f"policy.{key}", value) for key, value in values.items()
+            if key not in previous or previous[key] != value
+        )]
+        if pending != previous_policy.get("pending_retention"):
+            if pending is None:
+                removed.append("pending_retention")
+            else:
+                updated.append(("pending_retention", pending))
+        if removed:
+            await connection.execute("DELETE FROM settings WHERE key = ANY($1::text[])", removed)
+        await connection.executemany("""
+            INSERT INTO settings (key, value) VALUES ($1, $2)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """, updated)
 
     async def catalog_refreshed_at(self, catalog: str, location: str | None) -> datetime | None:
         async with self._connection() as connection:
@@ -368,20 +402,7 @@ class Database:
     ) -> None:
         async with self._connection() as connection, connection.transaction():
             if policy is not None:
-                values = policy["values"]
-                previous = previous_policy["values"]
-                removed = previous.keys() - values.keys()
-                if removed:
-                    await connection.execute("DELETE FROM settings WHERE key = ANY($1::text[])",
-                                             [f"policy.{key}" for key in removed])
-                await connection.executemany("""
-                    INSERT INTO settings (key, value) VALUES ($1, $2)
-                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
-                    """, [("policy_revision", policy["revision"]), *(
-                        (f"policy.{key}", value) for key, value in values.items()
-                        if key not in previous or previous[key] != value
-                    )],
-                )
+                await self._save_policy(connection, policy, previous_policy)
             if settings is not None:
                 await connection.execute("""
                     INSERT INTO settings (key, value) VALUES ('discovery', $1)
@@ -558,12 +579,15 @@ class Database:
                 """, product_key, store_id, now,
             )
 
-    async def history(self, product_key: str, scope_id: str, today: date, days: int = HISTORY_DAYS) -> list[PricePoint]:
+    async def history(self, product_key: str, scope_id: str, today: date,
+                      days: int = HISTORY_RETENTION.default) -> list[PricePoint]:
         async with self._connection() as connection:
-            rows = await connection.fetch("""
+            rows = await connection.fetch(f"""
                 SELECT day, price, old_price FROM prices
-                WHERE product_key = $1 AND scope_id = $2 AND day > $3 AND day <= $4 ORDER BY day
-                """, product_key, scope_id, today - timedelta(days=days), today,
+                WHERE product_key = $1 AND scope_id = $2
+                  AND day > GREATEST($3::date, $4::date - {_HISTORY_DAYS_SQL}) AND day <= $5
+                ORDER BY day
+                """, product_key, scope_id, today - timedelta(days=days), self._clock.today(), today,
             )
         return [dict(row) for row in rows]
 
@@ -1148,8 +1172,10 @@ class Database:
 
     async def saved_plan(self, plan_id: UUID, now: datetime) -> dict | None:
         async with self._connection() as connection:
-            return await connection.fetchval("SELECT payload FROM plans WHERE plan_id = $1 AND created_at > $2",
-                                             plan_id, now - PLAN_RETENTION)
+            return await connection.fetchval(f"""
+                SELECT payload FROM plans
+                WHERE plan_id = $1 AND created_at > $2::timestamptz - {_PLAN_DAYS_SQL} * interval '24 hours'
+                """, plan_id, now)
 
     async def watched_image(self, product_key: str) -> str | None:
         # Поточні пропозиції теж належать до активних товарів стеження.
@@ -1168,6 +1194,18 @@ class Database:
     async def last_scan(self) -> str | None:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'last_scan'")
+
+    async def chart_generation(self) -> tuple[str | None, int | None]:
+        async with self._connection() as connection:
+            row = await connection.fetchrow("""
+                SELECT (SELECT value FROM settings WHERE key = 'last_scan') AS scan,
+                       (SELECT value FROM settings WHERE key = 'policy_revision') AS revision
+                """)
+        return row["scan"], row["revision"]
+
+    async def deal_retention_days(self) -> int:
+        async with self._connection() as connection:
+            return await connection.fetchval(f"SELECT {_DEAL_DAYS_SQL}")
 
     async def finish_scan(self, now: datetime, deals: Sequence[dict], best: Mapping[int, dict],
                           best_habitual: Mapping[int, dict], *, scanned: Collection[str],
@@ -1205,58 +1243,69 @@ class Database:
                 """, now.isoformat(),
             )
 
-    async def card_snapshot(self, deal_id: str) -> tuple[datetime, dict] | None:
+    async def card_snapshot(self, deal_id: str) -> tuple[datetime, dict, int] | None:
         async with self._connection() as connection:
-            row = await connection.fetchrow("""
-                SELECT scan_at, payload -> 0 AS deal
+            row = await connection.fetchrow(f"""
+                SELECT scan_at, payload -> 0 AS deal, {_DEAL_DAYS_SQL} AS days
                 FROM deal_snapshots
-                WHERE deal_id = $1 AND last_seen >= $2
-                """, deal_id, self._clock.now() - DEAL_RETENTION,
+                WHERE deal_id = $1 AND last_seen >= $2::timestamptz - {_DEAL_DAYS_SQL} * interval '24 hours'
+                """, deal_id, self._clock.now(),
             )
-        return (row["scan_at"], row["deal"]) if row else None
+        return (row["scan_at"], row["deal"], row["days"]) if row else None
 
     async def latest_deals(self) -> list[dict]:
         async with self._connection() as connection:
-            rows = await connection.fetch("""
+            rows = await connection.fetch(f"""
                 SELECT deal
                 FROM deal_snapshots s CROSS JOIN LATERAL jsonb_array_elements(s.payload) AS d(deal)
                 JOIN watches w ON w.id = (d.deal->>'watch_id')::bigint
                 JOIN watch_products wp ON wp.watch_id = w.id
-                    AND wp.product_key = d.deal#>>'{offer,product_key}'
+                    AND wp.product_key = d.deal#>>'{{offer,product_key}}'
                 CROSS JOIN (SELECT value->'chains' AS chains FROM settings WHERE key = 'discovery') cfg
                 LEFT JOIN settings cs ON cs.key = 'chain_scans'
                 LEFT JOIN settings ls ON ls.key = 'last_scan'
-                WHERE s.scan_at = (CASE WHEN cs.key IS NULL THEN ls.value#>>'{}'
-                                       ELSE cs.value->>(deal#>>'{offer,chain}') END)::timestamptz
-                  AND s.last_seen >= $1 AND NOT w.dismissed AND wp.role <> 'excluded'
+                WHERE s.scan_at = (CASE WHEN cs.key IS NULL THEN ls.value#>>'{{}}'
+                                       ELSE cs.value->>(deal#>>'{{offer,chain}}') END)::timestamptz
+                  AND s.last_seen >= $1::timestamptz - {_DEAL_DAYS_SQL} * interval '24 hours'
+                  AND NOT w.dismissed AND wp.role <> 'excluded'
                   AND NOT EXISTS (
                       SELECT FROM watch_products rejected WHERE rejected.watch_id = w.id
                         AND rejected.role = 'excluded' AND rejected.refreshed_at > s.scan_at
                   )
-                  AND (cfg.chains = '[]'::jsonb OR cfg.chains ? (deal#>>'{offer,chain}'))
+                  AND (cfg.chains = '[]'::jsonb OR cfg.chains ? (deal#>>'{{offer,chain}}'))
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
-                ORDER BY (deal#>>'{evaluation,score}')::numeric DESC, s.deal_id, w.id
-                """, self._clock.now() - DEAL_RETENTION,
+                ORDER BY (deal#>>'{{evaluation,score}}')::numeric DESC, s.deal_id, w.id
+                """, self._clock.now(),
             )
         return [row["deal"] for row in rows]
 
-    async def prune(self, now: datetime) -> None:
-        retention = timedelta(days=HISTORY_DAYS)
-        cutoff = now - retention
-        oldest_day = now.astimezone(KYIV).date() - retention
+    async def prune(self, now: datetime, registry: PolicyRegistry, *, activate: bool = False) -> bool:
         async with self._connection() as connection, connection.transaction():
-            await connection.execute("DELETE FROM prices WHERE day <= $1", oldest_day)
-            await connection.execute("DELETE FROM account_request_limits WHERE day < $1", now.astimezone(KYIV).date())
+            discovery, current = await self._settings_state(connection)
+            policy = registry.activate_retention(current) if activate else current
+            if activate and policy is current:
+                return False
+            if policy is not current:
+                await self._save_policy(connection, policy, current)
+
+            def age(field: PolicyField) -> timedelta:
+                return timedelta(days=registry.resolve(field.key, policy["values"], discovery)["value"])
+
+            today = now.astimezone(KYIV).date()
+            retention = age(HISTORY_RETENTION)
+            await connection.execute("DELETE FROM prices WHERE day <= $1", today - retention)
+            await connection.execute("DELETE FROM account_request_limits WHERE day < $1", today)
             await connection.execute("DELETE FROM personal_offers WHERE fetched_at < $1 OR valid_until <= $2",
                                      now - PERSONAL_AGE, now)
-            await connection.execute("DELETE FROM deal_snapshots WHERE last_seen < $1", now - DEAL_RETENTION)
-            await connection.execute("DELETE FROM plans WHERE created_at <= $1", now - PLAN_RETENTION)
+            await connection.execute("DELETE FROM deal_snapshots WHERE last_seen < $1", now - age(DEAL_RETENTION))
+            await connection.execute("DELETE FROM plans WHERE created_at <= $1", now - age(PLAN_RETENTION))
             await connection.execute("""
                 DELETE FROM products p WHERE last_seen < $1
                   AND NOT EXISTS (SELECT FROM watches w WHERE w.product_key = p.product_key)
                   AND NOT EXISTS (SELECT FROM watch_products wp WHERE wp.product_key = p.product_key)
-                """, cutoff,
+                """, now - retention,
             )
+            return activate and DEAL_RETENTION.key in current["pending_retention"]["shortenings"]
 
     async def active_host_pauses(self) -> dict[str, HostPause]:
         async with self._connection() as connection:

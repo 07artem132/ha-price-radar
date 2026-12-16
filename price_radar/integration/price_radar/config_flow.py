@@ -18,7 +18,7 @@ from .client import AddonClient, AddonError, AddonResponseError, addon_url, asyn
 from .const import (
     CONF_CHAINS, CONF_CITY_OVERRIDE, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_TARGET, CONF_PICKUP_TODO_ENTITY,
     CONF_POLL_INTERVAL, CONF_QUIET_HOURS, CONF_RADIUS_KM, CONF_RADIUS_OVERRIDES, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY,
-    DEFAULT_POLL_MINUTES, DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DISCOVERY_OPTIONS, DOMAIN, NAME,
+    DEFAULT_POLL_MINUTES, DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DISCOVERY_OPTIONS, DOMAIN, MAX_HISTORY_DAYS, NAME,
 )
 from .notifications import default_notify_target
 
@@ -139,7 +139,12 @@ _NEAREST = "nearest"
 _RECEIPT_TITLE_ESCAPE = str.maketrans({symbol: f"\\{symbol}" for symbol in punctuation})
 _SCAN_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 SETTINGS_GROUPS = {"scanning": ("scan_global", "scan_chain", "poll_interval", "scan_networks", "stores", "local_lists"),
-                   "legacy_discount": (), "legacy_notifications": ()}
+                   "legacy_discount": (), "legacy_notifications": (), "retention": ()}
+_RETENTION_LIMITS = {
+    "history_retention_days": (90, MAX_HISTORY_DAYS),
+    "deal_retention_days": (1, 90),
+    "plan_retention_days": (1, 30),
+}
 
 
 def _choice(value: str, label: str) -> selector.SelectOptionDict:
@@ -214,6 +219,91 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_scanning(self, user_input=None):
         return self.async_show_menu(step_id="scanning", menu_options=[*SETTINGS_GROUPS["scanning"], "settings"])
+
+    async def async_step_retention(self, user_input=None):
+        if user_input is not None and user_input.get("back"):
+            return await self.async_step_settings()
+        if user_input is None or self._retention_policy is None:
+            return await self._retention_form()
+        policy = self._retention_policy
+        current = {key: policy["global"][key]["value"] for key in _RETENTION_LIMITS}
+        pending = (policy.get("pending_retention") or {}).get("shortenings", {})
+        errors, changes = {}, {}
+        for key, (minimum, maximum) in _RETENTION_LIMITS.items():
+            days = user_input[key]
+            if type(days) not in (int, float) or not minimum <= days <= maximum or int(days) != days:
+                errors[key] = "invalid_retention_days"
+            elif days != pending.get(key, current[key]):
+                changes[key] = int(days)
+        if errors:
+            return await self._retention_form(errors, policy=policy, submitted=user_input)
+        if not changes:
+            return self.async_create_entry(data=None)
+        shortenings = {key: days for key, days in changes.items() if days < current[key]}
+        if not shortenings:
+            return await self._save_retention(changes)
+        self._retention_preview = (changes, shortenings)
+        return await self.async_step_retention_confirm()
+
+    async def async_step_retention_confirm(self, user_input=None):
+        changes, shortenings = self._retention_preview
+        if user_input is not None:
+            if user_input["confirm"]:
+                return await self._save_retention(changes, shortenings)
+            return await self._retention_form()
+        current = self._retention_policy["global"]
+        labels = await self._retention_labels()
+        return self.async_show_form(
+            step_id="retention_confirm",
+            data_schema=vol.Schema({vol.Required("confirm", default=False): selector.BooleanSelector()}),
+            description_placeholders={"reductions": "\n".join(
+                f"- {labels[key]}: {current[key]['value']} → {days}" for key, days in shortenings.items()
+            )},
+        )
+
+    async def _retention_labels(self):
+        strings = await translation.async_get_translations(self.hass, self.hass.config.language, "options", [DOMAIN])
+        return {key: strings[f"component.{DOMAIN}.options.step.retention.data.{key}"] for key in _RETENTION_LIMITS}
+
+    async def _save_retention(self, changes, shortenings=None):
+        try:
+            await self._client.async_write_policy(self._retention_policy, changes, confirm_retention=shortenings)
+        except AddonError as error:
+            stale = isinstance(error, AddonResponseError) and error.status == 409
+            return await self._retention_form({"base": "stale_settings" if stale else "cannot_confirm_settings"})
+        return self.async_create_entry(data=None)
+
+    async def _retention_form(self, errors=None, *, policy=None, submitted=None):
+        if policy is None:
+            try:
+                policy = await self._client.async_settings()
+            except AddonError:
+                policy = None
+                errors = {"base": "cannot_confirm_settings"}
+        fields = {vol.Optional("back", default=False): selector.BooleanSelector()}
+        placeholders = dict.fromkeys((*_RETENTION_LIMITS, "pending"), "—")
+        if policy is not None:
+            if all(key in policy["global"] for key in _RETENTION_LIMITS):
+                pending = (policy.get("pending_retention") or {}).get("shortenings", {})
+                if pending:
+                    labels = await self._retention_labels()
+                    placeholders["pending"] = ", ".join(f"{labels[key]}: {days}" for key, days in pending.items())
+                for key, (minimum, maximum) in _RETENTION_LIMITS.items():
+                    current = policy["global"][key]["value"]
+                    placeholders[key] = str(current)
+                    default = submitted[key] if submitted is not None and key not in (errors or {}) else (
+                        pending.get(key, current)
+                    )
+                    fields[vol.Required(key, default=default)] = selector.NumberSelector(
+                        selector.NumberSelectorConfig(min=minimum, max=maximum, step=1,
+                                                      mode=selector.NumberSelectorMode.BOX),
+                    )
+            else:
+                policy = None
+                errors = {"base": "unsupported_settings"}
+        self._retention_policy = policy
+        return self.async_show_form(step_id="retention", data_schema=vol.Schema(fields), errors=errors,
+                                    description_placeholders=placeholders)
 
     async def async_step_local_lists(self, user_input=None):
         fields = (CONF_TODO_ENTITY, CONF_PICKUP_TODO_ENTITY)
