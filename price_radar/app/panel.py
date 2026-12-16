@@ -67,7 +67,20 @@ def create_panel(
         return web.FileResponse(_UI / "panel.js")
 
     async def recipes(_: web.Request) -> web.Response:
-        return web.json_response(await database.list_recipes())
+        try:
+            if recipe_search is not None:
+                recipe_search.require_enabled()
+            rows = await database.list_recipes()
+            if recipe_search is not None:
+                recipe_search.require_enabled()
+        except RecipeSearchDisabled:
+            raise web.HTTPForbidden(text="Рецепти вимкнено") from None
+        return web.json_response(rows)
+
+    async def recipe_sources(_: web.Request) -> web.Response:
+        return web.json_response(recipe_search.catalog() if recipe_search is not None else {
+            "enabled": True, "sources": [],
+        })
 
     async def search_recipes(request: web.Request) -> web.Response:
         if recipe_search is None:
@@ -200,6 +213,7 @@ def create_panel(
         web.get("/", index),
         web.get("/panel.js", javascript),
         web.get(_RECIPES_PATH, recipes),
+        web.get(f"{_RECIPES_PATH}/sources", recipe_sources),
         web.post(f"{_RECIPES_PATH}/search", search_recipes),
         web.post(f"{_RECIPES_PATH}/compare", compare_recipe_sku),
         web.get("/api/accounts", accounts),
