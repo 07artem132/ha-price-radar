@@ -692,7 +692,7 @@ def create_app(
         http = app[HTTP] = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser,
                                       recipe_transport=recipe_transport)
         network = app[RECIPE_NETWORK] = RecipeNetwork(http, clock, database)
-        app[RECIPE_SEARCH] = RecipeSearch(network, recipe_settings)
+        app[RECIPE_SEARCH] = RecipeSearch(network, recipe_settings, clock)
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
         registry = create_registry(http, clock, product_codes=database)
         addon_values = {SCAN_TIMES.key: sorted(set(scan_times))} if scan_times else {}
