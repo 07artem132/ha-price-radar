@@ -47,15 +47,15 @@ async def recipe_panel(open_client, postgres_dsn, tmp_path):
     await asyncio.gather(*(panel.close() for panel in panels))
 
 
-async def seen(transport, count):
-    async with asyncio.timeout(2):
+async def seen(transport, count, *, timeout=2):
+    async with asyncio.timeout(timeout):
         while len(transport.requests) < count:
             await asyncio.sleep(0)
 
 
-async def finish(clock, call):
+async def finish(clock, call, *, timeout=2):
     task = asyncio.ensure_future(call)
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(timeout):
         try:
             while not task.done():
                 await asyncio.sleep(0.001)

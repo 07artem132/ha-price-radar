@@ -83,6 +83,19 @@ def create_panel(
             raise web.HTTPBadRequest(text=str(exc)) from None
         return web.json_response({"sources": sources})
 
+    async def cancel_sitemap(request: web.Request) -> web.Response:
+        if recipe_search is None:
+            raise web.HTTPForbidden(text="Пошук рецептів недоступний")
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            payload = await request.json()
+        except (ValueError, RecursionError, LookupError):
+            raise web.HTTPBadRequest(text="Некоректний запит скасування") from None
+        if not isinstance(payload, dict) or not isinstance(host := payload.get("source"), str):
+            raise web.HTTPBadRequest(text="Виберіть сайт для скасування")
+        return web.json_response({"cancelled": await recipe_search.cancel_sitemap(host)})
+
     async def prevent_recipe_caching(request: web.Request, response: web.StreamResponse) -> None:
         if _is_recipe_path(request.path):
             response.headers["Cache-Control"] = "no-store"
@@ -164,6 +177,7 @@ def create_panel(
         web.get("/panel.js", javascript),
         web.get(_RECIPES_PATH, recipes),
         web.post(f"{_RECIPES_PATH}/search", search_recipes),
+        web.post(f"{_RECIPES_PATH}/sitemap/cancel", cancel_sitemap),
         web.get("/api/accounts", accounts),
         web.delete("/api/accounts/{chain}", logout),
         web.get("/api/accounts/{chain}/login", login, allow_head=False),

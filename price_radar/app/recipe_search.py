@@ -10,10 +10,12 @@ from urllib.parse import urlencode
 
 from .http import HostPaused, RecipeConnectionError
 from .recipe_network import PAGE_BYTES, ROBOTS_TTL, RecipeNetwork, RecipeResourceError, recipe_body_reader
+from .recipe_sitemap_jobs import SitemapJobs
 from .recipe_urls import RecipeURL, RecipeURLPolicy, RecipeURLRejected, RecipeURLSource, validate_recipe_url
 
 _QUERY_POLICY = re.compile(r"[^\x00-\x1f\x7f-\x9f\ud800-\udfff]{1,150}")
 _HTML_READER = recipe_body_reader(frozenset({"text/html", "application/xhtml+xml"}), PAGE_BYTES)
+_SITEMAP_POLICY = RecipeURLPolicy(re.compile(r"/(?:[\w.-]+/)*[\w.-]+\.xml(?:\.gz)?"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +32,7 @@ class RecipeSiteProfile:
     search_form: RecipeGetForm | None = None
     enabled: bool = True
     revision: int = 0
+    sitemap_policy: RecipeURLPolicy = _SITEMAP_POLICY
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +40,7 @@ class RecipeSearchSettings:
     enabled: bool = True
     profiles: tuple[RecipeSiteProfile, ...] = ()
     robots_ttl: timedelta = ROBOTS_TTL
+    sitemap_refresh_days: int = 7
 
 
 SHUBA = RecipeSiteProfile(
@@ -91,10 +95,12 @@ class _Results(HTMLParser):
 
 
 class RecipeSearch:
-    def __init__(self, network: RecipeNetwork, settings: Callable[[], RecipeSearchSettings]) -> None:
-        self._network, self._settings = network, settings
+    def __init__(self, network: RecipeNetwork, settings: Callable[[], RecipeSearchSettings],
+                 sitemaps: SitemapJobs) -> None:
+        self._network, self._settings, self._sitemaps = network, settings, sitemaps
 
     async def search(self, query: object, sources: object) -> list[dict]:
+        self._sitemaps.reconcile()
         settings = self._settings()
         if not settings.enabled:
             raise RecipeSearchDisabled
@@ -106,19 +112,22 @@ class RecipeSearch:
         profiles = {profile.source.host: profile for profile in settings.profiles if profile.enabled}
         if not profiles.keys() >= set(sources):
             raise RecipeSearchInputError("Виберіть лише ввімкнені сайти")
-        return await asyncio.gather(*(self._search_site(profiles[host], query, settings.robots_ttl) for host in sources))
+        return await asyncio.gather(*(self._search_site(profiles[host], query, settings) for host in sources))
 
-    async def _search_site(self, profile: RecipeSiteProfile, query: str, ttl: timedelta) -> dict:
+    async def cancel_sitemap(self, host: str) -> bool:
+        return await self._sitemaps.cancel(host)
+
+    async def _search_site(self, profile: RecipeSiteProfile, query: str, settings: RecipeSearchSettings) -> dict:
         site = {"source": profile.source.host, "name": profile.name}
         form = profile.search_form
         if form is None:
-            return {**site, "status": "unsupported", "results": [], "message": "Сайт не має підключеної форми пошуку"}
+            return {**site, **await self._sitemaps.search(profile, settings, query)}
         policy = RecipeURLPolicy(re.compile(re.escape(form.path)), {form.query_field: _QUERY_POLICY},
                                  frozenset({form.query_field}))
         url = f"https://{profile.source.host}{form.path}?" + urlencode({form.query_field: query})
         try:
             target = validate_recipe_url(url, profile.source, policy)
-            response = await self._network.request("GET", target, profile.source, ttl=ttl, revision=profile.revision,
+            response = await self._network.request("GET", target, profile.source, ttl=settings.robots_ttl, revision=profile.revision,
                                                    read_body=_HTML_READER)
             parser = _Results(profile, target)
             try:

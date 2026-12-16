@@ -43,6 +43,7 @@ from .purchases import Habit, purchase_stats
 from .receipts import checkbox_receipt_url, parse_receipt
 from .recipe_network import RecipeNetwork
 from .recipe_search import RecipeSearch, RecipeSearchSettings
+from .recipe_sitemap_jobs import SitemapJobs
 from .render_cache import RenderCache
 from .scheduler import Scheduler
 from .settings import SCAN_TIMES, InvalidSettings, PolicyRegistry
@@ -65,6 +66,7 @@ IMAGES = web.AppKey("images", ImageCache)
 HTTP = web.AppKey("http", HttpClient)
 RECIPE_NETWORK = web.AppKey("recipe_network", RecipeNetwork)
 RECIPE_SEARCH = web.AppKey("recipe_search", RecipeSearch)
+SITEMAP_JOBS = web.AppKey("sitemap_jobs", SitemapJobs)
 RENDERS = web.AppKey("renders", RenderCache)
 
 
@@ -680,7 +682,8 @@ def create_app(
         http = app[HTTP] = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser,
                                       recipe_transport=recipe_transport)
         network = app[RECIPE_NETWORK] = RecipeNetwork(http, clock, database)
-        app[RECIPE_SEARCH] = RecipeSearch(network, recipe_settings)
+        sitemaps = app[SITEMAP_JOBS] = SitemapJobs(network, clock, database, recipe_settings)
+        app[RECIPE_SEARCH] = RecipeSearch(network, recipe_settings, sitemaps)
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
         registry = create_registry(http, clock, product_codes=database)
         addon_values = {SCAN_TIMES.key: sorted(set(scan_times))} if scan_times else {}
@@ -734,6 +737,7 @@ def create_app(
         try:
             yield
         finally:
+            await app[SITEMAP_JOBS].close()
             await app[RECIPE_NETWORK].close()
 
     app.cleanup_ctx.append(_recipe_context)

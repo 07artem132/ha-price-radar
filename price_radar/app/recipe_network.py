@@ -2,9 +2,10 @@
 
 import asyncio
 import re
-from collections.abc import AsyncIterator
+import zlib
+from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from io import StringIO
 from math import isfinite
 
@@ -34,6 +35,54 @@ class RecipeResourceError(ValueError):
     """Причина відмови, що не розкриває адресу, запит або відповідь."""
 
 
+async def _wire_chunks(response: ResponseStream, limit: int, *, truncate: bool) -> AsyncIterator[bytes]:
+    while not truncate or limit:
+        chunk = await response.content.read(min(CHUNK_BYTES, limit if truncate else limit + 1))
+        if not chunk:
+            break
+        limit -= len(chunk)
+        if limit < 0:
+            raise RecipeResourceError("Відповідь сайту перевищує дозволений розмір")
+        yield chunk
+
+
+async def decompress_recipe_chunks(
+    chunks: AsyncIterable[bytes], limit: int, *, gzip: bool = True, prefix_only: bool = False,
+) -> AsyncIterator[bytes]:
+    """Обмежує кожну видачу zlib; перевіряє завершення й контрольну суму кожного gzip-члена."""
+    window = 16 + zlib.MAX_WBITS if gzip else zlib.MAX_WBITS
+    decoder = zlib.decompressobj(window)
+    try:
+        async for data in chunks:
+            while data:
+                if decoder.eof:
+                    if not gzip:
+                        raise RecipeResourceError("Зайві дані після стисненої відповіді сайту")
+                    decoder = zlib.decompressobj(window)
+                block = decoder.decompress(data, min(CHUNK_BYTES, limit if prefix_only else limit + 1))
+                data = decoder.unused_data if decoder.eof else decoder.unconsumed_tail
+                limit -= len(block)
+                if limit < 0:
+                    raise RecipeResourceError("Розпакована відповідь сайту перевищує дозволений розмір")
+                if block:
+                    yield block
+                if prefix_only and not limit:
+                    return
+    except zlib.error:
+        raise RecipeResourceError("Пошкоджена стиснена відповідь сайту") from None
+    if not prefix_only and not decoder.eof:
+        raise RecipeResourceError("Неповна стиснена відповідь сайту")
+
+
+async def challenge_checked_chunks(chunks: AsyncIterable[bytes]) -> AsyncIterator[bytes]:
+    overlap = b""
+    async for chunk in chunks:
+        if _CHALLENGE.search(overlap + chunk if overlap else chunk):
+            raise RecipeChallenge
+        overlap = chunk[-256:] if len(chunk) >= 256 else (overlap + chunk)[-256:]
+        yield chunk
+
+
 async def recipe_chunks(
     response: ResponseStream, *, media_types: frozenset[str], limit: int, allow_missing: bool = False,
 ) -> AsyncIterator[bytes]:
@@ -49,20 +98,17 @@ async def recipe_chunks(
     if wrong_type and response.content_type not in ("text/html", "application/xhtml+xml"):
         raise RecipeResourceError("Сайт повернув непідтримуваний тип даних")
     # HTML може бути сторінкою WAF замість robots.txt або іншого не-HTML ресурсу.
+    encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
+    if encoding not in {"identity", "gzip", "deflate"}:
+        raise RecipeResourceError("Сайт повернув непідтримуване стиснення")
+    compressed = encoding != "identity"
     if wrong_type:
         limit = min(limit, 4096)
-    remaining = limit
-    overlap = b""
-    while remaining > 0 or not wrong_type:
-        chunk = await response.content.read(min(CHUNK_BYTES, remaining if wrong_type else remaining + 1))
-        if not chunk:
-            break
-        if _CHALLENGE.search(overlap + chunk if overlap else chunk):
-            raise RecipeChallenge
-        remaining -= len(chunk)
-        if remaining < 0:
-            raise RecipeResourceError("Відповідь сайту перевищує дозволений розмір")
-        overlap = chunk[-256:] if len(chunk) >= 256 else (overlap + chunk)[-256:]
+    wire_limit = limit + CHUNK_BYTES if compressed and not wrong_type else limit
+    chunks = _wire_chunks(response, wire_limit, truncate=wrong_type)
+    if compressed:
+        chunks = decompress_recipe_chunks(chunks, limit, gzip=encoding == "gzip", prefix_only=wrong_type)
+    async for chunk in challenge_checked_chunks(chunks):
         if not wrong_type:
             yield chunk
     if wrong_type:
@@ -139,14 +185,23 @@ def parse_robots(body: bytes) -> RobotsRules:
 _ROBOTS_READER = recipe_body_reader(frozenset({"text/plain"}), ROBOTS_BYTES, allow_missing=True)
 
 
+@dataclass(frozen=True, slots=True)
+class _RulesSnapshot:
+    rules: RobotsRules
+    read_at: datetime
+
+
 class RecipeNetwork:
     def __init__(self, http: HttpClient, clock: Clock, database: Database) -> None:
         self._http, self._clock, self._database = http, clock, database
-        self._loading: dict[str, tuple[int, asyncio.Task[RobotsRules]]] = {}
+        self._loading: dict[str, tuple[int, asyncio.Task[_RulesSnapshot]]] = {}
 
     async def rules(
         self, source: RecipeURLSource, *, ttl: timedelta = ROBOTS_TTL, revision: int = 0,
     ) -> RobotsRules:
+        return (await self._snapshot(source, ttl, revision)).rules
+
+    async def _snapshot(self, source: RecipeURLSource, ttl: timedelta, revision: int) -> _RulesSnapshot:
         host = source.host
         while (active := self._loading.get(host)) is not None:
             if active[0] == revision:
@@ -159,11 +214,11 @@ class RecipeNetwork:
         return await asyncio.shield(task)
 
     @staticmethod
-    def _observe(task: asyncio.Task[RobotsRules]) -> None:
+    def _observe(task: asyncio.Task[_RulesSnapshot]) -> None:
         if not task.cancelled():
             task.exception()  # Усі запити панелі могли вже закритися.
 
-    async def _load(self, source: RecipeURLSource, ttl: timedelta, revision: int) -> RobotsRules:
+    async def _load(self, source: RecipeURLSource, ttl: timedelta, revision: int) -> _RulesSnapshot:
         host = source.host
         try:
             async with self._database.acquire() as conn:
@@ -171,8 +226,9 @@ class RecipeNetwork:
             if row is not None:
                 await self._http.set_recipe_interval(host, row["interval_seconds"])
                 if row["revision"] == revision and self._clock.now() - row["read_at"] < ttl:
-                    return RobotsRules(row["interval_seconds"], tuple(row["sitemaps"]), row["host_hint"],
-                                       tuple(row["visit_times"]))
+                    rules = RobotsRules(row["interval_seconds"], tuple(row["sitemaps"]), row["host_hint"],
+                                        tuple(row["visit_times"]))
+                    return _RulesSnapshot(rules, row["read_at"])
 
             target = validate_recipe_url(f"https://{host}/robots.txt", source, _ROBOTS_POLICY)
             rules = RobotsRules()
@@ -184,6 +240,7 @@ class RecipeNetwork:
                 return rules.interval
 
             await self._http.request_recipe("GET", target, read_body=_ROBOTS_READER, interval_from_response=publish)
+            read_at = self._clock.now()
             async with self._database.acquire() as conn:
                 await conn.execute("""
                     INSERT INTO recipe_robots (host, revision, read_at, interval_seconds, sitemaps, host_hint, visit_times)
@@ -192,19 +249,38 @@ class RecipeNetwork:
                         revision = EXCLUDED.revision, read_at = EXCLUDED.read_at,
                         interval_seconds = EXCLUDED.interval_seconds, sitemaps = EXCLUDED.sitemaps,
                         host_hint = EXCLUDED.host_hint, visit_times = EXCLUDED.visit_times
-                """, host, revision, self._clock.now(), rules.interval, rules.sitemaps, rules.host_hint, rules.visit_times)
-            return rules
+                """, host, revision, read_at, rules.interval, rules.sitemaps, rules.host_hint, rules.visit_times)
+            return _RulesSnapshot(rules, read_at)
         finally:
             self._loading.pop(host)
 
     async def request(
         self, method: str, target: RecipeURL, source: RecipeURLSource, *, read_body: ResponseReader,
         ttl: timedelta = ROBOTS_TTL, revision: int = 0, data=None,
+        before_start: Callable[[RobotsRules], None] | None = None,
     ) -> HttpResponse:
         if target.url.host != source.host:
             raise RecipeResourceError("Адреса не належить до профілю сайту")
-        await self.rules(source, ttl=ttl, revision=revision)
-        return await self._http.request_recipe(method, target, data=data, read_body=read_body)
+        snapshot = await self._snapshot(source, ttl, revision)
+
+        def check() -> None:
+            if self._clock.now() - snapshot.read_at >= ttl:
+                raise RecipeResourceError("Правила сайту спливли до початку запиту")
+            assert before_start is not None
+            before_start(snapshot.rules)
+
+        return await self._http.request_recipe(
+            method, target, data=data, read_body=read_body, before_start=check if before_start is not None else None,
+        )
+
+    async def forget_rules(self, host: str) -> None:
+        if (active := self._loading.get(host)) is not None:
+            active[1].cancel()
+            await asyncio.gather(active[1], return_exceptions=True)
+            if self._loading.get(host) is active:
+                del self._loading[host]
+        async with self._database.acquire() as conn:
+            await conn.execute("DELETE FROM recipe_robots WHERE host = $1", host)
 
     async def close(self) -> None:
         tasks = [task for _, task in self._loading.values()]
