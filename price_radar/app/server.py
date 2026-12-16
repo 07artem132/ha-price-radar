@@ -739,7 +739,8 @@ def create_app(
     app.cleanup_ctx.append(_recipe_context)
     if panel_port is not None:
         async def _panel_context(app: web.Application):
-            panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH])
+            panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH],
+                                 matching=app[MATCHING], recipe_settings=recipe_settings)
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:
