@@ -955,7 +955,7 @@ async def scanning_option(hass, step):
     return await select_step(hass, scanning, next_step_id=step)
 
 
-async def test_schedule_write_checks_saved_policy_after_ambiguous_response(installation):
+async def test_schedule_write_checks_saved_policy_after_ambiguous_response(installation, socket_enabled):
     module = importlib.import_module(f"custom_components.{DOMAIN}.client")
     current = golden("settings-policy")["policy"]
     received = []
