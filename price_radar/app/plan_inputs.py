@@ -94,8 +94,8 @@ async def _search(provider: Provider, store: Store, need: NeedQuery, found: dict
             if offer.ean == ean:
                 found.setdefault(offer.product_key, offer)
         return
-    for offer in await provider.search(store, need.title, SEARCH_LIMIT):
-        if need.matches(offer.title):
+    for offer in await provider.search(store, need.search_query, SEARCH_LIMIT):
+        if need.matches_offer(offer):
             found.setdefault(offer.product_key, offer)
 
 
