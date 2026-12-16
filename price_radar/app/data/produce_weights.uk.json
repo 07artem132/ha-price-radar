@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "weights_g": {
+    "морква": {"unit": "pcs", "factor": {"minimum": 100, "estimate": 120, "maximum": 150}},
+    "цибуля": {"unit": "pcs", "factor": 100},
+    "картопля": {"unit": "pcs", "factor": 150},
+    "буряк": {"unit": "pcs", "factor": 250},
+    "часник": {"unit": "head", "factor": 50}
+  }
+}
