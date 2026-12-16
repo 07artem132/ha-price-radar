@@ -37,7 +37,9 @@ def without_package(title: str) -> str:
     return _SINGLE.sub(" ", _MULTIPACK.sub(" ", title))
 
 
-def _size(title: str, value: Decimal | int | float | None, unit: str | None) -> tuple[Decimal | None, str | None]:
+def package_size(
+    title: str, value: Decimal | int | float | None = None, unit: str | None = None,
+) -> tuple[Decimal | None, str | None]:
     if value is not None and unit in _UNITS:
         amount = Decimal(str(value))
         if amount.is_finite() and amount > 0:
@@ -68,7 +70,7 @@ def normalize(
     size_value: Decimal | int | float | None = None, size_unit: str | None = None,
     weighted: bool = False, price_weight_g: int = 1000,
 ) -> Normalized:
-    size, unit = _size(title, size_value, size_unit)
+    size, unit = package_size(title, size_value, size_unit)
     if weighted and price_weight_g != 1000:
         price = (price * 1000 / price_weight_g).quantize(_CENT)
         if old_price is not None:
