@@ -13,8 +13,9 @@ import test_eva as eva
 from test_price_collection import wait_for_scan
 from test_providers import replay_json
 from test_silpo import LOCAL, OTHER, catalog, catalog_ready, control, fixture, search_route
+from test_silpo_account import run
 from test_six_chains import ATB_DETAIL, ATB_KEY, rescan, watch
-from test_store_discovery import CENTER, body, drive, open_ready
+from test_store_discovery import CENTER, body, drive, health, open_ready
 
 
 async def test_plan_checks_atb_stock_and_survives_restart(open_client, postgres_dsn, clock):
@@ -51,7 +52,8 @@ async def test_plan_checks_atb_stock_and_survives_restart(open_client, postgres_
         assert await body(client, "GET", unknown, status=404) == error
 
 
-async def test_card_price_changes_store_selection_without_changing_public_evaluation(open_client, postgres_dsn, clock):
+async def test_card_price_changes_store_selection_without_changing_public_evaluation(open_client, postgres_dsn,
+                                                                                        clock, tmp_path):
     _, _, routes, stock_url = atb.replay(clock)
     card = routes[ATB_DETAIL].body.replace(b"69.50", b"49.90").replace(b"65.96", b"45.90")
     routes[ATB_DETAIL] = routes[("GET", atb.search_url("молоко"))] = HttpResponse(200, card, {})
@@ -63,15 +65,23 @@ async def test_card_price_changes_store_selection_without_changing_public_evalua
         search_route(LOCAL, "молоко", 20): replay_json(200, {"items": [milk]}),
         search_route(LOCAL, "молоко ічня", 20): replay_json(200, {"items": []}),
     })
-    client = await open_client(postgres_dsn, transport=ReplayTransport(routes), scan_times=("01:00",))
+    client = await open_client(postgres_dsn, transport=ReplayTransport(routes), scan_times=("01:00",), data_dir=tmp_path)
     async with asyncio.timeout(10):
         await client.app[DATABASE].wait_ready()
     await drive(clock, body(client, "POST", "/api/settings", json={
         **CENTER, "chains": ["atb", "silpo"], "store_overrides": {"atb": "1262", "silpo": LOCAL},
     }))
-    last = await wait_for_scan(client, clock=clock)
+
+    async def scanned(previous=None):
+        while (seen := (await health(client)).get("last_scan")) is None or seen == previous:
+            await asyncio.sleep(0.01)
+        return seen
+
+    last = await run(clock, scanned())
     await watch(client, clock, ATB_KEY, "молоко")
-    await rescan(client, clock, last)
+    clock.advance(timedelta(seconds=1))
+    assert await body(client, "POST", "/api/scan") == {"started": True}
+    await run(clock, scanned(last))
     params = {"items": [{"query": "молоко", "amount": 2}], "criteria": {"mode": "cheapest"}}
 
     async def pickup():
