@@ -145,6 +145,8 @@ class Discovery:
             previous, current_policy = await self._db.settings_state()
             versioned = "policy" in update
             section = update.get("policy")
+            if isinstance(section, dict) and "reset" in section and (initialize or update.keys() != {"policy"}):
+                raise InvalidSettings("invalid_policy", field="reset")
             if initialize and previous:
                 # Чинні налаштування add-on'а мають перевагу над старою копією HA.
                 update = {key: value for key, value in update.items()
