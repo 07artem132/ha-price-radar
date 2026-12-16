@@ -119,6 +119,8 @@ class FakeAddonClient:
         self.policy_changes.append(changes)
         if self.policy_error:
             raise self.policy_error
+        if policy["revision"] != self.policy["revision"]:
+            raise self.response_error(409)
         return self.policy
 
     async def async_scan_now(self):
@@ -1069,6 +1071,24 @@ async def test_schedule_options_show_source_reject_failed_save_and_reset(hass, a
     result = await select_step(hass, result, inherit=True)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert addon.policy_changes[-1] == {"scan_times_overrides": {"eva": ["15:00"]}}
+
+
+async def test_discount_options_reject_a_stale_form_until_resubmitted(hass, addon):
+    addon.policy = golden("settings-policy")["policy"]
+    await install(hass)
+    result = await open_options(hass, "settings")
+    result = await select_step(hass, result, next_step_id="legacy_discount")
+    addon.policy = {**addon.policy, "revision": addon.policy["revision"] + 1}
+
+    result = await select_step(hass, result, min_real_discount=32)
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "stale_settings"}
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    assert "min_real_discount" not in entry.options
+
+    result = await select_step(hass, result, min_real_discount=32)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert "min_real_discount" not in entry.options
 
 
 async def test_modern_addon_keeps_chain_radius_out_of_ha_options(hass, addon):

@@ -1,11 +1,11 @@
 import asyncio
+import shutil
 from datetime import timedelta
 
 from price_radar.app.http import HttpResponse
-from price_radar.app.server import DATABASE
 
 from test_price_collection import MEGAMARKET, METRO, Catalogue, request, wait_for_scan
-from test_storage import expect_database, health
+from test_storage import MIGRATIONS, expect_database, health
 
 
 async def test_settings_sources_atomic_patch_and_restart(open_client, postgres_dsn):
@@ -59,19 +59,20 @@ async def test_settings_sources_atomic_patch_and_restart(open_client, postgres_d
     assert reset["global"]["scan_times"] == baseline["global"]["scan_times"]
 
 
-async def test_upgrade_keeps_discovery_without_replaying_old_ha_values(open_client, postgres_dsn):
+async def test_upgrade_keeps_discovery_without_replaying_old_ha_values(open_client, postgres_dsn, tmp_path):
+    migrations = sorted(MIGRATIONS.glob("*.sql"))
+    for path in migrations:
+        shutil.copy(path, tmp_path)
+    with (tmp_path / migrations[-1].name).open("a", encoding="utf-8") as seed:
+        seed.write("""
+            INSERT INTO settings (key, value) VALUES ('discovery', '{
+                "latitude":50.4501,"longitude":30.5234,"city_override":"Київ","radius_km":15,
+                "radius_overrides":{"metro":7},"chains":["metro"],"min_real_discount":24
+            }');
+        """)
     catalog = Catalogue()
-    client = await open_client(postgres_dsn, transport=catalog.transport)
-    await expect_database(client, "ok")
-    version = (await health(client))["schema_version"]
-    async with client.app[DATABASE].acquire() as connection:
-        await connection.execute("INSERT INTO settings (key, value) VALUES ('discovery', $1)", {
-            "latitude": 50.4501, "longitude": 30.5234, "city_override": "Київ", "radius_km": 15,
-            "radius_overrides": {"metro": 7}, "chains": ["metro"], "min_real_discount": 24,
-        })
-    await client.close()
-
-    client = await open_client(postgres_dsn, transport=catalog.transport)
+    version = len(migrations)
+    client = await open_client(postgres_dsn, migrations=tmp_path, transport=catalog.transport)
     await expect_database(client, "ok", version=version)
     result = await request(client, "GET", "/api/settings")
     policy = result["policy"]
