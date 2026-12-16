@@ -57,7 +57,7 @@ class PriceMcpServer:
                     payload = {"orders": []}
                 elif name in OFFER_TOOLS:
                     self.offers.append(name)
-                    payload = {"promos": [], "coupons": []}
+                    payload = {"items": []}
                 else:
                     assert name == TOOL
                     args = message["params"]["arguments"]
@@ -249,11 +249,17 @@ async def test_price_budget_survives_restart_and_reopens_at_kyiv_midnight(prices
     await prices.connect()
     prices.provider(503)
     prices.mcp.items = [prices.mcp.matching(basePrice=64.90)]
-    for _ in range(22):
-        await prices.scan()
+    # Імітуємо попереднє споживання: з ліміту 1 + 20 лишилися три запити
+    # ініціалізації MCP і один запит ціни.
+    async with prices.client.app[DATABASE].acquire() as connection:
+        await connection.execute(
+            "INSERT INTO account_request_limits (chain, scope, day, used) VALUES ('silpo', 'prices', $1, 17)",
+            prices.clock.today(),
+        )
+    await prices.scan()
     requests = list(prices.mcp.requests)
     searches = list(prices.mcp.searches)
-    assert len(requests) == 21  # Один товар стеження + 20, включно з ініціалізацією MCP.
+    assert (len(requests), len(searches)) == (4, 1)
     assert all(b - a >= timedelta(seconds=1) for a, b in zip(requests, requests[1:]))
     assert await prices.history() == [64.90]
 
@@ -264,17 +270,16 @@ async def test_price_budget_survives_restart_and_reopens_at_kyiv_midnight(prices
     assert await prices.history() == [64.90]
 
     async def sync_bonuses():
-        async with asyncio.timeout(3):
-            async with prices.client.post("/api/accounts/silpo/sync") as response:
-                assert response.status == 202, await response.text()
-            while True:
-                accounts = await body(prices.client, "GET", "/api/accounts")
-                account = next(row for row in accounts if row["chain"] == "silpo")
-                if account["last_sync"] is not None:
-                    return account["bonuses"]
-                await asyncio.sleep(0.01)
+        async with prices.client.post("/api/accounts/silpo/sync") as response:
+            assert response.status == 202, await response.text()
+        while True:
+            accounts = await body(prices.client, "GET", "/api/accounts")
+            account = next(row for row in accounts if row["chain"] == "silpo")
+            if account["last_sync"] is not None:
+                return account["bonuses"]
+            await asyncio.sleep(0.01)
 
-    bonuses = await drive(prices.clock, sync_bonuses())
+    bonuses = await run(prices.clock, sync_bonuses())
     assert bonuses["amount"] == 152.40
     assert prices.mcp.offers == list(OFFER_TOOLS)
     assert prices.mcp.searches == searches

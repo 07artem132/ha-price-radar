@@ -441,19 +441,19 @@ class Database:
     async def _lock_watch_lifecycle(self, connection: asyncpg.Connection) -> None:
         await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('watches'))", self._schema)
 
-    async def recent_receipts(self, since: date) -> list[dict]:
+    async def recent_receipts(self, since: date, today: date) -> list[dict]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
-                SELECT r.source, r.chain, r.store_id, r.store_text, p.day,
+                SELECT r.source, r.chain, r.store_id, p.day,
                        jsonb_agg(jsonb_build_object(
                            'title', p.title, 'qty', p.qty, 'price', p.price, 'total', p.total,
                            'product_key', p.product_key, 'chain_product_id', p.chain_product_id
                        ) ORDER BY p.line_no) AS items
                 FROM purchases p JOIN receipts r ON r.id = p.receipt_id
-                WHERE p.day >= $1
+                WHERE p.day BETWEEN $1 AND $2
                 GROUP BY r.id, p.day
                 ORDER BY p.day DESC, r.imported_at DESC, r.id
-                """, since)
+                """, since, today)
         return [{**row, "day": row["day"].isoformat()} for row in rows]
 
     async def import_receipt(

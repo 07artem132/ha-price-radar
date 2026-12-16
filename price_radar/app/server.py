@@ -300,8 +300,8 @@ async def _watchlist(request: web.Request) -> web.Response:
 
 
 async def _list_receipts(request: web.Request) -> web.Response:
-    since = request.app[CLOCK].today() - timedelta(days=90)
-    return web.json_response(await request.app[DATABASE].recent_receipts(since))
+    today = request.app[CLOCK].today()
+    return web.json_response(await request.app[DATABASE].recent_receipts(today - timedelta(days=90), today))
 
 
 async def _import_receipt(request: web.Request) -> web.Response:
