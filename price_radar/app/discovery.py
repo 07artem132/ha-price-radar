@@ -127,13 +127,14 @@ class Discovery:
             settings, overrides = _settings(previous, update, self.registry)
             reselect: Collection[str] = ()
             if previous:
-                if any(previous[key] != settings[key] for key in ("latitude", "longitude")):
+                if any(previous.get(key) != settings[key] for key in ("latitude", "longitude", "city_override")):
                     reselect = self.registry.keys()
                 else:
                     reselect = {key for key in self.registry if _radius_for(previous, key) != _radius_for(settings, key)}
             changed = settings != previous
+            previous_enabled = (previous["chains"] or self.registry.keys()) if previous else ()
             result, stores_changed = await self._select(settings, store_settings=changed, overrides=overrides,
-                                                        reselect=reselect)
+                                                        reselect=reselect, previous_enabled=previous_enabled)
             return result, not previous, changed or stores_changed
 
     def record_provider_result(self, chain: str, error: ProviderError | None) -> None:
@@ -165,6 +166,8 @@ class Discovery:
             if choice is None or choice.manual or choice.store_id != store.store_id:
                 return
             settings = await self._db.discovery_settings()
+            if store.chain not in (settings["chains"] or self.registry):
+                return
             home = settings["latitude"], settings["longitude"]
             alternate = await self._nearest(
                 store.chain,
@@ -173,7 +176,7 @@ class Discovery:
                 _radius_for(settings, store.chain),
             )
             if alternate is not None:
-                await self._db.save_discovery(None, {store.chain: alternate}, self._clock.now())
+                await self._db.save_discovery(None, {store.chain: alternate}, self._clock.now(), stores_changed=True)
 
     async def _nearest(self, chain: str, candidates: Iterable[_Candidate], radius: float) -> StoreSelection | None:
         def order(candidate: _Candidate) -> tuple[float, str]:
@@ -203,6 +206,7 @@ class Discovery:
     async def _select(
         self, settings: dict, *, chain: str | None = None, all_stores: bool = False,
         store_settings: bool = False, overrides: dict[str, str] | None = None, reselect: Collection[str] = (),
+        previous_enabled: Collection[str] | None = None,
     ) -> tuple[dict, bool]:
         home = settings["latitude"], settings["longitude"]
         city = home_city(home, settings["city_override"])
@@ -240,8 +244,13 @@ class Discovery:
             if choice != previous:
                 updates[key] = choice
         if store_settings or updates:
-            await self._db.save_discovery(settings if store_settings else None, updates, self._clock.now())
+            def selected_ids(chains: Collection[str]) -> dict[str, str]:
+                return {key: choice.store_id for key in chains if (choice := selections.get(key)) is not None}
+
+            before = selected_ids(enabled if previous_enabled is None else previous_enabled)
             selections.update(updates)
+            await self._db.save_discovery(settings if store_settings else None, updates, self._clock.now(),
+                                          stores_changed=before != selected_ids(enabled))
 
         result = []
         missing = []
