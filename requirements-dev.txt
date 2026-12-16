@@ -1,5 +1,6 @@
 aiohttp>=3.12,<4
 asyncpg>=0.30,<1
+cryptography
 # Версії з маніфестів інтеграцій Home Assistant 2026.10.4.
 aiohttp_sse==2.2.0
 anyio==4.14.2

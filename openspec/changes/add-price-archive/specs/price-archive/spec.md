@@ -74,9 +74,15 @@ Add-on SHALL запускати збирання довідкових джере
 ### Requirement: Експорт власного архіву
 `POST /api/archive/export` SHALL записувати у `/share/price_radar/price-radar-<YYYYMMDD-HHMMSS>.jsonl.gz` архів (якщо файл з таким ім'ям уже є — з суфіксом `-2`, `-3`, …; наявний файл MUST NOT перезаписуватися): перший рядок `{"format": "price-radar-archive", "version": 1, "schema_version": <N>, "exported_at": <ISO>}`, далі записи `type: "product"`, `type: "price"` (`product_key`, `scope_id`, `day`, `price`, `old_price`, `seen_at`) і `type: "reference"`. Відповідь SHALL містити ім'я файлу й кількості записів кожного типу.
 
+The archive MUST NOT include any data from `chain_accounts` or `personal_offers`.
+
 #### Scenario: Експорт
 - **WHEN** у БД 120 товарів і 9 000 щоденних цін
 - **THEN** створено файл у `/share/price_radar/`, відповідь `{"file": "price-radar-…jsonl.gz", "products": 120, "prices": 9000, "reference": …}`
+
+#### Scenario: Експорт без даних акаунтів
+- **WHEN** у БД є записи в `chain_accounts` і `personal_offers` та викликано експорт
+- **THEN** розпакований архів не містить даних із жодної з цих таблиць
 
 #### Scenario: Два експорти за одну секунду
 - **WHEN** експорт викликано двічі в ту саму секунду

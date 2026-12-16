@@ -1,7 +1,7 @@
 ARG BUILD_FROM=ghcr.io/home-assistant/base:3.22
 FROM ${BUILD_FROM}
 
-RUN apk add --no-cache python3 py3-aiohttp py3-asyncpg py3-pillow font-dejavu tzdata
+RUN apk add --no-cache python3 py3-aiohttp py3-asyncpg py3-cryptography py3-pillow font-dejavu tzdata
 
 COPY app /app
 COPY integration /integration
