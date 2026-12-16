@@ -4,7 +4,7 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import AsyncExitStack, suppress
 from datetime import timedelta
 from decimal import Decimal
@@ -45,7 +45,7 @@ from .recipe_network import RecipeNetwork
 from .recipe_search import RecipeSearch, RecipeSearchSettings
 from .render_cache import RenderCache
 from .scheduler import Scheduler
-from .settings import SCAN_TIMES, InvalidSettings, PolicyRegistry, account_sync_field
+from .settings import PLAN_FIELDS, SCAN_TIMES, InvalidSettings, PolicyRegistry, account_sync_field
 
 API_VERSION = 1
 PORT = 8097
@@ -210,11 +210,15 @@ async def _search(request: web.Request) -> web.Response:
         return web.json_response({"error": "invalid_chain"}, status=400)
 
     matching = request.app[MATCHING]
+    evaluate = request.query.get("evaluate") == "true"
+    if evaluate:
+        _, policy = await request.app[DATABASE].settings_state()
+        thresholds = matching.discount_thresholds(policy["values"])
     offers, errors = await matching.search(query, frozenset(chains))
     payload = [offer_payload(offer) for offer in offers]
     await _personalize(request.app[DATABASE], payload)
-    if offers and request.query.get("evaluate") == "true":
-        evaluated = await matching.evaluate_groups({index: [offer] for index, offer in enumerate(offers)})
+    if offers and evaluate:
+        evaluated = await matching.evaluate_groups({index: [offer] for index, offer in enumerate(offers)}, thresholds)
         for index, row in enumerate(payload):
             row["evaluation"] = evaluation_payload(evaluated[index][0][1])
     return web.json_response({"offers": payload, "errors": errors})
@@ -231,11 +235,13 @@ async def _compare(request: web.Request) -> web.Response:
             return web.json_response({"error": "invalid_product_key"}, status=400)
 
     matching = request.app[MATCHING]
+    _, policy = await request.app[DATABASE].settings_state()
+    thresholds = matching.discount_thresholds(policy["values"])
     found = await matching.compare(query=query, key=key)
     if found is None:
         return web.json_response({"error": "product_not_found"}, status=404)
     offers, errors = found
-    evaluated = (await matching.evaluate_groups({0: offers}))[0] if offers else []
+    evaluated = (await matching.evaluate_groups({0: offers}, thresholds))[0] if offers else []
     payload = [{**offer_payload(offer), "evaluation": evaluation_payload(evaluation)}
                for offer, evaluation in evaluated]
     await _personalize(request.app[DATABASE], payload)
@@ -505,7 +511,7 @@ def _plan_number(raw: object, *, minimum: Decimal = Decimal(0), strict: bool = F
     return value
 
 
-def _parse_plan(data: object, discovery: Discovery) -> tuple[tuple[PlanItem, ...], PlanCriteria]:
+def _parse_plan(data: object, known_chains: Collection[str], defaults: dict) -> tuple[tuple[PlanItem, ...], PlanCriteria]:
     if not isinstance(data, dict) or not isinstance(rows := data.get("items"), list) or not rows:
         raise ValueError("invalid_plan_items")
     items = []
@@ -518,7 +524,7 @@ def _parse_plan(data: object, discovery: Discovery) -> tuple[tuple[PlanItem, ...
             raise ValueError("invalid_plan_item")
         if field == "product_key":
             chain, _, ref = text.partition(":")
-            if chain not in discovery.registry or not ref:
+            if chain not in known_chains or not ref:
                 raise ValueError("invalid_product_key")
         unit = row.get("unit", "pack")
         if unit not in ("pack", "kg", "l"):
@@ -529,21 +535,21 @@ def _parse_plan(data: object, discovery: Discovery) -> tuple[tuple[PlanItem, ...
         "mode", "max_stores", "chains", "max_distance_km", "store_penalty_uah", "deals_premium_pct", "max_overbuy_ratio",
     }:
         raise ValueError("invalid_plan_criteria")
-    defaults = PlanCriteria()
-    mode = raw.get("mode", defaults.mode)
-    max_stores = raw.get("max_stores", defaults.max_stores)
+    mode = raw.get("mode", defaults["mode"])
+    max_stores = raw.get("max_stores", defaults["max_stores"])
     chains = raw.get("chains", [])
     if (mode not in ("cheapest", "deals_first") or type(max_stores) is not int or max_stores < 1
             or not isinstance(chains, list)
-            or any(not isinstance(chain, str) or chain not in discovery.registry for chain in chains)):
+            or any(not isinstance(chain, str) or chain not in known_chains for chain in chains)):
         raise ValueError("invalid_plan_criteria")
-    distance = raw.get("max_distance_km")
-    numbers = {}
-    for field in ("store_penalty_uah", "deals_premium_pct", "max_overbuy_ratio"):
-        if field in raw:
-            numbers[field] = _plan_number(raw[field], minimum=Decimal(1) if field == "max_overbuy_ratio" else Decimal(0))
+    distance = raw.get("max_distance_km", defaults["max_distance_km"])
+    numbers = {
+        field: _plan_number(raw.get(field, defaults[field]),
+                            minimum=Decimal(1) if field == "max_overbuy_ratio" else Decimal(0))
+        for field in ("store_penalty_uah", "deals_premium_pct", "max_overbuy_ratio")
+    }
     return tuple(items), PlanCriteria(
-        mode=mode, max_stores=min(max_stores, len(discovery.registry)), chains=frozenset(chains),
+        mode=mode, max_stores=min(max_stores, len(known_chains)), chains=frozenset(chains),
         max_distance_km=float(_plan_number(distance)) if distance is not None else None, **numbers,
     )
 
@@ -554,14 +560,20 @@ async def _create_plan(request: web.Request) -> web.Response:
         data = await request.json()
     except ValueError:
         return web.json_response({"error": "invalid_json"}, status=400)
+    database = request.app[DATABASE]
+    state = await database.settings_state()
+    settings, policy = state
+    values = policy["values"]
+    defaults = {field.key.removeprefix("plan_"): discovery.policy.resolve(field.key, values, settings)["value"]
+                for field in PLAN_FIELDS}
     try:
-        items, criteria = _parse_plan(data, discovery)
+        items, criteria = _parse_plan(data, discovery.registry, defaults)
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=400)
-    database = request.app[DATABASE]
     clock = request.app[CLOCK]
+    matching = request.app[MATCHING]
     inputs = await prepare_plan_inputs(items, criteria, database=database, discovery=discovery,
-                                       matching=request.app[MATCHING], clock=clock)
+                                       matching=matching, clock=clock, state=state)
     payload = plan(inputs, criteria)
     plan_id = uuid4()
     payload["plan_id"] = str(plan_id)

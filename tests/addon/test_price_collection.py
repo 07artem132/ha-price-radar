@@ -12,6 +12,7 @@ from price_radar.app.http import HttpResponse, ReplayTransport
 
 from test_providers import FIXTURES, ROOT, replay_json
 from test_storage import DatabaseProxy, expect_database, expect_unavailable, health
+from test_store_discovery import drive
 
 METRO = "48215633"
 OTHER = "48215610"
@@ -207,6 +208,54 @@ async def test_chart_follows_selected_price_history_and_refreshes_after_scan(ope
     await read_png(client, path, (800, 400), params={"days": 180})
     for days in ("13", "181", "невідомо"):
         assert await request(client, "GET", path, params={"days": days}, status=400) == {"error": "invalid_days"}
+
+
+async def test_discount_threshold_is_live_per_chain_in_compare_scan_and_plan(open_client, postgres_dsn, clock):
+    catalog = Catalogue()
+    chains = {"metro": METRO, "megamarket": MEGAMARKET}
+    client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("08:00",))
+    await expect_database(client, "ok")
+    await catalog.settings(client, chains=list(chains))
+    last = await wait_for_scan(client)
+    for chain in chains:
+        await catalog.watch(client, clock, chain)
+    for _ in range(15):
+        clock.advance(timedelta(days=1))
+        last = await wait_for_scan(client, last, clock=clock)
+    for chain in chains:
+        history = await request(client, "GET", "/api/history", params={"product_key": f"{chain}:{catalog.ean}"})
+        assert len(history["points"]) == 15
+
+    for store in chains.values():
+        catalog.offer(store, price=7990)
+        catalog.responses[catalog.search_route(store)] = replay_json(200, {
+            "results": [{**catalog.product, "price": 7990, "discount": None}],
+        })
+    policy = (await request(client, "GET", "/api/settings"))["policy"]
+    for preferred in chains:
+        policy = (await request(client, "POST", "/api/settings", json={"policy": {
+            "schema_version": 1, "revision": policy["revision"],
+            "values": {"min_real_discount": 100, "min_real_discount_overrides": {preferred: 0}},
+        }}))["policy"]
+        clock.advance(timedelta(minutes=1))
+        compared = await drive(clock, request(client, "GET", "/api/compare", params={"q": "гречка"}))
+        verdicts = {offer["chain"]: offer["evaluation"]["verdict"] for offer in compared["offers"]}
+        assert verdicts.keys() == chains.keys()
+        assert {chain for chain, verdict in verdicts.items() if verdict in ("great", "good")} == {preferred}
+
+        await request(client, "POST", "/api/scan")
+        last = await wait_for_scan(client, last, clock=clock)
+        deals = (await request(client, "GET", "/api/deals"))["deals"]
+        assert {deal["offer"]["chain"] for deal in deals} == {preferred}
+
+        for chain in chains:
+            result = await drive(clock, request(client, "POST", "/api/plan", json={
+                "items": [{"product_key": f"{chain}:{catalog.ean}", "amount": 1}], "criteria": {"chains": [chain]},
+            }))
+            store, = result["stores"]
+            item, = store["items"]
+            assert item["price"] == 79.9
+            assert (item["verdict"] in ("great", "good")) == (chain == preferred), item
 
 
 async def test_discount_snapshot_uses_history_and_survives_restart(open_client, postgres_dsn, clock, tmp_path):

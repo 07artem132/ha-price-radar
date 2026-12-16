@@ -25,7 +25,7 @@ from .messages import deal_id, messages
 from .payloads import evaluation_payload, json_fields, offer_payload
 from .providers.base import Offer, ProviderError, Stock, Store
 from .purchases import Habit, PurchaseStats, purchase_stats
-from .settings import DEFAULT_SCAN_TIMES
+from .settings import DEFAULT_SCAN_TIMES, NEED_CANDIDATE_LIMIT, NEED_MATCH_INTERVAL_DAYS
 
 DEFAULT_TIMES = tuple(map(time.fromisoformat, DEFAULT_SCAN_TIMES))
 _LOGGER = logging.getLogger(__name__)
@@ -185,7 +185,9 @@ class Scheduler:
             if not await self._db.check_ready():
                 _LOGGER.warning("Скан пропущено: PostgreSQL недоступний")
                 return None
-            enabled = set(await self._discovery.enabled_chains())
+            settings, policy = await self._db.settings_state()
+            values = policy["values"]
+            enabled = set(settings["chains"] or self._discovery.registry) if settings else set()
             scanned = enabled if chains is None else enabled & chains
             for chain in scanned:
                 self.price_diagnostics.pop(chain, None)
@@ -193,14 +195,18 @@ class Scheduler:
                 _LOGGER.info("Скан пропущено: немає увімкнених мереж")
                 return scanned
             active = await self._db.active_watch_products()
-            due = await self._matching.due_needs(scanned)
+            registry = self._discovery.policy
+            interval = registry.resolve(NEED_MATCH_INTERVAL_DAYS.key, values, settings)["value"]
             observed = []
             stores_scanned = 0
             failed = set()
-            if active or due:
+            if active or await self._matching.due_needs(scanned, interval):
                 stores = await self._discovery.selected_stores(refresh=True, chains=scanned)
-                if stores and due:
-                    await self._matching.refresh_needs(stores, due, enabled=enabled)
+                # Оновлення вибору магазину може заново зробити потребу доступною до підбору.
+                if stores and (due := await self._matching.due_needs(scanned, interval)):
+                    limits = {chain: registry.resolve(NEED_CANDIDATE_LIMIT.key, values, settings, chain)["value"]
+                              for chain in scanned}
+                    await self._matching.refresh_needs(stores, due, enabled=enabled, limits=limits)
                     active = await self._db.active_watch_products()
                 products = defaultdict(list)
                 for chain, key, ref, _ in active:
@@ -229,7 +235,8 @@ class Scheduler:
                 latest = await self._db.plan_offers(list(watches), other_stores, scopes)
                 observed.extend((offer, by_location[chain, store_id]) for (chain, store_id, _), offer in latest.items())
             snapshots, best, best_habitual = (
-                await self._snapshots(observed, watches, scanned) if observed else ([], {}, {})
+                await self._snapshots(observed, watches, scanned, settings, self._matching.discount_thresholds(values))
+                if observed else ([], {}, {})
             )
             await self._db.finish_scan(now, snapshots, best, best_habitual, scanned=scanned, enabled=enabled)
         except DatabaseUnavailable:
@@ -242,8 +249,8 @@ class Scheduler:
         return scanned - failed if failed else scanned
 
     async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, dict[int, str | None]],
-                         scanned: set[str]) -> tuple[list[dict], dict[int, dict], dict[int, dict]]:
-        settings = await self._db.discovery_settings()
+                         scanned: set[str], settings: dict,
+                         thresholds: Mapping[str, int | float]) -> tuple[list[dict], dict[int, dict], dict[int, dict]]:
         home = (settings["latitude"], settings["longitude"])
         candidates: dict[int, list[Offer]] = defaultdict(list)
         stores = {}
@@ -269,7 +276,8 @@ class Scheduler:
             offer, evaluation = item
             return {**offer_payload(offer), "evaluation": evaluation_payload(evaluation), "not_found_since": None}
 
-        for watch_id, evaluated in (await self._confirm_deal_stock(candidates, stores, purchases, scanned)).items():
+        for watch_id, evaluated in (await self._confirm_deal_stock(
+                candidates, stores, purchases, scanned, thresholds)).items():
             habit = Habit(bought.get(watch_id, ()), today) if watch_id in needs else None
             habitual = {offer.product_key for offer, _ in evaluated
                         if habit is not None and habit.matches(offer.title, offer.brand)}
@@ -307,8 +315,9 @@ class Scheduler:
 
     async def _confirm_deal_stock(self, candidates: dict[int, list[Offer]], stores: dict[tuple[str, str], Store],
                                   purchases: dict[int, PurchaseStats],
-                                  scanned: set[str]) -> dict[int, list[tuple[Offer, Evaluation]]]:
-        evaluated = await self._matching.evaluate_groups(candidates, purchases)
+                                  scanned: set[str],
+                                  thresholds: Mapping[str, int | float]) -> dict[int, list[tuple[Offer, Evaluation]]]:
+        evaluated = await self._matching.evaluate_groups(candidates, thresholds, purchases)
         checked = set()
 
         async def check(store: Store, offers: list[Offer]) -> dict[str, Stock]:
@@ -346,7 +355,7 @@ class Scheduler:
                                   if offer.product_key in resolved else offer for offer in offers]
                        for watch_id, offers in candidates.items() if any(o.product_key in resolved for o in offers)}
             candidates.update(changed)
-            evaluated.update(await self._matching.evaluate_groups(changed, purchases))
+            evaluated.update(await self._matching.evaluate_groups(changed, thresholds, purchases))
 
     async def _scan_store(self, store: Store, products: list[tuple[str, str]]
                           ) -> tuple[list[tuple[Offer, Store]], str | None]:

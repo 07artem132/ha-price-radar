@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .analysis import DEFAULT_MIN_REAL_DISCOUNT
+from .needs import DEFAULT_NEED_CANDIDATE_LIMIT
+from .planning import PlanCriteria
 
 SCHEMA_VERSION = 1
 DEFAULT_SCAN_TIMES = ("08:00", "18:00")
@@ -40,6 +42,7 @@ class PolicyField:
     supports: Callable[[str], bool] = lambda _: True
     discovery_key: str | None = None
     discovery_overrides: str | None = None
+    effective_value: Callable[[Any], Any] = lambda value: value
 
     @property
     def overrides(self) -> str:
@@ -55,6 +58,23 @@ def _radius(value: object) -> float:
 def _discount(value: object) -> float:
     if type(value) not in (int, float) or not 0 <= value <= 100:
         raise ValueError("invalid_min_real_discount")
+    return value
+
+
+def _bounded(key: str, lower: int, upper: int, *, integer: bool = False, unlimited: bool = False):
+    def parse(value: object):
+        if unlimited and value == "unlimited":
+            return value
+        if type(value) not in (int, float) or not lower <= value <= upper or (integer and type(value) is not int):
+            raise ValueError(f"invalid_{key}")
+        return value
+
+    return parse
+
+
+def _plan_mode(value: object) -> str:
+    if value not in ("cheapest", "deals_first"):
+        raise ValueError("invalid_plan_mode")
     return value
 
 
@@ -83,7 +103,28 @@ def account_sync_field(supports: Callable[[str], bool]) -> PolicyField:
 SCAN_TIMES = PolicyField("scan_times", "scanning", scan_times, DEFAULT_SCAN_TIMES,
                          "next_schedule", public=True, resettable=True, per_chain=True)
 MIN_REAL_DISCOUNT = PolicyField("min_real_discount", "discounts", _discount, DEFAULT_MIN_REAL_DISCOUNT,
-                                "next_evaluation", public=True, resettable=True)
+                                "next_evaluation", public=True, resettable=True, per_chain=True)
+NEED_MATCH_INTERVAL_DAYS = PolicyField("need_match_interval_days", "scanning",
+                                      _bounded("need_match_interval_days", 7, 30, integer=True), 7,
+                                      "next_scan", public=True, resettable=True)
+NEED_CANDIDATE_LIMIT = PolicyField("need_candidate_limit", "scanning",
+                                   _bounded("need_candidate_limit", 1, DEFAULT_NEED_CANDIDATE_LIMIT, integer=True),
+                                   DEFAULT_NEED_CANDIDATE_LIMIT, "next_scan",
+                                   public=True, resettable=True, per_chain=True)
+_PLAN_DEFAULTS = PlanCriteria()
+PLAN_FIELDS = (
+    PolicyField("plan_mode", "pickup_plan", _plan_mode, _PLAN_DEFAULTS.mode,
+                "next_plan", public=True, resettable=True),
+    PolicyField("plan_max_stores", "pickup_plan", _bounded("plan_max_stores", 1, 3, integer=True),
+                _PLAN_DEFAULTS.max_stores, "next_plan", public=True, resettable=True),
+    PolicyField("plan_max_distance_km", "pickup_plan", _bounded("plan_max_distance_km", 0, 100, unlimited=True),
+                _PLAN_DEFAULTS.max_distance_km, "next_plan", public=True, resettable=True,
+                effective_value=lambda value: None if value == "unlimited" else value),
+    *(PolicyField(f"plan_{key}", "pickup_plan", _bounded(f"plan_{key}", lower, upper),
+                  float(getattr(_PLAN_DEFAULTS, key)), "next_plan", public=True, resettable=True)
+      for key, lower, upper in (("store_penalty_uah", 0, 1000), ("deals_premium_pct", 0, 100),
+                                ("max_overbuy_ratio", 1, 5))),
+)
 DISCOVERY_FIELDS = (
     PolicyField("radius_km", "scanning", _radius, 5, "next_scan", public=True, resettable=False,
                 per_chain=True, discovery_key="radius_km", discovery_overrides="radius_overrides"),
@@ -96,7 +137,8 @@ class PolicyRegistry:
     """Приймає поля від можливостей при створенні застосунку; власник — add-on."""
 
     def __init__(self, chains: Collection[str], addon_values: Mapping[str, Any],
-                 fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, *DISCOVERY_FIELDS), *,
+                 fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, NEED_MATCH_INTERVAL_DAYS,
+                                                  NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, *DISCOVERY_FIELDS), *,
                  extra_fields: Sequence[PolicyField] = ()) -> None:
         self.chains = chains
         self.addon_values = addon_values
@@ -151,9 +193,9 @@ class PolicyRegistry:
         if field.per_chain and chain is not None:
             overrides = values.get(override_key, {})
             if chain in overrides:
-                return {"value": overrides[chain], "source": "ha_chain"}
+                return {"value": field.effective_value(overrides[chain]), "source": "ha_chain"}
         if key in values:
-            return {"value": values[key], "source": "ha_global"}
+            return {"value": field.effective_value(values[key]), "source": "ha_global"}
         if field.key in self.addon_values:
             return {"value": self.addon_values[field.key], "source": "addon"}
         return {"value": field.default, "source": "default"}
