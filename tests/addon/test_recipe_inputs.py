@@ -147,10 +147,18 @@ async def test_recipe_store_scope_current_prices_and_collection_status(open_clie
             recipes=needs, budget=budget,
         )
 
-    # До спливу бюджету має початися пошук, а не лише читання налаштувань із БД.
+    routes[("GET", atb.search_url("полуниця"))] = HttpResponse(503, b"", {})
+    snapshot = await drive(clock, collect())
+    missing_price, missing_product, failed = snapshot.rows
+    assert not missing_price.candidates and missing_price.reasons == {"no_price"}
+    assert not missing_product.candidates and missing_product.reasons == {"no_product"}
+    assert failed.status == snapshot.status == "error"
+    assert not failed.reasons and not snapshot.stores
+
+    # Дати минути інтервалу попереднього запиту, а тоді дочекатися пошуку
+    # в уже вибраному магазині, не витрачаючи бюджет під час читання БД.
     search = ("GET", atb.search_url("яйце"))
-    blocked = asyncio.get_running_loop().create_future()
-    routes[search] = blocked
+    routes[search] = asyncio.get_running_loop().create_future()
     clock.advance(timedelta(seconds=2))
     expected_requests = len(replay.requests) + 1
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
@@ -162,15 +170,6 @@ async def test_recipe_store_scope_current_prices_and_collection_status(open_clie
     assert partial.status == "incomplete"
     first_row = partial.rows[0]
     assert first_row.need_key == "eggs" and first_row.status == "incomplete" and not first_row.reasons
-
-    routes[search] = listing()
-    routes[("GET", atb.search_url("полуниця"))] = HttpResponse(503, b"", {})
-    snapshot = await drive(clock, collect())
-    missing_price, missing_product, failed = snapshot.rows
-    assert not missing_price.candidates and missing_price.reasons == {"no_price"}
-    assert not missing_product.candidates and missing_product.reasons == {"no_product"}
-    assert failed.status == snapshot.status == "error"
-    assert not failed.reasons and not snapshot.stores
 
 
 async def test_recipe_chain_price_and_revisions(open_client, postgres_dsn, clock):
