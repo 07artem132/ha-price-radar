@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import AsyncExitStack, suppress
 from datetime import timedelta
 from decimal import Decimal
@@ -40,6 +41,8 @@ from .providers import create_registry
 from .providers.base import ProviderError, Stock, Store
 from .purchases import Habit, purchase_stats
 from .receipts import checkbox_receipt_url, parse_receipt
+from .recipe_network import RecipeNetwork
+from .recipe_search import RecipeSearch, RecipeSearchSettings
 from .render_cache import RenderCache
 from .scheduler import Scheduler
 from .settings import SCAN_TIMES, InvalidSettings, PolicyRegistry, account_sync_field
@@ -60,6 +63,8 @@ CLOCK = web.AppKey("clock", Clock)
 BROWSER = web.AppKey("browser", BrowserTransport)
 IMAGES = web.AppKey("images", ImageCache)
 HTTP = web.AppKey("http", HttpClient)
+RECIPE_NETWORK = web.AppKey("recipe_network", RecipeNetwork)
+RECIPE_SEARCH = web.AppKey("recipe_search", RecipeSearch)
 RENDERS = web.AppKey("renders", RenderCache)
 
 
@@ -658,6 +663,7 @@ def create_app(
     migrations: Path = MIGRATIONS, transport: Transport | None = None, browser: BrowserTransport | None = None,
     browser_fallback: bool = True, data_dir: Path = Path("/data"), abkit_host: Path | None = None,
     scan_times: tuple[str, ...] = (), panel_port: int | None = None, silpo_base_url: str = SILPO_BASE_URL,
+    recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
@@ -673,6 +679,8 @@ def create_app(
             app[BROWSER] = browser
         http = app[HTTP] = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser,
                                       recipe_transport=recipe_transport)
+        network = app[RECIPE_NETWORK] = RecipeNetwork(http, clock, database)
+        app[RECIPE_SEARCH] = RecipeSearch(network, recipe_settings)
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
         registry = create_registry(http, clock, product_codes=database)
         addon_values = {SCAN_TIMES.key: sorted(set(scan_times))} if scan_times else {}
@@ -722,9 +730,16 @@ def create_app(
     app.cleanup_ctx.append(_renders_context)
     app.cleanup_ctx.append(_scheduler_context)
 
+    async def _recipe_context(app: web.Application):
+        try:
+            yield
+        finally:
+            await app[RECIPE_NETWORK].close()
+
+    app.cleanup_ctx.append(_recipe_context)
     if panel_port is not None:
         async def _panel_context(app: web.Application):
-            panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database)
+            panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH])
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:
