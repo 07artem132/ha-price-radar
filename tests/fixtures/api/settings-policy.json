@@ -11,11 +11,17 @@
       "min_real_discount": {"value": 15, "source": "default"},
       "history_retention_days": {"value": 180, "source": "default"},
       "deal_retention_days": {"value": 30, "source": "default"},
-      "plan_retention_days": {"value": 7, "source": "default"}
+      "plan_retention_days": {"value": 7, "source": "default"},
+      "account_sync_days": {"value": 1, "source": "default"}
     },
     "chains": {
       "metro": {"scan_times": {"value": ["12:35"], "source": "ha_chain"}, "radius_km": {"value": 5, "source": "default"}},
-      "eva": {"scan_times": {"value": ["15:00"], "source": "ha_chain"}, "radius_km": {"value": 5, "source": "default"}}
+      "eva": {"scan_times": {"value": ["15:00"], "source": "ha_chain"}, "radius_km": {"value": 5, "source": "default"}},
+      "silpo": {
+        "scan_times": {"value": ["09:00", "21:00"], "source": "addon"},
+        "radius_km": {"value": 5, "source": "default"},
+        "account_sync_days": {"value": 1, "source": "default"}
+      }
     }
   }
 }

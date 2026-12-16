@@ -6,7 +6,8 @@
     }},
     "settings_source": {"options": {
       "default": "default", "addon": "add-on", "ha_global": "global HA", "ha_chain": "chain-specific HA"
-    }}
+    }},
+    "account_sync_mode": {"options": {"inherit": "Inherit", "interval": "Set interval", "off": "Off"}}
   },
   "config": {
     "flow_title": "{name}",
@@ -119,7 +120,7 @@
       "settings": {
         "title": "Price Radar settings",
         "menu_options": {"scanning": "Scanning", "legacy_discount": "Discount analysis",
-                         "legacy_notifications": "Notifications", "retention": "Retention",
+                         "notifications": "Notifications", "retention": "Retention", "account_settings": "Accounts",
                          "settings_back": "Back to the main menu"}
       },
       "scanning": {
@@ -167,12 +168,31 @@
         "data_description": {"todo_entity": "Leave empty to disable sync.", "pickup_todo_entity": "Defaults to the shopping list."}
       },
       "legacy_discount": {"title": "Discount analysis", "data": {"min_real_discount": "Minimum real discount"}},
-      "legacy_notifications": {
+      "notifications": {
         "title": "Notifications",
-        "data": {"notify_target": "Messenger"},
-        "data_description": {"notify_target": "Choose a notify entity or action, or — to disable the messenger."},
+        "data": {"notify_target": "Messenger", "notify_repeat_days": "Repeat interval, days"},
+        "data_description": {"notify_target": "Choose a notify entity or action, or — to disable the messenger.",
+                             "notify_repeat_days": "1–30, default 7. Applies only to deals that disappear and return."},
         "sections": {"quiet_hours": {"name": "Quiet hours", "description": "Use HA local time. Equal start and end times disable quiet hours.",
                                      "data": {"start": "Start", "end": "End"}}}
+      },
+      "account_settings": {
+        "title": "Accounts",
+        "menu_options": {"account_sync_global": "Global automatic sync", "account_sync_chain": "Chain automatic sync",
+                         "accounts": "Retail chain accounts", "settings": "Back to settings groups"}
+      },
+      "account_sync_global": {
+        "title": "Global automatic account sync",
+        "description": "Current: {current} ({source}). Defaults to daily, after the first successful scheduled scan in Kyiv time. Turning it off does not disable manual sync.",
+        "data": {"sync_mode": "Mode", "account_sync_days": "Interval, days"},
+        "data_description": {"account_sync_days": "1–30; used only when the mode is Set interval."}
+      },
+      "account_sync_chain": {"title": "Choose a chain with automatic sync", "data": {"chain": "Retail chain"}},
+      "account_sync_chain_days": {
+        "title": "Chain automatic sync",
+        "description": "{chain}: {current} ({source}). Choose a separate interval, turn automatic attempts off, or inherit the global setting.",
+        "data": {"sync_mode": "Mode", "account_sync_days": "Interval, days"},
+        "data_description": {"account_sync_days": "1–30; used only when the mode is Set interval."}
       }
     },
     "error": {
@@ -184,7 +204,10 @@
       "invalid_scan_times": "Enter 1–12 distinct HH:MM times.",
       "invalid_poll_interval": "Enter a whole number from 5 to 120.",
       "invalid_retention_days": "Enter a whole number within this field's limits.",
-      "unsupported_settings": "This add-on version does not support these settings. Update it and try again.",
+      "invalid_notify_repeat_days": "Enter a whole number from 1 to 30.",
+      "invalid_account_sync_days": "Enter a whole number from 1 to 30.",
+      "unsupported_settings": "This add-on version does not support saving these settings. Update the add-on and try again.",
+      "unsupported_account_settings": "Automatic sync settings are unavailable for this add-on version or chain.",
       "stale_settings": "Settings changed in another form. Review the current values and save again.",
       "cannot_confirm_settings": "Could not confirm the save. Check the add-on connection and try again."
     },
