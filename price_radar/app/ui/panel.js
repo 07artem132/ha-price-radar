@@ -322,13 +322,46 @@ function renderSearchResults(sources) {
     const heading = document.createElement("h4");
     heading.textContent = `${source.name} (${source.source})`;
     group.append(heading);
+    let message;
     if (source.message) {
-      const message = document.createElement("p");
+      message = document.createElement("p");
       message.textContent = source.message;
-      if (source.status === "paused" && source.until) {
-        message.append(` до ${new Date(source.until).toLocaleString("uk")}`);
+      if (source.until) {
+        const date = new Date(source.until).toLocaleString("uk");
+        message.append(source.status === "deferred" ? ` (${date})` : ` до ${date}`);
       }
       group.append(message);
+    }
+    if (source.read_at) {
+      const date = document.createElement("p");
+      date.textContent = `${source.stale ? "Попередні дані від" : "Карту прочитано"} ${new Date(source.read_at).toLocaleString("uk")}.`;
+      group.append(date);
+    }
+    if (source.status === "deferred") {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Скасувати";
+      const feedback = document.createElement("span");
+      feedback.setAttribute("role", "status");
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        feedback.textContent = "";
+        try {
+          const response = await fetch("recipes/sitemap/cancel", {
+            method: "POST", headers: {"Content-Type": "application/json"}, cache: "no-store",
+            body: JSON.stringify({source: source.source, job_id: source.job_id}),
+          });
+          if (!response.ok) throw new Error();
+          const {cancelled} = await response.json();
+          button.remove();
+          message?.remove();
+          feedback.textContent = cancelled ? "Оновлення скасовано." : "Оновлення вже завершилося або було скасовано.";
+        } catch {
+          feedback.textContent = "Не вдалося скасувати оновлення.";
+          button.disabled = false;
+        }
+      });
+      group.append(button, feedback);
     }
     const list = document.createElement("ul");
     for (const {title, url} of source.results) {

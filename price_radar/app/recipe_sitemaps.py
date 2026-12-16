@@ -18,8 +18,8 @@ SITEMAP_KEY_CHARS = 256
 SITEMAP_PUBLISHED_BYTES = 48 * 1024 * 1024
 SITEMAP_STAGING_BYTES = 16 * 1024 * 1024
 
-_XML_REQUESTS = 3
-_SEARCH_RESULTS = 10
+SITEMAP_XML_REQUESTS = 3
+SITEMAP_SEARCH_RESULTS = 10
 _TITLE_CHARS = 200
 _NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
 _LASTMOD = re.compile(r"\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))?", re.ASCII)
@@ -265,7 +265,7 @@ class SitemapParser:
         return self._kind, rows
 
 
-def _priority(target: SitemapTarget) -> tuple[bool, bool, datetime]:
+def sitemap_priority(target: SitemapTarget) -> tuple[bool, bool, datetime]:
     path = target.url.url.path.casefold()
     return bool(_RECIPE_MAP.search(path)), bool(_UKRAINIAN_MAP.search(path)), _date(target.lastmod) or _MIN_DATE
 
@@ -282,9 +282,9 @@ class SitemapDiscovery:
 
     def next_map(self) -> SitemapTarget | None:
         """Резервує одну спробу XML, включно з індексами та невдалими спробами."""
-        if not self._pending or len(self._requested) >= _XML_REQUESTS:
+        if not self._pending or len(self._requested) >= SITEMAP_XML_REQUESTS:
             return None
-        target = max(self._pending.values(), key=_priority)
+        target = max(self._pending.values(), key=sitemap_priority)
         del self._pending[target.url]
         self._requested.add(target.url)
         return target
@@ -303,24 +303,32 @@ class SitemapDiscovery:
                 )
 
 
+class SitemapMatcher:
+    def __init__(self, query: str) -> None:
+        self._terms = frozenset(filter(None, map(_transliterate, _words(query))))
+
+    def matches(self, key: str) -> bool:
+        if self._terms:
+            for field in key.split("\n"):
+                words = tuple(map(_transliterate, field.split()))
+                if all(any(word.startswith(term) for word in words) for term in self._terms):
+                    return True
+        return False
+
+
 def search_sitemap(query: str, recipes: Iterable[SitemapRecipe], *, sitemap_available: bool = True) -> SitemapSearch:
     """Шукає локально, не намагаючись з'ясувати назви чи повноту сайту запитами."""
     if not sitemap_available:
         return SitemapSearch((), "missing_sitemap")
-    terms = tuple(dict.fromkeys(_transliterate(word) for word in _words(query)))
-    terms = tuple(term for term in terms if term)
+    matcher = SitemapMatcher(query)
     coverage: SitemapCoverage = "no_searchable_entries"
     matches: dict[RecipeURL, SitemapRecipe] = {}
     for recipe in recipes:
         if not recipe.key:
             continue
         coverage = "limited"
-        if terms and recipe.url not in matches:
-            for field in recipe.key.split("\n"):
-                words = tuple(_transliterate(word) for word in field.split())
-                if all(any(word.startswith(term) for word in words) for term in terms):
-                    matches[recipe.url] = recipe
-                    break
-        if len(matches) == _SEARCH_RESULTS:
+        if recipe.url not in matches and matcher.matches(recipe.key):
+            matches[recipe.url] = recipe
+        if len(matches) == SITEMAP_SEARCH_RESULTS:
             break
     return SitemapSearch(tuple(matches.values()), coverage)
