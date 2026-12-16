@@ -15,9 +15,9 @@
 Залежить від: —. Демо: `GET /api/accounts` віддає три мережі в `needs_login`; секрет, записаний тестом, нечитабельний у БД. HITL: ні.
 Порядок: сценарії spec → червоні тести → мінімальна реалізація
 
-- [ ] 1.1 S1 «Шифроване сховище облікових даних» → міграція `chain_accounts`, `app/accounts/vault.py` (Fernet, `/data/accounts.key` 0600, утрата ключа → `needs_login`), `py3-cryptography` у `Dockerfile` і `requirements-dev.txt`; перевірка, що API, журнали й діагностика не містять секретів.
-- [ ] 1.2 S1 «Стан акаунта і вихід» → `GET /api/accounts`, `DELETE /api/accounts/{chain}` (видалення секрету й профілю, хук відкликання), стани й причини.
-- [ ] 1.3 Експорт архіву (`add-price-archive`, якщо вже злитий) не містить `chain_accounts`; тест на це.
+- [x] 1.1 S1 «Шифроване сховище облікових даних» → міграція `chain_accounts`, `app/accounts/vault.py` (Fernet, `/data/accounts.key` 0600, утрата ключа → `needs_login`), `py3-cryptography` у `Dockerfile` і `requirements-dev.txt`; перевірка, що API, журнали й діагностика не містять секретів.
+- [x] 1.2 S1 «Стан акаунта і вихід» → `GET /api/accounts`, `DELETE /api/accounts/{chain}` (видалення секрету й профілю, хук відкликання), стани й причини.
+- [x] 1.3 Експорт ще не реалізовано: виключення `chain_accounts` і `personal_offers` та S1 «Експорт без даних акаунтів» зафіксовано в задачі B.1 і вимозі експорту зміни `add-price-archive`.
 
 ## 2. Панель і вхід через вбудований браузер
 
