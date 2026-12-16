@@ -20,4 +20,4 @@ CREATE TABLE recipe_sitemap_entries (
     lastmod text
 );
 
-CREATE INDEX recipe_sitemap_entries_section ON recipe_sitemap_entries(section);
+CREATE INDEX recipe_sitemap_entries_section_url ON recipe_sitemap_entries(section, url);

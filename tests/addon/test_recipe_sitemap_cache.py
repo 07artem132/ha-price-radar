@@ -103,6 +103,8 @@ async def test_failed_stream_stops_and_preserves_the_last_good_section(recipe_pa
     assert after["results"] == before["results"]
     assert after["read_at"] == before["read_at"] and after["stale"] is True
     assert after["message"]
+    if broken == "waf":
+        assert after["status"] == "paused" and after["until"]
     assert replay.response_bytes_read[-1] < sum(map(len, chunks)) or broken == "truncated-gzip"
     assert not browser.requests
 
@@ -165,21 +167,25 @@ async def test_full_cache_replacement_is_atomic_and_growth_stops_reading(recipe_
 
 
 @pytest.mark.parametrize("status", [302, 403, 429, 503])
-async def test_failed_robots_stops_xml_and_marks_cache_stale(recipe_panel, clock, status):
+@pytest.mark.parametrize("failed_resource", [ROBOTS, FIRST], ids=["robots", "xml"])
+async def test_failed_refresh_keeps_cache_without_following_redirects_or_retrying(
+    recipe_panel, clock, status, failed_resource,
+):
     responses = {ROBOTS: robots(FIRST), FIRST: HttpResponse(200, sitemap(1), XML)}
     replay = ReplayTransport(responses)
     _, panel, browser = await recipe_panel(replay, settings=settings)
     before = await search(clock, panel)
     clock.advance(timedelta(days=7))
-    responses[ROBOTS] = HttpResponse(status, b"", {"Location": SECOND[1]})
+    responses[failed_resource] = HttpResponse(status, b"", {"Location": SECOND[1]})
     after = await search(clock, panel)
     assert after["results"] == before["results"] and after["stale"]
     assert after["read_at"] == before["read_at"]
-    assert replay.requests == [ROBOTS, FIRST, ROBOTS]
+    expected = [ROBOTS, FIRST, ROBOTS] + ([FIRST] if failed_resource == FIRST else [])
+    assert replay.requests == expected
     if status in (403, 429):
         assert after["status"] == "paused" and after["until"]
         assert (await search(clock, panel))["status"] == "paused"
-        assert len(replay.requests) == 3
+        assert replay.requests == expected
     assert not browser.requests
 
 
@@ -264,6 +270,7 @@ async def test_one_visit_time_job_across_midnight(recipe_panel, clock, outcome):
         assert await cancel(latest["job_id"])
     elif outcome == "changed_rules":
         responses[ROBOTS] = robots(INDEX, visit="Visit-time: 0200-0300\n")
+        job = api.app[SITEMAP_JOBS]._jobs["shuba.life"].task
     elif outcome == "changed_profile":
         config = replace(config, profiles=(replace(PROFILE, revision=1),))
         api.app[SITEMAP_JOBS].reconcile()
@@ -280,5 +287,6 @@ async def test_one_visit_time_job_across_midnight(recipe_panel, clock, outcome):
         assert replay.requests == [ROBOTS, ROBOTS, INDEX, FIRST, SECOND]
     else:
         if outcome == "changed_rules":
-            await finish(clock, seen(replay, 2, timeout=12), timeout=12)
+            await finish(clock, job, timeout=12)
+            clock.advance(timedelta(hours=2))
         assert replay.requests == ([ROBOTS, ROBOTS] if outcome == "changed_rules" else [ROBOTS])
