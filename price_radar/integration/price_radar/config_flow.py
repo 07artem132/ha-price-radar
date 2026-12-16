@@ -357,17 +357,18 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
     async def _discovery_form(self, step, fields, user_input):
         options = self.config_entry.options
         current, chains, errors = options, [], {}
+        threshold = CONF_MIN_REAL_DISCOUNT in fields
+        policy = getattr(self, "_threshold_policy", None) if threshold and user_input is not None else None
         try:
             if CONF_CHAINS in fields:
                 chains = await self._client.async_chains()
-            policy = await self._read_discovery()
-            if policy is not None:
-                current = {key: policy["global"][key]["value"] for key in fields}
+            if policy is None:
+                policy = await self._read_discovery()
             if user_input is not None:
                 if policy is None:
                     await self._write_discovery(user_input, self._legacy_discovery(user_input))
                     return self._save_options(**user_input)
-                if CONF_MIN_REAL_DISCOUNT in fields:
+                if threshold:
                     await self._client.async_write_policy(policy, user_input)
                 else:
                     await self._write_discovery(user_input)
@@ -375,6 +376,15 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         except AddonError as error:
             errors["base"] = ("stale_settings" if isinstance(error, AddonResponseError) and error.status == 409
                               else "cannot_confirm_settings")
+            if threshold:
+                try:
+                    policy = await self._read_discovery()
+                except AddonError:
+                    policy = None
+        if threshold:
+            self._threshold_policy = policy
+        if policy is not None:
+            current = {key: policy["global"][key]["value"] for key in fields}
         schema = _settings_schema(self.hass, chains, current)
         return self.async_show_form(step_id=step, errors=errors,
                                     data_schema=vol.Schema({key: validator for key, validator in schema.schema.items()

@@ -66,7 +66,7 @@ class Scheduler:
         self._task: asyncio.Task[None] | None = None
         self._follow_up = False
 
-    def apply_settings(self, discovery: dict, policy: dict) -> None:
+    def apply_settings(self, discovery: dict, policy: dict, *, initial: bool = False) -> None:
         registry = self._discovery.policy
         enabled = (discovery["chains"] or registry.chains) if discovery else ()
         values = policy.get("values", {})
@@ -74,9 +74,10 @@ class Scheduler:
                                       registry.resolve("scan_times", values, discovery, chain)["value"]))
                      for chain in enabled}
         if schedules != self._times:
+            if not initial:
+                self._schedule_start = self._clock.now()
             self._times = schedules
             self._generation += 1
-            self._schedule_start = self._clock.now()
             self._pending.clear()
             self._pending_sync.clear()
             self._changed.set()
@@ -114,7 +115,7 @@ class Scheduler:
             except DatabaseUnavailable:
                 continue
             if generation == self._generation:
-                self.apply_settings(discovery, policy)
+                self.apply_settings(discovery, policy, initial=True)
             break
         generation = -1
         while True:
@@ -229,8 +230,8 @@ class Scheduler:
             if watches and (unscanned := enabled - scanned):
                 other_stores = await self._discovery.selected_stores(chains=unscanned)
                 by_location = {(store.chain, store.store_id): store for store in other_stores}
-                latest = await self._db.plan_offers(list(watches), other_stores,
-                                                   {store.chain: "store" for store in other_stores})
+                scopes = {store.chain: self._discovery.registry[store.chain].price_scope for store in other_stores}
+                latest = await self._db.plan_offers(list(watches), other_stores, scopes)
                 observed.extend((offer, by_location[chain, store_id]) for (chain, store_id, _), offer in latest.items())
             snapshots, best, best_habitual = (
                 await self._snapshots(observed, watches, scanned) if observed else ([], {}, {})

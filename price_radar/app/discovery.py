@@ -289,7 +289,7 @@ class Discovery:
         home = settings["latitude"], settings["longitude"]
         city = home_city(home, settings["city_override"])
         enabled = settings["chains"] or list(self.registry)
-        visible = [chain] if chain is not None else enabled
+        visible = [chain] if chain is not None else enabled if refresh_chains is None else refresh_chains
         consider = set(enabled) | set(visible) | (overrides.keys() if overrides is not None else set())
         await self._refresh(consider if refresh_chains is None else refresh_chains, home, city)
         candidates: dict[str, dict[str, _Candidate]] = defaultdict(dict)

@@ -1052,6 +1052,12 @@ async def test_schedule_options_show_source_reject_failed_save_and_reset(hass, a
     assert result["errors"] == {"base": "stale_settings"}
     assert addon.policy_changes[-1] == {"scan_times": ["07:30", "18:00"]}
     assert entry.runtime_data is coordinator
+
+    addon.policy_error = addon.error("unconfirmed_settings")
+    result = await select_step(hass, result, scan_times="18:00", inherit=False)
+    assert result["errors"] == {"base": "cannot_confirm_settings"}
+    assert result["description_placeholders"]["current"] == "09:00, 21:00"
+    assert entry.runtime_data is coordinator
     addon.policy_error = None
     result = await select_step(hass, result, inherit=True)
     assert result["type"] is FlowResultType.CREATE_ENTRY
