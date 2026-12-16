@@ -14,6 +14,9 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, w
 
 from .accounts import CHAINS
 from .accounts.browser_login import LoginBusy, LoginManager
+from .accounts.silpo import SilpoAdapter
+from .accounts.silpo_mcp import SilpoMcp
+from .accounts.silpo_oauth import SILPO_BASE_URL, SilpoOAuth
 from .accounts.store import AccountStore
 from .accounts.sync import AccountSync
 from .accounts.vault import Vault
@@ -42,6 +45,9 @@ PORT = 8097
 DATABASE = web.AppKey("database", Database)
 ACCOUNTS = web.AppKey("accounts", AccountStore)
 LOGIN_MANAGER = web.AppKey("login_manager", LoginManager)
+ACCOUNT_SYNC = web.AppKey("account_sync", AccountSync)
+SILPO_OAUTH = web.AppKey("silpo_oauth", SilpoOAuth)
+SILPO_MCP = web.AppKey("silpo_mcp", SilpoMcp)
 DISCOVERY = web.AppKey("discovery", Discovery)
 MATCHING = web.AppKey("matching", Matching)
 SCHEDULER = web.AppKey("scheduler", Scheduler)
@@ -588,7 +594,7 @@ def create_app(
     database_url: str, *, schema: str = "price_radar", clock: Clock | None = None,
     migrations: Path = MIGRATIONS, transport: Transport | None = None, browser: BrowserTransport | None = None,
     browser_fallback: bool = True, data_dir: Path = Path("/data"), abkit_host: Path | None = None,
-    scan_times: tuple[str, ...] = (), panel_port: int | None = None,
+    scan_times: tuple[str, ...] = (), panel_port: int | None = None, silpo_base_url: str = SILPO_BASE_URL,
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
@@ -607,6 +613,7 @@ def create_app(
         oauth = app[SILPO_OAUTH] = SilpoOAuth(http, accounts, clock, silpo_base_url)
         mcp = app[SILPO_MCP] = SilpoMcp(http, oauth, accounts)
         sync = app[ACCOUNT_SYNC] = AccountSync(database, accounts, clock)
+        accounts.before_logout(sync.cancel)
         silpo = SilpoAdapter(mcp)
         sync.register_adapter("silpo", silpo, prepare=silpo.prepare_sync)
         app[SCHEDULER] = Scheduler(database, discovery, matching, clock, scan_times,
