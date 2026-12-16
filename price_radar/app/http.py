@@ -1,20 +1,25 @@
 """Спільний HTTP-клієнт і незалежні від провайдерів транспорт та паузи."""
 
 import asyncio
+import errno
 import json
 import logging
+import socket
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
+from ipaddress import IPv6Address, ip_address
 from typing import Protocol
 
 import aiohttp
+from aiohttp.resolver import ThreadedResolver
 from yarl import URL
 
 from .clock import Clock
+from .recipe_urls import RecipeURL
 
 USER_AGENT = "PriceRadar (+https://github.com/07artem132/ha-price-radar)"
 PAUSE_HOURS = (1, 2, 4, 6)
@@ -51,6 +56,37 @@ class Transport(Protocol):
     async def request(
         self, method: str, url: str, *, headers: Mapping[str, str], data=None, read_body: ResponseReader | None = None,
     ) -> HttpResponse: ...
+
+
+class RecipeConnectionError(ValueError):
+    """Безпечна для показу причина відмови мережі без зовнішньої адреси."""
+
+
+def _public_ip(host: str) -> bool:
+    address = ip_address(host)
+    if not address.is_global or address.is_multicast or address.is_reserved:
+        return False
+    return not isinstance(address, IPv6Address) or (
+        address.scope_id is None and address.ipv4_mapped is None
+        and address.sixtofour is None and address.teredo is None and not address.is_site_local
+    )
+
+
+class _PublicResolver(ThreadedResolver):
+    async def resolve(self, host, port=0, family=socket.AF_UNSPEC):
+        results = await super().resolve(host, port, family)
+        # Це адреси, за якими aiohttp відкриє сокет, а не окремий попередній DNS-запит.
+        if not results or any(not _public_ip(result["host"]) for result in results):
+            raise OSError(errno.EACCES, "DNS повернув непублічну адресу")
+        return results
+
+
+def public_https_session() -> aiohttp.ClientSession:
+    # Без проксі, DNS-кешу та повторного використання сокета: кожне підключення
+    # проходить ту саму перевірку; TLS звіряє ім’я з URL, а не числову адресу.
+    connector = aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False, force_close=True, ssl=True)
+    return aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=10),
+                                 cookie_jar=aiohttp.DummyCookieJar(), trust_env=False)
 
 
 class AiohttpTransport:
@@ -164,9 +200,11 @@ def _is_pausing_response(response: HttpResponse) -> bool:
 class HttpClient:
     def __init__(
         self, transport: Transport, clock: Clock, pauses: PauseStore, *, browser: Transport | None = None,
+        recipe_transport: Transport | None = None,
     ) -> None:
         self._transport = transport
         self._browser = browser
+        self._recipe_transport = recipe_transport
         self._clock = clock
         self._pauses = pauses
         self._hosts: dict[str, _Host] = {}
@@ -182,6 +220,30 @@ class HttpClient:
         cookies: aiohttp.CookieJar | None = None, browser_fallback: bool = True, read_body: ResponseReader | None = None,
     ) -> HttpResponse:
         target = URL(url).extend_query(params) if params is not None else URL(url)
+        return await self._request(method, target, self._transport, headers=headers, data=data, cookies=cookies,
+                                   browser_fallback=browser_fallback, read_body=read_body)
+
+    async def request_recipe(
+        self, method: str, target: RecipeURL, *, data=None, read_body: ResponseReader | None = None,
+    ) -> HttpResponse:
+        if self._recipe_transport is None:
+            raise RecipeConnectionError("Безпечний транспорт рецептів недоступний")
+        try:
+            return await self._request(method, target.url, self._recipe_transport, data=data, read_body=read_body)
+        except aiohttp.ClientConnectorCertificateError:
+            raise RecipeConnectionError("Не вдалося перевірити сертифікат HTTPS") from None
+        except aiohttp.ClientSSLError:
+            raise RecipeConnectionError("Не вдалося встановити захищене з’єднання HTTPS") from None
+        except aiohttp.ClientConnectorDNSError:
+            raise RecipeConnectionError("Не вдалося підтвердити публічну адресу сайту") from None
+        except aiohttp.ClientError:
+            raise RecipeConnectionError("Не вдалося з’єднатися із сайтом рецептів") from None
+
+    async def _request(
+        self, method: str, target: URL, plain_transport: Transport, *, headers=None, data=None,
+        cookies: aiohttp.CookieJar | None = None, browser_fallback: bool = False,
+        read_body: ResponseReader | None = None,
+    ) -> HttpResponse:
         host = target.host
         if host is None:
             raise ValueError("HTTP-запит потребує хоста")
@@ -208,7 +270,7 @@ class HttpClient:
                 if (charge := _attempt_budget.get()) is not None:
                     await charge()
                 state.last_start = self._clock.now()
-                transport = self._browser if browser else self._transport
+                transport = self._browser if browser else plain_transport
                 request_headers = headers
                 if cookies is not None and not browser and (filtered := cookies.filter_cookies(target)):
                     request_headers = {**headers, "Cookie": filtered.output(header="", sep=";").strip()}
