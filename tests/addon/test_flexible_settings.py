@@ -5,8 +5,9 @@ from datetime import timedelta
 from pathlib import Path
 
 from price_radar.app.http import HttpResponse
+from price_radar.app.settings import PolicyField
 
-from test_price_collection import MEGAMARKET, METRO, Catalogue, request, wait_for_scan
+from test_price_collection import MEGAMARKET, METRO, Catalogue, request, scan, wait_for_scan
 from test_storage import MIGRATIONS, expect_database, health
 
 
@@ -59,6 +60,71 @@ async def test_settings_sources_atomic_patch_and_restart(open_client, postgres_d
     assert inherited["chains"]["metro"]["scan_times"] == policy["global"]["scan_times"]
     reset = (await write({"scan_times": None}, inherited["revision"]))["policy"]
     assert reset["global"]["scan_times"] == baseline["global"]["scan_times"]
+
+
+async def test_reset_preview_preserves_discovery_and_pending_retention(open_client, postgres_dsn, clock, tmp_path):
+    catalog = Catalogue()
+    private = PolicyField("private_hint", "extra", str, "", "next_operation", public=False, resettable=True)
+    persistent = PolicyField("keep_setting", "extra", int, 1, "next_operation", public=True, resettable=False)
+    client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("09:00",),
+                               data_dir=tmp_path, policy_fields=(private, persistent))
+    await expect_database(client, "ok")
+    await catalog.settings(client, chains=["metro"], radius_overrides={"metro": 11})
+    last_scan = await wait_for_scan(client)
+    watch = await catalog.watch(client, clock)
+    await request(client, "POST", "/api/receipts", json={"text": "Сир 200г 68.00 А\nСУМА"})
+    purchases = await request(client, "GET", "/api/receipts")
+    assert purchases
+
+    async def read():
+        return (await request(client, "GET", "/api/settings"))["policy"]
+
+    async def write(policy, values, status=200, **extra):
+        return await request(client, "POST", "/api/settings", status=status, json={"policy": {
+            "schema_version": 1, "revision": policy["revision"], "values": values, **extra,
+        }})
+
+    initial = await read()
+    configured = (await write(initial, {
+        "scan_times": ["12:00"], "scan_times_overrides": {"metro": ["13:00"]},
+        "min_real_discount": 20, "min_real_discount_overrides": {"metro": 25},
+        "plan_max_stores": 3, "history_retention_days": 240, "deal_retention_days": 45,
+        "account_sync_days_overrides": {"silpo": "off"}, "private_hint": "private-synthetic-value",
+        "keep_setting": 9,
+    }))["policy"]
+    queued = (await write(configured, {"deal_retention_days": 20, "plan_retention_days": 3},
+                          confirm_retention={"deal_retention_days": 20, "plan_retention_days": 3}))["policy"]
+    forecast = queued["reset"]
+    assert forecast["global"]["scan_times"] == {"value": ["09:00"], "source": "addon"}
+    assert forecast["chains"]["metro"]["min_real_discount"] == {"value": 15, "source": "default"}
+    assert forecast["shortenings"] == {"history_retention_days": 180, "deal_retention_days": 30}
+    assert forecast["private"] is True
+    assert "private-synthetic-value" not in str(queued)
+
+    await write(queued, {}, 400, reset=True)
+    await write(configured, {}, 409, reset=True, confirm_retention=forecast["shortenings"])
+    await request(client, "POST", "/api/settings", status=400, json={
+        "radius_km": 12, "policy": {"schema_version": 1, "revision": queued["revision"], "values": {},
+                                    "reset": True, "confirm_retention": forecast["shortenings"]},
+    })
+    assert await read() == queued
+    reset = (await write(queued, {}, reset=True, confirm_retention=forecast["shortenings"]))["policy"]
+    assert reset["values"] == {"history_retention_days": 240, "deal_retention_days": 45, "keep_setting": 9}
+    assert reset["pending_retention"]["values"] == {"history_retention_days": None, "deal_retention_days": None}
+    assert reset["pending_retention"]["shortenings"] == forecast["shortenings"]
+    assert reset["global"]["plan_retention_days"] == {"value": 7, "source": "default"}
+    assert reset["reset"]["changed"] is False
+    assert (await write(reset, {}, reset=True, confirm_retention={}))["policy"] == reset
+    assert reset["global"]["chains"] == queued["global"]["chains"]
+    assert reset["chains"]["metro"]["radius_km"] == queued["chains"]["metro"]["radius_km"]
+    assert reset["chains"]["silpo"]["account_sync_days"] == {"value": 1, "source": "default"}
+    assert (await request(client, "GET", "/api/scan"))["last_scan"] == last_scan
+    assert watch["id"] in {row["id"] for row in await request(client, "GET", "/api/watchlist")}
+    assert await request(client, "GET", "/api/receipts") == purchases
+    await scan(client, clock, last_scan)
+    activated = await read()
+    assert activated["pending_retention"] is None
+    assert activated["global"]["history_retention_days"] == {"value": 180, "source": "default"}
 
 
 async def test_live_policy_golden_and_atomic_analysis_bounds(open_client, postgres_dsn):

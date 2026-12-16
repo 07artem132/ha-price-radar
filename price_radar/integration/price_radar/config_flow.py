@@ -20,9 +20,13 @@ from .const import (
     CONF_CHAINS, CONF_CITY_OVERRIDE, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_REPEAT_DAYS, CONF_NOTIFY_TARGET,
     CONF_PICKUP_TODO_ENTITY, CONF_POLL_INTERVAL, CONF_QUIET_HOURS, CONF_RADIUS_KM, CONF_RADIUS_OVERRIDES,
     CONF_STORE_OVERRIDES, CONF_TODO_ENTITY, DEFAULT_NOTIFY_REPEAT_DAYS, DEFAULT_POLL_MINUTES, DEFAULT_QUIET_HOURS,
-    DEFAULT_SETTINGS, DISCOVERY_OPTIONS, DOMAIN, MAX_HISTORY_DAYS, MAX_NOTIFY_REPEAT_DAYS, NAME,
+    DEFAULT_SETTINGS, DISCOVERY_OPTIONS, DOMAIN, MAX_NOTIFY_REPEAT_DAYS, NAME,
 )
 from .notifications import default_notify_target
+from .settings import (
+    ADDON_FIELDS, LOCAL_FIELDS, RETENTION_LIMITS as _RETENTION_LIMITS, chain_rows, effective_rows,
+    local_settings, pending_days,
+)
 
 
 def _todo_selection(key: str, value: str | None) -> vol.Optional:
@@ -148,11 +152,6 @@ _RECEIPT_TITLE_ESCAPE = str.maketrans({symbol: f"\\{symbol}" for symbol in punct
 _SCAN_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 _ACCOUNT_SYNC_DAYS = "account_sync_days"
 _ACCOUNT_SYNC_OVERRIDES = f"{_ACCOUNT_SYNC_DAYS}_overrides"
-_RETENTION_LIMITS = {
-    "history_retention_days": (90, MAX_HISTORY_DAYS),
-    "deal_retention_days": (1, 90),
-    "plan_retention_days": (1, 30),
-}
 _PLAN_STEPS = ("plan_mode", "plan_max_stores", "plan_max_distance_km", "plan_store_penalty_uah",
                "plan_deals_premium_pct", "plan_max_overbuy_ratio")
 SETTINGS_GROUPS = {
@@ -251,10 +250,135 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         )
 
     async def async_step_settings(self, user_input=None):
-        return self.async_show_menu(step_id="settings", menu_options=[*SETTINGS_GROUPS, "settings_back"])
+        return self.async_show_menu(step_id="settings", menu_options=[*SETTINGS_GROUPS, "reset_settings", "settings_back"])
 
     async def async_step_settings_back(self, user_input=None):
         return await self.async_step_init()
+
+    _reset_policy = None
+
+    def _reset_local_options(self):
+        return {key: self.config_entry.options[key] for key, field in LOCAL_FIELDS.items()
+                if field.resettable and key in self.config_entry.options}
+
+    async def async_step_reset_settings(self, user_input=None):
+        if user_input is None:
+            return await self._reset_form()
+        if user_input.get("back") or user_input.get("confirm") is False:
+            return await self.async_step_settings()
+        if self._reset_policy is None or not user_input.get("confirm"):
+            return await self._reset_form()
+        if self._reset_local_options() != self._reset_local:
+            return await self._reset_form("stale_settings")
+        try:
+            await self._client.async_reset_policy(self._reset_policy)
+        except AddonError as error:
+            stale = isinstance(error, AddonResponseError) and error.status == 409
+            return await self._reset_form("stale_settings" if stale else "cannot_confirm_settings")
+        if self._reset_local_options() != self._reset_local:
+            return await self._reset_form("reset_local_stale", addon_confirmed=True)
+        if not self._reset_local:
+            return self.async_create_entry(data=None)
+        return self.async_create_entry(data={key: value for key, value in self.config_entry.options.items()
+                                             if key not in self._reset_local})
+
+    async def _reset_form(self, error=None, *, addon_confirmed=False):
+        self._reset_policy = None
+        self._reset_local = self._reset_local_options()
+        try:
+            policy = await self._client.async_settings()
+        except AddonError:
+            error = error or "cannot_confirm_settings"
+        else:
+            forecast = policy.get("reset")
+            if (isinstance(forecast, dict) and type(forecast.get("changed")) is bool
+                    and type(forecast.get("private")) is bool
+                    and all(isinstance(forecast.get(key), dict) for key in ("global", "chains", "shortenings"))
+                    and pending_days(forecast["shortenings"]) == forecast["shortenings"]):
+                self._reset_policy = policy
+            else:
+                error = "unsupported_settings"
+
+        language = self.hass.config.language
+        strings = await translation.async_get_translations(self.hass, language, "options", [DOMAIN])
+        selectors = await translation.async_get_translations(self.hass, language, "selector", [DOMAIN])
+        prefix = f"component.{DOMAIN}.options.step."
+        base = f"component.{DOMAIN}.options.error."
+        source_prefix = f"component.{DOMAIN}.selector."
+        labels = {key: strings.get(f"{prefix}{field.step}.data.{key}", key)
+                  for key, field in ADDON_FIELDS.items()}
+
+        def display(value, *, key):
+            if key == CONF_QUIET_HOURS:
+                return f"{value['start']}–{value['end']}"
+            if key == "plan_mode" or (key == "plan_max_distance_km" and value is None):
+                return selectors[f"{source_prefix}pickup_plan_value.options.{value or 'unlimited'}"]
+            if key == "account_sync_days" and value == "off":
+                return selectors[f"{source_prefix}account_sync_mode.options.off"]
+            if isinstance(value, list):
+                return ", ".join(map(str, value))
+            return "—" if value is None else str(value)
+
+        local_changes = []
+        current = local_settings(self._reset_local)
+        for key in self._reset_local:
+            field = LOCAL_FIELDS[key]
+            step = "poll_interval" if key == CONF_POLL_INTERVAL else field.group
+            label = strings.get(f"{prefix}{step}.data.{key}",
+                                strings.get(f"{prefix}{step}.sections.{key}.name", key))
+            before = display(current[key]["value"], key=key) if key in current else "—"
+            local_changes.append(f"- {label}: {before} → {display(field.default, key=key)}")
+
+        addon_changes, reductions, queued = [], [], []
+        fields = {vol.Optional("back", default=False): selector.BooleanSelector()}
+        if self._reset_policy is not None:
+            fields[vol.Required("confirm", default=False)] = selector.BooleanSelector()
+            current = effective_rows(policy["global"])
+            pending = policy.get("pending_retention")
+            pending = pending_days(pending.get("shortenings") if isinstance(pending, dict) else None)
+            global_changes = effective_rows(forecast["global"])
+            chain_changes = chain_rows(forecast["chains"])
+            chains = chain_rows(policy["chains"])
+            names = {}
+            if chain_changes:
+                try:
+                    names = {chain["id"]: chain["name"] for chain in await self._client.async_chains()}
+                except AddonError:
+                    pass
+
+            def line(label, key, old, new):
+                before = display(old["value"], key=key) if old is not None else "—"
+                after = display(new["value"], key=key)
+                source = selectors[f"{source_prefix}settings_source.options.{new['source']}"]
+                return f"- {label}: {before} → {after} ({source})"
+
+            for key, row in global_changes.items():
+                addon_changes.append(line(labels[key], key, current.get(key), row))
+            for slug, changes in chain_changes.items():
+                for key, row in changes.items():
+                    addon_changes.append(line(f"{names.get(slug, slug)} — {labels[key]}", key,
+                                              chains.get(slug, {}).get(key), row))
+            if (forecast["private"] or global_changes.keys() != forecast["global"].keys()
+                    or any(chain_changes.get(slug, {}).keys() != rows.keys()
+                           for slug, rows in forecast["chains"].items() if isinstance(rows, dict))
+                    or (forecast["changed"] and not addon_changes)):
+                addon_changes.append(strings[f"{base}reset_hidden"])
+            reductions = [f"- {labels[key]}: {current[key]['value']} → {days}"
+                          for key, days in forecast["shortenings"].items() if key in current]
+            queued = [f"- {labels[key]}: {current[key]['value']} → {days}"
+                      for key, days in pending.items() if key in current]
+        addon_state = ("reset_addon_done" if addon_confirmed else "reset_addon_unknown"
+                       if error == "cannot_confirm_settings" or self._reset_policy is None else "reset_addon_ready")
+        return self.async_show_form(
+            step_id="reset_settings", data_schema=vol.Schema(fields), errors={"base": error} if error else None,
+            description_placeholders={
+                "local_changes": "\n".join(local_changes) or "—",
+                "addon_changes": "\n".join(addon_changes) or "—",
+                "addon_state": strings[f"{base}{addon_state}"],
+                "reductions": "\n".join(reductions) or "—",
+                "pending": "\n".join(queued) or "—",
+            },
+        )
 
     async def async_step_scanning(self, user_input=None):
         return self.async_show_menu(step_id="scanning", menu_options=[*SETTINGS_GROUPS["scanning"], "settings"])
