@@ -183,13 +183,14 @@ class Matching:
         today = self._clock.today()
         purchases = await self._db.purchases_for([watch_id for watch_id, *_ in due], today)
         for watch_id, title, old_unit, rejected in due:
+            need = NeedQuery(title)
             errors = {}
-            groups = await self._search_selected(stores, title, errors)
+            groups = await self._search_selected(stores, need.search_query, errors)
             if len(errors) == len(stores):
                 continue
             habit = Habit(purchases.get(watch_id, ()), today)
-            unit, offers = NeedQuery(title).select((offer for group in groups for offer in group), set(rejected),
-                                                   habitual=habit.matches)
+            unit, offers = need.select((offer for group in groups for offer in group), set(rejected),
+                                       habitual=habit.matches)
             if unit is None and errors:
                 unit = old_unit
             # Невідповідь не означає, що кандидати магазину зникли.

@@ -1,0 +1,34 @@
+{
+  "items": [
+    {
+      "externalProductId": 837449,
+      "slug": "moloko-pasteryzovane-ferma-2-5-837449",
+      "title": "Молоко пастеризоване «Ферма» 2,5%",
+      "price": 56.9,
+      "stock": 3,
+      "displayRatio": "840г",
+      "ratio": "шт",
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564"
+    },
+    {
+      "externalProductId": 951612,
+      "slug": "moloko-pasteryzovane-organic-milk-organichne-3-5-pliashka-951612",
+      "title": "Молоко пастеризоване Organic Milk органічне 3,5% пляшка",
+      "price": 83.99,
+      "stock": 8,
+      "displayRatio": "900г",
+      "ratio": "шт",
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564"
+    },
+    {
+      "externalProductId": 951611,
+      "slug": "moloko-pasteryzovane-organic-milk-organichne-2-5-pliashka-951611",
+      "title": "Молоко пастеризоване Organic Milk органічне 2,5% пляшка",
+      "price": 77.99,
+      "stock": 38,
+      "displayRatio": "900г",
+      "ratio": "шт",
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564"
+    }
+  ]
+}

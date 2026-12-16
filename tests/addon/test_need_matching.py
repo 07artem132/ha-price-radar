@@ -3,6 +3,9 @@ from decimal import Decimal
 from urllib.parse import urlencode
 
 import pytest
+import test_atb as atb
+import test_silpo as silpo
+from yarl import URL
 
 from price_radar.app.http import ReplayTransport
 from price_radar.app.needs import NeedQuery
@@ -18,6 +21,9 @@ from test_store_discovery import CENTER, LOCAL, drive, open_ready
 @pytest.mark.parametrize(("query", "title", "expected"), [
     ("гречка", "Крупа гречана Ситий двір ядриця 1кг", True),
     ("молоко", "Шоколад молочний 90г", False),
+    ("молоко 2,5% 900 г", "Молоко 0,9 кг 2.5 %", True),
+    ("молоко 2,5% 900 г", "Молоко 0,9 кг 12,5%", False),
+    ("молоко 2,5% 900 г", "Молоко 900 мл 2,5%", False),
     ("чай", "Чай чорний Ahmad 100 пак.", True),
     ("чай", "Чайник електричний 1,7 л", False),
     ("сир", "Сир твердий Гауда 45%", True),
@@ -34,6 +40,37 @@ def test_need_words(query, title, expected):
 
 def search_route(store, query):
     return "GET", f"{ROOT}{store}/products/search/?{urlencode({'q': query})}"
+
+
+@pytest.mark.parametrize(("query", "key", "price"), [
+    ("молоко 2,5% 900 г", "silpo:951611", 77.99),
+    ("молоко 1% 900 г", "atb:135089", 43.50),
+])
+async def test_need_matches_fat_content_and_package(open_client, postgres_dsn, clock, query, key, price):
+    _, _, routes, _ = atb.replay(clock)
+    routes["GET", atb.search_url(query)] = routes["GET", atb.search_url("99999")]
+    routes["GET", atb.search_url("135089")] = routes["GET", atb.search_url("молоко")]
+    search = replay_json(200, silpo.fixture("search-milk"))
+    exact_silpo = str(URL(f"{silpo.BRANCHES}/{silpo.LOCAL}/products").with_query(search=query, limit=20))
+    routes.update({
+        **silpo.catalog(),
+        silpo.control(silpo.LOCAL): silpo.catalog_ready(silpo.LOCAL),
+        # Сільпо знаходить товари навіть за повним запитом, але не фільтрує за жирністю й фасуванням.
+        ("GET", exact_silpo): search,
+        silpo.search_route(silpo.LOCAL, "молоко", 20): search,
+        silpo.detail_route(silpo.LOCAL, 951611): replay_json(200, silpo.fixture("product-milk")),
+    })
+    client = await open_ready(open_client, postgres_dsn, ReplayTransport(routes), scan_times=("01:00",))
+    await drive(clock, request(client, "POST", "/api/settings", json={
+        **CENTER, "chains": ["atb", "silpo"], "store_overrides": {"atb": "1262", "silpo": silpo.LOCAL},
+    }))
+    last = await wait_for_scan(client)
+    await request(client, "POST", "/api/watchlist", json={"kind": "need", "query": query})
+
+    await drive(clock, scan(client, clock, last))
+    active, = await request(client, "GET", "/api/watchlist")
+    assert [item["product_key"] for item in active["candidates"]] == [key]
+    assert (active["best"]["product_key"], active["best"]["size_value"], active["best"]["price"]) == (key, 900, price)
 
 
 async def test_habitual_candidate_beyond_top_five_keeps_its_own_deal(open_client, postgres_dsn, clock):
