@@ -1,4 +1,8 @@
 {
+  "selector": {"store_selection": {"options": {
+    "nearest": "Nearest within {radius_km} km",
+    "nearest_unavailable": "Nearest within {radius_km} km (no stores)"
+  }}},
   "config": {
     "flow_title": "{name}",
     "step": {
@@ -103,6 +107,7 @@
       },
       "choose_store": {
         "title": "Choose a store",
+        "description": "Automatic selection only considers stores within {radius_km} km. If no eligible store is within range, the chain will not be scanned: choose a store manually or increase the radius in settings.",
         "data": {"store_id": "Store"}
       },
       "settings": {
