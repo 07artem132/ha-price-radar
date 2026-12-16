@@ -47,6 +47,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> boo
     await notifications.async_load()
     coordinator = RadarCoordinator(hass, entry, client, repairs, notifications)
     entry.runtime_data = coordinator
+    entry.async_on_unload(entry.add_update_listener(coordinator.async_options_changed))
 
     @callback
     def on_notification(event, notifications) -> None:

@@ -77,6 +77,41 @@ class AddonClient:
         result = await self._request("POST", "/api/settings", payload=settings, params={"scan": "true"}, timeout=60)
         return result.get("scan_pending") is True
 
+    async def async_initialize_settings(self, settings: dict) -> tuple[bool, bool]:
+        result = await self._request("POST", "/api/settings", payload=settings, timeout=60,
+                                     params={"scan": "true", "initialize": "true"})
+        modern = result.get("settings_schema_version") == 1
+        if modern:
+            await self.async_settings()
+        return modern, result.get("scan_pending") is True
+
+    async def async_settings(self) -> dict:
+        result = await self._request("GET", "/api/settings")
+        policy = result.get("policy") if isinstance(result, dict) else None
+        if (not isinstance(policy, dict) or type(policy.get("schema_version")) is not int
+                or policy["schema_version"] != 1 or type(policy.get("revision")) is not int
+                or any(not isinstance(policy.get(key), dict) for key in ("values", "global", "chains"))):
+            raise AddonError("unsupported_settings")
+        return policy
+
+    async def async_write_policy(self, policy: dict, changes: dict) -> dict:
+        expected = {**policy["values"], **changes}
+        expected = {key: value for key, value in expected.items() if value is not None}
+        try:
+            await self._request("POST", "/api/settings", payload={"policy": {
+                "schema_version": policy["schema_version"], "revision": policy["revision"], "values": changes,
+            }}, timeout=60)
+        except AddonResponseError as error:
+            if error.status in (400, 404, 405, 409):
+                raise
+        except AddonError:
+            # Відповідь могла загубитися після запису; не повторюємо POST.
+            pass
+        confirmed = await self.async_settings()
+        if confirmed["revision"] < policy["revision"] or confirmed["values"] != expected:
+            raise AddonError("unconfirmed_settings")
+        return confirmed
+
     async def async_sync_shopping(self, items: list[dict[str, str | None]]) -> None:
         await self._request("POST", "/api/shopping", payload={"items": items}, expected_status=204)
 
@@ -156,6 +191,9 @@ class AddonClient:
         if not isinstance(status, dict) or not isinstance(status.get("running"), bool):
             raise AddonError("invalid_scan_status")
         return status["running"]
+
+    async def async_city_override(self) -> str | None:
+        return (await self._request("GET", "/api/stores", params={"location": "true"}))["city_override"]
 
     async def async_stores(self, *, chain: str | None = None, all_stores: bool = False) -> dict:
         params = {}

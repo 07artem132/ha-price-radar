@@ -1,8 +1,13 @@
 {
-  "selector": {"store_selection": {"options": {
-    "nearest": "Найближчий у межах {radius_km} км",
-    "nearest_unavailable": "Найближчий у межах {radius_km} км (немає магазинів)"
-  }}},
+  "selector": {
+    "store_selection": {"options": {
+      "nearest": "Найближчий у межах {radius_km} км",
+      "nearest_unavailable": "Найближчий у межах {radius_km} км (немає магазинів)"
+    }},
+    "settings_source": {"options": {
+      "default": "типове", "addon": "add-on", "ha_global": "глобальне HA", "ha_chain": "мережеве HA"
+    }}
+  },
   "config": {
     "flow_title": "{name}",
     "step": {
@@ -116,25 +121,49 @@
       },
       "settings": {
         "title": "Налаштування Цінового радара",
-        "data": {
-          "radius_km": "Радіус пошуку", "chains": "Мережі", "min_real_discount": "Мінімальна реальна знижка",
-          "notify_target": "Месенджер",
-          "todo_entity": "Список покупок",
-          "pickup_todo_entity": "Список самовивозу"
-        },
-        "data_description": {
-          "chains": "Залиште порожнім, щоб увімкнути всі мережі.",
-          "notify_target": "Оберіть сутність або дію notify, або виберіть «—», щоб вимкнути месенджер.",
-          "todo_entity": "Радар відстежує невиконані пункти цього списку. Залиште порожнім, щоб вимкнути синхронізацію.",
-          "pickup_todo_entity": "Залиште порожнім, щоб для самовивозу використовувався список покупок."
-        },
-        "sections": {
-          "quiet_hours": {
-            "name": "Тихі години",
-            "description": "За місцевим часом Home Assistant. Однакові початок і кінець вимикають тихі години.",
-            "data": {"start": "Початок", "end": "Кінець"}
-          }
-        }
+        "menu_options": {"scanning": "Сканування", "legacy_discount": "Аналіз знижок",
+                         "legacy_notifications": "Сповіщення", "settings_back": "До головного меню"}
+      },
+      "scanning": {
+        "title": "Сканування",
+        "menu_options": {"scan_global": "Загальний розклад", "scan_chain": "Розклад мережі",
+                         "poll_interval": "Інтервал опитування HA", "scan_networks": "Мережі та загальний радіус",
+                         "stores": "Місто, магазини й радіус мережі", "local_lists": "Списки Home Assistant",
+                         "settings": "До груп налаштувань"}
+      },
+      "scan_global": {
+        "title": "Загальний розклад сканування",
+        "description": "Чинний розклад: {current} ({source}). Типово 08:00 і 18:00 або години add-on'а. Введіть від 1 до 12 різних годин HH:MM через пробіл або з нового рядка (Europe/Kyiv).",
+        "data": {"scan_times": "Години сканування", "inherit": "Успадковувати розклад add-on'а"}
+      },
+      "scan_chain": {"title": "Вибрати мережу", "data": {"chain": "Мережа"}},
+      "scan_chain_times": {
+        "title": "Розклад мережі",
+        "description": "{chain}: {current} ({source}). Введіть від 1 до 12 різних годин HH:MM (Europe/Kyiv) або поверніть загальний розклад.",
+        "data": {"scan_times": "Години сканування", "inherit": "Успадковувати загальний розклад"}
+      },
+      "poll_interval": {
+        "title": "Інтервал опитування HA",
+        "description": "Період між звичайними оновленнями в Home Assistant: 5–120 хв, типово 30 хв. Не змінює розклад сканів або частоту повторних спроб після збою.",
+        "data": {"poll_interval": "Інтервал, хв"}
+      },
+      "scan_networks": {
+        "title": "Мережі та загальний радіус",
+        "data": {"radius_km": "Радіус пошуку", "chains": "Мережі"},
+        "data_description": {"radius_km": "1–50 км, типово 5 км.", "chains": "Порожнє значення вмикає всі мережі."}
+      },
+      "local_lists": {
+        "title": "Списки Home Assistant",
+        "data": {"todo_entity": "Список покупок", "pickup_todo_entity": "Список самовивозу"},
+        "data_description": {"todo_entity": "Порожнє поле вимикає синхронізацію.", "pickup_todo_entity": "Типово — список покупок."}
+      },
+      "legacy_discount": {"title": "Аналіз знижок", "data": {"min_real_discount": "Мінімальна реальна знижка"}},
+      "legacy_notifications": {
+        "title": "Сповіщення",
+        "data": {"notify_target": "Месенджер"},
+        "data_description": {"notify_target": "Оберіть сутність або дію notify, або «—», щоб вимкнути месенджер."},
+        "sections": {"quiet_hours": {"name": "Тихі години", "description": "За місцевим часом HA. Однакові початок і кінець вимикають тихі години.",
+                                     "data": {"start": "Початок", "end": "Кінець"}}}
       }
     },
     "error": {
@@ -142,7 +171,12 @@
       "invalid_query": "Введіть назву товару або потреби.",
       "invalid_receipt_input": "Заповніть лише одне поле: текст чека або посилання Checkbox.",
       "cannot_import_receipt": "Не вдалося імпортувати чек. Перевірте текст або посилання Checkbox і стан add-on'а.",
-      "cannot_update_watch": "Не вдалося змінити стеження. Спробуйте ще раз або відкрийте форму заново."
+      "cannot_update_watch": "Не вдалося змінити стеження. Спробуйте ще раз або відкрийте форму заново.",
+      "invalid_scan_times": "Введіть 1–12 різних годин у форматі HH:MM.",
+      "invalid_poll_interval": "Введіть ціле число від 5 до 120.",
+      "unsupported_settings": "Ця версія add-on'а не підтримує збереження розкладу. Оновіть add-on і спробуйте знову.",
+      "stale_settings": "Налаштування змінено в іншій формі. Перевірте чинні значення й повторіть збереження.",
+      "cannot_confirm_settings": "Не вдалося підтвердити збереження. Перевірте з’єднання з add-on'ом і спробуйте знову."
     },
     "abort": {
       "cannot_connect": "Не вдалося підключитися до add-on'а Ціновий радар.",

@@ -26,7 +26,7 @@ from .analysis import history_summary
 from .browser import BrowserEngine, BrowserTransport
 from .clock import Clock
 from .db import HISTORY_DAYS, MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
-from .discovery import Discovery, InvalidSettings
+from .discovery import Discovery
 from .http import AiohttpTransport, HostBlocked, HostPaused, HttpClient, Transport
 from .matching import Matching
 from .media import ImageCache
@@ -42,6 +42,7 @@ from .purchases import Habit, purchase_stats
 from .receipts import checkbox_receipt_url, parse_receipt
 from .render_cache import RenderCache
 from .scheduler import Scheduler
+from .settings import SCAN_TIMES, InvalidSettings, PolicyRegistry
 
 API_VERSION = 1
 PORT = 8097
@@ -154,15 +155,24 @@ async def _sync_account(request: web.Request) -> web.Response:
     return web.json_response({"started": True} if status == 202 else {"error": result}, status=status)
 
 
+async def _get_settings(request: web.Request) -> web.Response:
+    return web.json_response({"policy": await request.app[DISCOVERY].effective_settings()})
+
+
 async def _settings(request: web.Request) -> web.Response:
     try:
         update = await request.json()
     except ValueError:
         return web.json_response({"error": "invalid_json"}, status=400)
     try:
-        result, first, changed = await request.app[DISCOVERY].update(update)
+        result, first, changed = await request.app[DISCOVERY].update(
+            update, initialize=request.query.get("initialize") == "true",
+        )
     except InvalidSettings as exc:
-        return web.json_response({"error": str(exc)}, status=400)
+        result = {"error": str(exc)}
+        if exc.field is not None:
+            result["field"] = exc.field
+        return web.json_response(result, status=exc.status)
     scheduler = request.app[SCHEDULER]
     scan_requested = request.query.get("scan") == "true"
     if first or (scan_requested and changed):
@@ -173,6 +183,9 @@ async def _settings(request: web.Request) -> web.Response:
 
 
 async def _stores(request: web.Request) -> web.Response:
+    if request.query.get("location") == "true":
+        settings = await request.app[DATABASE].discovery_settings()
+        return web.json_response({"city_override": settings.get("city_override")})
     discovery = request.app[DISCOVERY]
     chain = request.query.get("chain") or None
     if chain is not None and chain not in discovery.registry:
@@ -658,7 +671,10 @@ def create_app(
             app[BROWSER] = browser
         http = app[HTTP] = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser)
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
-        discovery = app[DISCOVERY] = Discovery(database, clock, create_registry(http, clock, product_codes=database))
+        registry = create_registry(http, clock, product_codes=database)
+        addon_values = {SCAN_TIMES.key: sorted(set(scan_times))} if scan_times else {}
+        policy = PolicyRegistry(registry.keys(), addon_values)
+        discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
         matching = app[MATCHING] = Matching(database, discovery, clock)
         oauth = app[SILPO_OAUTH] = SilpoOAuth(http, accounts, clock, silpo_base_url)
         mcp = app[SILPO_MCP] = SilpoMcp(http, oauth, accounts)
@@ -667,8 +683,9 @@ def create_app(
         silpo = SilpoAdapter(mcp)
         sync.register_adapter("silpo", silpo, prepare=silpo.prepare_sync)
         cart.register_adapter("silpo", SilpoCart(mcp, clock, silpo.bonuses))
-        app[SCHEDULER] = Scheduler(database, discovery, matching, clock, scan_times,
-                                   accounts, sync, SilpoMcp(http, oauth, accounts))
+        scheduler = app[SCHEDULER] = Scheduler(database, discovery, matching, clock,
+                                               accounts, sync, SilpoMcp(http, oauth, accounts))
+        discovery.on_settings_changed = scheduler.apply_settings
 
     if transport is not None:
         configure(app, transport, browser)
@@ -721,6 +738,7 @@ def create_app(
         web.get("/api/cart/{chain}", cart.view),
         web.post("/api/cart/{chain}/prepare", cart.prepare),
         web.post("/api/cart/{chain}/bonuses", cart.bonuses),
+        web.get("/api/settings", _get_settings),
         web.post("/api/settings", _settings),
         web.get("/api/stores", _stores),
         web.get("/api/search", _search),

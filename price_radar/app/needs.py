@@ -63,7 +63,8 @@ class NeedQuery:
         return self.matches(offer.title, package=package)
 
     def select(self, offers: Iterable[Offer], excluded: Collection[str], *,
-               habitual: Callable[[str, str | None], bool] | None = None) -> tuple[str | None, list[Offer]]:
+               habitual: Callable[[str, str | None], bool] | None = None,
+               preferred_unit: str | None = None) -> tuple[str | None, list[Offer]]:
         eligible = {}
         for offer in offers:
             if (offer.unit_price is not None and offer.unit_price_unit is not None
@@ -72,7 +73,7 @@ class NeedQuery:
         units = Counter(offer.unit_price_unit for offer in eligible.values())
         if not units:
             return None, []
-        unit = min(units, key=lambda value: (-units[value], value))
+        unit = preferred_unit or min(units, key=lambda value: (-units[value], value))
         counts = Counter()
         selected = []
         for offer in sorted((offer for offer in eligible.values() if offer.unit_price_unit == unit),

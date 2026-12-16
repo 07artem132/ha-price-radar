@@ -12,7 +12,7 @@ from urllib.parse import quote, urlsplit
 
 import pytest
 import voluptuous as vol
-from aiohttp import web
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 from freezegun import freeze_time
 from homeassistant import config_entries
@@ -52,8 +52,12 @@ def golden(name):
 
 
 class FakeAddonClient:
-    def __init__(self, error):
+    def __init__(self, error, response_error):
         self.error = error
+        self.response_error = response_error
+        self.policy = None
+        self.policy_error = None
+        self.policy_changes = []
         self.health = {"api_version": 1, "database": "ok", "last_scan": "2025-01-20T22:30:04+00:00"}
         self.watches = golden("watchlist")
         self.stores = golden("stores")
@@ -102,6 +106,20 @@ class FakeAddonClient:
         self.settings.append(settings)
         self.running |= self.settings_scan_pending
         return self.settings_scan_pending
+
+    async def async_initialize_settings(self, settings):
+        return self.policy is not None, await self.async_set_settings(settings)
+
+    async def async_settings(self):
+        if self.policy is None:
+            raise self.response_error(404)
+        return self.policy
+
+    async def async_write_policy(self, policy, changes):
+        self.policy_changes.append(changes)
+        if self.policy_error:
+            raise self.policy_error
+        return self.policy
 
     async def async_scan_now(self):
         self.running = True
@@ -227,7 +245,7 @@ def installation(hass, monkeypatch, enable_custom_integrations, tmp_path):
 @pytest.fixture
 def addon(installation, monkeypatch):
     client = importlib.import_module("custom_components.price_radar.client")
-    fake = FakeAddonClient(client.AddonError)
+    fake = FakeAddonClient(client.AddonError, client.AddonResponseError)
     monkeypatch.setattr(client, "AddonClient", lambda session, url: fake)
     return fake
 
@@ -931,17 +949,164 @@ async def test_options_show_all_account_states_and_discovered_panel(hass, addon)
     assert entry.options == options_before
 
 
+async def scanning_option(hass, step):
+    groups = await open_options(hass, "settings")
+    scanning = await select_step(hass, groups, next_step_id="scanning")
+    return await select_step(hass, scanning, next_step_id=step)
+
+
+async def test_schedule_write_checks_saved_policy_after_ambiguous_response(installation):
+    module = importlib.import_module(f"custom_components.{DOMAIN}.client")
+    current = golden("settings-policy")["policy"]
+    received = []
+    apply = False
+
+    async def read_policy(_request):
+        return web.json_response({"policy": current})
+
+    async def write_policy(request):
+        update = (await request.json())["policy"]
+        received.append(update)
+        if apply:
+            current["revision"] += 1
+            current["values"].update(update["values"])
+        return web.Response(status=503)
+
+    server = web.Application()
+    server.router.add_get("/api/settings", read_policy)
+    server.router.add_post("/api/settings", write_policy)
+    async with TestServer(server) as endpoint, ClientSession() as session:
+        client = module.AddonClient(session, str(endpoint.make_url("/")))
+        previous = await client.async_settings()
+        changes = {"scan_times": ["07:45"]}
+        with pytest.raises(module.AddonError, match="unconfirmed_settings"):
+            await client.async_write_policy(previous, changes)
+        apply = True
+        confirmed = await client.async_write_policy(previous, changes)
+    assert confirmed["values"]["scan_times"] == ["07:45"]
+    assert confirmed["revision"] == previous["revision"] + 1
+    assert received == [{
+        "schema_version": previous["schema_version"], "revision": previous["revision"], "values": changes,
+    }] * 2
+
+
+async def test_options_show_ukrainian_groups_and_retain_actions(hass, addon):
+    hass.config.language = "uk"
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    menu = await hass.config_entries.options.async_init(entry.entry_id)
+    strings = await translation.async_get_translations(hass, "uk", "options", [DOMAIN])
+    prefix = f"component.{DOMAIN}.options.step"
+    actions = {"add_watch": "Додати товар", "remove_watch": "Видалити зі стеження",
+               "reject_match": "Прибрати хибний відповідник", "import_receipt": "Імпорт чека",
+               "stores": "Магазини", "accounts": "Акаунти мереж", "settings": "Налаштування"}
+    assert {key: strings[f"{prefix}.init.menu_options.{key}"]
+            for key in menu["menu_options"]} == actions
+    groups = await select_step(hass, menu, next_step_id="settings")
+    assert "scanning" in groups["menu_options"]
+    assert strings[f"{prefix}.settings.menu_options.scanning"] == "Сканування"
+    scanning = await select_step(hass, groups, next_step_id="scanning")
+    assert "poll_interval" in scanning["menu_options"]
+    poll = await select_step(hass, scanning, next_step_id="poll_interval")
+    description = strings[f"{prefix}.poll_interval.description"]
+    assert "5" in description and "120" in description
+    assert strings[f"{prefix}.poll_interval.data.poll_interval"] == "Інтервал, хв"
+
+
 async def test_options_send_updated_settings(hass, addon):
     await install(hass)
-    result = await open_options(hass, "settings")
     entry, = hass.config_entries.async_entries(DOMAIN)
-    settings = {"radius_km": 12, "chains": ["eva"], "min_real_discount": 32}
-    notify_settings = {"notify_target": "", "quiet_hours": {"start": "23:30:00", "end": "07:30:00"}}
-    result = await hass.config_entries.options.async_configure(result["flow_id"], {**settings, **notify_settings})
+    coordinator = entry.runtime_data
+    result = await scanning_option(hass, "scan_networks")
+    network = {"radius_km": 12, "chains": ["eva"]}
+    assert (await select_step(hass, result, **network))["type"] is FlowResultType.CREATE_ENTRY
+    result = await open_options(hass, "settings")
+    result = await select_step(hass, result, next_step_id="legacy_discount")
+    discount = {"min_real_discount": 32}
+    assert (await select_step(hass, result, **discount))["type"] is FlowResultType.CREATE_ENTRY
+    result = await open_options(hass, "settings")
+    result = await select_step(hass, result, next_step_id="legacy_notifications")
+    notify = {"notify_target": "", "quiet_hours": {"start": "23:30:00", "end": "07:30:00"}}
+    assert (await select_step(hass, result, **notify))["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done(wait_background_tasks=True)
+    assert addon.settings[-1] == {**network, **discount, "latitude": 50.4501, "longitude": 30.5234}
+    assert entry.options == {**network, **discount, **notify}
+    assert entry.runtime_data is coordinator
+
+
+async def test_schedule_options_show_source_reject_failed_save_and_reset(hass, addon):
+    addon.policy = golden("settings-policy")["policy"]
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    coordinator = entry.runtime_data
+    assert not {"radius_km", "chains", "min_real_discount"} & entry.options.keys()
+
+    result = await scanning_option(hass, "scan_global")
+    assert result["description_placeholders"]["current"] == "09:00, 21:00"
+    invalid = await select_step(hass, result, scan_times="09:00 09:00", inherit=False)
+    assert invalid["errors"] == {"scan_times": "invalid_scan_times"}
+    assert not addon.policy_changes
+
+    addon.policy_error = addon.response_error(409)
+    result = await select_step(hass, result, scan_times="18:00\n07:30", inherit=False)
+    assert result["errors"] == {"base": "stale_settings"}
+    assert addon.policy_changes[-1] == {"scan_times": ["07:30", "18:00"]}
+    assert entry.runtime_data is coordinator
+    addon.policy_error = None
+    result = await select_step(hass, result, inherit=True)
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert addon.settings[-1] == {**settings, "latitude": 50.4501, "longitude": 30.5234}
-    assert entry.options == {**settings, **notify_settings}
+    assert addon.policy_changes[-1] == {"scan_times": None}
+
+    result = await scanning_option(hass, "scan_chain")
+    result = await select_step(hass, result, chain="metro")
+    assert result["description_placeholders"]["current"] == "12:35"
+    result = await select_step(hass, result, inherit=True)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"scan_times_overrides": {"eva": ["15:00"]}}
+
+
+async def test_modern_addon_keeps_chain_radius_out_of_ha_options(hass, addon):
+    addon.policy = golden("settings-policy")["policy"]
+    addon.stores["stores"][0]["chain"] = "metro"
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    coordinator = entry.runtime_data
+
+    async def save(**values):
+        result = await scanning_option(hass, "stores")
+        result = await select_step(hass, result, next_step_id="store_chain")
+        result = await select_step(hass, result, chain="metro")
+        return await select_step(hass, result, store_id="nearest", **values)
+
+    assert (await save(chain_radius_km=12))["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.settings[-1] == {"store_choice": {"chain": "metro", "radius_km": 12, "store_id": None}}
+    assert (await save())["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.settings[-1] == {"store_choice": {"chain": "metro", "radius_km": None, "store_id": None}}
+    assert "radius_overrides" not in entry.options
+    assert entry.runtime_data is coordinator
+
+
+async def test_legacy_addon_has_local_poll_settings_but_cannot_save_schedule(hass, addon):
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    coordinator = entry.runtime_data
+    result = await scanning_option(hass, "scan_global")
+    assert result["errors"] == {"base": "unsupported_settings"}
+    result = await select_step(hass, result, scan_times="08:30", inherit=False)
+    assert result["errors"] == {"base": "unsupported_settings"}
+    assert not addon.policy_changes
+
+    addon.online = False
+    await coordinator.async_refresh()
+    assert coordinator.update_interval == timedelta(minutes=2)
+    result = await scanning_option(hass, "poll_interval")
+    assert (await select_step(hass, result, poll_interval=45))["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert coordinator.update_interval == timedelta(minutes=2)
+    assert entry.runtime_data is coordinator
+    addon.online = True
+    await coordinator.async_refresh()
+    assert coordinator.update_interval == timedelta(minutes=45)
 
 
 async def test_options_search_add_and_remove_watches(hass, addon):
@@ -1107,20 +1272,20 @@ async def test_options_choose_a_todo_source_and_default_pickup_list(hass, addon)
     await install(hass)
     assert addon.shopping == []
     entry, = hass.config_entries.async_entries(DOMAIN)
-    result = await open_options(hass, "settings")
-    await select_step(hass, result, **SETTINGS, todo_entity=source)
+    result = await scanning_option(hass, "local_lists")
+    await select_step(hass, result, todo_entity=source)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert entry.options["todo_entity"] == source
     assert entry.runtime_data.pickup_todo_entity == source
     assert addon.settings[-1] == {**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}
 
-    result = await open_options(hass, "settings")
-    await select_step(hass, result, **SETTINGS, todo_entity=source, pickup_todo_entity=pickup)
+    result = await scanning_option(hass, "local_lists")
+    await select_step(hass, result, todo_entity=source, pickup_todo_entity=pickup)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert entry.runtime_data.pickup_todo_entity == pickup
 
-    result = await open_options(hass, "settings")
-    await select_step(hass, result, **SETTINGS)
+    result = await scanning_option(hass, "local_lists")
+    await select_step(hass, result)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert "todo_entity" not in entry.options
     assert "pickup_todo_entity" not in entry.options

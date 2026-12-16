@@ -84,6 +84,7 @@ class DueNeed:
     unit: str | None
     rejected: list[str]
     revision: int
+    chains: list[str]
 
 
 _NEED_WAS_INACTIVE = """
@@ -269,6 +270,18 @@ class Database:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'discovery'") or {}
 
+    async def settings_state(self) -> tuple[dict, dict]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT key, value FROM settings
+                WHERE key IN ('discovery', 'policy_revision') OR key LIKE 'policy.%'
+                """)
+        rows = dict(rows)
+        return rows.get("discovery", {}), {
+            "revision": rows.get("policy_revision", 0),
+            "values": {key.removeprefix("policy."): value for key, value in rows.items() if key.startswith("policy.")},
+        }
+
     async def catalog_refreshed_at(self, catalog: str, location: str | None) -> datetime | None:
         async with self._connection() as connection:
             return await connection.fetchval(
@@ -322,9 +335,24 @@ class Database:
 
     async def save_discovery(
         self, settings: dict | None, selections: Mapping[str, StoreSelection | None], now: datetime,
-        *, stores_changed: bool,
+        *, stores_changed: bool, policy: dict | None = None, previous_policy: dict | None = None,
     ) -> None:
         async with self._connection() as connection, connection.transaction():
+            if policy is not None:
+                values = policy["values"]
+                previous = previous_policy["values"]
+                removed = previous.keys() - values.keys()
+                if removed:
+                    await connection.execute("DELETE FROM settings WHERE key = ANY($1::text[])",
+                                             [f"policy.{key}" for key in removed])
+                await connection.executemany("""
+                    INSERT INTO settings (key, value) VALUES ($1, $2)
+                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                    """, [("policy_revision", policy["revision"]), *(
+                        (f"policy.{key}", value) for key, value in values.items()
+                        if key not in previous or previous[key] != value
+                    )],
+                )
             if settings is not None:
                 await connection.execute("""
                     INSERT INTO settings (key, value) VALUES ('discovery', $1)
@@ -735,41 +763,55 @@ class Database:
                     """, queries, list(needs.values()), now,
                 )
 
-    async def due_needs(self, before: datetime) -> list[DueNeed]:
+    async def due_needs(self, before: Mapping[str, datetime]) -> list[DueNeed]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
                 SELECT w.id, w.title, w.candidate_unit, ARRAY(
                     SELECT wp.product_key FROM watch_products wp WHERE wp.watch_id = w.id AND wp.role = 'excluded'
-                ), w.candidate_revision
+                ), w.candidate_revision, array_agg(due.chain)
                 FROM watches w
+                CROSS JOIN unnest($1::text[], $2::timestamptz[]) AS due(chain, cutoff)
+                LEFT JOIN need_chain_checks c ON c.watch_id = w.id AND c.chain = due.chain
+                    AND c.revision = w.candidate_revision
                 WHERE w.kind = 'need' AND NOT w.dismissed
-                  AND (w.candidates_checked_at IS NULL OR w.candidates_checked_at <= $1)
+                  AND (coalesce(c.checked_at, w.candidates_checked_at) IS NULL
+                       OR coalesce(c.checked_at, w.candidates_checked_at) <= due.cutoff)
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
+                GROUP BY w.id
                 ORDER BY w.id
-                """, before,
+                """, list(before), list(before.values()),
             )
         return [DueNeed(*row) for row in rows]
 
     async def replace_need_candidates(self, need: DueNeed, unit: str | None, offers: Sequence[Offer],
-                                      preserve_chains: Collection[str], now: datetime) -> None:
+                                      keep: Collection[str], checked: Collection[str], now: datetime,
+                                      *, complete: bool) -> None:
         watch_id = need.watch_id
         async with self._connection() as connection, connection.transaction():
             # Пошук, розпочатий до зміни магазинів чи джерел, не скасовує новий підбір.
             updated = await connection.fetchval("""
-                UPDATE watches SET candidates_checked_at = $3, candidate_unit = $2
+                UPDATE watches SET candidates_checked_at = CASE WHEN $5 THEN $3 ELSE candidates_checked_at END,
+                                   candidate_unit = $2
                 WHERE id = $1 AND candidate_revision = $4 AND NOT dismissed
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = watches.id)
                 RETURNING id
-                """, watch_id, unit, now, need.revision,
+                """, watch_id, unit, now, need.revision, complete,
             )
             if updated is None:
                 return
+            await connection.execute("""
+                INSERT INTO need_chain_checks (watch_id, chain, revision, checked_at)
+                SELECT $1, chain, $2, $3 FROM unnest($4::text[]) AS chain
+                ON CONFLICT (watch_id, chain) DO UPDATE
+                SET revision = EXCLUDED.revision, checked_at = EXCLUDED.checked_at
+                """, watch_id, need.revision, now, checked,
+            )
             keys = [offer.product_key for offer in offers]
             await connection.execute("""
                 DELETE FROM watch_products wp USING products p
                 WHERE wp.watch_id = $1 AND wp.role = 'candidate' AND wp.product_key = p.product_key
                   AND NOT (wp.product_key = ANY($2::text[]) OR p.chain = ANY($3::text[]))
-                """, watch_id, keys, preserve_chains,
+                """, watch_id, keys, keep,
             )
             if offers:
                 await connection.executemany(_PRODUCT_UPSERT,
@@ -1088,7 +1130,8 @@ class Database:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'last_scan'")
 
     async def finish_scan(self, now: datetime, deals: Sequence[dict], best: Mapping[int, dict],
-                          best_habitual: Mapping[int, dict]) -> None:
+                          best_habitual: Mapping[int, dict], *, scanned: Collection[str],
+                          enabled: Collection[str]) -> None:
         by_id: dict[str, list[dict]] = {}
         for deal in deals:
             by_id.setdefault(deal["id"], []).append(deal)
@@ -1108,6 +1151,14 @@ class Database:
                         last_seen = EXCLUDED.last_seen, payload = EXCLUDED.payload
                     """, ((deal_id, now, payload) for deal_id, payload in by_id.items()),
                 )
+            await connection.execute("""
+                INSERT INTO settings (key, value)
+                SELECT 'chain_scans', coalesce(jsonb_object_agg(chain, old.value), '{}'::jsonb) || $1::jsonb
+                FROM settings old CROSS JOIN unnest($2::text[]) chain
+                WHERE old.key = 'last_scan'
+                ON CONFLICT (key) DO UPDATE SET value = settings.value || $1::jsonb
+                """, dict.fromkeys(scanned, now.isoformat()), enabled,
+            )
             await connection.execute("""
                 INSERT INTO settings (key, value) VALUES ('last_scan', $1)
                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
@@ -1132,13 +1183,17 @@ class Database:
                 JOIN watches w ON w.id = (d.deal->>'watch_id')::bigint
                 JOIN watch_products wp ON wp.watch_id = w.id
                     AND wp.product_key = d.deal#>>'{offer,product_key}'
-                WHERE s.scan_at = (SELECT (value#>>'{}')::timestamptz FROM settings WHERE key = 'last_scan')
+                CROSS JOIN (SELECT value->'chains' AS chains FROM settings WHERE key = 'discovery') cfg
+                LEFT JOIN settings cs ON cs.key = 'chain_scans'
+                LEFT JOIN settings ls ON ls.key = 'last_scan'
+                WHERE s.scan_at = (CASE WHEN cs.key IS NULL THEN ls.value#>>'{}'
+                                       ELSE cs.value->>(deal#>>'{offer,chain}') END)::timestamptz
                   AND s.last_seen >= $1 AND NOT w.dismissed AND wp.role <> 'excluded'
                   AND NOT EXISTS (
                       SELECT FROM watch_products rejected WHERE rejected.watch_id = w.id
                         AND rejected.role = 'excluded' AND rejected.refreshed_at > s.scan_at
                   )
-                  AND (SELECT value->'chains' FROM settings WHERE key = 'discovery') ? (deal#>>'{offer,chain}')
+                  AND (cfg.chains = '[]'::jsonb OR cfg.chains ? (deal#>>'{offer,chain}'))
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
                 ORDER BY (deal#>>'{evaluation,score}')::numeric DESC, s.deal_id, w.id
                 """, self._clock.now() - DEAL_RETENTION,
