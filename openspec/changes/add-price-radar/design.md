@@ -81,7 +81,7 @@ Add-on підключається до зовнішнього сервера Pos
 
 | Таблиця | Поля | Ключі та індекси |
 |---|---|---|
-| `settings` | key, value `jsonb` (координати, радіус, мережі, поріг, `city_override`, `quiet_hours` …) | PK key |
+| `settings` | key, value `jsonb` (координати, загальний радіус, радіуси мереж `radius_overrides`, мережі, поріг, `city_override`, `quiet_hours` …) | PK key |
 | `stores` | chain, store_id, name, address, lat, lon, city, pickup_mode, refreshed_at, gone_at — лише каталог; магазин, що зник із переліку, позначається `gone_at`, а не видаляється | PK (chain, store_id) |
 | `store_selection` | chain, store_id, manual, fail_streak, selected_at — один вибраний магазин мережі (єдине джерело ручного вибору; `store_overrides` — лише вхід API); оновлення каталогу його не затирає | PK chain, FK → stores (без каскаду) |
 | `products` | product_key (`GENERATED ALWAYS AS (chain \|\| ':' \|\| product_id) STORED`), chain, product_id, title, title_norm, norm_version, brand, ean, size_value, size_unit, unit_kind (generated з size_unit), url, image, category, provider_data `jsonb` (службові поля провайдера, напр. `product_code` Аврори), last_seen — `price_scope` не зберігається: його визначає реєстр мереж; `title_norm` перераховується Python-міграцією, коли `norm_version` застарів | PK product_key; `UNIQUE (chain, product_id)`; індекси (ean), (chain, title_norm) |
