@@ -20,6 +20,15 @@ class InvalidSettings(ValueError):
     pass
 
 
+def _valid_radius(value: object) -> bool:
+    return type(value) in (int, float) and 1 <= value <= 50
+
+
+def _radius_for(settings: dict, chain: str) -> float:
+    overrides = settings.get("radius_overrides")
+    return overrides.get(chain, settings["radius_km"]) if overrides else settings["radius_km"]
+
+
 def _settings(current: dict, update: object, registry: Registry) -> tuple[dict, dict[str, str] | None]:
     if not isinstance(update, dict):
         raise InvalidSettings("invalid_settings")
@@ -32,9 +41,15 @@ def _settings(current: dict, update: object, registry: Registry) -> tuple[dict, 
         value = settings.get(key)
         if type(value) not in (int, float) or not -bound <= value <= bound:
             raise InvalidSettings("invalid_coordinates")
-    radius = settings["radius_km"]
-    if type(radius) not in (int, float) or not 1 <= radius <= 50:
+    if not _valid_radius(settings["radius_km"]):
         raise InvalidSettings("invalid_radius")
+    if "radius_overrides" in update:
+        radius_overrides = update["radius_overrides"]
+        if not isinstance(radius_overrides, dict) or any(
+            chain not in registry or not _valid_radius(radius) for chain, radius in radius_overrides.items()
+        ):
+            raise InvalidSettings("invalid_radius_overrides")
+        settings["radius_overrides"] = radius_overrides
     discount = settings["min_real_discount"]
     if type(discount) not in (int, float) or not 0 <= discount <= 100:
         raise InvalidSettings("invalid_min_real_discount")
@@ -110,8 +125,12 @@ class Discovery:
         async with self._lock:
             previous = await self._db.discovery_settings()
             settings, overrides = _settings(previous, update, self.registry)
-            reselect = any(previous.get(key) != settings[key]
-                           for key in ("latitude", "longitude", "radius_km", "city_override"))
+            reselect: Collection[str] = ()
+            if previous:
+                if any(previous.get(key) != settings[key] for key in ("latitude", "longitude", "city_override")):
+                    reselect = self.registry.keys()
+                else:
+                    reselect = {key for key in self.registry if _radius_for(previous, key) != _radius_for(settings, key)}
             changed = settings != previous
             previous_enabled = (previous["chains"] or self.registry.keys()) if previous else ()
             result, stores_changed = await self._select(settings, store_settings=changed, overrides=overrides,
@@ -154,7 +173,7 @@ class Discovery:
                 store.chain,
                 (_Candidate(candidate, distance_km(home, (candidate.lat, candidate.lon)))
                  for candidate in await self._db.active_stores((store.chain,)) if candidate.store_id != store.store_id),
-                settings["radius_km"],
+                _radius_for(settings, store.chain),
             )
             if alternate is not None:
                 await self._db.save_discovery(None, {store.chain: alternate}, self._clock.now(), stores_changed=True)
@@ -186,7 +205,7 @@ class Discovery:
 
     async def _select(
         self, settings: dict, *, chain: str | None = None, all_stores: bool = False,
-        store_settings: bool = False, overrides: dict[str, str] | None = None, reselect: bool = False,
+        store_settings: bool = False, overrides: dict[str, str] | None = None, reselect: Collection[str] = (),
         previous_enabled: Collection[str] | None = None,
     ) -> tuple[dict, bool]:
         home = settings["latitude"], settings["longitude"]
@@ -202,7 +221,10 @@ class Discovery:
         if overrides is not None and any(store_id not in candidates[key] for key, store_id in overrides.items()):
             raise InvalidSettings("invalid_store_overrides")
 
-        updates: dict[str, StoreSelection | None] = {}
+        updates: dict[str, StoreSelection | None] = {
+            key: None for key, selection in selections.items()
+            if key in reselect and key not in enabled and not selection.manual
+        }
         reconcile = enabled if overrides is None else selections.keys() | overrides.keys() | set(enabled)
         for key in reconcile:
             previous = selections.get(key)
@@ -215,10 +237,10 @@ class Discovery:
                 if previous is not None and previous.manual:
                     updates[key] = None
                 continue
-            elif not reselect and previous is not None and not previous.manual and previous.store_id in options:
+            elif key not in reselect and previous is not None and not previous.manual and previous.store_id in options:
                 choice = previous
             else:
-                choice = await self._nearest(key, options.values(), settings["radius_km"])
+                choice = await self._nearest(key, options.values(), _radius_for(settings, key))
             if choice != previous:
                 updates[key] = choice
         if store_settings or updates:

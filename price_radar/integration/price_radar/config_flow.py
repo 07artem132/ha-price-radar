@@ -16,8 +16,8 @@ from .accounts import ACCOUNT_CHAINS, CONF_ADDON_SLUG, account_panel_url
 from .client import AddonClient, AddonError, addon_url, async_get_client
 from .const import (
     CONF_CHAINS, CONF_CITY_OVERRIDE, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_TARGET, CONF_PICKUP_TODO_ENTITY,
-    CONF_QUIET_HOURS, CONF_RADIUS_KM, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY, DEFAULT_QUIET_HOURS,
-    DEFAULT_SETTINGS, DOMAIN, NAME,
+    CONF_QUIET_HOURS, CONF_RADIUS_KM, CONF_RADIUS_OVERRIDES, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY,
+    DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DOMAIN, NAME,
 )
 from .notifications import default_notify_target
 
@@ -356,20 +356,31 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
         return self._select("store_chain", "chain", [_choice(chain["id"], chain["name"]) for chain in chains])
 
     async def async_step_choose_store(self, user_input=None):
-        overrides = self.config_entry.options.get(CONF_STORE_OVERRIDES, {})
+        options = self.config_entry.options
+        radius_overrides = options.get(CONF_RADIUS_OVERRIDES, {})
         if user_input is not None:
-            overrides = overrides.copy()
+            overrides = options.get(CONF_STORE_OVERRIDES, {}).copy()
             store = user_input["store_id"]
             if store == _NEAREST:
                 overrides.pop(self._chain, None)
             else:
                 overrides[self._chain] = store.removeprefix("store:")
-            return self._save_options(store_overrides=overrides)
+            changes = {CONF_STORE_OVERRIDES: overrides}
+            radius = user_input.get("chain_radius_km")
+            if radius is not None or self._chain in radius_overrides:
+                updated_radii = radius_overrides.copy()
+                if radius is None:
+                    updated_radii.pop(self._chain)
+                else:
+                    updated_radii[self._chain] = radius
+                changes[CONF_RADIUS_OVERRIDES] = updated_radii
+            return self._save_options(**changes)
         try:
             stores = (await self._client.async_stores(chain=self._chain, all_stores=True))["stores"]
         except AddonError:
             return self.async_abort(reason="cannot_connect")
-        radius = self.config_entry.options.get(CONF_RADIUS_KM, DEFAULT_SETTINGS[CONF_RADIUS_KM])
+        override = radius_overrides.get(self._chain)
+        radius = override if override is not None else options.get(CONF_RADIUS_KM, DEFAULT_SETTINGS[CONF_RADIUS_KM])
         placeholders = {"radius_km": f"{radius:g}"}
         # `missing` не описує радіус: ручний вибір може бути поза ним, а `all=true` не заповнює це поле.
         label = "nearest" if any(store["distance_km"] <= radius for store in stores) else "nearest_unavailable"
@@ -382,4 +393,13 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlowWithReload):
             choices.append(_choice(store_id, f"{store['name']} — {store['address']} ({store['distance_km']:.2f} км)"))
             if store["manual"]:
                 selected = store_id
-        return self._select("choose_store", "store_id", choices, default=selected, description_placeholders=placeholders)
+        schema = vol.Schema({
+            vol.Required("store_id", default=selected): selector.SelectSelector(
+                selector.SelectSelectorConfig(options=choices, mode=selector.SelectSelectorMode.DROPDOWN),
+            ),
+            vol.Optional("chain_radius_km", description={"suggested_value": override} if override is not None else None):
+                selector.NumberSelector(selector.NumberSelectorConfig(
+                    min=1, max=50, step="any", mode=selector.NumberSelectorMode.BOX,
+                )),
+        })
+        return self.async_show_form(step_id="choose_store", data_schema=schema, description_placeholders=placeholders)
