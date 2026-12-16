@@ -210,13 +210,13 @@ class Matching:
                 continue
             habit = Habit(purchases.get(check.watch_id, ()), today)
             offers = (offer for group in groups for offer in group)
-            unit, offers = need.select(offers, set(check.rejected), habitual=habit.matches,
-                                       preferred_unit=check.unit if untouched else None)
-            if unit is None and (errors or untouched):
-                unit = check.unit
             # Невідповідь не означає, що кандидати магазину зникли.
+            keep = (untouched | errors.keys()).intersection(check.candidate_chains)
+            preserved_unit = check.unit if keep else None
+            unit, offers = need.select(offers, set(check.rejected), habitual=habit.matches,
+                                       preferred_unit=preserved_unit)
             checked = {store.chain for store in requested} - errors.keys()
-            keep = untouched | errors.keys() if unit == check.unit else untouched
+            unit = unit or preserved_unit
             await self._db.replace_need_candidates(check, unit, offers, keep, checked, self._clock.now(),
                                                    complete=not untouched and not errors)
             candidates.update(offer.chain for offer in offers)

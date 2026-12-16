@@ -85,6 +85,7 @@ class DueNeed:
     rejected: list[str]
     revision: int
     chains: list[str]
+    candidate_chains: list[str]
 
 
 _NEED_WAS_INACTIVE = """
@@ -187,6 +188,7 @@ class Database:
 
         try:
             if await self._migrate(self._pool):
+                await self._migrate_policy()
                 if before_ready is not None:
                     await before_ready()
                 self.state = "ok"
@@ -196,6 +198,24 @@ class Database:
         except (asyncpg.PostgresError, UnicodeError):
             self.state = "migration_failed"
             LOGGER.warning("Не вдалося застосувати міграцію PostgreSQL. Перевірте права ролі та схему.")
+
+    async def _migrate_policy(self) -> None:
+        # Нові ключі не змінюють версію схеми: попередній add-on може працювати з тією ж БД.
+        async with self.acquire() as connection:
+            await connection.execute("""
+                WITH migrated AS (
+                    INSERT INTO settings (key, value)
+                    SELECT 'policy_revision', '0'::jsonb
+                    WHERE EXISTS (
+                        SELECT FROM settings WHERE key = 'discovery' AND value ? 'min_real_discount'
+                    )
+                    ON CONFLICT (key) DO NOTHING RETURNING key
+                )
+                INSERT INTO settings (key, value)
+                SELECT 'policy.min_real_discount', value->'min_real_discount'
+                FROM settings, migrated WHERE settings.key = 'discovery'
+                ON CONFLICT (key) DO NOTHING
+                """)
 
     def _mark_unavailable(self) -> None:
         self.state = "unavailable"
@@ -780,14 +800,19 @@ class Database:
             rows = await connection.fetch("""
                 SELECT w.id, w.title, w.candidate_unit, ARRAY(
                     SELECT wp.product_key FROM watch_products wp WHERE wp.watch_id = w.id AND wp.role = 'excluded'
-                ), w.candidate_revision, array_agg(due.chain)
+                ), w.candidate_revision, array_agg(due.chain), ARRAY(
+                    SELECT DISTINCT p.chain FROM watch_products wp JOIN products p USING (product_key)
+                    JOIN store_selection ss ON ss.chain = p.chain
+                    JOIN stores s ON s.chain = ss.chain AND s.store_id = ss.store_id
+                    WHERE wp.watch_id = w.id AND wp.role = 'candidate' AND s.gone_at IS NULL
+                )
                 FROM watches w
                 CROSS JOIN unnest($1::text[], $2::timestamptz[]) AS due(chain, cutoff)
-                LEFT JOIN need_chain_checks c ON c.watch_id = w.id AND c.chain = due.chain
-                    AND c.revision = w.candidate_revision
+                LEFT JOIN settings c ON c.key = 'need_checks.' || w.id::text
+                    AND (c.value->>'revision')::int = w.candidate_revision
                 WHERE w.kind = 'need' AND NOT w.dismissed
-                  AND (coalesce(c.checked_at, w.candidates_checked_at) IS NULL
-                       OR coalesce(c.checked_at, w.candidates_checked_at) <= due.cutoff)
+                  AND coalesce(greatest((c.value->'checks'->>due.chain)::timestamptz, w.candidates_checked_at)
+                               <= due.cutoff, true)
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
                 GROUP BY w.id
                 ORDER BY w.id
@@ -812,11 +837,13 @@ class Database:
             if updated is None:
                 return
             await connection.execute("""
-                INSERT INTO need_chain_checks (watch_id, chain, revision, checked_at)
-                SELECT $1, chain, $2, $3 FROM unnest($4::text[]) AS chain
-                ON CONFLICT (watch_id, chain) DO UPDATE
-                SET revision = EXCLUDED.revision, checked_at = EXCLUDED.checked_at
-                """, watch_id, need.revision, now, checked,
+                INSERT INTO settings (key, value) VALUES ($1, $2)
+                ON CONFLICT (key) DO UPDATE SET value = CASE
+                    WHEN settings.value->'revision' = EXCLUDED.value->'revision'
+                    THEN jsonb_set(EXCLUDED.value, '{checks}', (settings.value->'checks') || (EXCLUDED.value->'checks'))
+                    ELSE EXCLUDED.value END
+                """, f"need_checks.{watch_id}", {"revision": need.revision,
+                                                 "checks": dict.fromkeys(checked, now.isoformat())},
             )
             keys = [offer.product_key for offer in offers]
             await connection.execute("""

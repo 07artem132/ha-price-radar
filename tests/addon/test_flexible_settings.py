@@ -1,11 +1,11 @@
 import asyncio
-import shutil
 from datetime import timedelta
 
 from price_radar.app.http import HttpResponse
+from price_radar.app.server import DATABASE
 
 from test_price_collection import MEGAMARKET, METRO, Catalogue, request, wait_for_scan
-from test_storage import MIGRATIONS, expect_database, health
+from test_storage import expect_database, health
 
 
 async def test_settings_sources_atomic_patch_and_restart(open_client, postgres_dsn):
@@ -59,25 +59,20 @@ async def test_settings_sources_atomic_patch_and_restart(open_client, postgres_d
     assert reset["global"]["scan_times"] == baseline["global"]["scan_times"]
 
 
-async def test_upgrade_keeps_discovery_without_replaying_old_ha_values(open_client, postgres_dsn, tmp_path):
-    migration = next(MIGRATIONS.glob("*_need_chain_checks.sql"))
-    old = [path for path in MIGRATIONS.glob("*.sql") if path.name < migration.name]
-    for path in old:
-        shutil.copy(path, tmp_path)
-    with (tmp_path / max(path.name for path in old)).open("a", encoding="utf-8") as seed:
-        seed.write("""
-            INSERT INTO settings (key, value) VALUES ('discovery', '{
-                "latitude":50.4501,"longitude":30.5234,"city_override":"Київ","radius_km":15,
-                "radius_overrides":{"metro":7},"chains":["metro"],"min_real_discount":24
-            }');
-        """)
+async def test_upgrade_keeps_discovery_without_replaying_old_ha_values(open_client, postgres_dsn):
     catalog = Catalogue()
-    client = await open_client(postgres_dsn, migrations=tmp_path, transport=catalog.transport)
+    client = await open_client(postgres_dsn, transport=catalog.transport)
     await expect_database(client, "ok")
+    version = (await health(client))["schema_version"]
+    async with client.app[DATABASE].acquire() as connection:
+        await connection.execute("INSERT INTO settings (key, value) VALUES ('discovery', $1)", {
+            "latitude": 50.4501, "longitude": 30.5234, "city_override": "Київ", "radius_km": 15,
+            "radius_overrides": {"metro": 7}, "chains": ["metro"], "min_real_discount": 24,
+        })
     await client.close()
 
     client = await open_client(postgres_dsn, transport=catalog.transport)
-    await expect_database(client, "ok")
+    await expect_database(client, "ok", version=version)
     result = await request(client, "GET", "/api/settings")
     policy = result["policy"]
     assert policy["global"]["scan_times"] == {"value": ["08:00", "18:00"], "source": "default"}
@@ -90,6 +85,15 @@ async def test_upgrade_keeps_discovery_without_replaying_old_ha_values(open_clie
         "chains": ["eva"], "min_real_discount": 30, "store_overrides": {"metro": "stale"},
     })
     assert await request(client, "GET", "/api/settings") == result
+    await request(client, "POST", "/api/settings", json={"policy": {
+        "schema_version": 1, "revision": policy["revision"], "values": {"min_real_discount": None},
+    }})
+    await client.close()
+
+    client = await open_client(postgres_dsn, transport=catalog.transport)
+    await expect_database(client, "ok", version=version)
+    effective = (await request(client, "GET", "/api/settings"))["policy"]
+    assert effective["global"]["min_real_discount"]["source"] == "default"
 
 
 async def test_schedule_moves_and_scans_only_due_chains(open_client, postgres_dsn, clock):
