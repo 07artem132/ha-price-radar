@@ -72,6 +72,7 @@ async def test_eva_store_offer_and_shipping_contract(clock):
     assert (offer.price, offer.old_price, offer.size_value, offer.size_unit, offer.unit_price) == (
         Decimal("247"), Decimal("330"), Decimal("200"), "ml", Decimal("1235"))
     assert (offer.stock, offer.stock_qty, offer.ean) == ("in_stock", Decimal("1293"), None)
+    assert (offer.sale_kind, offer.pack_count) == ("packaged", None)
     assert offer.url == "https://eva.ua/ua/pr1354171/"
     assert offer.image == "https://pwa-api.eva.ua/img/300/300/resize/1/0/1050069_1_1791195629.jpg"
     assert "NYHAIR7" in offer.conditional_offer

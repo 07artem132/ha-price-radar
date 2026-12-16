@@ -131,6 +131,7 @@ def _offer(store: Store, row: dict, seen_at: datetime, ref: str) -> Offer:
         price=normalized.price, old_price=normalized.old_price, stock=stock, stock_qty=quantity,
         seen_at=seen_at, brand=row.get("brand"), size_value=normalized.size_value, size_unit=normalized.size_unit,
         unit_price=normalized.unit_price, unit_price_unit=normalized.unit_price_unit,
+        sale_kind=normalized.sale_kind, pack_count=normalized.pack_count,
         url=f"{_SITE}/ua/pr{ref}/", image=f"https://pwa-api.eva.ua/img/300/300/resize{quote(image)}"
         if isinstance(image, str) and image.startswith("/") else None,
         category=str(row["main_category"]) if row.get("main_category") is not None else None,

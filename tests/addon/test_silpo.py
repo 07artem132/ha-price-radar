@@ -9,6 +9,7 @@ import pytest
 from price_radar.app.http import HttpClient, MemoryPauseStore, ReplayTransport
 from price_radar.app.providers import create_registry
 from price_radar.app.providers.base import ProviderError
+from price_radar.app.server import DATABASE
 
 from test_price_collection import scan, wait_for_scan
 from test_providers import replay_json, run_with_clock
@@ -63,6 +64,8 @@ async def test_branch_search_normalizes_weights_and_conditional_prices(silpo, cl
     assert (packed.price, packed.old_price) == (Decimal("214.00"), None)
     assert packed.conditional_offer == "від 2 шт — 139.00 ₴"
     assert (packed.size_value, packed.size_unit, packed.unit_price) == (100, "g", Decimal("2140.00"))
+    assert (packed.sale_kind, packed.pack_count) == ("packaged", None)
+    assert (bulk.sale_kind, bulk.pack_count) == ("weighted", None)
     assert (bulk.price, bulk.old_price, bulk.unit_price, bulk.unit_price_unit) == (399, 769, 399, "kg")
     assert (bulk.stock, bulk.stock_qty) == ("in_stock", Decimal("3.84"))
     assert "Сільпо" in caplog.text
@@ -70,6 +73,21 @@ async def test_branch_search_normalizes_weights_and_conditional_prices(silpo, cl
     responses[search_route(LOCAL, "сир", 1)] = replay_json(200, {"items": [{**products[1], "branchId": OTHER}]})
     with pytest.raises(ProviderError, match="format_changed"):
         await run_with_clock(provider.search(store, "сир", 1), clock)
+
+
+@pytest.mark.parametrize(("title", "display", "kind", "count"), [
+    ("Яйце куряче", "1 шт", "piece", 1),
+    ("Яйця курячі 10 шт", "6 шт", "packaged", 6),
+    ("Яйця курячі, упаковка 1 шт", "1 шт", "packaged", 1),
+    ("Яйця курячі, упаковка", "", "packaged", None),
+    ("Яйця курячі", "", "unknown", None),
+])
+async def test_sale_kind_requires_evidence_of_package_contents(silpo, clock, title, display, kind, count):
+    provider, store, responses = silpo
+    row = {**fixture("product"), "title": title, "ratio": "шт", "displayRatio": display}
+    responses[detail_route(LOCAL, 994247)] = replay_json(200, row)
+    offer = await run_with_clock(provider.fetch_offer(store, "994247"), clock)
+    assert (offer.sale_kind, offer.pack_count) == (kind, count)
 
 
 async def test_details_keep_zero_stock_and_product_media(silpo, clock):
@@ -144,7 +162,7 @@ async def test_scans_keep_zero_stock_price_and_do_not_reselect_after_one_empty_c
     route = detail_route(LOCAL, 994247)
     responses = {**catalog(), control(LOCAL): catalog_ready(LOCAL), control(OTHER): catalog_ready(OTHER),
                  search_route(LOCAL, "гречка", 20): replay_json(200, {"items": [row]}),
-                 route: replay_json(200, row)}
+                 route: replay_json(200, {**row, "displayRatio": "8×100г"})}
     client = await open_ready(open_client, postgres_dsn, ReplayTransport(responses), scan_times=("01:00",))
     result = await drive(clock, body(client, "POST", "/api/settings", json={
         **CENTER, "chains": ["silpo"], "radius_km": 1.1, "radius_overrides": {"silpo": 5},
@@ -161,6 +179,11 @@ async def test_scans_keep_zero_stock_price_and_do_not_reselect_after_one_empty_c
     assert history["scope_id"] == LOCAL and history["points"][0]["price"] == 164
     watched, = await body(client, "GET", "/api/watchlist")
     assert watched["best"]["stock"] == "out_of_stock"
+    # Вхід калькуляції читає кеш після HTTP-сканування, без повторного пошуку.
+    database = client.app[DATABASE]
+    stores = await database.selected_stores(["silpo"])
+    cached = (await database.plan_offers([key], stores, {"silpo": "store"}))["silpo", LOCAL, key]
+    assert (cached.sale_kind, cached.pack_count, cached.size_value, cached.size_unit) == ("packaged", 8, 800, "g")
 
     responses[route] = replay_json(404, {"code": 404, "message": "entity.not_found"})
     responses[control(LOCAL)] = replay_json(200, {"items": []})

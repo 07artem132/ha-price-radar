@@ -432,7 +432,7 @@ class Database:
         async with self._connection() as connection, connection.transaction():
             if from_mcp:
                 public = await connection.fetchrow("""
-                    SELECT p.price, p.old_price, o.unit_price, o.unit_price_unit, o.weighted,
+                    SELECT p.price, p.old_price, o.unit_price, o.unit_price_unit, o.weighted, o.sale_kind, o.pack_count,
                            o.stock, o.stock_qty, o.conditional_offer, o.promotion_ends_at
                     FROM prices p JOIN offers o ON o.product_key = p.product_key AND o.store_id = $4
                     WHERE p.product_key = $1 AND p.scope_id = $2 AND p.day = $3 AND NOT p.from_mcp
@@ -441,6 +441,7 @@ class Database:
                     offer = replace(
                         offer, price=public["price"], old_price=public["old_price"], unit_price=public["unit_price"],
                         unit_price_unit=public["unit_price_unit"], weighted=public["weighted"],
+                        sale_kind=public["sale_kind"], pack_count=public["pack_count"],
                         stock=public["stock"] if offer.stock == "unknown" else offer.stock, stock_qty=public["stock_qty"],
                         conditional_offer=offer.conditional_offer or public["conditional_offer"],
                         promotion_ends_at=offer.promotion_ends_at or public["promotion_ends_at"],
@@ -450,19 +451,21 @@ class Database:
             await connection.execute("""
                 INSERT INTO offers (
                     product_key, store_id, price, old_price, unit_price, unit_price_unit,
-                    stock, stock_qty, conditional_offer, seen_at, weighted, promotion_ends_at, card_price
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                    stock, stock_qty, conditional_offer, seen_at, weighted, promotion_ends_at, card_price,
+                    sale_kind, pack_count
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                 ON CONFLICT (product_key, store_id) DO UPDATE SET price = EXCLUDED.price,
                     old_price = EXCLUDED.old_price, unit_price = EXCLUDED.unit_price,
                     unit_price_unit = EXCLUDED.unit_price_unit, stock = EXCLUDED.stock,
                     stock_qty = EXCLUDED.stock_qty, conditional_offer = EXCLUDED.conditional_offer,
                     seen_at = EXCLUDED.seen_at, weighted = EXCLUDED.weighted,
-                    promotion_ends_at = EXCLUDED.promotion_ends_at, card_price = EXCLUDED.card_price, not_found_since = NULL
+                    promotion_ends_at = EXCLUDED.promotion_ends_at, card_price = EXCLUDED.card_price,
+                    sale_kind = EXCLUDED.sale_kind, pack_count = EXCLUDED.pack_count, not_found_since = NULL
                 WHERE offers.seen_at <= EXCLUDED.seen_at
                   AND (offers.not_found_since IS NULL OR offers.not_found_since <= EXCLUDED.seen_at)
                 """, offer.product_key, offer.store_id, offer.price, offer.old_price, offer.unit_price,
                 offer.unit_price_unit, offer.stock, offer.stock_qty, offer.conditional_offer, now, offer.weighted,
-                offer.promotion_ends_at, offer.card_price,
+                offer.promotion_ends_at, offer.card_price, offer.sale_kind, offer.pack_count,
             )
             await connection.execute("""
                 INSERT INTO prices (product_key, scope_id, day, price, old_price, seen_at, from_mcp)
@@ -1095,7 +1098,8 @@ class Database:
                        s.store_id, s.price_scope, s.pickup_mode, o.price, o.old_price, o.unit_price, o.unit_price_unit,
                        CASE WHEN o.store_id = s.store_id THEN o.stock ELSE 'unknown' END AS stock,
                        CASE WHEN o.store_id = s.store_id THEN o.stock_qty END AS stock_qty,
-                       o.conditional_offer, o.seen_at, o.weighted, o.promotion_ends_at, o.card_price
+                       o.conditional_offer, o.seen_at, o.weighted, o.promotion_ends_at, o.card_price,
+                       o.sale_kind, o.pack_count
                 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) s(chain, store_id, price_scope, pickup_mode)
                 JOIN products p ON p.chain = s.chain
                 CROSS JOIN LATERAL (

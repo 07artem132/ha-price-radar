@@ -153,6 +153,7 @@ def _offer(card: _Card, store: Store, now: datetime) -> Offer:
                  unit_price_unit=item.unit_price_unit, image=image,
                  category=card.product.get("data-category") or None,
                  weighted=weighted, card_price=card_price * 10 if card_price is not None and per_100g else card_price,
+                 sale_kind=item.sale_kind, pack_count=item.pack_count,
                  conditional_offer=f"З карткою АТБ — {card_price:.2f} ₴" if card_price is not None else None)
 
 

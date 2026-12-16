@@ -117,6 +117,7 @@ async def test_varus_search_ean_reads_grouped_variants_as_one_product():
     })
     offer, = await run_with_clock(provider.search(STORE, "4820153600164", 5), clock)
     assert (offer.product_key, offer.ean, offer.price) == ("varus:69607", "4820153600164", Decimal("46.10"))
+    assert (offer.sale_kind, offer.size_value, offer.size_unit, offer.pack_count) == ("packaged", 400, "g", None)
 
 
 async def test_varus_refresh_offer_obeys_kyiv_dates_and_keeps_conditional_price_separate():
