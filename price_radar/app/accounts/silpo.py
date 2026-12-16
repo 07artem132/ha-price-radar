@@ -6,9 +6,11 @@ from decimal import Decimal, DecimalException
 from math import isfinite
 
 from ..clock import KYIV
+from ..personal_offers import PersonalOffer
 from ..receipts import AccountItem, AccountReceipt, fiscal_receipt_key
 from .adapters import AccountFailure
 from .silpo_mcp import COUPONS, LOYALTY, OFFLINE_ORDERS, ONLINE_ORDERS, PROMOS, SilpoMcp, ToolsChanged
+from .silpo_prices import parse_personal_prices
 
 _SINCE_FIELDS = frozenset({"since"})
 
@@ -111,15 +113,10 @@ class SilpoAdapter:
         card = info.get("cardType")
         return {"amount": amount, "unit": "бали", "card": card if isinstance(card, str) else None}
 
-    async def personal_prices(self, product_ids: Sequence[str]) -> list[dict]:
+    async def personal_prices(self, product_ids: Sequence[str]) -> list[tuple[str, PersonalOffer]]:
         if not product_ids:
             return []
         tracked = set(product_ids)
-        offers = []
-        for name, kind in ((PROMOS, "personal"), (COUPONS, "coupon")):
-            result = await self._mcp.call_tool(name, {})
-            if not isinstance(result, dict) or not isinstance(items := result.get("items"), list):
-                raise AccountFailure("format_changed")
-            offers.extend({**item, "kind": kind, "auto_applied": kind == "personal" and item.get("active") is True}
-                          for item in items if isinstance(item, dict) and str(item.get("lagerId")) in tracked)
-        return offers
+        promos = parse_personal_prices(await self._mcp.call_tool(PROMOS, {}), tracked, "personal")
+        coupons = parse_personal_prices(await self._mcp.call_tool(COUPONS, {}), tracked, "coupon")
+        return promos + coupons

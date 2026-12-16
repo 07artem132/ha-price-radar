@@ -6,6 +6,7 @@ import pytest
 
 from price_radar.app.analysis import best_offer, evaluate
 from price_radar.app.messages import deal_id, messages
+from price_radar.app.personal_offers import PersonalOffer
 from price_radar.app.providers.base import Offer, Store
 
 TODAY = date(2025, 7, 1)
@@ -59,6 +60,18 @@ def test_evaluate_own_history(runs, price, old, threshold, verdict, ref, real, c
         assert not {"inflated_old_price", "overstated_discount"} & set(result.flags)
         assert "мало історії" in " ".join(result.reasons)
     assert float(result.score) == pytest.approx(score, abs=.000001)
+
+
+def test_personal_card_price_is_shown_without_changing_the_evaluation():
+    public = replace(OFFER, price=Decimal("49.90"))
+    with_card = replace(public, personal=(PersonalOffer("card", Decimal("45.90"), True, "з карткою"),))
+    points = history((60, 60, None))
+    baseline = evaluate(public, points, min_real_discount=15, today=TODAY)
+    assert evaluate(with_card, points, min_real_discount=15, today=TODAY) == baseline
+    store = Store("metro", "42", "METRO", "Київ", 50.4501, 30.5234)
+    text, parts = messages(with_card, baseline, store, chain_name="METRO", distance_km=1)
+    assert "онлайн-ціна 49.90 ₴\nДля вас: 45.90 ₴ з карткою" in text
+    assert any(part["text"] == "\nДля вас: 45.90 ₴ з карткою" for part in parts)
 
 
 def test_90_day_baseline_excludes_today_and_uses_earlier_promo_windows():
