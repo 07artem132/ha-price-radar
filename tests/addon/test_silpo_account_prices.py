@@ -26,14 +26,12 @@ OFFER_TOOLS = ("silpo_get_my_promos", "silpo_get_my_coupons")
 class PriceMcpServer:
     def __init__(self, clock):
         self.clock = clock
-        self.requests = []
         self.searches = []
         self.offers = []
         self.offer_payloads = {}
         self.items = []
 
     async def handle(self, request):
-        self.requests.append(self.clock.now())
         assert request.headers["Authorization"] == f"Bearer {TOKEN}"
         message = await request.json()
         match message["method"]:
@@ -80,14 +78,19 @@ class PriceMcpServer:
 
 
 class ProviderReplay(ReplayTransport):
-    def __init__(self, responses, mcp_base_url, session):
+    def __init__(self, responses, mcp_base_url, session, clock):
         super().__init__(responses)
         self.mcp_prefix = mcp_base_url + "/"
         self.http = AiohttpTransport(session)
+        self.clock = clock
+        self.mcp_request_starts = []
 
     async def request(self, method, url, *, headers, data=None, read_body=None):
-        transport = self.http if url.startswith(self.mcp_prefix) else super()
-        return await transport.request(method, url, headers=headers, data=data, read_body=read_body)
+        if url.startswith(self.mcp_prefix):
+            # Міряємо інтервал між відправленнями, не між отриманнями на сервері.
+            self.mcp_request_starts.append(self.clock.now())
+            return await self.http.request(method, url, headers=headers, data=data, read_body=read_body)
+        return await super().request(method, url, headers=headers, data=data, read_body=read_body)
 
 
 async def wait_for_scan(client, previous=None):
@@ -97,9 +100,10 @@ async def wait_for_scan(client, previous=None):
 
 
 class PriceScan:
-    def __init__(self, clock, mcp, responses, row, start):
+    def __init__(self, clock, mcp, replay, responses, row, start):
         self.clock = clock
         self.mcp = mcp
+        self.replay = replay
         self.responses = responses
         self.row = row
         self.start = start
@@ -161,7 +165,7 @@ async def prices(open_client, postgres_dsn, clock, tmp_path):
                  search_route(LOCAL, "гречка", 20): replay_json(200, {"items": [row]})}
     async with TestServer(app) as server, ClientSession() as session:
         base = str(server.make_url("/")).rstrip("/")
-        replay = ProviderReplay(responses, base, session)
+        replay = ProviderReplay(responses, base, session, clock)
 
         async def start():
             client = await open_client(postgres_dsn, transport=replay, scan_times=("01:00",), data_dir=tmp_path,
@@ -170,7 +174,7 @@ async def prices(open_client, postgres_dsn, clock, tmp_path):
                 await client.app[DATABASE].wait_ready()
             return client
 
-        scenario = PriceScan(clock, mcp, responses, row, start)
+        scenario = PriceScan(clock, mcp, replay, responses, row, start)
         scenario.client = await start()
         settings = await drive(clock, body(scenario.client, "POST", "/api/settings", json={
             **CENTER, "chains": ["silpo"], "store_overrides": {"silpo": LOCAL},
@@ -213,7 +217,7 @@ async def test_provider_failure_marks_usable_mcp_source(prices, status):
     prices.provider(status, price=None)
     prices.mcp.items = [prices.mcp.matching(basePrice=64.90, price=19.90, available=True)]
     await prices.scan()
-    assert await prices.history() == [64.90], (await prices.diagnostics(), len(prices.mcp.requests))
+    assert await prices.history() == [64.90], (await prices.diagnostics(), len(prices.replay.mcp_request_starts))
     assert (await prices.diagnostics())["source"] == "mcp"
 
 
@@ -336,16 +340,17 @@ async def test_price_budget_survives_restart_and_reopens_at_kyiv_midnight(prices
             prices.clock.today(),
         )
     await prices.scan()
-    requests = list(prices.mcp.requests)
+    starts = list(prices.replay.mcp_request_starts)
     searches = list(prices.mcp.searches)
-    assert (len(requests), len(searches)) == (4, 1)
-    assert all(b - a >= timedelta(seconds=1) for a, b in zip(requests, requests[1:]))
+    assert (len(starts), len(searches)) == (4, 1)
+    for previous, current in zip(starts, starts[1:]):
+        assert current - previous >= timedelta(seconds=1), starts
     assert await prices.history() == [64.90]
 
     await prices.restart()
     prices.mcp.items = [prices.mcp.matching(basePrice=80)]
     await prices.scan()
-    assert prices.mcp.requests == requests
+    assert prices.replay.mcp_request_starts == starts
     assert await prices.history() == [64.90]
 
     async def sync_bonuses():
