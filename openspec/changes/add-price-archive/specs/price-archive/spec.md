@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Довідкові ціни окремо від власної історії
-Add-on SHALL зберігати ціни сторонніх джерел у таблиці `reference_prices` з ключем (`source`, `chain`, `gtin`, `day`), де `source` — `minfin`, `pereplata` або `file:<назва>`, `gtin` — GTIN-13 після нормалізації EAN, `day` — день за Europe/Kyiv. Кожна точка SHALL мати `price`, `old_price` (null, якщо джерело його не дає), `promo` (`yes`, `no` або `unknown`), `promo_until` (null), `region` (місто або null, якщо невідомо), `source_url` і `fetched_at`. Повторна точка того самого ключа SHALL перезаписувати збережену, лише якщо її `fetched_at` не старіший. Точки старші за 180 днів SHALL видалятися щоденним очищенням. Add-on MUST NOT заповнювати пропущені дні й MUST NOT відтворювати минулі ціни за строками акцій чи перекресленою ціною.
+Add-on SHALL зберігати ціни сторонніх джерел у таблиці `reference_prices` з ключем (`source`, `chain`, `gtin`, `day`), де `source` — `minfin`, `pereplata` або `file:<назва>`, `gtin` — GTIN-13 після нормалізації EAN (`normalize.gtin13`: 13 цифр як є, 14 цифр з провідними нулями — останні 13, 12-цифровий UPC-A — з провідним нулем; інші довжини не зіставляються), `day` — день за Europe/Kyiv. Кожна точка SHALL мати `price`, `old_price` (null, якщо джерело його не дає), `promo` (`yes`, `no` або `unknown`), `promo_until` (null, якщо джерело не дає строку), `region` (місто або null, якщо невідомо), `source_url` і `fetched_at`. Повторна точка того самого ключа SHALL перезаписувати збережену, лише якщо її `fetched_at` не старіший. Точки старші за 180 днів SHALL видалятися щоденним очищенням. Add-on MUST NOT заповнювати пропущені дні й MUST NOT відтворювати минулі ціни за строками акцій чи перекресленою ціною.
 
 Товар отримує довідку за власним EAN; товар без EAN — за EAN відповідника з `product_links` тієї самої потреби чи стеження, з позначкою `via_match = true`.
 
@@ -72,17 +72,21 @@ Add-on SHALL запускати збирання довідкових джере
 - **THEN** відповідь містить `reference` з `source: "minfin"`, `chain: "metro"`, `region: null` і точками ряду
 
 ### Requirement: Експорт власного архіву
-`POST /api/archive/export` SHALL записувати у `/share/price_radar/price-radar-<YYYYMMDD-HHMM>.jsonl.gz` архів: перший рядок `{"format": "price-radar-archive", "version": 1, "schema_version": <N>, "exported_at": <ISO>}`, далі записи `type: "product"`, `type: "price"` (`product_key`, `scope_id`, `day`, `price`, `old_price`, `seen_at`) і `type: "reference"`. Відповідь SHALL містити ім'я файлу й кількості записів кожного типу.
+`POST /api/archive/export` SHALL записувати у `/share/price_radar/price-radar-<YYYYMMDD-HHMMSS>.jsonl.gz` архів (якщо файл з таким ім'ям уже є — з суфіксом `-2`, `-3`, …; наявний файл MUST NOT перезаписуватися): перший рядок `{"format": "price-radar-archive", "version": 1, "schema_version": <N>, "exported_at": <ISO>}`, далі записи `type: "product"`, `type: "price"` (`product_key`, `scope_id`, `day`, `price`, `old_price`, `seen_at`) і `type: "reference"`. Відповідь SHALL містити ім'я файлу й кількості записів кожного типу.
 
 #### Scenario: Експорт
 - **WHEN** у БД 120 товарів і 9 000 щоденних цін
 - **THEN** створено файл у `/share/price_radar/`, відповідь `{"file": "price-radar-…jsonl.gz", "products": 120, "prices": 9000, "reference": …}`
 
+#### Scenario: Два експорти за одну секунду
+- **WHEN** експорт викликано двічі в ту саму секунду
+- **THEN** створено два різні файли, перший не перезаписано
+
 ### Requirement: Імпорт архіву і довідкового CSV
 `POST /api/archive/import {"file": "<ім'я>"}` SHALL приймати лише базове ім'я файлу з `/share/price_radar/` із розширенням `.jsonl.gz` або `.csv` (інакше 400, відсутній файл — 404, імпорт уже триває — 409). Для архіву: невідомий `format` чи `version` або `schema_version` новіша за поточну → 400; товари SHALL додаватися або оновлюватися, лише якщо імпортований `last_seen` новіший; ціни SHALL записуватися за правилом «старіше спостереження не затирає свіжіше» за `seen_at`; точки старші за 180 днів SHALL пропускатися. Імпортовані ціни — власна історія тих самих `product_key` і `scope_id`. CSV із заголовком `source_name,chain,gtin,day,price,old_price,promo,region` SHALL записуватися в `reference_prices` з `source = file:<source_name>`; рядок з невідомою мережею чи невалідним GTIN потрапляє в `errors`. Повторний імпорт того самого файлу MUST NOT змінювати дані. Відповідь SHALL містити `kind` (`archive` або `reference`), `products`, `prices`, `reference`, `skipped` і `errors` (до 20 записів з номером рядка й причиною).
 
 #### Scenario: Відновлення на новому екземплярі
-- **WHEN** на свіжий радар імпортовано архів із 60 днями історії товару
+- **WHEN** на свіжий радар імпортовано архів, де товар має 60 днів історії в межах останніх 90 днів
 - **THEN** `history_days` товару ≥ 60, а його вердикт рахується без позначки «мало історії»
 
 #### Scenario: Свіжіші дані не затираються
