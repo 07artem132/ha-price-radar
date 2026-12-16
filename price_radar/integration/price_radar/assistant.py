@@ -27,18 +27,29 @@ fake — накручена знижка. Змінювальні дії вико
 У плані personal: true означає, що price вже враховує автоматичну знижку;
 public_price — публічна ціна. personal_options перелічуй як умови, не включені
 в суму; не вважай купон активованим і не активуй його самостійно.
-Для кошика відкрий site у своєму браузері, попроси користувача увійти і самостійно
-пройти перевірки людини. Не проси його передавати облікові дані. Обери самовивіз
-за pickup_hint, додай позиції за url і packs та покажи кошик із сумою. Повідом,
-якщо товару немає або ціна в кошику відрізняється від плану більш ніж на 5%.
-Не оформлюй замовлення й не оплачуй його без явного підтвердження користувача."""
+Для магазину з account = "connected" виклич prepare_cart для збереженого плану
+й покажи кошик із сумою та checkout_url: оформлення за посиланням завершує
+користувач. Якщо кошик не порожній, запитай, чи додати позиції (merge), чи
+очистити кошик і замінити їх (replace). Не обирай replace без явної згоди.
+Якщо план має кілька магазинів цієї мережі, запропонуй окремий план
+самовивозу з одного магазину.
+Вимагай явного підтвердження із сумою перед apply_bonuses; для скасування
+списання користувач має явно підтвердити суму 0.
+Для решти магазинів відкрий site у своєму браузері, попроси користувача увійти
+і самостійно пройти перевірки людини. Не проси передавати облікові дані.
+Обери самовивіз за pickup_hint, додай позиції за url і packs та покажи кошик
+із сумою. Повідом, якщо товару немає або ціна в кошику відрізняється від плану
+більш ніж на 5%.
+Не оформлюй замовлення й не оплачуй його без явного підтвердження користувача.
+Через Ціновий радар не оформлюй і не оплачуй за жодних умов."""
 _MONEY = frozenset({"price", "public_price", "old_price", "unit_price", "ref_price", "min_price_90d", "pre_promo_min",
-                    "average_price", "fee", "total", "sum", "savings"})
+                    "average_price", "fee", "total", "sum", "savings", "minimum_order"})
 _TEXT = p.All(str, p.Strip, p.Length(min=1))
 _PRODUCT_KEY = p.All(_TEXT, p.Match(r"^[^:\s]+:.+$"))
 _IDENTIFIERS = {p.Optional("query"): _TEXT, p.Optional("product_key"): _PRODUCT_KEY}
 _WATCH_ID = p.All(int, p.Range(min=1))
 _NUMBER = p.Any(int, float)
+_CHAIN = p.All(_TEXT, p.Match(r"^[a-z][a-z0-9_-]*$"))
 _VERDICTS = ("great", "good", "normal", "fake")
 _READ_ONLY = llm.ToolAnnotations(read_only=True, destructive=False, idempotent=True)
 
@@ -132,6 +143,14 @@ class RadarAPI(llm.API):
                   }], p.Length(min=1)), p.Optional("mode"): p.Any("cheapest", "deals_first"),
                    p.Optional("max_stores"): _WATCH_ID,
                    p.Optional("max_distance_km"): p.All(_NUMBER, p.Range(min=0))}, self._plan),
+            _Tool("view_cart", "Показати поточний кошик акаунта мережі.",
+                  {p.Required("chain"): _CHAIN}, self._client.async_view_cart),
+            _Tool("prepare_cart", "Додати позиції плану в кошик самовивозу; потрібне підтвердження.",
+                  {p.Required("plan_id"): _TEXT, p.Required("chain"): _CHAIN,
+                   p.Optional("mode"): p.Any("merge", "replace")}, self._prepare_cart, destructive),
+            _Tool("apply_bonuses", "Застосувати бонуси в кошику (0 скасовує); підтвердьте суму. Без оформлення.",
+                  {p.Required("chain"): _CHAIN, p.Required("amount"): p.All(_NUMBER, p.Range(min=0))},
+                  self._client.async_apply_bonuses, llm.ToolAnnotations(destructive=False)),
             _Tool("add_watch", "Додати стеження за назвою потреби або ключем товару; потрібне підтвердження.",
                   _IDENTIFIERS, self._add_watch, llm.ToolAnnotations(destructive=False, idempotent=True)),
             _Tool("remove_watch", "Видалити стеження за його номером; потрібне підтвердження.",
@@ -208,6 +227,12 @@ class RadarAPI(llm.API):
         for item in items:
             _identifier(item)
         return await self._client.async_plan(items, criteria)
+
+    async def _prepare_cart(self, plan_id: str, chain: str, mode: str | None = None) -> dict:
+        result = await self._client.async_prepare_cart(chain, plan_id, mode)
+        if result.get("error") == "cart_not_empty":
+            return {**result, "message": "Запитайте користувача: додати до кошика (merge) чи замінити його (replace)?"}
+        return result
 
     async def _find_watch(self, watch_id: int) -> dict:
         for watch in await self._client.async_watchlist():
