@@ -1,6 +1,8 @@
 import asyncio
+import json
 import shutil
 from datetime import timedelta
+from pathlib import Path
 
 from price_radar.app.http import HttpResponse
 
@@ -57,6 +59,40 @@ async def test_settings_sources_atomic_patch_and_restart(open_client, postgres_d
     assert inherited["chains"]["metro"]["scan_times"] == policy["global"]["scan_times"]
     reset = (await write({"scan_times": None}, inherited["revision"]))["policy"]
     assert reset["global"]["scan_times"] == baseline["global"]["scan_times"]
+
+
+async def test_live_policy_golden_and_atomic_analysis_bounds(open_client, postgres_dsn):
+    golden = json.loads((Path(__file__).parents[1] / "fixtures/api/settings-policy.json").read_text(encoding="utf-8"))
+    expected = golden["policy"]
+    client = await open_client(postgres_dsn, transport=Catalogue().transport, scan_times=("09:00", "21:00"))
+    await expect_database(client, "ok")
+
+    async def write(values, revision, status=200):
+        return await request(client, "POST", "/api/settings", status=status, json={
+            "policy": {"schema_version": expected["schema_version"], "revision": revision, "values": values},
+        })
+
+    updated = (await write(expected["values"], 0))["policy"]
+    assert {key: updated[key] for key in ("revision", "schema_version", "values")} == {
+        key: expected[key] for key in ("revision", "schema_version", "values")
+    }
+    assert {key: updated["global"][key] for key in expected["global"]} == expected["global"]
+    for chain, effective in expected["chains"].items():
+        assert {key: updated["chains"][chain][key] for key in effective} == effective
+
+    for key, invalid in (("need_match_interval_days", 6), ("need_match_interval_days", 7.5),
+                         ("need_candidate_limit_overrides", {"metro": 6}), ("need_candidate_limit", True),
+                         ("min_real_discount_overrides", {"metro": -1}), ("min_real_discount", 101),
+                         ("plan_mode", "unsupported"), ("plan_max_stores", 4), ("plan_max_distance_km", -1),
+                         ("plan_store_penalty_uah", 1001), ("plan_deals_premium_pct", 101),
+                         ("plan_max_overbuy_ratio", 0.9)):
+        assert (await write({"scan_times": ["11:00"], key: invalid}, updated["revision"], 400))["field"] == key
+    assert (await request(client, "GET", "/api/settings"))["policy"] == updated
+
+    unlimited = (await write({"plan_max_distance_km": "unlimited"}, updated["revision"]))["policy"]
+    assert unlimited["global"]["plan_max_distance_km"] == {"value": None, "source": "ha_global"}
+    removed = (await write({"plan_max_distance_km": None}, unlimited["revision"]))["policy"]
+    assert removed["global"]["plan_max_distance_km"] == updated["global"]["plan_max_distance_km"]
 
 
 async def test_upgrade_keeps_discovery_without_replaying_old_ha_values(open_client, postgres_dsn, tmp_path):

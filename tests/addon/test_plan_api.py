@@ -53,6 +53,36 @@ async def test_plan_checks_atb_stock_and_survives_restart(open_client, postgres_
         assert await body(client, "GET", unknown, status=404) == error
 
 
+async def test_policy_plan_distance_and_explicit_no_limit(open_client, postgres_dsn, clock):
+    _, _, routes, _ = atb.replay(clock)
+    client = await open_ready(open_client, postgres_dsn, ReplayTransport(routes), scan_times=("01:00",))
+    await drive(clock, body(client, "POST", "/api/settings", json={
+        **CENTER, "latitude": 50.46, "chains": ["atb"], "store_overrides": {"atb": "1262"},
+    }))
+    last = await wait_for_scan(client)
+    await watch(client, clock, ATB_KEY, "молоко")
+    await rescan(client, clock, last)
+    api = "/api/settings"
+    policy = (await body(client, "GET", api))["policy"]
+    params = {"items": [{"product_key": ATB_KEY, "amount": 2}]}
+    old = await drive(clock, body(client, "POST", "/api/plan", json=params))
+    assert old["total"] == 139
+
+    updated = (await body(client, "POST", api, json={"policy": {
+        "schema_version": 1, "revision": policy["revision"], "values": {
+            "plan_max_distance_km": 0, "plan_max_stores": 1, "plan_mode": "deals_first",
+        },
+    }}))["policy"]
+    assert updated["global"]["plan_max_distance_km"] == {"value": 0, "source": "ha_global"}
+    current = await body(client, "POST", "/api/plan", json=params)
+    assert not current["stores"] and current["unavailable"]
+    override = await drive(clock, body(client, "POST", "/api/plan", json={
+        **params, "criteria": {"max_distance_km": None, "mode": "cheapest", "max_stores": 9},
+    }))
+    assert override["total"] == 139
+    assert await body(client, "GET", f"/api/plan/{old['plan_id']}") == old
+
+
 async def test_card_price_changes_store_selection_without_changing_public_evaluation(open_client, postgres_dsn,
                                                                                         clock, tmp_path):
     _, _, routes, stock_url = atb.replay(clock)

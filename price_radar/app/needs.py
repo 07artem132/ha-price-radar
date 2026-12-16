@@ -3,7 +3,7 @@
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from decimal import Decimal
 from pathlib import Path
 
@@ -17,7 +17,7 @@ _APOSTROPHES = str.maketrans("", "", "'’‘ʼ`")
 _STOP_WORDS = frozenset({"і", "й", "та", "з", "зі", "із", "в", "у", "для", "на"})
 _DICTIONARY = json.loads((Path(__file__).with_name("data") / "stems.json").read_text(encoding="utf-8"))
 _STEMS = {word: (entry["stem"], tuple(entry.get("exclude", ()))) for word, entry in _DICTIONARY.items()}
-_LIMIT_PER_CHAIN = 5
+DEFAULT_NEED_CANDIDATE_LIMIT = 5
 
 
 def _words(text: str) -> list[str]:
@@ -64,7 +64,8 @@ class NeedQuery:
 
     def select(self, offers: Iterable[Offer], excluded: Collection[str], *,
                habitual: Callable[[str, str | None], bool] | None = None,
-               preferred_unit: str | None = None) -> tuple[str | None, list[Offer]]:
+               preferred_unit: str | None = None,
+               limits: Mapping[str, int] | None = None) -> tuple[str | None, list[Offer]]:
         eligible = {}
         for offer in offers:
             if (offer.unit_price is not None and offer.unit_price_unit is not None
@@ -78,7 +79,8 @@ class NeedQuery:
         selected = []
         for offer in sorted((offer for offer in eligible.values() if offer.unit_price_unit == unit),
                             key=lambda offer: (offer.unit_price, offer.product_key)):
-            if counts[offer.chain] < _LIMIT_PER_CHAIN:
+            limit = DEFAULT_NEED_CANDIDATE_LIMIT if limits is None else limits[offer.chain]
+            if counts[offer.chain] < limit:
                 selected.append(offer)
                 counts[offer.chain] += 1
             elif habitual is not None and habitual(offer.title, offer.brand):
