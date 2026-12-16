@@ -11,8 +11,12 @@
     li { margin: .75rem 0; }
     button { margin-inline-start: .65rem; font: inherit; }
     button[aria-pressed="true"] { font-weight: bold; }
-    #recipes-filter, #recipe-query { max-width: 100%; font: inherit; }
+    #recipes-filter, #recipe-query, #recipe-url { max-width: 100%; font: inherit; }
     #recipe-sources label { display: block; }
+    #recipes-list, .recipe-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem; padding: 0; list-style: none; }
+    .recipe-card { border: 1px solid currentColor; border-radius: .6rem; padding: .8rem; overflow-wrap: anywhere; }
+    .recipe-card > h4 { margin: 0 0 .4rem; }
+    .recipe-art { display: block; width: min(100%, 12rem); height: auto; margin: .6rem 0; }
     canvas { display: block; max-width: 100%; height: auto; background: white; touch-action: none; }
     #browser { position: relative; }
     #keyboard { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
@@ -49,6 +53,18 @@
         <p id="recipes-status" role="status"></p>
         <ul id="recipes-list"></ul>
         <button id="recipes-retry" type="button" hidden>Спробувати ще раз</button>
+      </section>
+      <form id="recipe-paste" aria-labelledby="recipe-paste-title" autocomplete="off" hidden>
+        <h3 id="recipe-paste-title">Імпортувати рецепт</h3>
+        <label for="recipe-url">HTTPS-адреса сторінки рецепта</label>
+        <input id="recipe-url" type="url" maxlength="2048" required>
+        <button type="submit">Переглянути рецепт</button>
+      </form>
+      <p id="recipe-import-status" role="status"></p>
+      <section id="recipe-preview" aria-labelledby="recipe-preview-title" hidden>
+        <h3 id="recipe-preview-title">Попередній перегляд</h3>
+        <div id="recipe-preview-content"></div>
+        <button id="recipe-preview-close" type="button">Закрити перегляд</button>
       </section>
       <form id="recipe-search" aria-labelledby="recipe-search-title" autocomplete="off" hidden>
         <h3 id="recipe-search-title">Шукати на сайтах</h3>

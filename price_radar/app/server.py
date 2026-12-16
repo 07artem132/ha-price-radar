@@ -680,7 +680,7 @@ def create_app(
                                       recipe_transport=recipe_transport)
         network = app[RECIPE_NETWORK] = RecipeNetwork(http, clock, database)
         sitemaps = app[SITEMAP_JOBS] = SitemapJobs(network, clock, database, recipe_settings)
-        app[RECIPE_SEARCH] = RecipeSearch(network, recipe_settings, clock, sitemaps)
+        app[RECIPE_SEARCH] = RecipeSearch(network, recipe_settings, clock, sitemaps, database)
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
         registry = create_registry(http, clock, product_codes=database)
         addon_values = {SCAN_TIMES.key: sorted(set(scan_times))} if scan_times else {}
@@ -733,6 +733,7 @@ def create_app(
         try:
             yield
         finally:
+            await app[RECIPE_SEARCH].library.close()
             await app[SITEMAP_JOBS].close()
             await app[RECIPE_NETWORK].close()
 

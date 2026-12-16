@@ -202,8 +202,247 @@ const searchStatus = document.querySelector("#recipe-search-status");
 const searchResults = document.querySelector("#recipe-results");
 let searchRequest = null;
 let loadingSources = false;
+let sourceRevisions = new Map();
 let savedRecipes = null;
 let loadingRecipes = false;
+let refreshRecipes = false;
+const recipePaste = document.querySelector("#recipe-paste");
+const recipeUrl = document.querySelector("#recipe-url");
+const recipePreview = document.querySelector("#recipe-preview");
+const previewContent = document.querySelector("#recipe-preview-content");
+const importStatus = document.querySelector("#recipe-import-status");
+let importRequest = null;
+let activePreview = null;
+
+function recipeElement(tag, text) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function recipeButton(text, action) {
+  const control = recipeElement("button", text);
+  control.type = "button";
+  control.addEventListener("click", action);
+  return control;
+}
+
+function recipeLink(text, url) {
+  const link = recipeElement("a", text);
+  link.href = url;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  return link;
+}
+
+function recipeArt() {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "recipe-art");
+  svg.setAttribute("viewBox", "0 0 160 120");
+  svg.setAttribute("aria-hidden", "true");
+  const plate = document.createElementNS(svg.namespaceURI, "circle");
+  plate.setAttribute("cx", "80");
+  plate.setAttribute("cy", "60");
+  plate.setAttribute("r", "39");
+  plate.setAttribute("fill", "none");
+  plate.setAttribute("stroke", "currentColor");
+  plate.setAttribute("stroke-width", "2");
+  const cutlery = document.createElementNS(svg.namespaceURI, "path");
+  cutlery.setAttribute("d", "M80 30a30 30 0 1 0 30 30 M16 34v17q0 9 8 9t8-9V34M24 34v54m112-54q-12 9-12 28h12v26m0-26V34");
+  cutlery.setAttribute("fill", "none");
+  cutlery.setAttribute("stroke", "currentColor");
+  cutlery.setAttribute("stroke-width", "2");
+  svg.append(plate, cutlery);
+  return svg;
+}
+
+function recipeData(row) {
+  const out = document.createDocumentFragment();
+  if (row.servings !== null && row.servings !== undefined) out.append(recipeElement("p", `Порції: ${row.servings}`));
+  const timeLabels = {total: "Загальний час", prep: "Підготовка", cook: "Приготування"};
+  for (const {kind, seconds} of row.times ?? []) {
+    const secondsLeft = Number(seconds);
+    const time = secondsLeft >= 60
+      ? `${Math.floor(secondsLeft / 60).toLocaleString("uk")} хв${secondsLeft % 60 ? ` ${(secondsLeft % 60).toLocaleString("uk")} с` : ""}`
+      : `${secondsLeft.toLocaleString("uk", {maximumFractionDigits: 9})} с`;
+    out.append(recipeElement("p", `${timeLabels[kind]}: ${time}`));
+  }
+  if (row.ingredients) {
+    out.append(recipeElement("h5", "Складники"));
+    const list = recipeElement("ol");
+    for (const {raw} of row.ingredients) list.append(recipeElement("li", raw));
+    out.append(list);
+  }
+  return out;
+}
+
+function recipeCard(row, photoPath) {
+  const card = recipeElement("li");
+  card.className = "recipe-card";
+  const origin = recipeElement("p");
+  origin.append("Джерело: ", recipeLink(row.site_name, row.source_url));
+  card.append(recipeElement("h4", row.title), origin, recipeArt(), recipeData(row));
+  if (row.photo_url) {
+    const photo = recipeElement("p");
+    photo.append(recipeLink("Відкрити фото на зовнішньому сайті", photoPath ?? `recipes/${row.id}/photo`));
+    card.append(photo);
+  }
+  return card;
+}
+
+async function recipeResponse(path, payload, signal) {
+  const options = payload === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload),
+  };
+  const response = await fetch(path, {...options, signal, cache: "no-store"});
+  const data = response.status === 204 ? null : await response.json().catch(() => null);
+  if (!response.ok) {
+    if (response.status === 403) {
+      disableRecipes();
+      void loadRecipeSources();
+    }
+    const until = data?.until ? ` до ${new Date(data.until).toLocaleString("uk")}` : "";
+    throw Object.assign(new Error(`${data?.message ?? "Не вдалося виконати дію з рецептом"}${until}.`), {data});
+  }
+  return data;
+}
+
+async function openRecipeDetails(row, details, control) {
+  control.disabled = true;
+  try {
+    const recipe = await recipeResponse(`recipes/${row.id}`);
+    const close = () => {
+      details.replaceChildren();
+      control.hidden = false;
+      control.focus();
+    };
+    const remove = recipeButton("Видалити рецепт…", () => {
+      remove.hidden = true;
+      const prompt = recipeElement("p", "Видалити цей рецепт із бібліотеки?");
+      const cancel = recipeButton("Скасувати", () => {
+        prompt.remove();
+        remove.hidden = false;
+        remove.focus();
+      });
+      const confirm = recipeButton("Так, видалити", async () => {
+        confirm.disabled = cancel.disabled = true;
+        try {
+          await recipeResponse(`recipes/${recipe.id}/delete`, {revision: recipe.revision, confirm: true});
+          await loadRecipes();
+          recipeStatus.textContent = "Рецепт видалено.";
+        } catch (error) {
+          if (error.data?.current) {
+            details.replaceChildren();
+            await openRecipeDetails(row, details, control);
+          } else {
+            confirm.disabled = cancel.disabled = false;
+          }
+          recipeStatus.textContent = error.message;
+        }
+      });
+      prompt.append(confirm, cancel);
+      details.append(prompt);
+      cancel.focus();
+    });
+    details.replaceChildren(recipeData({ingredients: recipe.ingredients}), remove, recipeButton("Закрити деталі", close));
+    control.hidden = true;
+    remove.focus();
+  } catch (error) {
+    recipeStatus.textContent = error.message;
+  } finally {
+    control.disabled = false;
+  }
+}
+
+function closeRecipePreview() {
+  importRequest?.abort();
+  importRequest = null;
+  activePreview = null;
+  previewContent.replaceChildren();
+  recipePreview.hidden = true;
+  recipePaste.removeAttribute("aria-busy");
+  importStatus.textContent = "";
+}
+
+function showImportChoices(panel, preview, dish, data, message) {
+  panel.replaceChildren();
+  const heading = recipeElement("p", message);
+  heading.setAttribute("role", "status");
+  panel.append(heading);
+  for (const row of data.candidates ?? (data.current ? [data.current] : [])) {
+    const choice = recipeElement("div");
+    choice.append(recipeElement("p", `Збережений запис: ${row.title} (ревізія ${row.revision})`),
+      recipeData(row),
+      recipeButton("Оновити цей запис", event =>
+        void saveRecipe(preview, dish, panel, event.currentTarget, {mode: "update", id: row.id, revision: row.revision})));
+    panel.append(choice);
+  }
+  if (data.separate) panel.append(recipeButton("Зберегти окремо", event =>
+    void saveRecipe(preview, dish, panel, event.currentTarget, {mode: "separate"})));
+}
+
+async function saveRecipe(preview, dish, panel, control, decision = {}) {
+  if (activePreview !== preview || panel.dataset.saving) return;
+  panel.dataset.saving = "true";
+  control.disabled = true;
+  try {
+    const row = await recipeResponse("recipes/import/confirm", {
+      preview_id: preview.preview_id, dish_key: dish.dish_key, ...decision,
+    });
+    if (activePreview !== preview) return;
+    panel.textContent = `Збережено: ${row.title}.`;
+    void loadRecipes();
+  } catch (error) {
+    if (activePreview !== preview) return;
+    if (error.data?.candidates || error.data?.current) {
+      showImportChoices(panel, preview, dish, error.data, error.message);
+    } else {
+      importStatus.textContent = error.message;
+      void loadRecipeSources();
+    }
+  } finally {
+    delete panel.dataset.saving;
+    control.disabled = false;
+  }
+}
+
+async function openRecipePreview(url, source = null) {
+  closeRecipePreview();
+  const controller = new AbortController();
+  importRequest = controller;
+  recipePaste.setAttribute("aria-busy", "true");
+  importStatus.textContent = "Завантаження вибраної сторінки…";
+  try {
+    const preview = await recipeResponse("recipes/import", {url}, controller.signal);
+    if (importRequest !== controller) return;
+    activePreview = preview;
+    const list = recipeElement("ul");
+    list.className = "recipe-choices";
+    for (const dish of preview.dishes) {
+      const card = recipeCard({...dish, site_name: preview.site_name, source_url: preview.source_url},
+        `recipes/import/${preview.preview_id}/${encodeURIComponent(dish.dish_key)}/photo`);
+      const panel = recipeElement("div");
+      panel.append(recipeButton("Зберегти цю страву", event =>
+        void saveRecipe(preview, dish, panel, event.currentTarget)));
+      card.append(panel);
+      list.append(card);
+    }
+    previewContent.append(list);
+    recipePreview.hidden = false;
+    document.querySelector("#recipe-preview-title").scrollIntoView({block: "nearest"});
+    importStatus.textContent = preview.issues.length ? preview.issues.join(". ") : "Виберіть страву для збереження.";
+  } catch (error) {
+    if (importRequest === controller) {
+      importStatus.textContent = error.message;
+      if (!source) void loadRecipeSources();
+    }
+  } finally {
+    if (importRequest === controller) {
+      importRequest = null;
+      recipePaste.removeAttribute("aria-busy");
+    }
+  }
+}
 
 function filterRecipes() {
   if (savedRecipes === null) return;
@@ -218,7 +457,10 @@ function filterRecipes() {
 }
 
 async function loadRecipes() {
-  if (loadingRecipes) return;
+  if (loadingRecipes) {
+    refreshRecipes = true;
+    return;
+  }
   loadingRecipes = true;
   savedRecipes = null;
   recipeRetry.hidden = true;
@@ -233,16 +475,13 @@ async function loadRecipes() {
     if (!response.ok) throw new Error();
     const rows = await response.json();
     if (recipeLibrary.hidden) return;
-    savedRecipes = rows.map(({title, site_name, source_url}) => {
-      const item = document.createElement("li");
-      const source = document.createElement("a");
-      source.href = source_url;
-      source.target = "_blank";
-      source.rel = "noreferrer";
-      source.textContent = site_name;
-      item.append(`${title} — `, source);
+    savedRecipes = rows.map(row => {
+      const item = recipeCard(row);
+      const details = recipeElement("div");
+      const control = recipeButton("Деталі", () => void openRecipeDetails(row, details, control));
+      item.append(control, details);
       recipeList.append(item);
-      return [item, `${title}\n${site_name}`.toLocaleLowerCase("uk")];
+      return [item, `${row.title}\n${row.site_name}`.toLocaleLowerCase("uk")];
     });
     filterRecipes();
   } catch {
@@ -250,6 +489,10 @@ async function loadRecipes() {
     recipeRetry.hidden = false;
   } finally {
     loadingRecipes = false;
+    if (refreshRecipes) {
+      refreshRecipes = false;
+      if (!recipeLibrary.hidden) void loadRecipes();
+    }
   }
 }
 
@@ -265,8 +508,12 @@ function disableRecipes() {
   recipeAvailability.textContent = "Рецепти вимкнено";
   recipeLibrary.hidden = true;
   recipeSearch.hidden = true;
+  recipePaste.hidden = true;
+  recipeUrl.value = "";
+  closeRecipePreview();
   recipeQuery.value = "";
   recipeSources.querySelectorAll("label").forEach(label => label.remove());
+  sourceRevisions.clear();
   savedRecipes = null;
   recipeList.replaceChildren();
   clearSearch();
@@ -288,9 +535,15 @@ async function loadRecipeSources() {
       return;
     }
     recipeLibrary.hidden = false;
-    if (savedRecipes === null) void loadRecipes();
     const selected = new Set(selectedRecipeSources());
     const active = sources.filter(source => source.enabled);
+    const revisions = new Map(active.map(site => [site.source, site.revision]));
+    const policyChanged = host => sourceRevisions.get(host) !== revisions.get(host);
+    if (savedRecipes === null || revisions.size !== sourceRevisions.size || active.some(site => policyChanged(site.source))) {
+      void loadRecipes();
+    }
+    if (activePreview && policyChanged(activePreview.source)) closeRecipePreview();
+    sourceRevisions = revisions;
     recipeSources.querySelectorAll("label").forEach(label => label.remove());
     for (const {source, name} of active) {
       const label = document.createElement("label");
@@ -301,11 +554,10 @@ async function loadRecipeSources() {
       label.append(input, ` ${name} (${source})`);
       recipeSources.append(label);
     }
-    recipeSearch.hidden = active.length === 0;
+    recipeSearch.hidden = recipePaste.hidden = active.length === 0;
     recipeAvailability.textContent = active.length ? "" : sources.length ? "Увімкніть сайт" : "Додайте сайт";
-    const enabledHosts = new Set(active.map(site => site.source));
-    if (active.length === 0 || searchRequest?.sources.some(host => !enabledHosts.has(host)) ||
-        [...searchResults.children].some(group => !enabledHosts.has(group.dataset.source))) {
+    if (active.length === 0 || searchRequest?.sources.some(host => !revisions.has(host)) ||
+        [...searchResults.children].some(group => !revisions.has(group.dataset.source))) {
       clearSearch();
     }
   } catch {
@@ -371,7 +623,7 @@ function renderSearchResults(sources) {
       link.target = "_blank";
       link.rel = "noreferrer";
       link.textContent = title;
-      item.append(link);
+      item.append(link, recipeButton("Переглянути рецепт", () => void openRecipePreview(url, source.source)));
       list.append(item);
     }
     if (list.childElementCount) group.append(list);
@@ -440,4 +692,12 @@ recipeRetry.addEventListener("click", () => void loadRecipes());
 window.addEventListener("focus", () => {
   if (!recipeSection.hidden) void loadRecipeSources();
 });
-window.addEventListener("pagehide", clearSearch);
+recipePaste.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!recipePaste.hidden) void openRecipePreview(recipeUrl.value.trim());
+});
+document.querySelector("#recipe-preview-close").addEventListener("click", closeRecipePreview);
+window.addEventListener("pagehide", () => {
+  clearSearch();
+  closeRecipePreview();
+});
