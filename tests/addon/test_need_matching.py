@@ -366,7 +366,7 @@ async def test_habitual_candidate_beyond_configured_limit_keeps_its_own_deal(ope
         "policy": {"schema_version": 1, "revision": 0, "values": {"need_candidate_limit": 1}},
     }))
     last = await wait_for_scan(client)
-    await request(client, "GET", "/api/search", params={"q": "молоко"})
+    await drive(clock, request(client, "GET", "/api/search", params={"q": "молоко"}))
     seeds = [await request(client, "POST", WATCHLIST, json={"product_key": f"metro:{item['ean']}"})
              for item in (cheapest, regular)]
     details(cheapest, 10000)
