@@ -12,6 +12,7 @@ from .providers.base import Offer
 
 _WORDS = re.compile(r"[^\W_]+")
 _PERCENT = re.compile(r"(?<![\d.,])([0-9]+(?:[.,][0-9]+)?)\s*%")
+PRODUCT_REQUIREMENT = re.compile(r"\bбез\s+(?:алкоголю|глютену|лактози|солі|цукру)\b", re.I)
 _TODO_AMOUNT = re.compile(r"(?<!\S)(?:[xх×]\s*\d+|\d+(?:[.,]\d+)?\s*(?:шт\.?|кг|г|мл|л))(?!\S)")
 _APOSTROPHES = str.maketrans("", "", "'’‘ʼ`")
 _STOP_WORDS = frozenset({"і", "й", "та", "з", "зі", "із", "в", "у", "для", "на"})
@@ -34,6 +35,7 @@ class NeedQuery:
         words = [word for word in _words(self.title) if word not in _STOP_WORDS]
         self.normalized = " ".join(words)
         self._percentages = frozenset(_percentages(self.title))
+        self._requirements = frozenset(PRODUCT_REQUIREMENT.findall(self.title.casefold()))
         self._package = package_size(self.title)
         text = _PERCENT.sub(" ", self.title) if self._percentages else self.title
         if self._package[0] is not None:
@@ -49,6 +51,10 @@ class NeedQuery:
 
     def matches(self, title: str, *, package: tuple[Decimal | None, str | None] | None = None) -> bool:
         if self._percentages and not self._percentages.issubset(_percentages(title)):
+            return False
+        if self._requirements and not self._requirements.issubset(
+            " ".join(phrase.split()) for phrase in PRODUCT_REQUIREMENT.findall(title.casefold())
+        ):
             return False
         if self._package[0] is not None and self._package != (package_size(title) if package is None else package):
             return False

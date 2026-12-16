@@ -111,6 +111,14 @@ def create_panel(
         except RecipeLibraryError as exc:
             return library_error(exc)
 
+    async def change_ingredient_query(request: web.Request) -> web.Response:
+        try:
+            recipe = await library().change_query(request.match_info["id"], request.match_info["ingredient_id"],
+                                                  await recipe_json(request))
+            return web.json_response(recipe)
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
     async def delete_recipe(request: web.Request) -> web.Response:
         try:
             await library().delete(request.match_info["id"], await recipe_json(request))
@@ -288,6 +296,7 @@ def create_panel(
         web.post(f"{_RECIPES_PATH}/import/confirm", confirm_recipe),
         web.get(f"{_RECIPES_PATH}/import/{{preview_id}}/{{dish_key}}/photo", recipe_photo, allow_head=False),
         web.get(f"{_RECIPES_PATH}/{{id}}", recipe_details),
+        web.post(f"{_RECIPES_PATH}/{{id}}/ingredients/{{ingredient_id}}/correspondence", change_ingredient_query),
         web.post(f"{_RECIPES_PATH}/{{id}}/delete", delete_recipe),
         web.get(f"{_RECIPES_PATH}/{{id}}/photo", recipe_photo, allow_head=False),
         web.get("/api/accounts", accounts),

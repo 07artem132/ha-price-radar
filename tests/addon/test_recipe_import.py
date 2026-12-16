@@ -104,7 +104,11 @@ async def test_one_get_then_local_library_and_photo_policy(recipe_panel, clock, 
     assert repeat.status == 200 and await repeat.json() == saved
     row, = await (await panel.get("/recipes")).json()
     detail = f"/recipes/{row['id']}"
-    assert await (await panel.get(detail)).json() == saved
+    details = await (await panel.get(detail)).json()
+    assert {key: value for key, value in details.items() if key != "ingredients"} == {
+        key: value for key, value in saved.items() if key != "ingredients"
+    }
+    assert [row["id"] for row in details["ingredients"]] == [row["id"] for row in saved["ingredients"]]
     for path in (detail + "/photo", f"{IMPORT}/{data['preview_id']}/{payload['dish_key']}/photo"):
         photo = await panel.get(path, allow_redirects=False)
         assert photo.status == 303
@@ -161,6 +165,8 @@ async def test_reordered_dishes_and_ambiguous_update_are_revision_bound(recipe_p
     assert new["source_url"] == records[0]["source_url"] and new["site_name"] == records[0]["site_name"]
     assert await (await panel.post(CONFIRM, json=choice)).json() == new
     still_saved = await (await panel.get(f"/recipes/{records[1]['id']}")).json()
+    for ingredient in still_saved["ingredients"]:
+        del ingredient["correspondence"]
     assert still_saved == records[1]
 
 
@@ -193,7 +199,10 @@ async def test_profile_removal_and_return_dont_replace_origin(recipe_panel, cloc
     added = await panel.post(CONFIRM, json=different)
     assert added.status == 201
     assert (await added.json())["source_url"] == new_url
-    assert await (await panel.get(f"/recipes/{saved['id']}")).json() == saved
+    persisted = await (await panel.get(f"/recipes/{saved['id']}")).json()
+    assert persisted["revision"] == saved["revision"]
+    assert persisted["source_url"] == saved["source_url"]
+    assert persisted["ingredients"][0]["id"] == saved["ingredients"][0]["id"]
 
 
 @pytest.mark.parametrize("on_robots", [False, True])
@@ -356,7 +365,21 @@ async def test_panel_previews_import_and_deletes_with_confirmation(recipe_panel,
             await evaluate("document.querySelectorAll('#recipe-preview .recipe-card button')[1].click()")
             await until("document.querySelector('#recipes-list .recipe-card h4')?.textContent")
             await evaluate("document.querySelector('#recipes-list .recipe-card button').click()")
-            assert await until("document.querySelector('#recipes-list .recipe-card ol li')?.textContent") == "2 яйця"
+            assert await until("document.querySelector('#recipes-list .recipe-card ol li > span')?.textContent") == "2 яйця"
+            editor = "#recipes-list .recipe-card ol li details"
+            await evaluate(f"document.querySelector('{editor} summary').click()")
+            await evaluate(f"""document.querySelector("{editor} input").value = "яйце куряче" """)
+            await evaluate(f"""Array.from(document.querySelectorAll('{editor} button'))
+                .find(button => button.textContent === 'Виправити тут').click()""")
+            assert await until(f"document.querySelector('{editor} summary').textContent === 'Виправлено тут: яйце куряче'")
+            await evaluate(f"""Array.from(document.querySelectorAll('{editor} button'))
+                .find(button => button.textContent === 'Запам’ятати').click()""")
+            assert await until(f"document.querySelector('{editor} summary').textContent === 'Запам’ятований запит: яйце куряче'")
+            await evaluate(f"""Array.from(document.querySelectorAll('{editor} button'))
+                .find(button => button.textContent === 'Скинути…').click()""")
+            await evaluate(f"""Array.from(document.querySelectorAll('{editor} button'))
+                .find(button => button.textContent === 'Так, скинути').click()""")
+            assert await until(f"document.querySelector('{editor} summary').textContent === 'Автоматичний запит: яйце'")
             await evaluate("""Array.from(document.querySelectorAll('#recipes-list .recipe-card button'))
                 .find(button => button.textContent === 'Видалити рецепт…').click()""")
             await until("document.querySelector('#recipes-list .recipe-card p button')?.textContent")

@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 from .clock import Clock
 from .db import Database
 from .http import HostPaused, RecipeConnectionError
+from .recipe_correspondence import IngredientQuery
 from .recipe_ingredients import Ingredient
 from .recipe_markup import ParsedRecipe, parse_recipe_page
 from .recipe_measures import QuantityRange, normalize_ingredient_text
@@ -116,7 +117,10 @@ def _ingredient_ids(rows: list[dict], previous: list[dict] | tuple = ()) -> list
         matches = by_raw[normalize_ingredient_text(row["raw"])]
         if matches:
             old = matches.popleft()
-            result.append({**row, "id": old["id"]})
+            kept = {**row, "id": old["id"]}
+            if "query_override" in old:
+                kept["query_override"] = old["query_override"]
+            result.append(kept)
         else:
             result.append({"id": str(uuid4()), **row})
     return result
@@ -371,7 +375,11 @@ class RecipeLibrary:
                 else:
                     result["photo_url"] = _photo(row["photo_url"], profile)
         if not summary:
-            result["ingredients"] = row["ingredients"]
+            result["ingredients"] = [
+                {key: value for key, value in ingredient.items() if key != "query_override"}
+                if "query_override" in ingredient else ingredient
+                for ingredient in row["ingredients"]
+            ]
         return result
 
     async def list(self) -> list[dict]:
@@ -384,14 +392,136 @@ class RecipeLibrary:
         settings = self._enabled()
         return [self._payload(row, summary=True, settings=settings) for row in rows]
 
-    async def get(self, value: object) -> dict:
+    @staticmethod
+    def _queries(row) -> list[IngredientQuery]:
+        return [IngredientQuery.from_product(item["product"], item["clarification"], item["note"])
+                for item in row["ingredients"]]
+
+    @staticmethod
+    async def _memory(conn, keys: set[str]) -> dict:
+        if not keys:
+            return {}
+        entries = await conn.fetch("""
+            SELECT product_key, query, revision FROM recipe_query_memory WHERE product_key = ANY($1::text[])
+        """, tuple(keys))
+        return {entry["product_key"]: entry for entry in entries}
+
+    def _details(self, row, queries: list[IngredientQuery], remembered: dict,
+                 settings: "RecipeSearchSettings") -> dict:
+        result = self._payload(row, settings=settings)
+        for index, (stored, query) in enumerate(zip(row["ingredients"], queries, strict=True)):
+            entry = remembered.get(query.key)
+            if override := stored.get("query_override"):
+                text, source = override, "row"
+            elif entry and (text := entry["query"]):
+                source = "memory"
+            elif text := query.automatic:
+                source = "automatic"
+            else:
+                text, source = None, "unresolved"
+            result["ingredients"][index] = {**result["ingredients"][index], "correspondence": {
+                "query": text, "source": source, "choices": query.choices, "can_remember": query.key is not None,
+                "memory_revision": str(entry["revision"]) if entry else None,
+            }}
+        return result
+
+    async def get_many(self, values: Sequence[str]) -> list[dict]:
         self._enabled()
-        async with self._database.acquire() as conn:
-            row = await conn.fetchrow("SELECT * FROM recipes WHERE id=$1", _uuid(value))
+        ids = tuple(map(_uuid, values))
+        if not ids:
+            return []
+        async with self._database.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+            rows = {row["id"]: row for row in await conn.fetch("SELECT * FROM recipes WHERE id=ANY($1::uuid[])", ids)}
+            if len(rows) != len(set(ids)):
+                raise RecipeLibraryError(404, "Рецепт не знайдено")
+            queries = {key: self._queries(row) for key, row in rows.items()}
+            memory = await self._memory(conn, {query.key for batch in queries.values() for query in batch if query.key})
         settings = self._enabled()
-        if row is None:
-            raise RecipeLibraryError(404, "Рецепт не знайдено")
-        return self._payload(row, settings=settings)
+        return [self._details(rows[key], queries[key], memory, settings) for key in ids]
+
+    async def get(self, value: str) -> dict:
+        rows = await self.get_many((value,))
+        return rows[0]
+
+    async def ingredient_query(self, value: str, row_id: str, payload: dict) -> str | None:
+        if payload.keys() != {"revision", "memory_revision"}:
+            raise RecipeLibraryError(400, "Потрібні актуальні ревізії рецепта та запиту")
+        revision, ingredient_id = _revision(payload["revision"]), str(_uuid(row_id))
+        memory = None if payload["memory_revision"] is None else str(_uuid(payload["memory_revision"]))
+        recipe = await self.get(value)
+        ingredient = next((item for item in recipe["ingredients"] if item["id"] == ingredient_id), None)
+        if recipe["revision"] != revision or (
+            ingredient is not None and ingredient["correspondence"]["memory_revision"] != memory
+        ):
+            raise RecipeLibraryError(409, "Рецепт або запам'ятований запит змінився", current=recipe)
+        if ingredient is None:
+            raise RecipeLibraryError(404, "Складник не знайдено")
+        return ingredient["correspondence"]["query"]
+
+    async def change_query(self, value: str, row_id: str, payload: dict) -> dict:
+        self._enabled()
+        action = payload.get("action")
+        fields = {"revision", "memory_revision", "action"}
+        if action not in ("correct", "remember", "reset") or payload.keys() != (
+            fields if action == "reset" else fields | {"query"}
+        ):
+            raise RecipeLibraryError(400, "Виберіть виправлення, запам'ятовування або скидання")
+        recipe_id, ingredient_id = _uuid(value), str(_uuid(row_id))
+        revision = _revision(payload["revision"])
+        memory_revision = None if payload["memory_revision"] is None else _uuid(payload["memory_revision"])
+        async with self._database.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow("SELECT * FROM recipes WHERE id=$1 FOR UPDATE", recipe_id)
+            self._enabled()
+            if row is None:
+                raise RecipeLibraryError(404, "Рецепт не знайдено")
+            ingredients = row["ingredients"]
+            index = next((i for i, item in enumerate(ingredients) if item["id"] == ingredient_id), None)
+            queries = self._queries(row)
+            keys = {query.key for query in queries if query.key}
+            if index is not None and (key := queries[index].key) is not None:
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 1))", key)
+            memory = await self._memory(conn, keys)
+            settings = self._enabled()
+            if row["revision"] != revision:
+                raise RecipeLibraryError(409, "Рецепт вже змінився", current=self._details(row, queries, memory, settings))
+            if index is None:
+                raise RecipeLibraryError(404, "Складник не знайдено")
+            query, item = queries[index], ingredients[index]
+            entry = memory.get(query.key)
+            if memory_revision != (entry["revision"] if entry else None):
+                raise RecipeLibraryError(409, "Запам'ятований запит змінився",
+                                         current=self._details(row, queries, memory, settings))
+            if action == "remember" and query.key is None:
+                raise RecipeLibraryError(400, "Неоднозначний складник можна виправити лише в цьому рядку")
+            text = None
+            if action != "reset":
+                try:
+                    text = query.manual(payload["query"])
+                except ValueError as exc:
+                    raise RecipeLibraryError(400, str(exc)) from None
+            changed = False
+            if action == "remember" and (entry is None or entry["query"] != text) or (
+                action == "reset" and entry is not None and entry["query"] is not None
+            ):
+                memory[query.key] = await conn.fetchrow("""
+                    INSERT INTO recipe_query_memory (product_key, query, revision) VALUES ($1,$2,$3)
+                    ON CONFLICT (product_key) DO UPDATE SET query=excluded.query, revision=excluded.revision
+                    RETURNING query, revision
+                """, query.key, text, uuid4())
+                changed = True
+            override = text if action == "correct" else None
+            if item.get("query_override") != override:
+                if override is None:
+                    del item["query_override"]
+                else:
+                    item["query_override"] = override
+                changed = True
+            if changed:
+                row = await conn.fetchrow("""
+                    UPDATE recipes SET ingredients=$1, revision=revision+1 WHERE id=$2 RETURNING *
+                """, ingredients, recipe_id)
+            settings = self._enabled()
+            return self._details(row, queries, memory, settings)
 
     async def delete(self, value: object, payload: dict) -> None:
         self._enabled()

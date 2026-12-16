@@ -307,11 +307,133 @@ async function recipeResponse(path, payload, signal) {
   return data;
 }
 
+const recipeQuerySources = {
+  automatic: "Автоматичний запит", row: "Виправлено тут",
+  memory: "Запам’ятований запит", unresolved: "Потрібно уточнити товар",
+};
+
+function recipeIngredient(ingredient, recipe, update, signal) {
+  const {correspondence: match, id, raw} = ingredient;
+  const item = recipeElement("li");
+  item.append(recipeElement("span", raw));
+  const editor = recipeElement("details");
+  const headline = recipeElement("summary", match.query
+    ? `${recipeQuerySources[match.source]}: ${match.query}` : recipeQuerySources[match.source]);
+  const form = recipeElement("fieldset");
+  form.append(recipeElement("legend", `Товарний відповідник: ${raw}`));
+  const label = recipeElement("label", "Товарний запит ");
+  const input = recipeElement("input");
+  input.type = "text";
+  input.required = true;
+  input.maxLength = 150;
+  input.value = match.query ?? "";
+  label.append(input);
+  const status = recipeElement("p");
+  status.setAttribute("role", "status");
+  const path = `recipes/${recipe.id}/ingredients/${id}`;
+  const versions = {revision: recipe.revision, memory_revision: match.memory_revision};
+  async function save(action) {
+    if (action !== "reset" && !input.reportValidity()) return;
+    form.disabled = true;
+    try {
+      const next = await recipeResponse(`${path}/correspondence`, {
+        ...versions, action, ...(action === "reset" ? {} : {query: input.value}),
+      }, signal);
+      update(next, id, "Товарний відповідник оновлено.");
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.data?.current) update(error.data.current, id, error.message);
+      else status.textContent = error.message;
+    } finally {
+      form.disabled = false;
+    }
+  }
+  form.append(label);
+  if (match.choices.length) {
+    const choices = recipeElement("p", "Оберіть один відповідник: ");
+    for (const choice of match.choices) {
+      choices.append(recipeButton(choice, () => { input.value = choice; input.focus(); }));
+    }
+    form.append(choices);
+  }
+  form.append(recipeButton("Виправити тут", () => void save("correct")));
+  if (match.can_remember) form.append(recipeButton("Запам’ятати", () => void save("remember")));
+  if (match.source === "memory" || match.source === "row") {
+    const reset = recipeButton("Скинути…", () => {
+      const confirm = recipeElement("p", match.can_remember
+        ? "Скинути правку рядка та запам’ятований запит для цього продукту?"
+        : "Скинути правку цього рядка?");
+      confirm.append(recipeButton("Так, скинути", () => void save("reset")), recipeButton("Скасувати", () => {
+        confirm.remove();
+        reset.hidden = false;
+        reset.focus();
+      }));
+      reset.hidden = true;
+      reset.after(confirm);
+      confirm.querySelector("button").focus();
+    });
+    form.append(reset);
+  }
+  if (match.query) {
+    const alternatives = recipeElement("div");
+    const find = recipeButton("Варіанти з магазинів", async () => {
+      find.disabled = true;
+      alternatives.textContent = "Збираємо доступні товари…";
+      try {
+        const result = await recipeResponse(`${path}/alternatives`, versions, signal);
+        alternatives.replaceChildren();
+        if (result.message) alternatives.append(recipeElement("p", result.message));
+        const list = recipeElement("ul");
+        for (const offer of result.offers) {
+          const offerRow = recipeElement("li", `${offer.title} · ${offer.store_name} · ${
+            offer.price.toLocaleString("uk", {minimumFractionDigits: 2, maximumFractionDigits: 2})} грн `);
+          const explanation = recipeElement("div");
+          explanation.setAttribute("role", "status");
+          const compare = recipeButton("Пояснити відповідність", async () => {
+            compare.disabled = true;
+            explanation.textContent = "Перевіряємо товар…";
+            try {
+              const data = await recipeResponse("recipes/compare", {
+                product_key: offer.product_key, query: match.query, chains: result.chains,
+              }, signal);
+              const titles = data.offers.map(item => item.title);
+              explanation.textContent = titles.length
+                ? `Запиту «${match.query}» відповідає: ${[...new Set(titles)].join("; ")}.`
+                : "Чинну відповідність не підтверджено.";
+            } catch (error) {
+              if (!signal.aborted) explanation.textContent = error.message;
+            } finally {
+              compare.disabled = false;
+            }
+          });
+          offerRow.append(compare, explanation);
+          list.append(offerRow);
+        }
+        if (list.childElementCount) alternatives.append(list);
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error.data?.current) update(error.data.current, id, error.message);
+        else alternatives.textContent = error.message;
+      } finally {
+        find.disabled = false;
+      }
+    });
+    alternatives.setAttribute("aria-live", "polite");
+    form.append(find, alternatives);
+  }
+  form.append(status);
+  editor.append(headline, form);
+  item.append(editor);
+  return item;
+}
+
 async function openRecipeDetails(row, details, control) {
   control.disabled = true;
   try {
-    const recipe = await recipeResponse(`recipes/${row.id}`);
+    let recipe = await recipeResponse(`recipes/${row.id}`);
+    let requests = new AbortController();
     const close = () => {
+      requests.abort();
       details.replaceChildren();
       control.hidden = false;
       control.focus();
@@ -328,10 +450,12 @@ async function openRecipeDetails(row, details, control) {
         confirm.disabled = cancel.disabled = true;
         try {
           await recipeResponse(`recipes/${recipe.id}/delete`, {revision: recipe.revision, confirm: true});
+          requests.abort();
           await loadRecipes();
           recipeStatus.textContent = "Рецепт видалено.";
         } catch (error) {
           if (error.data?.current) {
+            requests.abort();
             details.replaceChildren();
             await openRecipeDetails(row, details, control);
           } else {
@@ -344,7 +468,30 @@ async function openRecipeDetails(row, details, control) {
       details.append(prompt);
       cancel.focus();
     });
-    details.replaceChildren(recipeData({ingredients: recipe.ingredients}), remove, recipeButton("Закрити деталі", close));
+    const title = recipeElement("h5", "Складники");
+    const ingredients = recipeElement("ol");
+    function render(openId) {
+      let opened;
+      ingredients.replaceChildren(...recipe.ingredients.map(ingredient => {
+        const item = recipeIngredient(ingredient, recipe, update, requests.signal);
+        if (ingredient.id === openId) {
+          opened = item.querySelector("details");
+          opened.open = true;
+        }
+        return item;
+      }));
+      opened?.querySelector("summary").focus();
+    }
+    function update(next, openId, message) {
+      if (!details.isConnected) return;
+      requests.abort();
+      requests = new AbortController();
+      recipe = next;
+      render(openId);
+      recipeStatus.textContent = message;
+    }
+    render();
+    details.replaceChildren(title, ingredients, remove, recipeButton("Закрити деталі", close));
     control.hidden = true;
     remove.focus();
   } catch (error) {
