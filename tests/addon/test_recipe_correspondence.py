@@ -8,12 +8,10 @@ from price_radar.app.needs import NeedQuery
 from price_radar.app.recipe_correspondence import IngredientQuery
 from price_radar.app.recipe_ingredients import parse_ingredient
 from price_radar.app.recipe_measures import canonical_product
-from price_radar.app.server import RECIPE_SEARCH
 
 import test_atb as atb
-from test_price_collection import scan, wait_for_scan
 from test_providers import replay_json
-from test_recipe_import import CONFIRM, IMPORT, PAGE, ROBOTS, URL, page, selection, settings
+from test_recipe_import import CONFIRM, IMPORT, PAGE, ROBOTS, SMACHNO, URL, page, selection, settings
 from test_recipe_inputs import card, listing
 from test_recipe_search import NOT_FOUND, finish, recipe_panel
 from test_store_discovery import CENTER, body, drive
@@ -103,10 +101,16 @@ async def test_local_edit_memory_reset_and_restart(recipe_panel, clock):
     second = conflict["current"]
     assert second["ingredients"][0]["correspondence"]["source"] == "memory"
     first = await edit(first, "correct", "сир кисломолочний 400 г")
+    original_id = first["ingredients"][0]["id"]
     assert first["ingredients"][0]["correspondence"]["source"] == "row"
+    repeat = await finish(clock, panel.post(IMPORT, json={"url": URL}))
+    saved_again = await panel.post(CONFIRM, json=selection(await repeat.json()))
+    assert saved_again.status == 200
+    assert (await saved_again.json())["revision"] == first["revision"]
     await api.close()
     api, panel, browser = await recipe_panel(replay, settings=settings)
     first, second = await get(first), await get(second)
+    assert first["ingredients"][0]["id"] == original_id
     assert "400 г" in first["ingredients"][0]["correspondence"]["query"]
     assert second["ingredients"][0]["correspondence"]["query"] == "сир кисломолочний 5%"
     other = (await get(other))["ingredients"][0]["correspondence"]
@@ -115,7 +119,7 @@ async def test_local_edit_memory_reset_and_restart(recipe_panel, clock):
     assert first["ingredients"][0]["correspondence"]["source"] == "automatic"
     assert (await get(second))["ingredients"][0]["correspondence"]["source"] == "automatic"
     assert await (await api.get("/api/watchlist")).json() == []
-    assert replay.requests == [ROBOTS, PAGE, ("GET", second_url), ("GET", third_url), ("GET", ambiguous_url)]
+    assert replay.requests == [ROBOTS, PAGE, ("GET", second_url), ("GET", third_url), ("GET", ambiguous_url), PAGE]
     assert not browser.requests
 
 
@@ -132,14 +136,28 @@ async def test_recipe_alternatives_share_checkout_snapshot_and_exclusions(recipe
         routes["GET", atb.search_url(sku)] = listing(offer)
         routes["GET", stock_url.replace("97606", sku)] = replay_json(200, [{"id": 1262}])
     replay = ReplayTransport(routes)
-    live = settings()
-    api, panel, _ = await recipe_panel(replay, settings=lambda: live)
+    api, panel, _ = await recipe_panel(replay, settings=None)
+    preferences = "/recipes/settings"
+    policy = await body(panel, "POST", preferences, json={
+        "schema_version": 1, "revision": 0,
+        "values": {"recipe_sites": [{"host": SMACHNO.source.host}], "recipe_chains": ["atb"]},
+    })
     await drive(clock, body(api, "POST", "/api/settings", json={**CENTER, "chains": ["atb"],
                                                                "store_overrides": {"atb": "1262"}}))
-    since = await wait_for_scan(api)
+
+    async def wait_scan(after=None):
+        while True:
+            state = await body(api, "GET", "/api/scan")
+            if not state["running"] and state["last_scan"] and state["last_scan"] != after:
+                return state["last_scan"]
+            await asyncio.sleep(0.005)
+
+    since = await finish(clock, wait_scan())
     query = "сир кисломолочний 5%"
     need = await body(api, "POST", "/api/watchlist", json={"kind": "need", "query": query})
-    await drive(clock, scan(api, clock, since))
+    clock.advance(timedelta(seconds=1))
+    assert await body(api, "POST", "/api/scan") == {"started": True}
+    await finish(clock, wait_scan(since))
     rejected_key = "atb:97606"
     rejection = await api.post(f"/api/watchlist/{need['id']}/reject", json={"product_key": rejected_key})
     assert rejection.status == 204, await rejection.text()
@@ -181,11 +199,14 @@ async def test_recipe_alternatives_share_checkout_snapshot_and_exclusions(recipe
             while replay.requests.count(search) == seen:
                 clock.advance(timedelta(milliseconds=25))
                 await asyncio.sleep(0.001)
-            live = settings(enabled=False)
-            api.app[RECIPE_SEARCH].settings_changed()
-            live = settings()
-            api.app[RECIPE_SEARCH].settings_changed()
+            disabled = await body(panel, "POST", preferences, json={
+                "schema_version": 1, "revision": policy["revision"], "values": {"recipes_enabled": False},
+            })
+            await body(panel, "POST", preferences, json={
+                "schema_version": 1, "revision": disabled["revision"], "values": {"recipes_enabled": None},
+            })
             assert (await pending).status == 403
+            assert pending_body.cancelled()
         finally:
             if not pending.done():
                 pending.cancel()
