@@ -23,7 +23,7 @@ from homeassistant.components.notify import BaseNotificationService
 from homeassistant.components.notify.legacy import NOTIFY_SERVICES
 from homeassistant.const import CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import Context, callback
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from homeassistant.exceptions import HomeAssistantError, ServiceNotFound, ServiceValidationError, Unauthorized
 from homeassistant.helpers import entity_registry, issue_registry, llm, translation
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
@@ -1023,7 +1023,8 @@ async def test_options_send_updated_settings(hass, addon):
     network = {"radius_km": 12, "chains": ["eva"]}
     assert (await select_step(hass, result, **network))["type"] is FlowResultType.CREATE_ENTRY
     result = await open_options(hass, "settings")
-    result = await select_step(hass, result, next_step_id="legacy_discount")
+    result = await select_step(hass, result, next_step_id="discounts")
+    result = await select_step(hass, result, next_step_id="discount_global")
     discount = {"min_real_discount": 32}
     assert (await select_step(hass, result, **discount))["type"] is FlowResultType.CREATE_ENTRY
     result = await open_options(hass, "settings")
@@ -1073,20 +1074,65 @@ async def test_schedule_options_show_source_reject_failed_save_and_reset(hass, a
     assert addon.policy_changes[-1] == {"scan_times_overrides": {"eva": ["15:00"]}}
 
 
+async def test_live_analysis_settings_show_bounds_and_inherit(hass, addon):
+    addon.policy = golden("settings-policy")["policy"]
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    groups = await open_options(hass, "settings")
+    analysis = await select_step(hass, groups, next_step_id="discounts")
+    chain = await select_step(hass, analysis, next_step_id="discount_chain")
+    form = await select_step(hass, chain, chain="metro")
+    assert form["description_placeholders"]["current"] == "25"
+    with pytest.raises(InvalidData):
+        await select_step(hass, form, min_real_discount=101, inherit=False)
+    assert not addon.policy_changes
+    result = await select_step(hass, form, inherit=True)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"min_real_discount_overrides": {"eva": 0}}
+    assert "min_real_discount" not in entry.options
+
+
+async def test_pickup_plan_and_candidate_policy_show_values_and_save(hass, addon):
+    hass.config.language = "uk"
+    addon.policy = golden("settings-policy")["policy"]
+    await install(hass)
+    strings = await translation.async_get_translations(hass, "uk", "options", [DOMAIN])
+    group = f"component.{DOMAIN}.options.step.settings.menu_options"
+    assert strings[f"{group}.discounts"] == "Аналіз знижок"
+    assert strings[f"{group}.pickup_plan"] == "План самовивозу"
+
+    result = await scanning_option(hass, "candidate_global")
+    assert result["description_placeholders"] == {"current": "5", "source": "типове", "chain": ""}
+    result = await select_step(hass, result, need_candidate_limit=1.5, inherit=False)
+    assert result["errors"] == {"need_candidate_limit": "invalid_policy_value"}
+    assert not addon.policy_changes
+    result = await select_step(hass, result, need_candidate_limit=1, inherit=False)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"need_candidate_limit": 1}
+
+    result = await open_options(hass, "settings")
+    result = await select_step(hass, result, next_step_id="pickup_plan")
+    result = await select_step(hass, result, next_step_id="plan_max_distance_km")
+    assert result["description_placeholders"]["current"] == "Без обмеження"
+    assert (await select_step(hass, result, inherit=False, unlimited=True))["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"plan_max_distance_km": "unlimited"}
+
+
 async def test_discount_options_reject_a_stale_form_until_resubmitted(hass, addon):
     addon.policy = golden("settings-policy")["policy"]
     await install(hass)
     result = await open_options(hass, "settings")
-    result = await select_step(hass, result, next_step_id="legacy_discount")
+    result = await select_step(hass, result, next_step_id="discounts")
+    result = await select_step(hass, result, next_step_id="discount_global")
     addon.policy = {**addon.policy, "revision": addon.policy["revision"] + 1}
 
-    result = await select_step(hass, result, min_real_discount=32)
+    result = await select_step(hass, result, min_real_discount=32, inherit=False)
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "stale_settings"}
     entry, = hass.config_entries.async_entries(DOMAIN)
     assert "min_real_discount" not in entry.options
 
-    result = await select_step(hass, result, min_real_discount=32)
+    result = await select_step(hass, result, min_real_discount=32, inherit=False)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert "min_real_discount" not in entry.options
 

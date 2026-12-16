@@ -2,16 +2,37 @@
   "policy": {
     "schema_version": 1,
     "revision": 1,
-    "values": {"scan_times_overrides": {"metro": ["12:35"], "eva": ["15:00"]}},
+    "values": {
+      "scan_times_overrides": {"metro": ["12:35"], "eva": ["15:00"]},
+      "min_real_discount_overrides": {"metro": 25, "eva": 0}
+    },
     "global": {
       "scan_times": {"value": ["09:00", "21:00"], "source": "addon"},
       "radius_km": {"value": 5, "source": "default"},
       "chains": {"value": [], "source": "default"},
-      "min_real_discount": {"value": 15, "source": "default"}
+      "min_real_discount": {"value": 15, "source": "default"},
+      "need_match_interval_days": {"value": 7, "source": "default"},
+      "need_candidate_limit": {"value": 5, "source": "default"},
+      "plan_mode": {"value": "cheapest", "source": "default"},
+      "plan_max_stores": {"value": 2, "source": "default"},
+      "plan_max_distance_km": {"value": null, "source": "default"},
+      "plan_store_penalty_uah": {"value": 30, "source": "default"},
+      "plan_deals_premium_pct": {"value": 15, "source": "default"},
+      "plan_max_overbuy_ratio": {"value": 1.5, "source": "default"}
     },
     "chains": {
-      "metro": {"scan_times": {"value": ["12:35"], "source": "ha_chain"}, "radius_km": {"value": 5, "source": "default"}},
-      "eva": {"scan_times": {"value": ["15:00"], "source": "ha_chain"}, "radius_km": {"value": 5, "source": "default"}}
+      "metro": {
+        "scan_times": {"value": ["12:35"], "source": "ha_chain"},
+        "radius_km": {"value": 5, "source": "default"},
+        "min_real_discount": {"value": 25, "source": "ha_chain"},
+        "need_candidate_limit": {"value": 5, "source": "default"}
+      },
+      "eva": {
+        "scan_times": {"value": ["15:00"], "source": "ha_chain"},
+        "radius_km": {"value": 5, "source": "default"},
+        "min_real_discount": {"value": 0, "source": "ha_chain"},
+        "need_candidate_limit": {"value": 5, "source": "default"}
+      }
     }
   }
 }

@@ -1,8 +1,8 @@
 import asyncio
 import shutil
 from datetime import timedelta
-from decimal import Decimal
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 import pytest
 import test_atb as atb
@@ -12,7 +12,6 @@ from yarl import URL
 from price_radar.app.db import MIGRATIONS
 from price_radar.app.http import ReplayTransport
 from price_radar.app.needs import NeedQuery
-from price_radar.app.providers.base import Offer
 from price_radar.app.server import DATABASE
 from test_media import NO_PHOTO, photo, png
 from test_price_collection import MEGAMARKET, METRO, OTHER, Catalogue, fixture, request, scan, wait_for_scan
@@ -78,7 +77,9 @@ async def test_need_searches_again_on_reactivation(open_client, postgres_dsn, cl
     catalog = need_catalog
     found = empty_search(catalog, METRO)
     client = await open_ready(open_client, postgres_dsn, catalog.transport, scan_times=("01:00",))
-    await catalog.settings(client)
+    await catalog.settings(client, policy={
+        "schema_version": 1, "revision": 0, "values": {"need_match_interval_days": 30},
+    })
     last = await wait_for_scan(client)
 
     if source == "manual":
@@ -117,7 +118,9 @@ async def test_need_searches_again_when_selected_stores_change(
     catalog = need_catalog
     empty_search(catalog, previous_store)
     client = await open_ready(open_client, postgres_dsn, catalog.transport, scan_times=("01:00",))
-    settings = await catalog.settings(client, **initial)
+    settings = await catalog.settings(client, **initial, policy={
+        "schema_version": 1, "revision": 0, "values": {"need_match_interval_days": 30},
+    })
     assert [store["store_id"] for store in settings["stores"]] == [previous_store]
     last = await wait_for_scan(client)
     await request(client, "POST", WATCHLIST, json=NEED)
@@ -151,6 +154,46 @@ async def test_need_search_interval_survives_unchanged_stores_and_extra_source(
     active, = await request(client, "GET", WATCHLIST)
     assert active["sources"] == ["manual", "todo"]
     assert active["candidates"] == []
+
+
+async def test_live_need_interval_and_candidate_limit(open_client, postgres_dsn, clock, need_catalog):
+    catalog = need_catalog
+    routes = [catalog.search_route(store) for store in (METRO, MEGAMARKET)]
+    items = [{**catalog.product, "ean": f"48200000000{i:02d}", "title": "Крупа гречана 1 кг",
+              "weight": 1000, "unit": "pcs", "price": 8000 + i * 100, "discount": None,
+              "in_stock": True, "available_for_cart": True}
+             for i in range(5)]
+    for store, route in zip((METRO, MEGAMARKET), routes, strict=True):
+        catalog.responses[route] = replay_json(200, {"results": items})
+        for item in items:
+            catalog.responses["GET", f"{ROOT}{store}/products/{item['ean']}/"] = replay_json(200, {"product": item})
+    client = await open_ready(open_client, postgres_dsn, catalog.transport, scan_times=("01:00",))
+    await drive(clock, catalog.settings(client, chains=["metro", "megamarket"]))
+    last = await wait_for_scan(client)
+    watch = await request(client, "POST", WATCHLIST, json=NEED)
+    last = await drive(clock, scan(client, clock, last))
+    active, = await request(client, "GET", WATCHLIST)
+    assert len(active["candidates"]) == 10
+
+    policy = (await request(client, "GET", "/api/settings"))["policy"]
+    await request(client, "POST", "/api/settings", json={"policy": {
+        "schema_version": 1, "revision": policy["revision"], "values": {
+            "need_match_interval_days": 8, "need_candidate_limit": 1, "need_candidate_limit_overrides": {"metro": 2},
+            "scan_times": ["10:00"], "scan_times_overrides": {"megamarket": ["11:00"]},
+        },
+    }})
+    await request(client, "POST", f"{WATCHLIST}/{watch['id']}/reject", status=204,
+                  json={"product_key": f"metro:{items[0]['ean']}"})
+    day = clock.now().astimezone(ZoneInfo("Europe/Kyiv")).replace(hour=10, minute=0, second=0, microsecond=0)
+    for days, hour, expected in ((7, 0, []), (7, 1, []), (8, 0, routes[:1]), (8, 1, routes[1:])):
+        catalog.transport.requests.clear()
+        clock.advance(day + timedelta(days=days, hours=hour) - clock.now())
+        last = await wait_for_scan(client, last, clock=clock)
+        assert [route for route in catalog.transport.requests if route in routes] == expected
+    active, = await request(client, "GET", WATCHLIST)
+    assert {item["product_key"] for item in active["candidates"]} == {
+        f"metro:{items[1]['ean']}", f"metro:{items[2]['ean']}", f"megamarket:{items[0]['ean']}",
+    }
 
 
 @pytest.mark.parametrize("reject_old", [False, True])
@@ -301,7 +344,7 @@ async def test_need_matches_fat_content_and_package(open_client, postgres_dsn, c
     assert (active["best"]["product_key"], active["best"]["size_value"], active["best"]["price"]) == (key, 900, price)
 
 
-async def test_habitual_candidate_beyond_top_five_keeps_its_own_deal(open_client, postgres_dsn, clock):
+async def test_habitual_candidate_beyond_configured_limit_keeps_its_own_deal(open_client, postgres_dsn, clock):
     # Пошук містить шість кандидатів; згодом у звичного змінюється ціна на сторінці товару.
     search_items = [{**fixture("product"), "ean": f"48200000000{i:02d}", "title": f"Молоко {brand} 1 л",
                      "price": 8000 + i * 100, "weight": 1000, "unit": "pcs", "brand": brand,
@@ -310,36 +353,45 @@ async def test_habitual_candidate_beyond_top_five_keeps_its_own_deal(open_client
     regular = search_items[-1]
     routes = {("GET", ROOT): replay_json(200, fixture("catalog")),
               search_route(METRO, "молоко"): replay_json(200, {"results": search_items})}
-    for item in search_items:
-        ref = item["ean"]
-        details = {**item, "price": 8050} if item is regular else item
-        routes["GET", f"{ROOT}{METRO}/products/{ref}/"] = replay_json(200, {"product": details})
-    client = await open_ready(open_client, postgres_dsn, ReplayTransport(routes), scan_times=("01:00",))
+
+    def details(item, price):
+        routes["GET", f"{ROOT}{METRO}/products/{item['ean']}/"] = replay_json(200, {
+            "product": {**item, "price": price},
+        })
+
+    cheapest = search_items[0]
+    client = await open_ready(open_client, postgres_dsn, ReplayTransport(routes), scan_times=("08:00",))
     await drive(clock, request(client, "POST", "/api/settings", json={
         **CENTER, "chains": ["metro"], "store_overrides": {"metro": METRO},
+        "policy": {"schema_version": 1, "revision": 0, "values": {"need_candidate_limit": 1}},
     }))
     last = await wait_for_scan(client)
-    watch = await request(client, "POST", "/api/watchlist", json={"kind": "need", "query": "молоко"})
+    await request(client, "GET", "/api/search", params={"q": "молоко"})
+    seeds = [await request(client, "POST", WATCHLIST, json={"product_key": f"metro:{item['ean']}"})
+             for item in (cheapest, regular)]
+    details(cheapest, 10000)
+    for i in range(14):
+        details(regular, 7500 if i == 13 else 10000)
+        clock.advance(timedelta(days=1))
+        last = await wait_for_scan(client, last, clock=clock)
+    for seed in seeds:
+        await request(client, "DELETE", f"{WATCHLIST}/{seed['id']}", status=204)
+
+    watch = await request(client, "POST", WATCHLIST, json={"kind": "need", "query": "молоко"})
+    details(cheapest, cheapest["price"])
+    details(regular, 8050)
     today = clock.today()
     for number, day in enumerate((today - timedelta(days=14), today), start=1):
         await request(client, "POST", "/api/receipts", json={
             "text": receipt(day, number, "Молоко пастеризоване Галичина 950 мл 90.00 А"),
         })
 
-    database = client.server.app[DATABASE]
-    for day in range(1, 15):
-        seen = clock.now() - timedelta(days=day)
-        for item in (search_items[0], regular):
-            price = Decimal(75 if item is regular and day == 2 else 100)
-            offer = Offer("metro", METRO, "store", item["ean"], item["title"], price,
-                          "", "in_stock", seen, brand=item["brand"])
-            await database.record_observation(offer, seen)
-
-    await drive(clock, scan(client, clock, last))
+    clock.advance(timedelta(days=1))
+    await wait_for_scan(client, last, clock=clock)
     active, = await request(client, "GET", "/api/watchlist")
-    cheapest_key = f"metro:{search_items[0]['ean']}"
+    cheapest_key = f"metro:{cheapest['ean']}"
     usual_key = f"metro:{regular['ean']}"
-    assert len(active["candidates"]) == 6
+    assert {item["product_key"] for item in active["candidates"]} == {cheapest_key, usual_key}
     assert [item["product_key"] for item in active["candidates"] if item.get("habitual")] == [usual_key]
     assert active["best"]["product_key"] == cheapest_key
     assert active["best_habitual"]["product_key"] == usual_key

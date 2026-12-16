@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import timedelta
 from time import perf_counter
 
@@ -180,12 +180,12 @@ class Matching:
         await self._db.remember_products(offers)
         return sorted(offers, key=lambda o: (o.unit_price is None, o.unit_price, o.price, o.product_key)), errors
 
-    async def due_needs(self, chains: Collection[str]) -> list[DueNeed]:
-        cutoff = self._clock.now() - MATCH_INTERVAL
+    async def due_needs(self, chains: Collection[str], interval_days: int) -> list[DueNeed]:
+        cutoff = self._clock.now() - timedelta(days=interval_days)
         return await self._db.due_needs(dict.fromkeys(chains, cutoff))
 
     async def refresh_needs(self, stores: Sequence[Store], due: Sequence[DueNeed], *,
-                            enabled: set[str]) -> None:
+                            enabled: set[str], limits: Mapping[str, int]) -> None:
         started = perf_counter()
         _LOGGER.info("Початок підбору кандидатів: потреб %d, магазинів %d", len(due), len(stores))
         candidates = Counter()
@@ -214,7 +214,7 @@ class Matching:
             keep = (untouched | errors.keys()).intersection(check.candidate_chains)
             preserved_unit = check.unit if keep else None
             unit, offers = need.select(offers, set(check.rejected), habitual=habit.matches,
-                                       preferred_unit=preserved_unit)
+                                       preferred_unit=preserved_unit, limits=limits)
             checked = {store.chain for store in requested} - errors.keys()
             unit = unit or preserved_unit
             await self._db.replace_need_candidates(check, unit, offers, keep, checked, self._clock.now(),
@@ -269,12 +269,14 @@ class Matching:
                     await self._db.record_observation(offer, self._clock.now())
                     observed.append((offer, store))
 
-    async def evaluate_groups(self, groups: dict[int, list[Offer]],
+    def discount_thresholds(self, values: dict) -> dict[str, int | float]:
+        return {chain: self._discovery.policy.resolve(MIN_REAL_DISCOUNT.key, values, {}, chain)["value"]
+                for chain in self._discovery.registry}
+
+    async def evaluate_groups(self, groups: dict[int, list[Offer]], thresholds: Mapping[str, int | float],
                               purchases: dict[int, PurchaseStats] | None = None
                               ) -> dict[int, list[tuple[Offer, Evaluation]]]:
         today = self._clock.today()
-        discovery, policy = await self._db.settings_state()
-        threshold = self._discovery.policy.resolve(MIN_REAL_DISCOUNT.key, policy["values"], discovery)["value"]
         histories = {}
         results = {}
         for group, offers in groups.items():
@@ -284,7 +286,7 @@ class Matching:
                 scope = offer.product_key, offer.scope_id
                 if scope not in histories:
                     histories[scope] = await self._db.history(*scope, today)
-                result = evaluate(offer, histories[scope], today=today, min_real_discount=threshold,
+                result = evaluate(offer, histories[scope], today=today, min_real_discount=thresholds[offer.chain],
                                   peers=offers, chain_names=self._names, purchase=purchase)
                 evaluated.append((offer, result))
             results[group] = evaluated

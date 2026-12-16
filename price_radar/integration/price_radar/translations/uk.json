@@ -6,6 +6,9 @@
     }},
     "settings_source": {"options": {
       "default": "типове", "addon": "add-on", "ha_global": "глобальне HA", "ha_chain": "мережеве HA"
+    }},
+    "pickup_plan_value": {"options": {
+      "cheapest": "Найдешевший", "deals_first": "Спочатку вигідні", "unlimited": "Без обмеження"
     }}
   },
   "config": {
@@ -121,13 +124,15 @@
       },
       "settings": {
         "title": "Налаштування Цінового радара",
-        "menu_options": {"scanning": "Сканування", "legacy_discount": "Аналіз знижок",
+        "menu_options": {"scanning": "Сканування", "discounts": "Аналіз знижок", "pickup_plan": "План самовивозу",
                          "legacy_notifications": "Сповіщення", "settings_back": "До головного меню"}
       },
       "scanning": {
         "title": "Сканування",
         "menu_options": {"scan_global": "Загальний розклад", "scan_chain": "Розклад мережі",
-                         "poll_interval": "Інтервал опитування HA", "scan_networks": "Мережі та загальний радіус",
+                         "poll_interval": "Інтервал опитування HA", "need_interval": "Інтервал підбору потреб",
+                         "candidate_global": "Загальна межа кандидатів", "candidate_chain": "Межа кандидатів мережі",
+                         "scan_networks": "Мережі та загальний радіус",
                          "stores": "Місто, магазини й радіус мережі", "local_lists": "Списки Home Assistant",
                          "settings": "До груп налаштувань"}
       },
@@ -157,6 +162,73 @@
         "data": {"todo_entity": "Список покупок", "pickup_todo_entity": "Список самовивозу"},
         "data_description": {"todo_entity": "Порожнє поле вимикає синхронізацію.", "pickup_todo_entity": "Типово — список покупок."}
       },
+      "need_interval": {
+        "title": "Інтервал підбору потреб",
+        "description": "Чинне значення: {current} дн. ({source}). Пошук у мережі відбувається під час її скану після 7–30 днів від останнього успішного підбору.",
+        "data": {"need_match_interval_days": "Інтервал підбору", "inherit": "Використовувати типове значення"}
+      },
+      "candidate_global": {
+        "title": "Загальна межа кандидатів",
+        "description": "Чинне значення: {current} ({source}). Від 1 до 5 найкращих кандидатів на мережу; звичні товари можуть додаватися понад межу.",
+        "data": {"need_candidate_limit": "Кандидатів на мережу", "inherit": "Використовувати типове значення"}
+      },
+      "candidate_chain": {"title": "Межа кандидатів мережі", "data": {"chain": "Мережа"}},
+      "candidate_chain_value": {
+        "title": "Межа кандидатів мережі",
+        "description": "{chain}: {current} ({source}). Від 1 до 5 найкращих кандидатів; звичні товари можуть додаватися понад межу.",
+        "data": {"need_candidate_limit": "Кандидатів", "inherit": "Успадковувати загальну межу"}
+      },
+      "discounts": {
+        "title": "Аналіз знижок",
+        "menu_options": {"discount_global": "Загальний поріг", "discount_chain": "Поріг мережі", "settings": "До груп налаштувань"}
+      },
+      "discount_global": {
+        "title": "Загальний поріг знижки",
+        "description": "Чинне значення: {current}% ({source}). Від 0 до 100% для вигідних пропозицій. Не змінює поріг виявлення фейку (15%).",
+        "data": {"min_real_discount": "Мінімальна реальна знижка", "inherit": "Використовувати типовий поріг"}
+      },
+      "discount_chain": {"title": "Поріг знижки мережі", "data": {"chain": "Мережа"}},
+      "discount_chain_value": {
+        "title": "Поріг знижки мережі",
+        "description": "{chain}: {current}% ({source}). Від 0 до 100% для вигідних пропозицій. Поріг виявлення фейку незмінний (15%).",
+        "data": {"min_real_discount": "Мінімальна реальна знижка", "inherit": "Успадковувати загальний поріг"}
+      },
+      "pickup_plan": {
+        "title": "План самовивозу",
+        "menu_options": {"plan_mode": "Режим", "plan_max_stores": "Максимум магазинів", "plan_max_distance_km": "Максимальна відстань",
+                         "plan_store_penalty_uah": "Доплата за магазин", "plan_deals_premium_pct": "Премія за вигідні",
+                         "plan_max_overbuy_ratio": "Множник надлишку", "settings": "До груп налаштувань"}
+      },
+      "plan_mode": {
+        "title": "Типовий режим плану",
+        "description": "Чинне значення: {current} ({source}). Зміна застосовується до нових планів, у яких не вказано режим.",
+        "data": {"plan_mode": "Режим", "inherit": "Використовувати типовий режим"}
+      },
+      "plan_max_stores": {
+        "title": "Максимум магазинів",
+        "description": "Чинне значення: {current} ({source}). Від 1 до 3 магазинів у новому плані, якщо не задано іншу межу.",
+        "data": {"plan_max_stores": "Магазинів", "inherit": "Використовувати типову межу"}
+      },
+      "plan_max_distance_km": {
+        "title": "Максимальна відстань",
+        "description": "Чинне значення: {current} ({source}). Від 0 до 100 км від дому або без обмеження. Для явного «Без обмеження» вимкніть спадкування.",
+        "data": {"plan_max_distance_km": "Максимальна відстань", "inherit": "Використовувати типове значення", "unlimited": "Без обмеження"}
+      },
+      "plan_store_penalty_uah": {
+        "title": "Доплата за магазин",
+        "description": "Чинне значення: {current} грн ({source}). Від 0 до 1000 грн для порівняння маршрутів; не додається до суми покупки.",
+        "data": {"plan_store_penalty_uah": "Доплата", "inherit": "Використовувати типову доплату"}
+      },
+      "plan_deals_premium_pct": {
+        "title": "Премія за вигідні",
+        "description": "Чинне значення: {current}% ({source}). Від 0 до 100% понад найдешевший варіант у режимі «Спочатку вигідні».",
+        "data": {"plan_deals_premium_pct": "Премія", "inherit": "Використовувати типову премію"}
+      },
+      "plan_max_overbuy_ratio": {
+        "title": "Множник надлишку",
+        "description": "Чинне значення: {current} ({source}). Від 1 до 5 запитаних кількостей при округленні до цілих упаковок.",
+        "data": {"plan_max_overbuy_ratio": "Множник", "inherit": "Використовувати типовий множник"}
+      },
       "legacy_discount": {"title": "Аналіз знижок", "data": {"min_real_discount": "Мінімальна реальна знижка"}},
       "legacy_notifications": {
         "title": "Сповіщення",
@@ -174,7 +246,8 @@
       "cannot_update_watch": "Не вдалося змінити стеження. Спробуйте ще раз або відкрийте форму заново.",
       "invalid_scan_times": "Введіть 1–12 різних годин у форматі HH:MM.",
       "invalid_poll_interval": "Введіть ціле число від 5 до 120.",
-      "unsupported_settings": "Ця версія add-on'а не підтримує збереження розкладу. Оновіть add-on і спробуйте знову.",
+      "invalid_policy_value": "Введіть значення в зазначених межах. Для кількості днів, кандидатів і магазинів потрібне ціле число.",
+      "unsupported_settings": "Ця версія add-on'а не підтримує це налаштування. Оновіть add-on і спробуйте знову.",
       "stale_settings": "Налаштування змінено в іншій формі. Перевірте чинні значення й повторіть збереження.",
       "cannot_confirm_settings": "Не вдалося підтвердити збереження. Перевірте з’єднання з add-on'ом і спробуйте знову."
     },

@@ -6,6 +6,9 @@
     }},
     "settings_source": {"options": {
       "default": "default", "addon": "add-on", "ha_global": "global HA", "ha_chain": "chain-specific HA"
+    }},
+    "pickup_plan_value": {"options": {
+      "cheapest": "Cheapest", "deals_first": "Deals first", "unlimited": "Unlimited"
     }}
   },
   "config": {
@@ -118,13 +121,15 @@
       },
       "settings": {
         "title": "Price Radar settings",
-        "menu_options": {"scanning": "Scanning", "legacy_discount": "Discount analysis",
+        "menu_options": {"scanning": "Scanning", "discounts": "Discount analysis", "pickup_plan": "Pickup plan",
                          "legacy_notifications": "Notifications", "settings_back": "Back to the main menu"}
       },
       "scanning": {
         "title": "Scanning",
         "menu_options": {"scan_global": "Global schedule", "scan_chain": "Chain schedule",
-                         "poll_interval": "HA polling interval", "scan_networks": "Chains and global radius",
+                         "poll_interval": "HA polling interval", "need_interval": "Candidate search interval",
+                         "candidate_global": "Global candidate limit", "candidate_chain": "Chain candidate limit",
+                         "scan_networks": "Chains and global radius",
                          "stores": "City, stores, and chain radius", "local_lists": "Home Assistant lists",
                          "settings": "Back to settings groups"}
       },
@@ -154,6 +159,73 @@
         "data": {"todo_entity": "Shopping list", "pickup_todo_entity": "Pickup list"},
         "data_description": {"todo_entity": "Leave empty to disable sync.", "pickup_todo_entity": "Defaults to the shopping list."}
       },
+      "need_interval": {
+        "title": "Candidate search interval",
+        "description": "Current: {current} days ({source}). Each chain searches on its next scan after 7–30 days since its last successful search.",
+        "data": {"need_match_interval_days": "Search interval", "inherit": "Use the default"}
+      },
+      "candidate_global": {
+        "title": "Global candidate limit",
+        "description": "Current: {current} ({source}). Keep 1–5 top candidates per chain; habitual items may be added beyond the limit.",
+        "data": {"need_candidate_limit": "Candidates per chain", "inherit": "Use the default"}
+      },
+      "candidate_chain": {"title": "Chain candidate limit", "data": {"chain": "Retail chain"}},
+      "candidate_chain_value": {
+        "title": "Chain candidate limit",
+        "description": "{chain}: {current} ({source}). Keep 1–5 top candidates; habitual items may be added beyond the limit.",
+        "data": {"need_candidate_limit": "Candidates", "inherit": "Inherit the global limit"}
+      },
+      "discounts": {
+        "title": "Discount analysis",
+        "menu_options": {"discount_global": "Global threshold", "discount_chain": "Chain threshold", "settings": "Back to settings groups"}
+      },
+      "discount_global": {
+        "title": "Global discount threshold",
+        "description": "Current: {current}% ({source}). Choose 0–100% for deals. This does not change the fake-discount threshold (15%).",
+        "data": {"min_real_discount": "Minimum real discount", "inherit": "Use the default threshold"}
+      },
+      "discount_chain": {"title": "Chain discount threshold", "data": {"chain": "Retail chain"}},
+      "discount_chain_value": {
+        "title": "Chain discount threshold",
+        "description": "{chain}: {current}% ({source}). Choose 0–100% for deals. The fake-discount threshold stays at 15%.",
+        "data": {"min_real_discount": "Minimum real discount", "inherit": "Inherit the global threshold"}
+      },
+      "pickup_plan": {
+        "title": "Pickup plan",
+        "menu_options": {"plan_mode": "Mode", "plan_max_stores": "Maximum stores", "plan_max_distance_km": "Maximum distance",
+                         "plan_store_penalty_uah": "Per-store penalty", "plan_deals_premium_pct": "Deals premium",
+                         "plan_max_overbuy_ratio": "Overbuy multiplier", "settings": "Back to settings groups"}
+      },
+      "plan_mode": {
+        "title": "Default plan mode",
+        "description": "Current: {current} ({source}). Applies to new plans that don't specify a mode.",
+        "data": {"plan_mode": "Mode", "inherit": "Use the default mode"}
+      },
+      "plan_max_stores": {
+        "title": "Maximum stores",
+        "description": "Current: {current} ({source}). Limit new plans to 1–3 stores unless a different limit is given.",
+        "data": {"plan_max_stores": "Stores", "inherit": "Use the default limit"}
+      },
+      "plan_max_distance_km": {
+        "title": "Maximum distance",
+        "description": "Current: {current} ({source}). Choose 0–100 km from home or no limit. Turn off inheritance to explicitly choose Unlimited.",
+        "data": {"plan_max_distance_km": "Maximum distance", "inherit": "Use the default", "unlimited": "Unlimited"}
+      },
+      "plan_store_penalty_uah": {
+        "title": "Per-store penalty",
+        "description": "Current: {current} UAH ({source}). Choose 0–1000 UAH to compare routes; this does not change the basket total.",
+        "data": {"plan_store_penalty_uah": "Penalty", "inherit": "Use the default penalty"}
+      },
+      "plan_deals_premium_pct": {
+        "title": "Deals premium",
+        "description": "Current: {current}% ({source}). Choose 0–100% above the cheapest option in Deals first mode.",
+        "data": {"plan_deals_premium_pct": "Premium", "inherit": "Use the default premium"}
+      },
+      "plan_max_overbuy_ratio": {
+        "title": "Overbuy multiplier",
+        "description": "Current: {current} ({source}). Choose 1–5 times the requested quantity when rounding up to whole packs.",
+        "data": {"plan_max_overbuy_ratio": "Multiplier", "inherit": "Use the default multiplier"}
+      },
       "legacy_discount": {"title": "Discount analysis", "data": {"min_real_discount": "Minimum real discount"}},
       "legacy_notifications": {
         "title": "Notifications",
@@ -171,7 +243,8 @@
       "cannot_update_watch": "Could not update the watch. Try again or reopen the form.",
       "invalid_scan_times": "Enter 1–12 distinct HH:MM times.",
       "invalid_poll_interval": "Enter a whole number from 5 to 120.",
-      "unsupported_settings": "This add-on version does not support saving schedules. Update the add-on and try again.",
+      "invalid_policy_value": "Enter a value within the stated bounds. Days, candidates, and stores must be whole numbers.",
+      "unsupported_settings": "This add-on version does not support this setting. Update the add-on and try again.",
       "stale_settings": "Settings changed in another form. Review the current values and save again.",
       "cannot_confirm_settings": "Could not confirm the save. Check the add-on connection and try again."
     },

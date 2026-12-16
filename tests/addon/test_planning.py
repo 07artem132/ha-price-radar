@@ -17,8 +17,28 @@ from price_radar.app.planning import (
     plan,
 )
 from price_radar.app.providers.base import Offer, Store
+from price_radar.app.server import _parse_plan
 
 _NOW = datetime(2026, 12, 15, 12, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(("explicit", "expected"), [
+    ({}, PlanCriteria(mode="deals_first", max_stores=1, max_distance_km=2, store_penalty_uah=Decimal(70),
+                      deals_premium_pct=Decimal(5), max_overbuy_ratio=Decimal(1))),
+    ({"mode": "cheapest", "max_stores": 3, "max_distance_km": None,
+      "store_penalty_uah": 0, "deals_premium_pct": 0, "max_overbuy_ratio": 2},
+     PlanCriteria(mode="cheapest", max_stores=3, store_penalty_uah=Decimal(0),
+                  deals_premium_pct=Decimal(0), max_overbuy_ratio=Decimal(2))),
+    ({"max_distance_km": 0, "deals_premium_pct": 0},
+     PlanCriteria(mode="deals_first", max_stores=1, max_distance_km=0, store_penalty_uah=Decimal(70),
+                  deals_premium_pct=Decimal(0), max_overbuy_ratio=Decimal(1))),
+])
+def test_plan_request_criteria_override_policy_even_with_zero_and_no_distance_limit(explicit, expected):
+    defaults = {"mode": "deals_first", "max_stores": 1, "max_distance_km": 2,
+                "store_penalty_uah": 70, "deals_premium_pct": 5, "max_overbuy_ratio": 1}
+    _, criteria = _parse_plan({"items": [{"query": "гречка", "amount": 1}], "criteria": explicit},
+                              ("atb", "silpo", "metro"), defaults)
+    assert criteria == expected
 
 
 def _store(chain, *, store_id=None, distance=1.0, online=False, fee="0", free_from=None):

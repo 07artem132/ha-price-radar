@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from itertools import chain
@@ -149,7 +150,8 @@ def _known_offers(shops: list[_Shop]) -> dict[str, list[Offer]]:
 
 async def prepare_plan_inputs(
     items: tuple[PlanItem, ...], criteria: PlanCriteria, *, database: Database,
-    discovery: Discovery, matching: Matching, clock: Clock, budget: float = 20,
+    discovery: Discovery, matching: Matching, clock: Clock, settings: dict,
+    thresholds: Mapping[str, int | float], budget: float = 20,
 ) -> PlanInputs:
     started = clock.now()
     if not items:
@@ -160,7 +162,7 @@ async def prepare_plan_inputs(
 
     async def evaluate(groups: dict[int, list[Offer]]) -> None:
         if groups:
-            for index, group in (await matching.evaluate_groups(groups)).items():
+            for index, group in (await matching.evaluate_groups(groups, thresholds)).items():
                 evaluated[index] = {(offer.store_id, offer.product_key): (offer, result) for offer, result in group}
 
     def tracked_groups() -> dict[int, list[Offer]]:
@@ -168,7 +170,6 @@ async def prepare_plan_inputs(
         return {index: [offer for key in keys for offer in offers.get(key, ())] for index, keys in tracked.items()}
 
     async def collect() -> None:
-        settings = await database.discovery_settings()
         if not settings:
             return
         chains = [chain for chain in settings["chains"] or discovery.registry
