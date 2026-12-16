@@ -10,7 +10,12 @@
     "pickup_plan_value": {"options": {
       "cheapest": "Найдешевший", "deals_first": "Спочатку вигідні", "unlimited": "Без обмеження"
     }},
-    "account_sync_mode": {"options": {"inherit": "Успадковувати", "interval": "Задати інтервал", "off": "Вимкнено"}}
+    "account_sync_mode": {"options": {"inherit": "Успадковувати", "interval": "Задати інтервал", "off": "Вимкнено"}},
+    "recipe_value": {"options": {
+      "on": "Увімкнено", "off": "Вимкнено",
+      "checkout": "Сума на касі", "unit_with_pantry": "Вартість за одиницю з урахуванням комори",
+      "inherit_chains": "Усі активні мережі", "no_chains": "Жодної мережі"
+    }}
   },
   "config": {
     "flow_title": "{name}",
@@ -127,7 +132,73 @@
         "title": "Налаштування Цінового радара",
         "menu_options": {"scanning": "Сканування", "discounts": "Аналіз знижок", "pickup_plan": "План самовивозу",
                          "notifications": "Сповіщення", "retention": "Зберігання", "account_settings": "Акаунти",
-                         "reset_settings": "Скинути до типових", "settings_back": "До головного меню"}
+                         "recipes": "Рецепти", "reset_settings": "Скинути до типових",
+                         "settings_back": "До головного меню"}
+      },
+      "recipes": {
+        "title": "Рецепти",
+        "menu_options": {
+          "recipes_enabled": "Увімкнути рецепти", "recipe_robots_ttl_hours": "Строк дії кешу robots.txt",
+          "recipe_sitemap_refresh_days": "Строк дії кешу карти сайту", "recipe_servings": "Типова кількість порцій",
+          "recipe_suggestion_count": "Кількість рекомендацій", "recipe_round_packages": "Округлення до цілих упаковок",
+          "recipe_criterion": "Критерій порівняння цін", "recipe_chains": "Торговельні мережі",
+          "recipe_pantry_enabled": "Враховувати комору", "recipe_sensor": "Сенсор рецептів Home Assistant",
+          "recipe_panel": "Сайти, типові запаси й перерахунок мір", "settings": "До налаштувань"
+        }
+      },
+      "recipes_enabled": {
+        "title": "Увімкнути рецепти",
+        "description": "Чинне значення: {current} ({source}). Налаштування залишаються доступними після вимкнення рецептів.",
+        "data": {"recipes_enabled": "Увімкнути рецепти", "inherit": "Успадковувати значення add-on’а"}
+      },
+      "recipe_robots_ttl_hours": {
+        "title": "Строк дії кешу robots.txt",
+        "description": "Чинне значення: {current} ({source}). Вкажіть 1–24 години від останнього успішного читання.",
+        "data": {"recipe_robots_ttl_hours": "Строк дії кешу (години)", "inherit": "Успадковувати значення add-on’а"}
+      },
+      "recipe_sitemap_refresh_days": {
+        "title": "Строк дії кешу карти сайту",
+        "description": "Чинне значення: {current} ({source}). Вкажіть 1–90 днів від останнього успішного читання.",
+        "data": {"recipe_sitemap_refresh_days": "Строк дії кешу (дні)", "inherit": "Успадковувати значення add-on’а"}
+      },
+      "recipe_servings": {
+        "title": "Типова кількість порцій",
+        "description": "Чинне значення: {current} ({source}). Вкажіть 1–24 порції.",
+        "data": {"recipe_servings": "Порції", "inherit": "Успадковувати значення add-on’а"}
+      },
+      "recipe_suggestion_count": {
+        "title": "Кількість рекомендацій",
+        "description": "Чинне значення: {current} ({source}). Вкажіть 1–10 рекомендацій.",
+        "data": {"recipe_suggestion_count": "Рекомендації", "inherit": "Успадковувати значення add-on’а"}
+      },
+      "recipe_round_packages": {
+        "title": "Округлення до цілих упаковок",
+        "description": "Чинне значення: {current} ({source}).",
+        "data": {"recipe_round_packages": "Округлювати вгору до цілих упаковок", "inherit": "Успадковувати значення add-on’а"}
+      },
+      "recipe_criterion": {
+        "title": "Критерій порівняння цін",
+        "description": "Чинне значення: {current} ({source}). Критерій вартості за одиницю діє лише з увімкненою коморою.",
+        "data": {"recipe_criterion": "Критерій", "inherit": "Успадковувати значення add-on’а"}
+      },
+      "recipe_chains": {
+        "title": "Торговельні мережі",
+        "description": "Чинне значення: {current} ({source}). Явний порожній вибір не використовує жодної мережі. Успадкування використовує всі активні мережі, якщо add-on не задає піднабір.",
+        "data": {"recipe_chains": "Торговельні мережі", "inherit": "Успадковувати значення add-on’а"}
+      },
+      "recipe_pantry_enabled": {
+        "title": "Враховувати комору",
+        "description": "Чинне значення: {current} ({source}). Вимкнення комори зберігає запаси, але не враховує їх у розрахунках.",
+        "data": {"recipe_pantry_enabled": "Враховувати комору", "inherit": "Успадковувати значення add-on’а"}
+      },
+      "recipe_sensor": {
+        "title": "Сенсор рецептів Home Assistant",
+        "description": "Увімкнення сенсора не запускає пошук чи імпорт рецептів.",
+        "data": {"recipe_sensor": "Увімкнути сенсор рецептів"}
+      },
+      "recipe_panel": {
+        "title": "Сайти, типові запаси й перерахунок мір",
+        "description": "[Відкрити налаштування рецептів у панелі Цінового радара]({panel_url}), щоб змінити сайти, типові складники в коморі, перерахунок мір і вагу цілих плодів."
       },
       "reset_settings": {
         "title": "Скинути налаштування до типових",
@@ -285,6 +356,7 @@
       "invalid_scan_times": "Введіть 1–12 різних годин у форматі HH:MM.",
       "invalid_poll_interval": "Введіть ціле число від 5 до 120.",
       "invalid_retention_days": "Введіть ціле число в межах, зазначених для цього поля.",
+      "invalid_recipe_value": "Введіть значення зазначеного типу в межах поля.",
       "invalid_policy_value": "Введіть значення в зазначених межах. Для кількості днів, кандидатів і магазинів потрібне ціле число.",
       "invalid_notify_repeat_days": "Введіть ціле число від 1 до 30.",
       "invalid_account_sync_days": "Введіть ціле число від 1 до 30.",

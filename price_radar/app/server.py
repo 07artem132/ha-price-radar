@@ -43,6 +43,7 @@ from .purchases import Habit, purchase_stats
 from .receipts import checkbox_receipt_url, parse_receipt
 from .recipe_network import RecipeNetwork
 from .recipe_search import RecipeSearch, RecipeSearchSettings
+from .recipe_settings import RecipePolicies, recipe_policy_fields
 from .recipe_sitemap_jobs import SitemapJobs
 from .render_cache import RenderCache
 from .scheduler import Scheduler
@@ -68,12 +69,19 @@ IMAGES = web.AppKey("images", ImageCache)
 HTTP = web.AppKey("http", HttpClient)
 RECIPE_NETWORK = web.AppKey("recipe_network", RecipeNetwork)
 RECIPE_SEARCH = web.AppKey("recipe_search", RecipeSearch)
+RECIPE_POLICIES = web.AppKey("recipe_policies", RecipePolicies)
 SITEMAP_JOBS = web.AppKey("sitemap_jobs", SitemapJobs)
 RENDERS = web.AppKey("renders", RenderCache)
 
 
 async def _database_context(app: web.Application):
-    task = asyncio.create_task(app[DATABASE].run(before_ready=app[ACCOUNTS].reconcile_key))
+    database = app[DATABASE]
+
+    async def before_ready() -> None:
+        await app[ACCOUNTS].reconcile_key()
+        app[RECIPE_POLICIES].publish(*await database.settings_state(initializing=True))
+
+    task = asyncio.create_task(database.run(before_ready=before_ready))
     try:
         yield
     finally:
@@ -664,7 +672,7 @@ def create_app(
     migrations: Path = MIGRATIONS, transport: Transport | None = None, browser: BrowserTransport | None = None,
     browser_fallback: bool = True, data_dir: Path = Path("/data"), abkit_host: Path | None = None,
     scan_times: tuple[str, ...] = (), panel_port: int | None = None, silpo_base_url: str = SILPO_BASE_URL,
-    recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
+    recipe_settings: Callable[[], RecipeSearchSettings] | None = None,
     policy_fields: tuple[PolicyField, ...] = (),
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
@@ -674,6 +682,9 @@ def create_app(
     cart = app[CART] = CartApi(database, accounts, clock)
     app[RENDERS] = RenderCache(data_dir / "cards", database, clock)
 
+    def live_recipe_settings() -> RecipeSearchSettings:
+        return recipe_settings() if recipe_settings is not None else app[RECIPE_POLICIES].current.search
+
     def configure(
         app: web.Application, transport: Transport, browser: BrowserTransport | None, recipe_transport: Transport,
     ) -> None:
@@ -682,8 +693,8 @@ def create_app(
         http = app[HTTP] = HttpClient(transport, clock, PostgresPauseStore(database), browser=browser,
                                       recipe_transport=recipe_transport)
         network = app[RECIPE_NETWORK] = RecipeNetwork(http, clock, database)
-        sitemaps = app[SITEMAP_JOBS] = SitemapJobs(network, clock, database, recipe_settings)
-        app[RECIPE_SEARCH] = RecipeSearch(network, recipe_settings, clock, sitemaps, database)
+        sitemaps = app[SITEMAP_JOBS] = SitemapJobs(network, clock, database, live_recipe_settings)
+        recipe_search = app[RECIPE_SEARCH] = RecipeSearch(network, live_recipe_settings, clock, sitemaps, database)
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
         registry = create_registry(http, clock, product_codes=database)
         addon_values = {SCAN_TIMES.key: sorted(set(scan_times))} if scan_times else {}
@@ -695,12 +706,25 @@ def create_app(
         sync.register_adapter("silpo", silpo, prepare=silpo.prepare_sync)
         cart.register_adapter("silpo", SilpoCart(mcp, clock, silpo.bonuses))
         policy = PolicyRegistry(registry.keys(), addon_values,
-                                extra_fields=(account_sync_field(sync.supports), *policy_fields))
+                                extra_fields=(account_sync_field(sync.supports), *recipe_policy_fields(registry.keys()),
+                                              *policy_fields))
+        recipes = app[RECIPE_POLICIES] = RecipePolicies(policy)
         discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
         matching = app[MATCHING] = Matching(database, discovery, clock)
         scheduler = app[SCHEDULER] = Scheduler(database, discovery, matching, clock,
                                                accounts, sync, SilpoMcp(http, oauth, accounts), app[RENDERS])
-        discovery.on_settings_changed = scheduler.apply_settings
+
+        async def apply_settings(settings: dict, policy: dict) -> None:
+            scheduler.apply_settings(settings, policy)
+            previous = recipes.current.search
+            if recipes.publish(settings, policy) and recipes.current.search != previous:
+                recipe_search.settings_changed()
+                hosts = {profile.source.host for profile in recipes.current.search.profiles}
+                for profile in previous.profiles:
+                    if profile.source.host not in hosts:
+                        await sitemaps.remove_source(profile.source.host)
+
+        discovery.on_settings_changed = apply_settings
 
     if transport is not None:
         configure(app, transport, browser, transport)
@@ -745,7 +769,8 @@ def create_app(
     if panel_port is not None:
         async def _panel_context(app: web.Application):
             panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH],
-                                 matching=app[MATCHING], recipe_settings=recipe_settings)
+                                 matching=app[MATCHING], recipe_settings=live_recipe_settings,
+                                 recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY])
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:

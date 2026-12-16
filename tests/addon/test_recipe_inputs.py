@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
@@ -18,6 +19,7 @@ import test_atb as atb
 import test_avrora as avrora
 from test_price_collection import wait_for_scan
 from test_providers import replay_json
+from test_recipe_search import seen
 from test_store_discovery import CENTER, body, drive, open_ready
 
 
@@ -139,23 +141,35 @@ async def test_recipe_store_scope_current_prices_and_collection_status(open_clie
     needs = (RecipeNeed("eggs", "яйце", ("atb:97606",)), RecipeNeed("beans", "квасоля"),
              RecipeNeed("broken", "полуниця"))
 
-    async def collect(needs, budget=20):
-        return await drive(clock, prepare_plan_inputs(
+    def collect(budget=20):
+        return prepare_plan_inputs(
             (), PlanCriteria(), database=db, discovery=app[DISCOVERY], matching=app[MATCHING], clock=clock,
             recipes=needs, budget=budget,
-        ))
+        )
 
     routes[("GET", atb.search_url("полуниця"))] = HttpResponse(503, b"", {})
-    snapshot = await collect(needs)
+    snapshot = await drive(clock, collect())
     missing_price, missing_product, failed = snapshot.rows
     assert not missing_price.candidates and missing_price.reasons == {"no_price"}
     assert not missing_product.candidates and missing_product.reasons == {"no_product"}
     assert failed.status == snapshot.status == "error"
     assert not failed.reasons and not snapshot.stores
 
-    snapshot = await collect(needs, budget=0.5)
-    assert snapshot.status == "incomplete"
-    assert any(row.status == "incomplete" and not row.reasons for row in snapshot.rows)
+    # Дати минути інтервалу попереднього запиту, а тоді дочекатися пошуку
+    # в уже вибраному магазині, не витрачаючи бюджет під час читання БД.
+    search = ("GET", atb.search_url("яйце"))
+    routes[search] = asyncio.get_running_loop().create_future()
+    clock.advance(timedelta(seconds=2))
+    expected_requests = len(replay.requests) + 1
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        collecting = tasks.create_task(collect(budget=0.5))
+        await seen(replay, expected_requests)
+        assert replay.requests[-1] == search
+        clock.advance(timedelta(seconds=0.5))
+    partial = collecting.result()
+    assert partial.status == "incomplete"
+    first_row = partial.rows[0]
+    assert first_row.need_key == "eggs" and first_row.status == "incomplete" and not first_row.reasons
 
 
 async def test_recipe_chain_price_and_revisions(open_client, postgres_dsn, clock):

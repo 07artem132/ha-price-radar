@@ -15,11 +15,14 @@ from .accounts.flows import LoginNeedsLogout, LoginResult
 from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
 from .db import Database, DatabaseUnavailable
+from .discovery import Discovery
 from .matching import Matching
 from .needs import NeedQuery
 from .payloads import offer_payload, personalize_payload
 from .recipe_library import RecipeLibraryError
 from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError, RecipeSearchSettings
+from .recipe_settings import RecipePolicies
+from .settings import InvalidSettings
 
 PANEL_PORT = 8099
 INGRESS_PEER = "172.30.32.2"
@@ -39,6 +42,7 @@ def create_panel(
     manager: LoginManager, store: AccountStore, database: Database, *, allowed_peer: str = INGRESS_PEER,
     recipe_search: RecipeSearch | None = None, matching: Matching | None = None,
     recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
+    recipe_policies: RecipePolicies | None = None, discovery: Discovery | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
 
@@ -88,7 +92,13 @@ def create_panel(
 
     async def recipes(_: web.Request) -> web.Response:
         try:
-            return web.json_response(await (database.list_recipes() if recipe_search is None else library().list()))
+            generation = recipe_search.require_enabled() if recipe_search is not None else None
+            rows = await (database.list_recipes() if recipe_search is None else library().list())
+            if recipe_search is not None:
+                recipe_search.require_enabled(generation)
+            return web.json_response(rows)
+        except RecipeSearchDisabled:
+            return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))
         except RecipeLibraryError as exc:
             return library_error(exc)
 
@@ -138,6 +148,25 @@ def create_panel(
             return library_error(exc)
         return web.Response(status=303, headers={"Location": url, "Referrer-Policy": "no-referrer"})
 
+    async def configure_recipes(request: web.Request) -> web.Response:
+        if recipe_policies is None or discovery is None:
+            raise web.HTTPNotFound()
+        if request.method == "POST":
+            if request.content_type != "application/json":
+                raise web.HTTPUnsupportedMediaType()
+            try:
+                body = await request.json()
+            except (ValueError, RecursionError, LookupError):
+                return web.json_response({"error": "invalid_json"}, status=400)
+            try:
+                await discovery.update(recipe_policies.patch(body))
+            except InvalidSettings as exc:
+                error = {"error": str(exc)}
+                if exc.field is not None:
+                    error["field"] = exc.field
+                return web.json_response(error, status=exc.status)
+        return web.json_response(recipe_policies.response(*await database.settings_state()))
+
     async def recipe_sources(_: web.Request) -> web.Response:
         return web.json_response(recipe_search.catalog() if recipe_search is not None else {
             "enabled": True, "sources": [],
@@ -175,11 +204,25 @@ def create_panel(
         if (not isinstance(payload, dict) or not isinstance(host := payload.get("source"), str)
                 or not isinstance(job_id := payload.get("job_id"), str)):
             raise web.HTTPBadRequest(text="Виберіть оновлення для скасування")
-        return web.json_response({"cancelled": await recipe_search.cancel_sitemap(host, job_id)})
+        try:
+            return web.json_response({"cancelled": await recipe_search.cancel_sitemap(host, job_id)})
+        except RecipeSearchDisabled:
+            raise web.HTTPForbidden(text="Рецепти вимкнено") from None
 
     async def compare_recipe_sku(request: web.Request) -> web.Response:
-        if matching is None or not recipe_settings().enabled:
+        def check_enabled(generation: int | None = None) -> int | None:
+            try:
+                if recipe_search is not None:
+                    return recipe_search.require_enabled(generation)
+                if not recipe_settings().enabled:
+                    raise RecipeSearchDisabled
+            except RecipeSearchDisabled:
+                raise web.HTTPForbidden(text="Рецепти вимкнено") from None
+            return None
+
+        if matching is None:
             raise web.HTTPForbidden(text="Рецепти вимкнено")
+        generation = check_enabled()
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType()
         try:
@@ -194,7 +237,11 @@ def create_panel(
                 or (chains is not None and (not isinstance(chains, list) or len(chains) > 16
                     or any(not isinstance(chain, str) or not re.fullmatch(r"[a-z]{1,24}", chain) for chain in chains)))):
             raise web.HTTPBadRequest(text="Некоректний товар, складник або мережа")
+        check_enabled(generation)
+        if recipe_policies is not None and (policy_chains := recipe_policies.current.chains) is not None:
+            chains = policy_chains if chains is None else recipe_policies.current.chains_for(chains)
         result = await matching.compare(query="", key=key, need=NeedQuery(query), chains=chains)
+        check_enabled(generation)
         if result is None:
             raise web.HTTPNotFound(text="Відповідний товар не знайдено")
         offers, errors = result
@@ -204,8 +251,7 @@ def create_panel(
             row = offer_payload(offer)
             personalize_payload(row, personal)
             payload.append(row)
-        if not recipe_settings().enabled:
-            raise web.HTTPForbidden(text="Рецепти вимкнено")
+        check_enabled(generation)
         return web.json_response({"offers": payload, "errors": errors})
 
     async def prevent_recipe_caching(request: web.Request, response: web.StreamResponse) -> None:
@@ -288,6 +334,8 @@ def create_panel(
         web.get("/", index),
         web.get("/panel.js", javascript),
         web.get(_RECIPES_PATH, recipes),
+        web.get(f"{_RECIPES_PATH}/settings", configure_recipes),
+        web.post(f"{_RECIPES_PATH}/settings", configure_recipes),
         web.get(f"{_RECIPES_PATH}/sources", recipe_sources),
         web.post(f"{_RECIPES_PATH}/search", search_recipes),
         web.post(f"{_RECIPES_PATH}/sitemap/cancel", cancel_sitemap),

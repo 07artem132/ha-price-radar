@@ -17,6 +17,11 @@
     .recipe-card { border: 1px solid currentColor; border-radius: .6rem; padding: .8rem; overflow-wrap: anywhere; }
     .recipe-card > h4 { margin: 0 0 .4rem; }
     .recipe-art { display: block; width: min(100%, 12rem); height: auto; margin: .6rem 0; }
+    #recipe-settings-form fieldset { margin-block: .75rem; min-inline-size: 0; }
+    #recipe-settings-form input, #recipe-settings-form select, #recipe-settings-form textarea { font: inherit; }
+    #recipe-settings-form textarea { box-sizing: border-box; display: block; width: min(100%, 42rem); font-family: monospace; }
+    #recipe-settings-form pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #recipe-setting-builtins li { margin-block: .35rem; }
     canvas { display: block; max-width: 100%; height: auto; background: white; touch-action: none; }
     #browser { position: relative; }
     #keyboard { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
@@ -28,7 +33,7 @@
     <h1>Ціновий радар</h1>
     <nav aria-label="Розділи панелі">
       <button id="show-accounts" type="button" aria-controls="account-section" aria-pressed="true">Акаунти мереж</button>
-      <button id="show-recipes" type="button" aria-controls="recipe-section" aria-pressed="false">Рецепти</button>
+      <button id="show-recipes" type="button" aria-controls="recipe-section recipe-settings" aria-pressed="false">Рецепти</button>
     </nav>
     <section id="account-section" aria-labelledby="account-title">
       <h2 id="account-title">Акаунти мереж</h2>
@@ -44,8 +49,9 @@
     </section>
     <section id="recipe-section" aria-labelledby="recipe-title" hidden>
       <h2 id="recipe-title">Рецепти</h2>
-      <p><a href="/config/integrations/integration/price_radar" target="_top">Налаштування рецептів</a></p>
+      <p><button id="recipe-settings-open" type="button" aria-controls="recipe-settings">Налаштування рецептів</button></p>
       <p id="recipe-availability" role="status"></p>
+      <button id="recipe-settings-action" type="button" aria-controls="recipe-settings" hidden>Перейти до налаштувань</button>
       <section id="recipe-library" aria-labelledby="saved-title" hidden>
         <h3 id="saved-title">Збережені</h3>
         <label for="recipes-filter">Фільтр за назвою страви або сайту</label>
@@ -75,6 +81,145 @@
       </form>
       <p id="recipe-search-status" role="status"></p>
       <div id="recipe-results"></div>
+    </section>
+    <section id="recipe-settings" aria-labelledby="recipe-settings-title" hidden>
+      <h2 id="recipe-settings-title" tabindex="-1">Налаштування рецептів</h2>
+      <button id="recipe-settings-back" type="button">Назад до рецептів</button>
+      <p id="recipe-settings-status" role="status"></p>
+      <p id="recipe-settings-error" role="alert"></p>
+      <button id="recipe-settings-reload" type="button" hidden>Завантажити налаштування знову</button>
+      <form id="recipe-settings-form" autocomplete="off" novalidate hidden>
+        <p>Змінені поля зберігаються разом. Редагування поля задає власне значення. Щоб прибрати його,
+          позначте «Успадковувати» і збережіть: успадковане значення з’явиться після збереження.</p>
+        <fieldset data-recipe-setting="recipes_enabled">
+          <legend>Доступність рецептів</legend>
+          <label><input id="recipe-setting-enabled" type="checkbox" data-value> Рецепти ввімкнено</label>
+          <p>Вимкнення приховує бібліотеку й зупиняє пошук, але не видаляє даних.</p>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_sites">
+          <legend>Сайти рецептів</legend>
+          <p>Можна додати до 16 сайтів разом із власними. Доданий профіль можна вимкнути, не вилучаючи його.</p>
+          <ul id="recipe-setting-builtins" aria-label="Готові профілі"></ul>
+          <label for="recipe-setting-custom-sites">Власні профілі (масив JSON, <code>[]</code> — без власних сайтів)</label>
+          <textarea id="recipe-setting-custom-sites" rows="8" spellcheck="false" aria-describedby="recipe-setting-sites-help"></textarea>
+          <details id="recipe-setting-sites-help">
+            <summary>Формат власного профілю</summary>
+            <pre>[
+  {
+    "host": "example.org",
+    "name": "Назва сайту",
+    "recipe_paths": ["/recipes/"],
+    "enabled": true,
+    "aliases": ["www.example.org"],
+    "photo_hosts": ["images.example.org"],
+    "sitemap_paths": ["/sitemap.xml"],
+    "search": {"kind": "get", "path": "/search", "query_field": "q"}
+  }
+]</pre>
+            <p>Обов’язкові <code>host</code>, <code>name</code> (до 80 символів) і <code>recipe_paths</code>
+              (1–16 різних шляхів). Вкажіть публічний хост HTTPS без схеми, порту й шляху.
+              Шляхи починаються з <code>/</code>, без параметрів чи фрагмента: зі скісною рискою в кінці
+              це префікс, без неї — точний шлях. Один <code>/</code> як шлях рецепта не дозволено.
+              <code>"recipe_id": "id"</code> додає обов’язковий параметр URL з ідентифікатором рецепта.</p>
+            <p><code>enabled</code> — логічне значення (типово <code>true</code>).
+              <code>aliases</code> і <code>photo_hosts</code> — до 8 хостів у кожному масиві, <code>sitemap_paths</code> —
+              1–16 точних шляхів до файлів <code>.xml</code> чи <code>.xml.gz</code>. Ці поля необов’язкові.
+              Хости й псевдоніми профілів мають бути унікальними; сайти OBOZ недоступні.</p>
+            <p>Без <code>search</code> пошук використовує карту сайту. У <code>search</code> потрібні
+              <code>kind</code> (<code>get</code>, <code>post</code> або <code>json</code>), <code>path</code> і
+              <code>query_field</code>. Для <code>post</code> можна задати <code>fixed_fields</code> — об’єкт
+              із щонайбільше 8 рядковими значеннями (до 200 символів), без дублювання <code>query_field</code>.
+              Для <code>json</code> можна задати <code>results_field</code>, <code>title_field</code> та <code>url_field</code>;
+              без них очікується кореневий масив з полями <code>title</code> і <code>url</code>.
+              Назви параметрів і полів допускають до 64 латинських літер, цифр і символів <code>_.~-</code>.</p>
+          </details>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_robots_ttl_hours">
+          <legend>Строк дії правил robots.txt</legend>
+          <label>Годин (1–24) <input id="recipe-setting-robots-ttl" type="number" min="1" max="24" step="1" required data-value></label>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_sitemap_refresh_days">
+          <legend>Строк дії карти сайту</legend>
+          <label>Днів (1–90) <input id="recipe-setting-sitemap-refresh" type="number" min="1" max="90" step="1" required data-value></label>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_servings">
+          <legend>Типова кількість порцій</legend>
+          <label>Порцій (1–24) <input id="recipe-setting-servings" type="number" min="1" max="24" step="1" required data-value></label>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_suggestion_count">
+          <legend>Кількість порад</legend>
+          <label>Порад (1–10) <input id="recipe-setting-suggestion-count" type="number" min="1" max="10" step="1" required data-value></label>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_round_packages">
+          <legend>Фасування</legend>
+          <label><input id="recipe-setting-round-packages" type="checkbox" data-value> Округлювати до цілих упаковок</label>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_criterion">
+          <legend>Критерій вибору фасувань</legend>
+          <label for="recipe-setting-criterion">Перевага під час розрахунку</label>
+          <select id="recipe-setting-criterion" data-value>
+            <option value="checkout">Менший чек</option>
+            <option value="unit_with_pantry">Менша ціна одиниці з урахуванням запасів</option>
+          </select>
+          <p>Другий критерій діє лише з увімкненою коморою.</p>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_chains">
+          <legend>Мережі для рецептів</legend>
+          <label for="recipe-setting-chains">Коди мереж (масив JSON)</label>
+          <textarea id="recipe-setting-chains" rows="2" spellcheck="false" aria-describedby="recipe-setting-chains-help" data-value data-json="array"></textarea>
+          <p id="recipe-setting-chains-help">Наприклад, <code>["silpo", "atb"]</code>. <code>null</code> — успадкувати
+            всі доступні мережі; <code>[]</code> — жодної. Явний список не повертає мережі, виключені зі сканування.</p>
+          <details>
+            <summary>Відомі коди мереж</summary>
+            <p><code id="recipe-setting-known-chains"></code></p>
+          </details>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_pantry_enabled">
+          <legend>Комора</legend>
+          <label><input id="recipe-setting-pantry-enabled" type="checkbox" data-value> Враховувати запаси комори</label>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_have_by_default">
+          <legend>«Вже є» за замовчуванням</legend>
+          <label for="recipe-setting-have-by-default">Назви складників (масив JSON)</label>
+          <textarea id="recipe-setting-have-by-default" rows="3" spellcheck="false" aria-describedby="recipe-setting-have-help" data-value data-json="array"></textarea>
+          <p id="recipe-setting-have-help">Канонічні назви складників, наприклад <code>["сіль", "олія"]</code>,
+            до 256 назв без кількостей і повторів. <code>[]</code> — нічого не позначати. У рецепті позначки можна змінити.</p>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_measure_overrides">
+          <legend>Перевизначення мір</legend>
+          <label for="recipe-setting-measures">Міри (об’єкт JSON)</label>
+          <textarea id="recipe-setting-measures" rows="6" spellcheck="false" aria-describedby="recipe-setting-measures-help" data-value data-json="object"></textarea>
+          <details id="recipe-setting-measures-help">
+            <summary>Групи, ключі й приклад мір</summary>
+            <p>Версія довідника: <span id="recipe-setting-measure-version"></span>.</p>
+            <pre>{
+  "volumes_ml": {"tbsp": 15},
+  "densities_g_ml": {"борошно": 0.6},
+  "transitions": {"garlic_head_cloves": {"minimum": 8, "estimate": 10, "maximum": 12}}
+}</pre>
+            <p>Групи необов’язкові. <code>volumes_ml</code> — мл на одиницю (<code>tsp</code>, <code>tbsp</code>, <code>cup</code>);
+              <code>densities_g_ml</code> — г/мл за канонічною назвою складника; <code>transitions</code> —
+              <code>garlic_head_cloves</code> (зубчиків у голівці) та <code>dill_bunch_grams</code> (грамів у пучку).
+              Значення — додатне скінченне число або об’єкт <code>minimum</code>, <code>estimate</code>, <code>maximum</code>
+              з числами в такому порядку. <code>{}</code> — без перевизначень.</p>
+          </details>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_produce_weight_overrides">
+          <legend>Перевизначення маси цілих плодів</legend>
+          <p>Версія довідника: <span id="recipe-setting-weights-version"></span>.</p>
+          <label for="recipe-setting-produce-weights">Маса в грамах (об’єкт JSON)</label>
+          <textarea id="recipe-setting-produce-weights" rows="5" spellcheck="false" aria-describedby="recipe-setting-produce-help" data-value data-json="object"></textarea>
+          <details id="recipe-setting-produce-help">
+            <summary>Складники й приклад маси</summary>
+            <p>Відомі ключі: <code>морква</code>, <code>цибуля</code>, <code>картопля</code>, <code>буряк</code>
+              (грами на штуку) і <code>часник</code> (на голівку). Значення має той самий формат числа або
+              інтервалу, що й для мір. <code>{}</code> — без перевизначень.</p>
+            <pre>{"морква": {"minimum": 100, "estimate": 120, "maximum": 150}, "часник": 50}</pre>
+          </details>
+        </fieldset>
+        <button id="recipe-settings-save" type="submit">Зберегти налаштування</button>
+        <button id="recipe-settings-reset" type="button">Скинути налаштування рецептів</button>
+      </form>
     </section>
   </main>
 </body>

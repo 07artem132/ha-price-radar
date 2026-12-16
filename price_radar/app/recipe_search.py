@@ -198,9 +198,10 @@ class RecipeSearch:
             for profile in settings.profiles
         ] if settings.enabled else []}
 
-    def require_enabled(self) -> None:
-        if not self._settings().enabled:
+    def require_enabled(self, generation: int | None = None) -> int:
+        if not self._settings().enabled or (generation is not None and generation != self._disabled_generation):
             raise RecipeSearchDisabled
+        return self._disabled_generation
 
     def settings_changed(self) -> None:
         """Викликати синхронно після застосування нової політики."""
@@ -260,7 +261,10 @@ class RecipeSearch:
             await asyncio.gather(watcher, *tasks, return_exceptions=True)
 
     async def cancel_sitemap(self, host: str, job_id: str) -> bool:
-        return await self._sitemaps.cancel(host, job_id)
+        generation = self.require_enabled()
+        cancelled = await self._sitemaps.cancel(host, job_id)
+        self.require_enabled(generation)
+        return cancelled
 
     async def _search_site(self, profile: RecipeSiteProfile, query: str, settings: RecipeSearchSettings) -> dict:
         site = {"source": profile.source.host, "name": profile.name}
