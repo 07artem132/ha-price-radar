@@ -138,7 +138,7 @@ def _offer(store: Store, product_id: str, row: dict, local: dict, today: date, n
         price=item.price, old_price=item.old_price, size_value=item.size_value, size_unit=item.size_unit,
         unit_price=item.unit_price, unit_price_unit=item.unit_price_unit, stock=stock, stock_qty=qty,
         ean=gtin13(row.get("barCode") or ""), conditional_offer=_conditional(local, today, weighted), seen_at=now,
-        weighted=weighted,
+        weighted=weighted, sale_kind=item.sale_kind, pack_count=item.pack_count,
     )
 
 

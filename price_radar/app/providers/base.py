@@ -6,6 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Protocol
 
+from ..normalize import SaleKind
 from ..personal_offers import PersonalOffer
 
 Coordinates = tuple[float, float]
@@ -67,6 +68,8 @@ class Offer:
     promotion_ends_at: datetime | None = None
     card_price: Decimal | None = None
     personal: tuple[PersonalOffer, ...] = ()
+    sale_kind: SaleKind = "unknown"
+    pack_count: int | None = None  # Кількість штук в одиниці продажу, незалежно від маси/об'єму.
 
     @property
     def product_key(self) -> str:

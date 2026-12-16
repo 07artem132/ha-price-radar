@@ -3,10 +3,15 @@
 import re
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Literal
+
+SaleKind = Literal["piece", "packaged", "weighted", "unknown"]
 
 _AMOUNT = r"(?P<amount>[0-9]+(?:[.,][0-9]+)?)\s*(?P<unit>кг|гр|г|мл|л|шт|kg|g|ml|l|pcs)\b"
 _MULTIPACK = re.compile(r"(?<!\w)(?P<count>[0-9]+)\s*[xх×]\s*" + _AMOUNT, re.IGNORECASE)
 _SINGLE = re.compile(r"(?<![\w.,])" + _AMOUNT, re.IGNORECASE)
+_PACKAGED = re.compile(r"\b(?:упаковк\w*|фасован\w*|пачк\w*|сітк\w*|пучок|пучк\w*|набір)\b", re.IGNORECASE)
+_PIECE = re.compile(r"\bпоштучно\b", re.IGNORECASE)
 _UNITS = {
     "г": ("g", 1), "гр": ("g", 1), "g": ("g", 1), "кг": ("g", 1000), "kg": ("g", 1000),
     "мл": ("ml", 1), "ml": ("ml", 1), "л": ("ml", 1000), "l": ("ml", 1000),
@@ -24,6 +29,8 @@ class Normalized:
     size_unit: str | None
     unit_price: Decimal | None
     unit_price_unit: str | None
+    sale_kind: SaleKind
+    pack_count: int | None
 
 
 def gtin13(value: str) -> str | None:
@@ -54,6 +61,47 @@ def package_size(
     return None, None
 
 
+def _package_count(label: str) -> int | None:
+    multipack = _MULTIPACK.search(label)
+    if multipack:
+        amount = Decimal(multipack["amount"].replace(",", "."))
+        if amount == 0:
+            return None
+        count = Decimal(multipack["count"])
+        if _UNITS[multipack["unit"].lower()][0] == "pcs":
+            count *= amount
+    else:
+        match = next((m for m in _SINGLE.finditer(label) if _UNITS[m["unit"].lower()][0] == "pcs"), None)
+        if match is None:
+            return None
+        count = Decimal(match["amount"].replace(",", "."))
+    if 0 < count <= 2_147_483_647 and count == count.to_integral_value():
+        return int(count)
+    return None
+
+
+def _sale(
+    title: str, size: Decimal | None, unit: str | None, *, weighted: bool, pack_label: str,
+) -> tuple[SaleKind, int | None]:
+    if weighted:
+        return "weighted", None
+    count = _package_count(pack_label) if pack_label else None
+    if count is None:
+        if unit == "pcs" and size is not None and 0 < size <= 2_147_483_647 and size == size.to_integral_value():
+            count = int(size)
+        else:
+            count = _package_count(title)
+    if (count is not None and count > 1) or _PACKAGED.search(title) or (pack_label and _PACKAGED.search(pack_label)):
+        return "packaged", count
+    if _PIECE.search(title) or (pack_label and _PIECE.search(pack_label)):
+        return "piece", 1
+    if unit in {"g", "ml"}:
+        return "packaged", count
+    if count == 1:
+        return "piece", 1
+    return "unknown", None
+
+
 def _per_unit(
     price: Decimal, size_value: Decimal | None, size_unit: str | None, *, weighted: bool,
 ) -> tuple[Decimal | None, str | None]:
@@ -69,11 +117,15 @@ def normalize(
     title: str, price: Decimal, *, old_price: Decimal | None = None,
     size_value: Decimal | int | float | None = None, size_unit: str | None = None,
     weighted: bool = False, price_weight_g: int = 1000,
+    pack_label: str = "",
 ) -> Normalized:
-    size, unit = package_size(title, size_value, size_unit)
+    size, unit = package_size(pack_label) if pack_label else (None, None)
+    if size is None:
+        size, unit = package_size(title, size_value, size_unit)
     if weighted and price_weight_g != 1000:
         price = (price * 1000 / price_weight_g).quantize(_CENT)
         if old_price is not None:
             old_price = (old_price * 1000 / price_weight_g).quantize(_CENT)
     unit_price, unit_price_unit = _per_unit(price, size, unit, weighted=weighted)
-    return Normalized(price, old_price, size, unit, unit_price, unit_price_unit)
+    sale_kind, count = _sale(title, size, unit, weighted=weighted, pack_label=pack_label)
+    return Normalized(price, old_price, size, unit, unit_price, unit_price_unit, sale_kind, count)
