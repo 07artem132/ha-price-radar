@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .const import (
-    CONF_NOTIFY_REPEAT_DAYS, CONF_NOTIFY_TARGET, CONF_POLL_INTERVAL, CONF_QUIET_HOURS,
+    CONF_NOTIFY_REPEAT_DAYS, CONF_NOTIFY_TARGET, CONF_POLL_INTERVAL, CONF_QUIET_HOURS, CONF_RECIPE_SENSOR,
     DEFAULT_NOTIFY_REPEAT_DAYS, DEFAULT_POLL_MINUTES, DEFAULT_QUIET_HOURS, MAX_HISTORY_DAYS,
 )
 
@@ -19,6 +19,16 @@ CHAINS = frozenset({
 SOURCES = ("default", "addon", "ha_global", "ha_chain")
 RETENTION_LIMITS = {"history_retention_days": (90, MAX_HISTORY_DAYS), "deal_retention_days": (1, 90),
                     "plan_retention_days": (1, 30)}
+RECIPE_INTEGER_LIMITS = {
+    "recipe_robots_ttl_hours": (1, 24),
+    "recipe_sitemap_refresh_days": (1, 90),
+    "recipe_servings": (1, 24),
+    "recipe_suggestion_count": (1, 10),
+}
+RECIPE_CRITERIA = ("checkout", "unit_with_pantry")
+_RECIPE_PRIVATE_KEYS = (
+    "recipe_sites", "recipe_have_by_default", "recipe_measure_overrides", "recipe_produce_weight_overrides",
+)
 _CLOCK = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]")
 
@@ -51,6 +61,28 @@ class LocalField:
     private: bool = False
 
 
+def _boolean(value: Any) -> bool:
+    return type(value) is bool
+
+
+def _recipe_chains(value: Any) -> bool:
+    return (value is None or isinstance(value, list)
+            and len(value) <= len(CHAINS)
+            and all(isinstance(slug, str) and slug in CHAINS for slug in value)
+            and len(set(value)) == len(value))
+
+
+RECIPE_POLICY_FIELDS = {
+    "recipes_enabled": AddonField("recipes_enabled", _boolean),
+    **{key: AddonField(key, lambda value, lo=lo, hi=hi: type(value) is int and lo <= value <= hi)
+       for key, (lo, hi) in RECIPE_INTEGER_LIMITS.items()},
+    "recipe_round_packages": AddonField("recipe_round_packages", _boolean),
+    "recipe_criterion": AddonField("recipe_criterion", lambda value: isinstance(value, str) and value in RECIPE_CRITERIA),
+    "recipe_chains": AddonField("recipe_chains", _recipe_chains),
+    "recipe_pantry_enabled": AddonField("recipe_pantry_enabled", _boolean),
+}
+
+
 ADDON_FIELDS = {
     "scan_times": AddonField("scan_global", lambda value: isinstance(value, list) and 1 <= len(value) <= 1440
                              and all(isinstance(item, str) and _CLOCK.fullmatch(item) for item in value), True),
@@ -70,8 +102,10 @@ ADDON_FIELDS = {
     "plan_deals_premium_pct": AddonField("plan_deals_premium_pct", _number(0, 100)),
     "plan_max_overbuy_ratio": AddonField("plan_max_overbuy_ratio", _number(1, 5)),
     **{key: AddonField("retention", _number(lo, hi, integral=True)) for key, (lo, hi) in RETENTION_LIMITS.items()},
+    **RECIPE_POLICY_FIELDS,
 }
 LOCAL_FIELDS = {
+    CONF_RECIPE_SENSOR: LocalField("recipes", False, _boolean),
     CONF_POLL_INTERVAL: LocalField("scanning", DEFAULT_POLL_MINUTES, _number(5, 120, integral=True)),
     CONF_QUIET_HOURS: LocalField("notifications", DEFAULT_QUIET_HOURS, _quiet_hours),
     CONF_NOTIFY_REPEAT_DAYS: LocalField("notifications", DEFAULT_NOTIFY_REPEAT_DAYS, _number(1, 30, integral=True)),
@@ -103,6 +137,18 @@ def effective_rows(rows: object, *, chain: bool = False) -> dict:
         if ((not chain or field.per_chain) and isinstance(row, dict) and "value" in row
                 and row.get("source") in (SOURCES if chain else SOURCES[:-1]) and field.accepts(row["value"])):
             result[key] = {"value": row["value"], "source": row["source"]}
+    return result
+
+
+def recipe_private_rows(rows: object) -> dict:
+    if not isinstance(rows, dict):
+        return {}
+    result = {}
+    for key in _RECIPE_PRIVATE_KEYS:
+        row = rows.get(key)
+        if (isinstance(row, dict) and type(count := row.get("count")) is int and count >= 0
+                and (source := row.get("source")) in SOURCES[:-1]):
+            result[key] = {"count": count, "source": source}
     return result
 
 

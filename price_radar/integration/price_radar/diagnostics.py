@@ -3,7 +3,7 @@
 from homeassistant.const import CONF_URL
 
 from .client import AddonError, async_get_client
-from .settings import chain_rows, effective_rows, local_settings, pending_days
+from .settings import chain_rows, effective_rows, local_settings, pending_days, recipe_private_rows
 
 
 async def async_get_config_entry_diagnostics(hass, entry) -> dict:
@@ -23,7 +23,10 @@ async def async_get_config_entry_diagnostics(hass, entry) -> dict:
                   for key, days in pending_days(pending.get("shortenings")).items() if key in current}
         if fields:
             retention = {"revision": pending["revision"], "fields": fields}
-    return {"local": local, "addon": {
+    addon = {
         "available": True, "schema_version": policy["schema_version"], "revision": policy["revision"],
         "global": current, "chains": chain_rows(policy["chains"]), "pending_retention": retention,
-    }}
+    }
+    if recipe_private := recipe_private_rows(policy.get("recipe_private")):
+        addon["recipe_private"] = recipe_private
+    return {"local": local, "addon": addon}

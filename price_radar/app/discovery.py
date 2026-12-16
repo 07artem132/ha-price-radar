@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -97,7 +97,7 @@ class Discovery:
         self._clock = clock
         self.registry = registry
         self.policy = policy
-        self.on_settings_changed: Callable[[dict, dict], None] | None = None
+        self.on_settings_changed: Callable[[dict, dict], Awaitable[None]] | None = None
         self._lock = asyncio.Lock()
         self._catalogs: dict[str, list[Chain]] = defaultdict(list)
         for chain in registry.values():
@@ -171,7 +171,7 @@ class Discovery:
                     await self._db.save_discovery(None, {}, self._clock.now(), stores_changed=False,
                                                   policy=policy_update, previous_policy=current_policy)
                     if self.on_settings_changed:
-                        self.on_settings_changed(previous, policy)
+                        await self.on_settings_changed(previous, policy)
                 result = {"stores": [], "missing": []}
                 if versioned:
                     result["policy"] = self.policy.response(policy, previous)
@@ -210,7 +210,7 @@ class Discovery:
                                                         reselect=reselect, previous_enabled=previous_enabled,
                                                         policy=policy_update, previous_policy=current_policy)
             if self.on_settings_changed and (changed or policy_update is not None):
-                self.on_settings_changed(settings, policy)
+                await self.on_settings_changed(settings, policy)
             if versioned:
                 result["policy"] = self.policy.response(policy, settings)
             if initialize:
