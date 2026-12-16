@@ -972,7 +972,39 @@ async def test_options_reject_selected_match(hass, addon, kind, field):
     assert result["reason"] == "no_matches"
 
 
+async def test_options_explain_when_all_stores_are_outside_radius(hass, addon):
+    hass.config.language = "uk"
+    addon.stores["stores"] = [{
+        **addon.stores["stores"][0], "chain": "silpo", "store_id": "42",
+        "name": "Сільпо", "address": "Київ", "distance_km": 6.49,
+    }]
+    addon.stores["missing"] = []  # З all=true API повертає перелік, а не стан автоматичного вибору.
+    await install(hass, radius_km=5)
+
+    result = await open_options(hass, "stores")
+    result = await select_step(hass, result, next_step_id="store_chain")
+    result = await select_step(hass, result, chain="silpo")
+
+    assert result["step_id"] == "choose_store"
+    choices = result["data_schema"].schema["store_id"].config["options"]
+    assert choices == [
+        {"value": "nearest", "label": "Найближчий у межах 5 км (немає магазинів)"},
+        {"value": "store:42", "label": "Сільпо — Київ (6.49 км)"},
+    ]
+    strings = await translation.async_get_translations(hass, "uk", "options", [DOMAIN])
+    description = strings[f"component.{DOMAIN}.options.step.choose_store.description"].format(
+        **result["description_placeholders"],
+    )
+    assert "виберіть магазин вручну або збільште радіус" in description
+
+    result = await select_step(hass, result, store_id="store:42")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert addon.settings[-1]["store_overrides"] == {"silpo": "42"}
+
+
 async def test_options_choose_city_store_and_nearest(hass, addon):
+    hass.config.language = "uk"
     await install(hass, store_overrides={"eva": "17"})
     entry, = hass.config_entries.async_entries(DOMAIN)
     addon.stores["stores"].append({**addon.stores["stores"][0], "chain": "silpo", "store_id": "42"})
@@ -990,6 +1022,8 @@ async def test_options_choose_city_store_and_nearest(hass, addon):
         result = await open_options(hass, "stores")
         result = await select_step(hass, result, next_step_id="store_chain")
         result = await select_step(hass, result, chain="silpo")
+        choices = result["data_schema"].schema["store_id"].config["options"]
+        assert choices[0] == {"value": "nearest", "label": "Найближчий у межах 8 км"}
         result = await select_step(hass, result, store_id=store_id)
         assert result["type"] is FlowResultType.CREATE_ENTRY
         await hass.async_block_till_done(wait_background_tasks=True)
