@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from datetime import timedelta
 from io import BytesIO
 from urllib.parse import quote, urlencode
@@ -38,8 +39,8 @@ async def read_png(client, path, size, **kwargs):
     return data
 
 
-async def wait_for_scan(client, since=None, *, clock=None):
-    async with asyncio.timeout(3):
+async def wait_for_scan(client, since=None, *, clock=None, timeout=3):
+    async with asyncio.timeout(timeout):
         while not (last := (await health(client)).get("last_scan")) or last == since:
             if clock is not None:
                 clock.advance(timedelta(seconds=1))
@@ -148,6 +149,38 @@ async def test_search_watch_scans_and_scoped_history(open_client, postgres_dsn, 
     assert catalog.transport.requests.count(catalog.detail_route(OTHER)) == count
     restored = await request(client, "POST", "/api/watchlist", json={"product_key": key})
     assert restored["id"] == watch["id"]
+
+
+async def test_scan_logs_summary_and_provider_failure(open_client, postgres_dsn, clock, caplog):
+    catalog = Catalogue()
+    client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",))
+    async with asyncio.timeout(10):
+        while (await health(client))["database"] != "ok":
+            await asyncio.sleep(0.05)
+    await catalog.settings(client)
+    last = await wait_for_scan(client)
+    await catalog.watch(client, clock)
+
+    async def run_scan(since):
+        assert await request(client, "POST", "/api/scan") == {"started": True}
+        return await wait_for_scan(client, since, clock=clock, timeout=10)
+
+    with caplog.at_level(logging.INFO, logger="price_radar.app.scheduler"):
+        last = await run_scan(last)
+        info = [r.getMessage() for r in caplog.records
+                if r.name == "price_radar.app.scheduler" and r.levelno == logging.INFO]
+        assert "Початок скану" in info
+        assert "Скан мережі metro: товарів 1, пропозицій 1" in info
+        assert any(m.startswith("Скан завершено за ") and
+                   m.endswith("магазинів 1, товарів 1, вигідних пропозицій 0") for m in info)
+
+        caplog.clear()
+        catalog.responses[catalog.detail_route(METRO)] = replay_json(200, {"error": "private sentinel"})
+        await run_scan(last)
+        assert (logging.WARNING, "Скан мережі metro: помилка провайдера (format_changed)") in [
+            (r.levelno, r.getMessage()) for r in caplog.records
+        ]
+        assert "private sentinel" not in caplog.text
 
 
 async def test_chart_follows_selected_price_history_and_refreshes_after_scan(open_client, postgres_dsn, clock):

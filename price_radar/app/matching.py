@@ -1,8 +1,11 @@
 """Зіставлення за EAN або назвою і підбір за потребою у вибраних магазинах."""
 
 import asyncio
+import logging
+from collections import Counter
 from collections.abc import Collection, Sequence
 from datetime import timedelta
+from time import perf_counter
 
 from .analysis import DEFAULT_MIN_REAL_DISCOUNT, Evaluation, evaluate
 from .clock import Clock
@@ -16,6 +19,7 @@ from .purchases import Habit, PurchaseStats
 
 MATCH_INTERVAL = timedelta(days=7)
 SEARCH_LIMIT = 20
+_LOGGER = logging.getLogger(__name__)
 
 
 class Matching:
@@ -179,12 +183,21 @@ class Matching:
         return await self._db.due_needs(self._clock.now() - MATCH_INTERVAL)
 
     async def refresh_needs(self, stores: Sequence[Store], due: Sequence[DueNeed]) -> None:
+        started = perf_counter()
+        _LOGGER.info("Початок підбору кандидатів: потреб %d, магазинів %d", len(due), len(stores))
+        candidates = Counter()
+        warned = set()
         today = self._clock.today()
         purchases = await self._db.purchases_for([check.watch_id for check in due], today)
         for check in due:
             need = NeedQuery(check.title)
             errors = {}
             groups = await self._search_selected(stores, need.search_query, errors)
+            for chain, error in errors.items():
+                key = chain, error["kind"]
+                if key not in warned:
+                    _LOGGER.warning("Підбір кандидатів у мережі %s: помилка провайдера (%s)", *key)
+                    warned.add(key)
             if len(errors) == len(stores):
                 continue
             habit = Habit(purchases.get(check.watch_id, ()), today)
@@ -195,6 +208,11 @@ class Matching:
             # Невідповідь не означає, що кандидати магазину зникли.
             preserve = errors.keys() if unit == check.unit else ()
             await self._db.replace_need_candidates(check, unit, offers, preserve, self._clock.now())
+            candidates.update(offer.chain for offer in offers)
+        for store in stores:
+            _LOGGER.info("Підбір кандидатів у мережі %s: кандидатів %d", store.chain, candidates[store.chain])
+        _LOGGER.info("Підбір кандидатів завершено за %.2f с: кандидатів %d",
+                     perf_counter() - started, candidates.total())
 
     async def refresh(self, stores: Sequence[Store], observed: list[tuple[Offer, Store]],
                       failed: set[str]) -> None:
@@ -224,6 +242,7 @@ class Matching:
                         dictionary = await self._brands()
                     match, score = await self._find_fuzzy(store, source, dictionary)
             except ProviderError as exc:
+                _LOGGER.warning("Підбір відповідників у мережі %s: помилка провайдера (%s)", target, exc.kind)
                 self._report(store, exc, errors)
                 continue
             self._report(store, None, errors)

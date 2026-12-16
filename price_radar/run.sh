@@ -23,7 +23,12 @@ fi
 (
   for _ in $(seq 1 60); do
     if curl -fsS --max-time 2 http://127.0.0.1:8097/health >/dev/null 2>&1; then
-      config=$(jq -n --arg host "$(bashio::addon.hostname)" '{host: $host, port: 8097}')
+      if declare -F bashio::app.hostname >/dev/null; then
+        hostname=$(bashio::app.hostname)
+      else
+        hostname=$(bashio::addon.hostname)
+      fi
+      config=$(jq -n --arg host "$hostname" '{host: $host, port: 8097}')
       if ! bashio::discovery price_radar "$config" >/dev/null; then
         bashio::log.warning "Не вдалося опублікувати виявлення Цінового радара."
       fi

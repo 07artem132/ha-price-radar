@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
+from time import perf_counter
 
 from aiohttp import ClientError
 
@@ -49,7 +50,7 @@ class AccountSync:
                     if row["chain"] in self._adapters and can_use_account(row):
                         self._start(row)
             except DatabaseUnavailable:
-                pass
+                _LOGGER.warning("Синхронізацію акаунтів пропущено: PostgreSQL недоступний")
 
     async def start_manual(self, chain: str) -> tuple[str, int]:
         if chain not in CHAINS:
@@ -83,6 +84,9 @@ class AccountSync:
 
     async def _run(self, row: dict) -> None:
         chain = row["chain"]
+        started = perf_counter()
+        receipts = 0
+        _LOGGER.info("Початок синхронізації акаунта мережі %s", chain)
         try:
             adapter, prepare = self._adapters[chain]
             began = self._clock.now()
@@ -96,16 +100,19 @@ class AccountSync:
                 try:
                     async for receipt in adapter.purchases(since):
                         await self._db.import_account_receipt(receipt)
+                        receipts += 1
                     purchases_done = True
                 except SessionExpired:
                     raise
                 except AccountFailure as exc:
+                    _LOGGER.warning("Синхронізація акаунта мережі %s: помилка (%s)", chain, exc.reason)
                     reasons.append(exc.reason)
                 try:
                     await self._store.set_bonuses(chain, await adapter.bonuses())
                 except SessionExpired:
                     raise
                 except AccountFailure as exc:
+                    _LOGGER.warning("Синхронізація акаунта мережі %s: помилка (%s)", chain, exc.reason)
                     reasons.append(exc.reason)
                 tracked = {ref: key for owner, key, ref, _ in await self._db.active_watch_products() if owner == chain}
                 try:
@@ -115,6 +122,7 @@ class AccountSync:
                 except SessionExpired:
                     raise
                 except AccountFailure as exc:
+                    _LOGGER.warning("Синхронізація акаунта мережі %s: помилка (%s)", chain, exc.reason)
                     reasons.append(exc.reason)
             # Новий запуск має побачити завершену задачу після публікації результату.
             async with self._manual:
@@ -125,16 +133,24 @@ class AccountSync:
                 if purchases_done:
                     await self._store.mark_synced(chain, began)
         except SessionExpired:
+            _LOGGER.warning("Синхронізація акаунта мережі %s: сеанс завершився", chain)
             await self._store.set_state(chain, "expired")
         except AccountFailure as exc:
+            _LOGGER.warning("Синхронізація акаунта мережі %s: помилка (%s)", chain, exc.reason)
             await self._store.set_state(chain, "error", exc.reason)
         except (HostPaused, HostBlocked):
+            _LOGGER.warning("Синхронізація акаунта мережі %s: запити заблоковано", chain)
             await self._store.set_state(chain, "error", "blocked")
         except (ClientError, OSError):
+            _LOGGER.warning("Синхронізація акаунта мережі %s: помилка з’єднання", chain)
             await self._store.set_state(chain, "error", "network")
-        except (BudgetExhausted, DatabaseUnavailable):
-            pass
+        except DatabaseUnavailable:
+            _LOGGER.warning("Синхронізація акаунта мережі %s перервана: PostgreSQL недоступний", chain)
+        except BudgetExhausted:
+            pass  # RequestBudget уже записав попередження.
         except Exception:
             _LOGGER.error("Не вдалося синхронізувати акаунт %s.", chain)
         finally:
             self._tasks.pop(chain, None)
+            _LOGGER.info("Кінець синхронізації акаунта мережі %s за %.2f с: опрацьовано чеків %d",
+                         chain, perf_counter() - started, receipts)

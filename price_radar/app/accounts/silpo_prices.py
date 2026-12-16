@@ -1,5 +1,6 @@
 """Зіставлення персональних і публічних цін Сільпо з MCP."""
 
+import logging
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -13,6 +14,7 @@ from ..providers.base import Offer, ProviderError, Stock, Store
 from .adapters import AccountFailure
 from .budget import BudgetExhausted
 
+_LOGGER = logging.getLogger(__name__)
 _SEARCH = "silpo_find_products_batch"
 _REQUIRED = frozenset({"branchId", "deliveryType", "timeslotStart", "timeslotEnd", "products"})
 _FALLBACK_ERRORS = frozenset({"blocked", "paused", "format_changed", "unavailable"})
@@ -119,7 +121,10 @@ async def overlay_price(
     product_id = product_key.removeprefix("silpo:")
     try:
         result = await mcp.call_tool(_SEARCH, _search_arguments(store.store_id, product_id, now), required=_REQUIRED)
-    except (AccountFailure, BudgetExhausted):
+    except AccountFailure as exc:
+        _LOGGER.warning("Оновлення цін акаунта мережі %s: помилка (%s)", store.chain, exc.reason)
+        return PriceOverlay(provider_offer)
+    except BudgetExhausted:
         return PriceOverlay(provider_offer)
     row = _matching_item(result, store.store_id, product_id)
     if row is None:

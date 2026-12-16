@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -18,6 +19,7 @@ from .clock import Clock
 USER_AGENT = "PriceRadar (+https://github.com/07artem132/ha-price-radar)"
 PAUSE_HOURS = (1, 2, 4, 6)
 BROWSER_TTL = timedelta(hours=24)
+_LOGGER = logging.getLogger(__name__)
 
 _attempt_budget: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("http_attempt_budget", default=None)
 
@@ -216,6 +218,7 @@ class HttpClient:
                     else:
                         response = await transport.request(method, url, headers=request_headers, data=data, read_body=read_body)
                 except TimeoutError:
+                    _LOGGER.debug("HTTP %s: час очікування вичерпано", method)
                     attempt += 1
                     if attempt == 3:
                         raise
@@ -224,6 +227,7 @@ class HttpClient:
                     raise HostBlocked(await self._pause(host, pause), "challenge_not_passed") from exc
                 except BrowserUnavailable as exc:
                     raise HostBlocked(None, str(exc)) from exc
+                _LOGGER.debug("HTTP %s: статус %d", method, response.status)
                 if not browser and may_use_browser and is_challenge(response):
                     # Хост 24 год ходить через браузерний рушій, далі знову пробується звичайний HTTP.
                     await self._pauses.set_browser(host, self._clock.now() + BROWSER_TTL)

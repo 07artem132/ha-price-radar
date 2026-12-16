@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from collections import defaultdict
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from .geo import distance_km, home_city
 from .providers.base import Chain, Coordinates, ProviderError, Registry, Store
 
 CATALOG_TTL = timedelta(hours=24)
+_LOGGER = logging.getLogger(__name__)
 
 
 class InvalidSettings(ValueError):
@@ -115,6 +117,7 @@ class Discovery:
         try:
             stores = await group[0].provider.stores(home, city)
         except ProviderError as error:
+            _LOGGER.warning("Каталог магазинів %s: помилка провайдера (%s)", catalog, error.kind)
             self._errors.update(dict.fromkeys(chains, error))
             return
         await self._db.refresh_catalog(catalog, chains, stores, self._clock.now(), location)
@@ -192,6 +195,7 @@ class Discovery:
                 if await check(candidate.store):
                     return StoreSelection(candidate.store.store_id, False)
         except ProviderError as error:
+            _LOGGER.warning("Вибір магазину мережі %s: помилка провайдера (%s)", chain, error.kind)
             self.record_provider_result(chain, error)
         return None
 
