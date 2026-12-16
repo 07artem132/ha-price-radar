@@ -12,7 +12,7 @@ from test_silpo_account_prices import wait_for_scan
 from test_providers import replay_json
 from test_receipt_import import PUBLIC, REMOTE, UUID, receipt
 from test_silpo import LOCAL, catalog, catalog_ready, control, detail_route, fixture, search_route
-from test_silpo_account import account, login, run, shop
+from test_silpo_account import BONUSES, account, login, run, shop
 from test_store_discovery import CENTER, body
 
 
@@ -101,7 +101,9 @@ async def test_account_and_checkbox_receipt_are_one_purchase(
                 else {"receiptUrl": PUBLIC.replace(UUID, UUID.upper())})
     offline = order(clock.today(), "receipt-1", item(149, "Сир з акаунта 200г", 39.90), **identity)
     fake.orders = [offline]
+    fake.cart_tools()
     await sync(client, clock)
+    assert all(name != BONUSES for name, _ in fake.calls)
     if account_first:
         imported = await body(checkbox, "POST", "/api/receipts", json={"url": PUBLIC})
         assert imported["duplicate"]

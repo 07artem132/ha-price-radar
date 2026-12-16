@@ -70,6 +70,7 @@ class FakeAddonClient:
         self.polls = 0
         self.offers = []
         self.plans = {}
+        self.carts = {}
         self.store_queries = []
         self.running = False
         self.settings_scan_pending = False
@@ -126,6 +127,29 @@ class FakeAddonClient:
 
     async def async_saved_plan(self, plan_id):
         return self.plans[plan_id]
+
+    async def async_plan(self, items, criteria):
+        return next(iter(self.plans.values()))
+
+    async def async_view_cart(self, chain):
+        return self.carts.get(chain, {"error": "unsupported"})
+
+    async def async_prepare_cart(self, chain, plan_id, mode=None):
+        cart = self.carts.setdefault(chain, {"items": [], "applied_bonuses": 0})
+        if cart["items"] and mode is None:
+            return {"error": "cart_not_empty", "items": cart["items"]}
+        new = next(row["items"] for row in self.plans[plan_id]["stores"] if row["store"]["chain"] == chain)
+        items = cart["items"] + new if mode == "merge" else new
+        cart.update(items=items, total=sum(row["price"] for row in items), checkout_url="https://silpo.ua/checkout")
+        return {**cart, "added": new}
+
+    async def async_apply_bonuses(self, chain, amount):
+        if chain not in self.carts:
+            return {"error": "unsupported"}
+        cart = self.carts[chain]
+        cart["total"] += cart["applied_bonuses"] - amount
+        cart["applied_bonuses"] = amount
+        return cart
 
     async def async_stores(self, *, chain=None, all_stores=False):
         if chain is not None:
@@ -1548,8 +1572,8 @@ async def test_assistant_api_lifetime_and_admin(hass, addon, hass_admin_user, ha
     api = await llm.async_get_api(hass, api_id, assistant_context(hass_admin_user))
     tools = {tool.name: tool for tool in api.tools}
     readers = {"search_products", "compare_prices", "check_availability", "get_deals",
-               "get_price_history", "get_watchlist", "plan_pickup"}
-    writers = {"add_watch", "remove_watch", "reject_match", "create_pickup_list"}
+               "get_price_history", "get_watchlist", "plan_pickup", "view_cart"}
+    writers = {"add_watch", "remove_watch", "reject_match", "create_pickup_list", "prepare_cart", "apply_bonuses"}
     assert set(tools) == readers | writers
     for name in readers:
         annotations = tools[name].annotations
@@ -1603,6 +1627,10 @@ async def test_assistant_reads_live_addon_and_signs_chart(
              "address": "вул. Сержа Лифаря, 2А", "distance_km": 9.79, "pickup_mode": "shelf"}
     item = {"query": "сир", "amount": 1, "unit": "pack"}
     plan_item = {**offer, "packs": 1, "sum": 79.9, "requested": item}
+    plan_id = "01918897-9e64-7eef-a5cb-07922855ddc4"
+    cart_items = [{"title": "Сир", "quantity": 1, "price": 79.9}]
+    cart_errors = {"/api/cart/silpo/prepare": (409, {"error": "cart_not_empty", "items": cart_items}),
+                   "/api/cart/varus/bonuses": (501, {"error": "unsupported"})}
     payloads = {
         "/health": {"api_version": 1, "database": "ok", "last_scan": None},
         "/api/chains": [{"id": "metro", "name": "METRO"}],
@@ -1615,11 +1643,14 @@ async def test_assistant_reads_live_addon_and_signs_chart(
         "/api/availability": {"items": [{**offer, "stock_qty": 3}], "errors": {}},
         "/api/history": {**offer, "scope_id": store_id, "price_scope": "store", "points": [],
                          "ref_price": 100, "min_price_90d": 79.9, "pre_promo_min": 85},
-        "/api/plan": {"stores": [{
+        "/api/plan": {"plan_id": plan_id, "stores": [{
             "store": {**store, "site": "https://metro.zakaz.ua", "chain_name": "METRO",
-                      "pickup_hint": "Київ, вул. Сержа Лифаря, 2А"},
+                      "account": "unsupported", "pickup_hint": "Київ, вул. Сержа Лифаря, 2А"},
             "items": [plan_item],
         }]},
+        "/api/cart/silpo": {"items": cart_items, "total": 79.9},
+        "/api/cart/silpo/prepare": {},
+        "/api/cart/varus/bonuses": {},
     }
     queries = {
         "/api/search": {"q": "сир", "chains": "metro", "evaluate": "true"},
@@ -1629,6 +1660,8 @@ async def test_assistant_reads_live_addon_and_signs_chart(
     bodies = {
         "/api/availability": {"product_keys": [key]},
         "/api/plan": {"items": [item], "criteria": {"max_stores": 1, "mode": "cheapest"}},
+        "/api/cart/silpo/prepare": {"plan_id": plan_id},
+        "/api/cart/varus/bonuses": {"amount": 100},
     }
 
     async def payload(request):
@@ -1636,7 +1669,8 @@ async def test_assistant_reads_live_addon_and_signs_chart(
             assert dict(request.query) == queries[request.path]
         if request.path in bodies:
             assert await request.json() == bodies[request.path]
-        return web.json_response(payloads[request.path])
+        status, content = cart_errors.get(request.path, (200, payloads[request.path]))
+        return web.json_response(content, status=status)
 
     async def chart(request):
         assert request.match_info["key"] == key
@@ -1672,6 +1706,13 @@ async def test_assistant_reads_live_addon_and_signs_chart(
         assert pickup["store"]["site"] == "https://metro.zakaz.ua"
         assert pickup["items"][0]["product_url"] == offer["url"]
         assert pickup["items"][0]["sum"] == "79.90"
+        assert pickup["store"]["account"] == "unsupported"
+        cart = await call_tool(api, "view_cart", chain="silpo")
+        assert cart.data["total"] == "79.90"
+        conflict = await call_tool(api, "prepare_cart", chain="silpo", plan_id=plan_id)
+        assert not conflict.error and conflict.data["items"] == cart.data["items"]
+        unsupported = await call_tool(api, "apply_bonuses", chain="varus", amount=100)
+        assert unsupported.data == {"error": "unsupported"}
 
         client = await hass_client_no_auth()
         with freeze_time("2026-10-11T12:00:00Z", real_asyncio=True) as frozen:
@@ -1688,6 +1729,36 @@ async def test_assistant_reads_live_addon_and_signs_chart(
             frozen.tick(timedelta(hours=2))
             async with client.get(target) as response:
                 assert response.status == 401
+
+
+async def test_assistant_cart_handoff_and_explicit_bonus_request(hass, addon, hass_admin_user):
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    api = await llm.async_get_api(hass, f"{DOMAIN}-{entry.entry_id}", assistant_context(hass_admin_user))
+    plan_id = "01918897-9e64-7eef-a5cb-07922855ddc4"
+    item = {"title": "Гречка", "price": 120.50, "packs": 1}
+    addon.accounts["silpo"]["state"] = "connected"
+    addon.plans[plan_id] = {"plan_id": plan_id, "stores": [
+        {"store": {"chain": "silpo", "account": "connected"}, "items": [item]},
+    ]}
+    plan = await call_tool(api, "plan_pickup", items=[{"query": "Гречка", "amount": 1, "unit": "pack"}])
+    assert plan.data["stores"][0]["store"]["account"] == "connected"
+    assert 'account = "connected"' in api.api_prompt and "prepare_cart" in api.api_prompt
+    assert "явного підтвердження із сумою перед apply_bonuses" in api.api_prompt
+
+    prepared = await call_tool(api, "prepare_cart", chain="silpo", plan_id=plan.data["plan_id"])
+    assert prepared.data["added"] == [{**item, "price": "120.50"}]
+    assert prepared.data["total"] == "120.50" and prepared.data["checkout_url"] == "https://silpo.ua/checkout"
+    view = await call_tool(api, "view_cart", chain="silpo")
+    assert view.data["items"] == prepared.data["added"]
+    conflict = await call_tool(api, "prepare_cart", chain="silpo", plan_id=plan_id)
+    assert conflict.data["items"] == view.data["items"]
+    assert all(option in conflict.data["message"] for option in ("merge", "replace", "користувача"))
+
+    discounted = await call_tool(api, "apply_bonuses", chain="silpo", amount=100)
+    assert discounted.data["total"] == "20.50"
+    unsupported = await call_tool(api, "apply_bonuses", chain="atb", amount=100)
+    assert unsupported.data["error"] == "unsupported"
 
 
 async def test_assistant_creates_pickup_list_once(hass, addon, hass_admin_user):

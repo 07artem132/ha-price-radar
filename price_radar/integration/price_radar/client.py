@@ -26,13 +26,14 @@ class AddonClient:
         self._url = url.rstrip("/")
 
     async def _request(self, method: str, path: str, *, payload: dict | None = None, timeout: int = 10,
-                       params: dict[str, str] | None = None, expected_status: int = 200) -> Any:
+                       params: dict[str, str] | None = None, expected_status: int = 200,
+                       result_statuses: tuple[int, ...] = ()) -> Any:
         try:
             async with self._session.request(
                 method, self._url + path, json=payload, params=params, timeout=ClientTimeout(total=timeout),
                 allow_redirects=False,
             ) as response:
-                if response.status != expected_status:
+                if response.status != expected_status and response.status not in result_statuses:
                     raise AddonResponseError(response.status)
                 return None if response.status == 204 else await response.json()
         except (ClientError, TimeoutError, ValueError) as error:
@@ -113,6 +114,20 @@ class AddonClient:
 
     async def async_saved_plan(self, plan_id: str) -> dict:
         return await self._request("GET", f"/api/plan/{plan_id}")
+
+    async def async_view_cart(self, chain: str) -> dict:
+        return await self._request("GET", f"/api/cart/{chain}", timeout=60, result_statuses=(409, 501))
+
+    async def async_prepare_cart(self, chain: str, plan_id: str, mode: str | None = None) -> dict:
+        payload = {"plan_id": plan_id}
+        if mode is not None:
+            payload["mode"] = mode
+        return await self._request("POST", f"/api/cart/{chain}/prepare", payload=payload,
+                                   timeout=60, result_statuses=(400, 409, 501))
+
+    async def async_apply_bonuses(self, chain: str, amount: int | float) -> dict:
+        return await self._request("POST", f"/api/cart/{chain}/bonuses", payload={"amount": amount},
+                                   timeout=60, result_statuses=(400, 409, 501))
 
     async def async_watchlist(self) -> list[dict]:
         return await self._request("GET", "/api/watchlist")
