@@ -242,7 +242,9 @@ class RadarAPI(llm.API):
 
     async def _add_watch(self, **arguments: str) -> dict:
         _identifier(arguments)
-        watch = await self._client.async_add_watch({**arguments, "kind": "need" if "query" in arguments else "product"})
+        watch = await self._coordinator.async_add_watch({
+            **arguments, "kind": "need" if "query" in arguments else "product",
+        })
         await self._coordinator.async_request_refresh()
         return {"changes": [watch], "message": f"Додано стеження «{watch['title']}»."}
 

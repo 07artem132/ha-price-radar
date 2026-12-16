@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -24,6 +24,7 @@ _LOGGER = logging.getLogger(__name__)
 POLL_INTERVAL = timedelta(minutes=30)
 RETRY_INTERVALS = tuple(timedelta(minutes=minutes) for minutes in (2, 5, 10, 15))
 MAX_STALE = timedelta(hours=6)
+SCAN_WAIT_TIMEOUT = 600
 
 
 @dataclass(slots=True)
@@ -70,6 +71,42 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         self._settings_pending = True
         self._last_success = None
         self._retry = 0
+        self._scan_wait: asyncio.Task[None] | None = None
+        self._scan_request = 0
+
+    async def async_add_watch(self, payload: dict) -> dict:
+        watch = await self.client.async_add_watch(payload)
+        if watch.pop("scan_pending", False):
+            self.async_refresh_after_scan()
+        return watch
+
+    @callback
+    def async_refresh_after_scan(self) -> None:
+        self._scan_request += 1
+        if self._scan_wait is None:
+            self._scan_wait = self.config_entry.async_create_background_task(
+                self.hass, self._async_wait_for_scan(), "price_radar_scan_refresh", eager_start=False,
+            )
+
+    async def _async_wait_for_scan(self) -> None:
+        delay = 2
+        try:
+            async with asyncio.timeout(SCAN_WAIT_TIMEOUT):
+                while True:
+                    request = self._scan_request
+                    try:
+                        if not await self.client.async_scan_running() and request == self._scan_request:
+                            break
+                    except AddonError:
+                        # Add-on або БД можуть відновитися ще до спливу часу очікування.
+                        pass
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 30)
+        except TimeoutError:
+            _LOGGER.debug("Вичерпано час очікування скану")
+        finally:
+            self._scan_wait = None
+        await self.async_request_refresh()
 
     async def _async_update_data(self) -> RadarData:
         await self.repairs.async_check_restart()
@@ -80,10 +117,12 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
             if health["database"] != "ok":
                 raise AddonError("database_unavailable")
             if self._settings_pending:
-                await self.client.async_set_settings({
+                scan_pending = await self.client.async_set_settings({
                     **self._settings, "latitude": self.hass.config.latitude, "longitude": self.hass.config.longitude,
                 })
                 self._settings_pending = False
+                if scan_pending:
+                    self.async_refresh_after_scan()
             if self._shopping:
                 await self._shopping.async_sync()
             watches, stores, snapshot, accounts = await asyncio.gather(

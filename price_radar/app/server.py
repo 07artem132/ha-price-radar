@@ -160,11 +160,15 @@ async def _settings(request: web.Request) -> web.Response:
     except ValueError:
         return web.json_response({"error": "invalid_json"}, status=400)
     try:
-        result, first = await request.app[DISCOVERY].update(update)
+        result, first, changed = await request.app[DISCOVERY].update(update)
     except InvalidSettings as exc:
         return web.json_response({"error": str(exc)}, status=400)
-    if first:
-        await request.app[SCHEDULER].start()
+    scheduler = request.app[SCHEDULER]
+    scan_requested = request.query.get("scan") == "true"
+    if first or (scan_requested and changed):
+        await scheduler.start(follow_up=scan_requested)
+    if scan_requested:
+        result["scan_pending"] = scheduler.running
     return web.json_response(result)
 
 
@@ -366,13 +370,18 @@ async def _add_watch(request: web.Request) -> web.Response:
     database, now = request.app[DATABASE], request.app[CLOCK].now()
     if kind == "need" and isinstance(query := data.get("query"), str):
         need = NeedQuery(query)
-        if need.normalized:
-            return web.json_response(await database.add_need_watch(need.title, need.normalized, now))
-    if kind != "product" or not isinstance(key := data.get("product_key"), str) or not key:
+        if not need.normalized:
+            return web.json_response({"error": "invalid_watch"}, status=400)
+        watch = await database.add_need_watch(need.title, need.normalized, now)
+    elif kind == "product" and isinstance(key := data.get("product_key"), str) and key:
+        watch = await database.add_product_watch(key, now)
+        if watch is None:
+            return web.json_response({"error": "product_not_found"}, status=404)
+    else:
         return web.json_response({"error": "invalid_watch"}, status=400)
-    watch = await database.add_product_watch(key, now)
-    if watch is None:
-        return web.json_response({"error": "product_not_found"}, status=404)
+    if request.query.get("scan") == "true":
+        await request.app[SCHEDULER].start(follow_up=True)
+        watch["scan_pending"] = True
     return web.json_response(watch)
 
 
@@ -602,6 +611,13 @@ async def _deals(request: web.Request) -> web.Response:
     return web.json_response({"deals": deals, "fakes": fakes})
 
 
+async def _scan_status(request: web.Request) -> web.Response:
+    scheduler = request.app[SCHEDULER]
+    running = scheduler.running
+    last_scan = await request.app[DATABASE].last_scan()
+    return web.json_response({"running": running or scheduler.running, "last_scan": last_scan})
+
+
 async def _scan(request: web.Request) -> web.Response:
     return web.json_response({"started": await request.app[SCHEDULER].start()})
 
@@ -724,6 +740,7 @@ def create_app(
         web.get("/api/deals/{deal_id}/card.png", _deal_card),
         web.post("/api/plan", _create_plan),
         web.get("/api/plan/{plan_id}", _saved_plan),
+        web.get("/api/scan", _scan_status),
         web.post("/api/scan", _scan),
     ])
     return app
