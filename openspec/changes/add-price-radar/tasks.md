@@ -23,6 +23,7 @@
 - [x] 1a.1 S3 для каталогу zakaz.ua → `providers/base.py` (спільний контракт `stores/search/fetch_offer/availability`, Offer, `ProviderError(kind)`, реєстр) і `providers/zakaz.py`: магазини з `address.coords` та `retail_chain`. S3 для кожної мережі перевіряє відмінність порожньої відповіді від збою, `url`, відсутнє `image → null` і `conditional_offer`: умовна ціна не підміняє одиничну `price`/`old_price`.
 - [x] 1a.2 S1 `store-discovery` для zakaz.ua: вибір у радіусі з `distance_km`, відсутня мережа, кеш від 24 год, ручне перевизначення і перезапуск → `app/geo.py` (гаверсинус, `data/ua_cities.json`, `city_override` незалежно від провайдерів), `0002_catalog_prices.sql` (`stores`, `store_selection`, `host_pauses`), `/api/settings` з `store_overrides`, `/api/stores?chain=&all=true`, `/api/chains` (порожній `chains` означає всі підтримувані мережі). Вихід магазину з переліку не видаляє історію; джерело ручного вибору — `store_selection`.
 - [x] 1a.3 Сценарії стійкості → `HttpClient`: один запит на хост одночасно, ≥1 с між запитами, User-Agent, до двох повторів на 5xx/таймаут, паузи на 403/429 (1→2→4→6 год, скидання кроку після першого успіху), збереження пауз через PostgreSQL `PauseStore`, помилки провайдерів і паузи в `/health`; браузерна перевірка обробляється в зрізі 1c, до нього — пауза.
+- [x] 1a.4 Окремий радіус автоматичного вибору магазину мережі через API і налаштування HA; очищення повертає загальний радіус, ручний вибір не обмежено.
 
 ## 1c. Браузерний транспорт ABKit
 

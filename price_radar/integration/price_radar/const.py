@@ -4,6 +4,7 @@ DOMAIN = "price_radar"
 NAME = "Ціновий радар"
 API_VERSION = 1
 CONF_RADIUS_KM = "radius_km"
+CONF_RADIUS_OVERRIDES = "radius_overrides"
 CONF_CHAINS = "chains"
 CONF_CITY_OVERRIDE = "city_override"
 CONF_STORE_OVERRIDES = "store_overrides"
