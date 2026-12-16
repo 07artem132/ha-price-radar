@@ -52,6 +52,7 @@ class AccountStore:
         self._clock = clock
         self._accounts_dir = data_dir / "accounts"
         self._revokers: dict[str, Revoker] = {}
+        self._before_logout: Callable[[str], Awaitable[None]] | None = None
         self._locks = {chain: asyncio.Lock() for chain in CHAINS}
 
     async def list(self) -> list[dict]:
@@ -90,6 +91,12 @@ class AccountStore:
             await connection.execute("UPDATE chain_accounts SET state = $2, reason = $3 WHERE chain = $1",
                                      chain, state, reason)
 
+    async def set_session_state(self, chain: str, state: AccountState, reason: AccountReason | None = None) -> None:
+        async with self._pool.acquire() as connection:
+            await connection.execute("""
+                UPDATE chain_accounts SET state = $2, reason = $3 WHERE chain = $1 AND secret IS NOT NULL
+                """, chain, state, reason)
+
     async def mark_synced(self, chain: str, at: datetime) -> None:
         async with self._pool.acquire() as connection:
             await connection.execute("UPDATE chain_accounts SET last_sync = $2 WHERE chain = $1", chain, at)
@@ -103,7 +110,12 @@ class AccountStore:
     def register_revoker(self, chain: str, revoker: Revoker) -> None:
         self._revokers[chain] = revoker
 
+    def before_logout(self, callback: Callable[[str], Awaitable[None]]) -> None:
+        self._before_logout = callback
+
     async def logout(self, chain: str) -> dict:
+        if self._before_logout is not None:
+            await self._before_logout(chain)
         async with self._locks[chain]:
             if (revoker := self._revokers.get(chain)) is not None:
                 try:

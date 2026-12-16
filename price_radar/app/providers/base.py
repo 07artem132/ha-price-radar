@@ -62,6 +62,7 @@ class Offer:
     conditional_offer: str | None = None
     pickup_mode: PickupMode = "shelf"
     weighted: bool = False
+    promotion_ends_at: datetime | None = None
 
     @property
     def product_key(self) -> str:

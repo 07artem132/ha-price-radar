@@ -63,11 +63,37 @@ class Receipt:
     unparsed: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class AccountItem(ReceiptItem):
+    chain_product_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AccountReceipt:
+    chain: str
+    external_id: str
+    day: date
+    items: tuple[AccountItem, ...]
+    store_id: str | None = None
+    store_text: str | None = None
+    fiscal_key: str | None = None
+    receipt_url: str | None = None
+
+
+def checkbox_receipt_id(url: str | None) -> str | None:
+    match = _CHECKBOX.fullmatch(url) if url is not None else None
+    return match[1].lower() if match else None
+
+
 def checkbox_receipt_url(url: str) -> str:
-    match = _CHECKBOX.fullmatch(url)
-    if match is None:
+    receipt_id = checkbox_receipt_id(url)
+    if receipt_id is None:
         raise ValueError("Потрібне публічне посилання на чек Checkbox")
-    return f"https://api.checkbox.ua/api/v1/receipts/{match[1].lower()}/text"
+    return f"https://api.checkbox.ua/api/v1/receipts/{receipt_id}/text"
+
+
+def fiscal_receipt_key(register: str, number: str) -> str:
+    return f"{register.strip().upper()}:{number.strip().upper()}"
 
 
 def _decimal(value: str) -> Decimal:
@@ -90,9 +116,9 @@ def parse_receipt(text: str) -> Receipt:
         line = lines[index]
         index += 1
         if match := _REGISTER.fullmatch(line):
-            register = register or match[1].upper()
+            register = register or match[1]
         elif match := _RECEIPT_NUMBER.fullmatch(line):
-            number = number or match[1].upper()
+            number = number or match[1]
         elif match := _DATE.fullmatch(line):
             try:
                 parsed_day = (date.fromisoformat(match["iso"]) if match["iso"]
@@ -118,7 +144,7 @@ def parse_receipt(text: str) -> Receipt:
         else:
             unparsed.append(line)
 
-    fiscal_key = f"{register}:{number}" if register and number else None
+    fiscal_key = fiscal_receipt_key(register, number) if register and number else None
     return Receipt(
         id=f"fiscal:{fiscal_key}" if fiscal_key else f"sha256:{digest}",
         fiscal_key=fiscal_key,
