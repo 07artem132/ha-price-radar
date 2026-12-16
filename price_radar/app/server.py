@@ -46,7 +46,9 @@ from .recipe_search import RecipeSearch, RecipeSearchSettings
 from .recipe_sitemap_jobs import SitemapJobs
 from .render_cache import RenderCache
 from .scheduler import Scheduler
-from .settings import MAX_HISTORY_DAYS, PLAN_FIELDS, SCAN_TIMES, InvalidSettings, PolicyRegistry, account_sync_field
+from .settings import (
+    MAX_HISTORY_DAYS, PLAN_FIELDS, SCAN_TIMES, InvalidSettings, PolicyField, PolicyRegistry, account_sync_field,
+)
 
 API_VERSION = 1
 PORT = 8097
@@ -663,6 +665,7 @@ def create_app(
     browser_fallback: bool = True, data_dir: Path = Path("/data"), abkit_host: Path | None = None,
     scan_times: tuple[str, ...] = (), panel_port: int | None = None, silpo_base_url: str = SILPO_BASE_URL,
     recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
+    policy_fields: tuple[PolicyField, ...] = (),
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
@@ -691,7 +694,8 @@ def create_app(
         silpo = SilpoAdapter(mcp)
         sync.register_adapter("silpo", silpo, prepare=silpo.prepare_sync)
         cart.register_adapter("silpo", SilpoCart(mcp, clock, silpo.bonuses))
-        policy = PolicyRegistry(registry.keys(), addon_values, extra_fields=(account_sync_field(sync.supports),))
+        policy = PolicyRegistry(registry.keys(), addon_values,
+                                extra_fields=(account_sync_field(sync.supports), *policy_fields))
         discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
         matching = app[MATCHING] = Matching(database, discovery, clock)
         scheduler = app[SCHEDULER] = Scheduler(database, discovery, matching, clock,

@@ -58,6 +58,7 @@ class FakeAddonClient:
         self.policy = None
         self.policy_error = None
         self.policy_changes = []
+        self.reset_settings = None
         self.health = {"api_version": 1, "database": "ok", "last_scan": "2025-01-20T22:30:04+00:00"}
         self.watches = golden("watchlist")
         self.stores = golden("stores")
@@ -111,6 +112,8 @@ class FakeAddonClient:
         return self.policy is not None, await self.async_set_settings(settings)
 
     async def async_settings(self):
+        if not self.online:
+            raise self.error("cannot_connect")
         if self.policy is None:
             raise self.response_error(404)
         return self.policy
@@ -121,6 +124,15 @@ class FakeAddonClient:
             raise self.policy_error
         if policy["revision"] != self.policy["revision"]:
             raise self.response_error(409)
+        return self.policy
+
+    async def async_reset_policy(self, policy):
+        self.policy_changes.append(("reset", policy["revision"], policy["reset"]["shortenings"]))
+        if self.policy_error:
+            raise self.policy_error
+        if policy["revision"] != self.policy["revision"]:
+            raise self.response_error(409)
+        self.policy = self.reset_settings
         return self.policy
 
     async def async_scan_now(self):
@@ -1116,6 +1128,147 @@ async def test_schedule_options_show_source_reject_failed_save_and_reset(hass, a
     result = await select_step(hass, result, inherit=True)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert addon.policy_changes[-1] == {"scan_times_overrides": {"eva": ["15:00"]}}
+
+
+async def test_settings_reset_keeps_local_options_until_confirmed_and_delivers_queue(hass, addon, frozen, notices):
+    frozen.move_to("2025-01-21T15:00:00Z")
+    sent = []
+    hass.services.async_register("notify", "custom", lambda call: sent.append(dict(call.data)))
+    deal, = golden("deals")["deals"]
+    snapshot(addon, deals=[deal])
+    addon.accounts["silpo"].update(state="connected", ever_connected=True)
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["global"]["history_retention_days"] = {"value": 240, "source": "ha_global"}
+    addon.policy["reset"] = {
+        "changed": True, "private": False,
+        "global": {"min_real_discount": {"value": 15, "source": "default"},
+                   "history_retention_days": {"value": 180, "source": "default"}},
+        "chains": {"metro": {"min_real_discount": {"value": 15, "source": "default"}}},
+        "shortenings": {"history_retention_days": 180},
+    }
+    addon.reset_settings = {**addon.policy, "revision": addon.policy["revision"] + 1,
+                            "reset": {"changed": False},
+                            "pending_retention": {"revision": addon.policy["revision"],
+                                                  "values": {"history_retention_days": None},
+                                                  "shortenings": {"history_retention_days": 180}}}
+    hass.config.language = "uk"
+    await install(hass, notify_target="notify.custom", poll_interval=5, notify_repeat_days=20,
+                  quiet_hours={"start": "10:00:00", "end": "21:00:00"})
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    options = dict(entry.options)
+    coordinator = entry.runtime_data
+    watches = await addon.async_watchlist()
+    assert not sent and "price_radar_deals" not in notices
+
+    groups = await open_options(hass, "settings")
+    preview = await select_step(hass, groups, next_step_id="reset_settings")
+    assert preview["step_id"] == "reset_settings"
+    strings = await translation.async_get_translations(hass, "uk", "options", [DOMAIN])
+    prefix = f"component.{DOMAIN}.options.step."
+    assert strings[f"{prefix}settings.menu_options.reset_settings"] == "Скинути до типових"
+    assert "Видалені дані не можна відновити" in strings[f"{prefix}reset_settings.description"]
+    assert "240 → 180" in preview["description_placeholders"]["reductions"]
+    assert "METRO" in preview["description_placeholders"]["addon_changes"]
+    assert "5 → 30" in preview["description_placeholders"]["local_changes"]
+    assert not addon.policy_changes
+    groups = await select_step(hass, preview, confirm=False)
+    assert groups["step_id"] == "settings" and not addon.policy_changes
+
+    preview = await select_step(hass, groups, next_step_id="reset_settings")
+    addon.policy_error = addon.response_error(409)
+    preview = await select_step(hass, preview, confirm=True)
+    assert preview["errors"] == {"base": "stale_settings"}
+    assert entry.options == options
+    addon.policy_error = addon.error("cannot_connect")
+    preview = await select_step(hass, preview, confirm=True)
+    assert preview["errors"] == {"base": "cannot_confirm_settings"}
+    assert entry.options == options and not sent
+    addon.policy_error = None
+    result = await select_step(hass, preview, confirm=True)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.runtime_data is coordinator
+    assert entry.options == {k: v for k, v in options.items()
+                             if k not in {"poll_interval", "quiet_hours", "notify_repeat_days"}}
+    assert await addon.async_watchlist() == watches
+    assert addon.accounts["silpo"]["state"] == "connected"
+    assert addon.policy_changes[-1] == ("reset", addon.policy["revision"] - 1, {"history_retention_days": 180})
+    snapshot(addon)
+    await tick(hass, frozen, 31)
+    assert len(sent) == 1 and "79.90 ₴" in sent[0]["message"]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_real_settings_client_confirms_reset_after_lost_reply(installation, committed):
+    client_module = importlib.import_module("custom_components.price_radar.client")
+    current = golden("settings-policy")["policy"]
+    current["global"]["history_retention_days"] = {"value": 240, "source": "ha_global"}
+    reductions = {"history_retention_days": 180}
+    current["reset"] = {"changed": True, "shortenings": reductions,
+                        "global": {"history_retention_days": {"value": 180, "source": "default"}}}
+    after = {**current, "revision": current["revision"] + 1, "reset": {"changed": False}}
+    if committed:
+        after["pending_retention"] = {"revision": current["revision"], "shortenings": reductions,
+                                      "values": {"history_retention_days": None}}
+    requests = []
+
+    async def read(_request):
+        requests.append("GET")
+        return web.json_response({"policy": after})
+
+    async def reset(request):
+        requests.append(await request.json())
+        request.transport.close()
+        return web.Response()
+
+    server = web.Application()
+    server.router.add_get("/api/settings", read)
+    server.router.add_post("/api/settings", reset)
+    async with TestServer(server) as endpoint, ClientSession() as session:
+        client = client_module.AddonClient(session, str(endpoint.make_url("/")))
+        if committed:
+            assert await client.async_reset_policy(current) == after
+        else:
+            with pytest.raises(client_module.AddonError, match="unconfirmed_settings"):
+                await client.async_reset_policy(current)
+    assert requests == [
+        {"policy": {"schema_version": 1, "revision": current["revision"], "values": {},
+                    "reset": True, "confirm_retention": reductions}},
+        "GET",
+    ]
+
+
+async def test_settings_diagnostics_allowlists_sources_and_pending(hass, addon):
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["global"]["history_retention_days"] = {"value": 240, "source": "ha_global"}
+    addon.policy["pending_retention"] = {
+        "revision": addon.policy["revision"], "values": {"history_retention_days": None, "secret": "blocked"},
+        "shortenings": {"history_retention_days": 180, "secret": "blocked"},
+    }
+    addon.policy["global"]["secret"] = {"value": "blocked", "source": "ha_global"}
+    addon.policy["global"]["scan_times"]["extra"] = "blocked"
+    addon.policy["chains"]["blocked"] = addon.policy["chains"]["metro"]
+    addon.policy["chains"]["metro"]["radius_km"] = {"value": {"address": "blocked"}, "source": "ha_global"}
+    await install(hass, notify_target="notify.private_target", todo_entity="todo.private_list", poll_interval=5)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    diagnostics = importlib.import_module("custom_components.price_radar.diagnostics")
+    result = await diagnostics.async_get_config_entry_diagnostics(hass, entry)
+    assert result["addon"]["available"] is True
+    assert result["addon"]["schema_version"] == 1
+    assert result["addon"]["revision"] == addon.policy["revision"]
+    assert result["addon"]["global"]["history_retention_days"] == {"value": 240, "source": "ha_global"}
+    assert result["addon"]["chains"]["metro"]["min_real_discount"] == {"value": 25, "source": "ha_chain"}
+    assert result["addon"]["pending_retention"]["fields"] == {
+        "history_retention_days": {"active": 240, "pending": 180},
+    }
+    assert result["local"]["notify_target"] == {"configured": True}
+    assert result["local"]["poll_interval"] == {"value": 5, "source": "ha_global"}
+    assert result["local"]["notify_repeat_days"] == {"value": 7, "source": "default"}
+    assert all(value not in str(result) for value in ("private_target", "private_list", URL, "blocked"))
+    addon.online = False
+    unavailable = await diagnostics.async_get_config_entry_diagnostics(hass, entry)
+    assert unavailable["addon"] == {"available": False}
+    assert unavailable["local"] == result["local"]
 
 
 async def test_retention_preview_cancel_confirm_and_refresh_stale_revision(hass, addon):
