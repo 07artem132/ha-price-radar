@@ -22,7 +22,8 @@ PAGE = ("GET", URL)
 
 
 def page(*ingredients, canonical="https://smachno.in.ua/prygotuvannya.php?id=42", stable=False):
-    recipes = [{"@type": "Recipe", "name": "Страва <test>", "recipeIngredient": [row],
+    recipes = [{"@type": "Recipe", "name": "Страва <test>",
+                "recipeIngredient": [row] if isinstance(row, str) else list(row),
                 "recipeYield": "4 порції", "prepTime": "PT10M", "cookTime": "PT0.5S",
                 "image": ["https://unknown.example/image.jpg", "https://cdn.example/image.jpg?tracking=x"],
                 "recipeInstructions": "not-delivered"} for row in ingredients]
@@ -318,7 +319,7 @@ async def test_panel_previews_import_and_deletes_with_confirmation(recipe_panel,
     replay = ReplayTransport({
         ROBOTS: NOT_FOUND,
         search: HttpResponse(200, b'<a href="/prygotuvannya.php?id=42">Test</a>', HTML),
-        PAGE: page("500 г моркви", "2 яйця"),
+        PAGE: page("500 г моркви", ("2 яйця", "200 г масла або олії")),
     })
     _, panel, _ = await recipe_panel(replay, settings=lambda: settings(profile))
     async with asyncio.timeout(20):
@@ -366,12 +367,20 @@ async def test_panel_previews_import_and_deletes_with_confirmation(recipe_panel,
             await until("document.querySelector('#recipes-list .recipe-card h4')?.textContent")
             await evaluate("document.querySelector('#recipes-list .recipe-card button').click()")
             assert await until("document.querySelector('#recipes-list .recipe-card ol li > span')?.textContent") == "2 яйця"
-            editor = "#recipes-list .recipe-card ol li details"
+            editor = "#recipes-list .recipe-card ol > li:first-child details"
+            draft_editor = "#recipes-list .recipe-card ol > li:nth-child(2) details"
+            await evaluate(f"document.querySelector('{draft_editor} summary').click()")
+            assert await evaluate(f"document.querySelector('{draft_editor} summary').textContent") == "Потрібно уточнити товар"
+            await evaluate(f"""Array.from(document.querySelectorAll('{draft_editor} button'))
+                .find(button => button.textContent === 'олія').click()""")
             await evaluate(f"document.querySelector('{editor} summary').click()")
             await evaluate(f"""document.querySelector("{editor} input").value = "яйце куряче" """)
             await evaluate(f"""Array.from(document.querySelectorAll('{editor} button'))
                 .find(button => button.textContent === 'Виправити тут').click()""")
             assert await until(f"document.querySelector('{editor} summary').textContent === 'Виправлено тут: яйце куряче'")
+            assert await evaluate(f"document.querySelector('{draft_editor}').open")
+            assert await evaluate(f"document.querySelector('{draft_editor} input').value") == "олія"
+            assert await evaluate(f"document.querySelector('{draft_editor} summary').textContent") == "Потрібно уточнити товар"
             await evaluate(f"""Array.from(document.querySelectorAll('{editor} button'))
                 .find(button => button.textContent === 'Запам’ятати').click()""")
             assert await until(f"document.querySelector('{editor} summary').textContent === 'Запам’ятований запит: яйце куряче'")
@@ -386,9 +395,10 @@ async def test_panel_previews_import_and_deletes_with_confirmation(recipe_panel,
             assert await until(f"document.querySelector('{editor} [aria-live]').textContent === 'Немає вибраних магазинів для перевірки'")
             await evaluate("""Array.from(document.querySelectorAll('#recipes-list .recipe-card button'))
                 .find(button => button.textContent === 'Видалити рецепт…').click()""")
-            await until("document.querySelector('#recipes-list .recipe-card p button')?.textContent")
-            assert await evaluate("document.querySelector('#recipes-list .recipe-card p button').textContent") == "Так, видалити"
-            await evaluate("document.querySelector('#recipes-list .recipe-card p button').click()")
+            assert await until("""Array.from(document.querySelectorAll('#recipes-list .recipe-card button'))
+                .some(button => button.textContent === 'Так, видалити')""")
+            await evaluate("""Array.from(document.querySelectorAll('#recipes-list .recipe-card button'))
+                .find(button => button.textContent === 'Так, видалити').click()""")
             await until("!document.querySelector('#recipes-list .recipe-card')")
             await evaluate(f"""{{
                 document.querySelector('#recipe-url').value = {json.dumps(URL)};

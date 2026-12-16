@@ -44,19 +44,17 @@ class IngredientQuery:
     def from_product(cls, product: str, clarification: str | None, note: str = "") -> "IngredientQuery":
         if clarification in ("unknown_measure", "missing_product") or not product or len(product) > QUERY_LIMIT:
             return cls(None, None, ())
-        alternatives = _ALTERNATIVE.split(product)
-        if len(alternatives) > 1:
-            choices = tuple(dict.fromkeys(text for part in alternatives if _eligible(text := canonical_product(part))))
-            if len(choices) != 1 or any(not part.strip() for part in alternatives):
-                return cls(None, None, choices)
-            if any(canonical_product(part) != choices[0] for part in alternatives):
-                return cls(None, None, choices)
-            product = choices[0]
+        from_notes = {" ".join(phrase.split()) for phrase in PRODUCT_REQUIREMENT.findall(note.casefold())}
+        alternatives = tuple(canonical_product(part) for part in _ALTERNATIVE.split(product))
+        if len(alternatives) > 1 and any(part != alternatives[0] for part in alternatives):
+            requirements = tuple(sorted(from_notes))
+            shared = cls(None, None, (), requirements=requirements)
+            choices = tuple(dict.fromkeys(shared._with_constraints(part) for part in alternatives if _eligible(part)))
+            return cls(None, None, choices, requirements=requirements)
+        product = alternatives[0]
         percentages = _percentages(product)
         package = package_size(product)
-        from_notes = (" ".join(part.casefold().split())
-                      for part in note.split("; ") if PRODUCT_REQUIREMENT.fullmatch(part))
-        requirements = tuple(sorted(set(PRODUCT_REQUIREMENT.findall(product)).union(from_notes)))
+        requirements = tuple(sorted(from_notes.union(PRODUCT_REQUIREMENT.findall(product))))
         name = canonical_product(PRODUCT_REQUIREMENT.sub(" ", without_package(_PERCENT.sub(" ", product))))
         details = cls(None, None, (), percentages, package, requirements)
         if name in _GROUPS:

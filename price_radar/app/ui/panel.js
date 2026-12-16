@@ -313,11 +313,12 @@ const recipeQuerySources = {
   memory: "Запам’ятований запит", unresolved: "Потрібно уточнити товар",
 };
 
-function recipeIngredient(ingredient, recipe, update, signal) {
+function recipeIngredient(ingredient, recipe, update, signal, draft) {
   const {correspondence: match, id, raw} = ingredient;
   const item = recipeElement("li");
   item.append(recipeElement("span", raw));
   const editor = recipeElement("details");
+  editor.dataset.ingredientId = id;
   const headline = recipeElement("summary", match.query
     ? `${recipeQuerySources[match.source]}: ${match.query}` : recipeQuerySources[match.source]);
   const form = recipeElement("fieldset");
@@ -327,7 +328,8 @@ function recipeIngredient(ingredient, recipe, update, signal) {
   input.type = "text";
   input.required = true;
   input.maxLength = 150;
-  input.value = match.query ?? "";
+  input.defaultValue = match.query ?? "";
+  input.value = draft ?? input.defaultValue;
   label.append(input);
   const status = recipeElement("p");
   status.setAttribute("role", "status");
@@ -340,7 +342,7 @@ function recipeIngredient(ingredient, recipe, update, signal) {
       const next = await recipeResponse(`${path}/correspondence`, {
         ...versions, action, ...(action === "reset" ? {} : {query: input.value}),
       }, signal);
-      update(next, id, "Товарний відповідник оновлено.");
+      update(next, id, "Товарний відповідник оновлено.", true);
     } catch (error) {
       if (signal.aborted) return;
       if (error.data?.current) update(error.data.current, id, error.message);
@@ -471,24 +473,30 @@ async function openRecipeDetails(row, details, control) {
     });
     const title = recipeElement("h5", "Складники");
     const ingredients = recipeElement("ol");
-    function render(openId) {
-      let opened;
+    function render(openId, saved) {
+      const previous = new Map(Array.from(ingredients.querySelectorAll("details[data-ingredient-id]"),
+        editor => [editor.dataset.ingredientId, editor]));
+      const focused = document.activeElement?.closest("details[data-ingredient-id]")?.dataset.ingredientId;
+      let focus;
       ingredients.replaceChildren(...recipe.ingredients.map(ingredient => {
-        const item = recipeIngredient(ingredient, recipe, update, requests.signal);
-        if (ingredient.id === openId) {
-          opened = item.querySelector("details");
-          opened.open = true;
-        }
+        const prior = previous.get(ingredient.id);
+        const input = prior?.querySelector("input");
+        const keepDraft = !(saved && ingredient.id === openId) && input && input.value !== input.defaultValue;
+        const item = recipeIngredient(ingredient, recipe, update, requests.signal, keepDraft ? input.value : undefined);
+        const editor = item.querySelector("details");
+        editor.open = prior?.open || ingredient.id === openId;
+        if (ingredient.id === openId && (!focused || focused === openId)) focus = editor.querySelector("summary");
+        else if (ingredient.id === focused) focus = editor.querySelector("input");
         return item;
       }));
-      opened?.querySelector("summary").focus();
+      focus?.focus();
     }
-    function update(next, openId, message) {
+    function update(next, openId, message, saved = false) {
       if (!details.isConnected) return;
       requests.abort();
       requests = new AbortController();
       recipe = next;
-      render(openId);
+      render(openId, saved);
       recipeStatus.textContent = message;
     }
     render();

@@ -1,5 +1,7 @@
 """Перегляд із перевіреної сторінки та локальне підтвердження бібліотеки."""
 
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import json

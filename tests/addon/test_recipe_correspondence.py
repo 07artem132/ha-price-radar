@@ -44,9 +44,16 @@ def test_correspondence_uses_product_and_explicit_constraints_only():
     query = NeedQuery(lactose_free.manual("молоко 900 мл"))
     assert query.matches("Молоко без лактози 900 мл")
     assert not query.matches("Молоко без цукру з додаванням лактози 900 мл")
+    combined = ingredient_query("250 мл молока (без лактози та без цукру, кімнатної температури)")
+    assert combined.key == ingredient_query("300 мл молока без цукру без лактози").key
+    assert combined.key != lactose_free.key
+    assert not NeedQuery(combined.automatic).matches("Молоко без лактози 900 мл")
 
 
 def test_ambiguous_ingredient_has_no_automatic_correspondence():
+    limited_choice = ingredient_query("200 г масла або олії (без лактози)")
+    assert limited_choice.choices == ("масло без лактози", "олія без лактози")
+    assert limited_choice.key is None and limited_choice.manual("олія") == "олія без лактози"
     source = ingredient_query("200 г масла або олії")
     assert source.automatic is source.key is None
     assert source.choices == ("масло", "олія")
