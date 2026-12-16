@@ -25,6 +25,6 @@
 
 ## Impact
 
-- Ingress, браузерна панель, локальні запити до PostgreSQL і спільні служби `add-price-radar` / `add-chain-accounts`; звичайний API 8097 залишається окремим. Пошук, історія, фото та стеження використовують наявні дані й правила. `add-catalog-history`, `add-price-archive`, `add-price-backfill`, `add-value-rating`, `add-favorites` не блокують жодний зріз.
+- Ingress, браузерна панель, локальні запити до PostgreSQL і спільні служби `add-price-radar` / `add-chain-accounts`; звичайний API 8097 залишається окремим. Пошук, історія, фото та стеження використовують наявні дані й правила. `add-catalog-history`, `add-price-archive`, `add-price-backfill`, `add-value-rating`, `add-favorites`, `add-price-insights`, `add-price-targets`, `add-pantry-insights` не є залежностями.
 - `add-recipes` 10 — споживач єдиної чернетки; 11 читає лише окремо підтверджений план і не отримує права змінювати кошик мережі з цього UI. Докладний порядок — у `tasks.md`.
 - README та CHANGELOG оновлюються в PR відповідних реалізацій. Тут лише план; HA, конфігурацію, схеми та код не змінюємо.
