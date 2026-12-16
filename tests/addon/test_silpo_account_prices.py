@@ -6,10 +6,12 @@ import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 
+from price_radar.app.clock import KYIV
 from price_radar.app.http import AiohttpTransport, ReplayTransport
 from price_radar.app.server import ACCOUNTS, DATABASE
 
-from test_silpo_account import run
+from test_silpo_account import account, run
+from test_price_collection import request
 from test_providers import replay_json
 from test_silpo import LOCAL, OTHER, catalog, catalog_ready, control, detail_route, fixture, search_route
 from test_store_discovery import CENTER, body, drive, health
@@ -30,6 +32,8 @@ class PriceMcpServer:
         self.offers = []
         self.offer_payloads = {}
         self.items = []
+        self.order_attempts = []
+        self.fail_orders = False
 
     async def handle(self, request):
         assert request.headers["Authorization"] == f"Bearer {TOKEN}"
@@ -53,7 +57,8 @@ class PriceMcpServer:
                 if name == LOYALTY:
                     payload = {"balance": {"total": 152.40}}
                 elif name in ORDER_TOOLS:
-                    payload = {"orders": []}
+                    self.order_attempts.append(name)
+                    payload = {"orders": [] if not self.fail_orders else "invalid"}
                 elif name in OFFER_TOOLS:
                     self.offers.append(name)
                     payload = self.offer_payloads.get(name, {"items": []})
@@ -186,6 +191,95 @@ async def prices(open_client, postgres_dsn, clock, tmp_path):
         await body(scenario.client, "POST", "/api/watchlist", json={"kind": "product", "product_key": PRODUCT_KEY})
         yield scenario
         await scenario.client.close()
+
+
+async def test_automatic_account_sync_respects_policy_and_persists_failed_attempt(prices, caplog):
+    watch, = await body(prices.client, "GET", "/api/watchlist")
+    await request(prices.client, "DELETE", f"/api/watchlist/{watch['id']}", status=204)
+
+    async def settings(values, status=200):
+        policy = (await body(prices.client, "GET", "/api/settings"))["policy"]
+        return await request(prices.client, "POST", "/api/settings", status=status, json={"policy": {
+            "schema_version": policy["schema_version"], "revision": policy["revision"], "values": values,
+        }})
+
+    async def planned(day, hour):
+        now = prices.clock.now()
+        start = datetime.combine(prices.clock.today() + timedelta(days=day),
+                                 datetime.strptime(hour, "%H:%M").time(), KYIV)
+        prices.clock.advance(start - now)
+
+        async def completed():
+            await prices.wait_for_scan()
+            while (await body(prices.client, "GET", "/api/scan"))["running"]:
+                await asyncio.sleep(0.005)
+
+        await run(prices.clock, completed())
+
+    async def state(wanted, *, synced=False):
+        while True:
+            current = await account(prices.client)
+            if current["state"] == wanted and (not synced or current["last_sync"]):
+                return current
+            await asyncio.sleep(0.01)
+
+    policy = (await settings({"scan_times": ["09:00", "12:00"], "account_sync_days": 2,
+                              "account_sync_days_overrides": {"silpo": "off"}}))["policy"]
+    assert policy["global"]["account_sync_days"] == {"value": 2, "source": "ha_global"}
+    assert policy["chains"]["silpo"]["account_sync_days"] == {"value": "off", "source": "ha_chain"}
+    assert "account_sync_days" not in policy["chains"]["atb"]
+    for invalid in ({"account_sync_days_overrides": {"atb": 1}}, {"account_sync_days": True},
+                    {"account_sync_days": 0}, {"account_sync_days": 31}, {"account_sync_days": 2.5}):
+        await settings({"scan_times": ["23:00"], **invalid}, status=400)
+        assert (await body(prices.client, "GET", "/api/settings"))["policy"] == policy
+
+    # Вимкнення акаунта не змінює планові скани, навіть після входу.
+    await prices.connect()
+    await planned(0, "09:00")
+    assert not prices.mcp.order_attempts
+    inherited = (await settings({"account_sync_days_overrides": {}}))["policy"]
+    assert inherited["chains"]["silpo"]["account_sync_days"] == inherited["global"]["account_sync_days"]
+    await planned(0, "12:00")
+    assert not prices.mcp.order_attempts  # Успішний перший скан дня вже відбувся.
+
+    prices.mcp.fail_orders = True
+    await planned(1, "09:00")
+    failed = await run(prices.clock, state("error"))
+    assert failed["reason"] == "format_changed" and failed["last_sync"] is None
+    first = prices.mcp.order_attempts.copy()
+    assert first
+    await prices.restart()
+    await settings({"scan_times": ["10:00", "12:00"]})
+    await planned(0, "10:00")
+    assert prices.mcp.order_attempts == first
+    await planned(1, "10:00")
+    assert prices.mcp.order_attempts == first
+
+    prices.mcp.fail_orders = False
+    await planned(1, "10:00")
+    await run(prices.clock, state("connected", synced=True))
+    assert len(prices.mcp.order_attempts) > len(first)
+    manual = await prices.sync()
+    await request(prices.client, "POST", "/api/accounts/silpo/sync", status=429)
+
+    # Попередні запити цієї доби вже використали спільний бюджет синхронізації.
+    async with prices.client.app[DATABASE].acquire() as connection:
+        await connection.execute(
+            "UPDATE account_request_limits SET used = 200 WHERE chain = 'silpo' AND scope = 'sync' AND day = $1",
+            prices.clock.today(),
+        )
+    prices.clock.advance(timedelta(minutes=10))
+    await settings({"account_sync_days": "off"})
+    calls = prices.replay.mcp_request_starts.copy()
+
+    async def exhausted():
+        await request(prices.client, "POST", "/api/accounts/silpo/sync", status=202)
+        while "Вичерпано бюджет запитів акаунта мережі silpo (sync)" not in caplog.text:
+            await asyncio.sleep(0.01)
+
+    await run(prices.clock, exhausted())
+    assert prices.replay.mcp_request_starts == calls
+    assert (await account(prices.client))["last_sync"] == manual["last_sync"]
 
 
 async def test_price_gap_uses_only_same_product_and_branch_with_connected_account(prices):

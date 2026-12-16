@@ -16,9 +16,10 @@ from yarl import URL
 from .accounts import ACCOUNT_CHAINS, CONF_ADDON_SLUG, account_panel_url
 from .client import AddonClient, AddonError, AddonResponseError, addon_url, async_get_client
 from .const import (
-    CONF_CHAINS, CONF_CITY_OVERRIDE, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_TARGET, CONF_PICKUP_TODO_ENTITY,
-    CONF_POLL_INTERVAL, CONF_QUIET_HOURS, CONF_RADIUS_KM, CONF_RADIUS_OVERRIDES, CONF_STORE_OVERRIDES, CONF_TODO_ENTITY,
-    DEFAULT_POLL_MINUTES, DEFAULT_QUIET_HOURS, DEFAULT_SETTINGS, DISCOVERY_OPTIONS, DOMAIN, NAME,
+    CONF_CHAINS, CONF_CITY_OVERRIDE, CONF_MIN_REAL_DISCOUNT, CONF_NOTIFY_REPEAT_DAYS, CONF_NOTIFY_TARGET,
+    CONF_PICKUP_TODO_ENTITY, CONF_POLL_INTERVAL, CONF_QUIET_HOURS, CONF_RADIUS_KM, CONF_RADIUS_OVERRIDES,
+    CONF_STORE_OVERRIDES, CONF_TODO_ENTITY, DEFAULT_NOTIFY_REPEAT_DAYS, DEFAULT_POLL_MINUTES, DEFAULT_QUIET_HOURS,
+    DEFAULT_SETTINGS, DISCOVERY_OPTIONS, DOMAIN, MAX_NOTIFY_REPEAT_DAYS, NAME,
 )
 from .notifications import default_notify_target
 
@@ -27,8 +28,7 @@ def _todo_selection(key: str, value: str | None) -> vol.Optional:
     return vol.Optional(key, description={"suggested_value": value} if value else None)
 
 
-def _settings_schema(hass: HomeAssistant, chains: list[dict], options: dict) -> vol.Schema:
-    defaults = {**DEFAULT_SETTINGS, **options}
+def _notification_fields(hass: HomeAssistant, options: dict) -> dict:
     target = options.get(CONF_NOTIFY_TARGET, default_notify_target(hass))
     targets = set(hass.states.async_entity_ids("notify"))
     targets.update(f"notify.{service}" for service in hass.services.async_services_for_domain("notify")
@@ -36,6 +36,18 @@ def _settings_schema(hass: HomeAssistant, chains: list[dict], options: dict) -> 
     targets.add(target)
     target_choices = [{"value": item, "label": item or "—"} for item in sorted(targets | {""})]
     hours = {**DEFAULT_QUIET_HOURS, **options.get(CONF_QUIET_HOURS, {})}
+    return {
+        vol.Optional(CONF_NOTIFY_TARGET, default=target): selector.SelectSelector(
+            selector.SelectSelectorConfig(options=target_choices, mode=selector.SelectSelectorMode.DROPDOWN)
+        ),
+        vol.Optional(CONF_QUIET_HOURS, default=hours): section(vol.Schema({
+            vol.Required(key, default=value): selector.TimeSelector() for key, value in hours.items()
+        })),
+    }
+
+
+def _settings_schema(hass: HomeAssistant, chains: list[dict], options: dict) -> vol.Schema:
+    defaults = {**DEFAULT_SETTINGS, **options}
     return vol.Schema({
         vol.Required(CONF_RADIUS_KM, default=defaults[CONF_RADIUS_KM]): selector.NumberSelector(
             selector.NumberSelectorConfig(min=1, max=50, step=0.5, unit_of_measurement="км",
@@ -50,12 +62,7 @@ def _settings_schema(hass: HomeAssistant, chains: list[dict], options: dict) -> 
             selector.NumberSelectorConfig(min=0, max=100, step=1, unit_of_measurement="%",
                                           mode=selector.NumberSelectorMode.BOX)
         ),
-        vol.Optional(CONF_NOTIFY_TARGET, default=target): selector.SelectSelector(
-            selector.SelectSelectorConfig(options=target_choices, mode=selector.SelectSelectorMode.DROPDOWN)
-        ),
-        vol.Optional(CONF_QUIET_HOURS, default=hours): section(vol.Schema({
-            vol.Required(key, default=value): selector.TimeSelector() for key, value in hours.items()
-        })),
+        **_notification_fields(hass, options),
         _todo_selection(CONF_TODO_ENTITY, options.get(CONF_TODO_ENTITY)): selector.EntitySelector(
             selector.EntitySelectorConfig(domain=TODO_DOMAIN),
         ),
@@ -138,12 +145,25 @@ _NEED = "need"
 _NEAREST = "nearest"
 _RECEIPT_TITLE_ESCAPE = str.maketrans({symbol: f"\\{symbol}" for symbol in punctuation})
 _SCAN_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+_ACCOUNT_SYNC_DAYS = "account_sync_days"
+_ACCOUNT_SYNC_OVERRIDES = f"{_ACCOUNT_SYNC_DAYS}_overrides"
 SETTINGS_GROUPS = {"scanning": ("scan_global", "scan_chain", "poll_interval", "scan_networks", "stores", "local_lists"),
-                   "legacy_discount": (), "legacy_notifications": ()}
+                   "legacy_discount": (), "notifications": (),
+                   "account_settings": ("account_sync_global", "account_sync_chain", "accounts")}
 
 
 def _choice(value: str, label: str) -> selector.SelectOptionDict:
     return {"value": value, "label": label}
+
+
+def _days_selector(maximum: int) -> selector.NumberSelector:
+    return selector.NumberSelector(selector.NumberSelectorConfig(
+        min=1, max=maximum, step=1, mode=selector.NumberSelectorMode.BOX,
+    ))
+
+
+def _whole_days(value: object, maximum: int) -> bool:
+    return type(value) in (int, float) and 1 <= value <= maximum and int(value) == value
 
 
 def _alternatives(watch: dict) -> list[dict]:
@@ -345,14 +365,122 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
     async def async_step_legacy_discount(self, user_input=None):
         return await self._discovery_form("legacy_discount", (CONF_MIN_REAL_DISCOUNT,), user_input)
 
-    async def async_step_legacy_notifications(self, user_input=None):
+    async def async_step_notifications(self, user_input=None):
+        options = self.config_entry.options
+        days = options.get(CONF_NOTIFY_REPEAT_DAYS, DEFAULT_NOTIFY_REPEAT_DAYS)
+        errors = {}
         if user_input is not None:
-            return self._save_options(**user_input)
-        schema = _settings_schema(self.hass, [], self.config_entry.options)
-        return self.async_show_form(step_id="legacy_notifications", data_schema=vol.Schema({
-            key: validator for key, validator in schema.schema.items()
-            if key.schema in (CONF_NOTIFY_TARGET, CONF_QUIET_HOURS)
-        }))
+            repeat = user_input.get(CONF_NOTIFY_REPEAT_DAYS, days)
+            if _whole_days(repeat, MAX_NOTIFY_REPEAT_DAYS):
+                return self._save_options(**{**user_input, CONF_NOTIFY_REPEAT_DAYS: int(repeat)})
+            errors[CONF_NOTIFY_REPEAT_DAYS] = "invalid_notify_repeat_days"
+        fields = _notification_fields(self.hass, {**options, **(user_input or {})})
+        fields[vol.Required(CONF_NOTIFY_REPEAT_DAYS, default=days)] = _days_selector(MAX_NOTIFY_REPEAT_DAYS)
+        return self.async_show_form(step_id="notifications", data_schema=vol.Schema(fields), errors=errors)
+
+    async def async_step_account_settings(self, user_input=None):
+        return self.async_show_menu(step_id="account_settings",
+                                    menu_options=[*SETTINGS_GROUPS["account_settings"], "settings"])
+
+    async def _read_account_policy(self):
+        policy = await self._client.async_settings()
+        if _ACCOUNT_SYNC_DAYS not in policy["global"]:
+            raise AddonError("unsupported_settings")
+        return policy
+
+    @staticmethod
+    def _account_policy_error(error):
+        if isinstance(error, AddonResponseError):
+            if error.status == 409:
+                return "stale_settings"
+            if error.status in (404, 405):
+                return "unsupported_account_settings"
+        if str(error) == "unsupported_settings":
+            return "unsupported_account_settings"
+        return "cannot_confirm_settings"
+
+    async def async_step_account_sync_global(self, user_input=None):
+        return await self._account_sync_form("account_sync_global", None, user_input)
+
+    async def async_step_account_sync_chain(self, user_input=None):
+        try:
+            policy = await self._read_account_policy()
+            names = {chain["id"]: chain["name"] for chain in await self._client.async_chains()
+                     if _ACCOUNT_SYNC_DAYS in policy["chains"].get(chain["id"], {})}
+        except AddonError as error:
+            return self.async_show_form(step_id="account_sync_chain",
+                                        errors={"base": self._account_policy_error(error)})
+        if user_input is not None and user_input.get("chain") in names:
+            chain = user_input["chain"]
+            self._account_sync_chain = chain, names[chain]
+            return await self.async_step_account_sync_chain_days()
+        if not names:
+            return self.async_show_form(step_id="account_sync_chain", errors={"base": "unsupported_account_settings"})
+        return self._select("account_sync_chain", "chain", [_choice(chain, name) for chain, name in names.items()])
+
+    async def async_step_account_sync_chain_days(self, user_input=None):
+        return await self._account_sync_form("account_sync_chain_days", self._account_sync_chain, user_input)
+
+    async def _account_sync_form(self, step, selection, user_input):
+        chain, name = selection or (None, "")
+        policy = getattr(self, "_account_sync_policy", None) if user_input is not None else None
+        errors = {}
+        mode = user_input.get("sync_mode") if user_input else None
+        days = user_input.get(_ACCOUNT_SYNC_DAYS) if user_input else None
+        try:
+            if policy is None:
+                policy = await self._read_account_policy()
+            if mode == "interval" and not _whole_days(days, 30):
+                errors[_ACCOUNT_SYNC_DAYS] = "invalid_account_sync_days"
+            elif mode is not None:
+                value = int(days) if mode == "interval" else "off" if mode == "off" else None
+                if chain is None:
+                    changes = {_ACCOUNT_SYNC_DAYS: value}
+                else:
+                    overrides = policy["values"].get(_ACCOUNT_SYNC_OVERRIDES, {}).copy()
+                    if value is None:
+                        overrides.pop(chain, None)
+                    else:
+                        overrides[chain] = value
+                    changes = {_ACCOUNT_SYNC_OVERRIDES: overrides}
+                await self._client.async_write_policy(policy, changes)
+                return self.async_create_entry(data=None)
+        except AddonError as error:
+            errors["base"] = self._account_policy_error(error)
+            if policy is not None:
+                try:
+                    policy = await self._read_account_policy()
+                except AddonError:
+                    policy = None
+        self._account_sync_policy = policy
+
+        effective = None if policy is None else (
+            policy["chains"].get(chain, {}) if chain is not None else policy["global"]
+        ).get(_ACCOUNT_SYNC_DAYS)
+        if policy is not None and effective is None:
+            errors["base"] = "unsupported_account_settings"
+        current, source, explicit = "—", "—", None
+        if effective is not None:
+            strings = await translation.async_get_translations(self.hass, self.hass.config.language, "selector", [DOMAIN])
+            source = strings[f"component.{DOMAIN}.selector.settings_source.options.{effective['source']}"]
+            current = (strings[f"component.{DOMAIN}.selector.account_sync_mode.options.off"]
+                       if effective["value"] == "off" else str(effective["value"]))
+            values = policy["values"]
+            explicit = (values.get(_ACCOUNT_SYNC_OVERRIDES, {}).get(chain)
+                        if chain is not None else values.get(_ACCOUNT_SYNC_DAYS))
+        if mode is None:
+            mode = "inherit" if explicit is None else "off" if explicit == "off" else "interval"
+        if days is None:
+            days = effective["value"] if effective and type(effective["value"]) is int else 1
+        schema = vol.Schema({
+            vol.Required("sync_mode", default=mode): selector.SelectSelector(selector.SelectSelectorConfig(
+                options=["inherit", "interval", "off"], translation_key="account_sync_mode",
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )),
+            vol.Optional(_ACCOUNT_SYNC_DAYS, default=days): _days_selector(30),
+        })
+        return self.async_show_form(step_id=step, data_schema=schema, errors=errors,
+                                    description_placeholders={"current": current, "source": source, "chain": name})
 
     async def _discovery_form(self, step, fields, user_input):
         options = self.config_entry.options
