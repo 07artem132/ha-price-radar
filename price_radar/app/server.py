@@ -14,7 +14,9 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, w
 
 from .accounts import CHAINS
 from .accounts.browser_login import LoginBusy, LoginManager
+from .accounts.cart import CartApi
 from .accounts.silpo import SilpoAdapter
+from .accounts.silpo_cart import SilpoCart
 from .accounts.silpo_mcp import SilpoMcp
 from .accounts.silpo_oauth import SILPO_BASE_URL, SilpoOAuth
 from .accounts.store import AccountStore
@@ -46,6 +48,7 @@ DATABASE = web.AppKey("database", Database)
 ACCOUNTS = web.AppKey("accounts", AccountStore)
 LOGIN_MANAGER = web.AppKey("login_manager", LoginManager)
 ACCOUNT_SYNC = web.AppKey("account_sync", AccountSync)
+CART = web.AppKey("cart", CartApi)
 SILPO_OAUTH = web.AppKey("silpo_oauth", SilpoOAuth)
 SILPO_MCP = web.AppKey("silpo_mcp", SilpoMcp)
 DISCOVERY = web.AppKey("discovery", Discovery)
@@ -523,6 +526,7 @@ async def _create_plan(request: web.Request) -> web.Response:
     plan_id = uuid4()
     payload["plan_id"] = str(plan_id)
     await database.save_plan(plan_id, payload, clock.now())
+    await request.app[CART].add_plan_states(payload)
     return web.json_response(payload)
 
 
@@ -535,6 +539,7 @@ async def _saved_plan(request: web.Request) -> web.Response:
         payload = await request.app[DATABASE].saved_plan(plan_id, request.app[CLOCK].now())
     if payload is None:
         return web.json_response({"error": "План не знайдено або він застарів"}, status=404)
+    await request.app[CART].add_plan_states(payload)
     return web.json_response(payload)
 
 
@@ -599,7 +604,8 @@ def create_app(
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
     database = app[DATABASE] = Database(database_url, clock, schema=schema, migrations=migrations)
-    app[ACCOUNTS] = AccountStore(database, Vault(data_dir / "accounts.key"), clock, data_dir)
+    accounts = app[ACCOUNTS] = AccountStore(database, Vault(data_dir / "accounts.key"), clock, data_dir)
+    cart = app[CART] = CartApi(database, accounts, clock)
     app[RENDERS] = RenderCache(data_dir / "cards", database, clock)
 
     def configure(app: web.Application, transport: Transport, browser: BrowserTransport | None) -> None:
@@ -609,13 +615,13 @@ def create_app(
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
         discovery = app[DISCOVERY] = Discovery(database, clock, create_registry(http, clock, product_codes=database))
         matching = app[MATCHING] = Matching(database, discovery, clock)
-        accounts = app[ACCOUNTS]
         oauth = app[SILPO_OAUTH] = SilpoOAuth(http, accounts, clock, silpo_base_url)
         mcp = app[SILPO_MCP] = SilpoMcp(http, oauth, accounts)
         sync = app[ACCOUNT_SYNC] = AccountSync(database, accounts, clock)
         accounts.before_logout(sync.cancel)
         silpo = SilpoAdapter(mcp)
         sync.register_adapter("silpo", silpo, prepare=silpo.prepare_sync)
+        cart.register_adapter("silpo", SilpoCart(mcp, clock, silpo.bonuses))
         app[SCHEDULER] = Scheduler(database, discovery, matching, clock, scan_times,
                                    accounts, sync, SilpoMcp(http, oauth, accounts))
 
@@ -665,6 +671,9 @@ def create_app(
         web.get("/api/accounts", _accounts),
         web.delete("/api/accounts/{chain}", _logout_account),
         web.post("/api/accounts/{chain}/sync", _sync_account),
+        web.get("/api/cart/{chain}", cart.view),
+        web.post("/api/cart/{chain}/prepare", cart.prepare),
+        web.post("/api/cart/{chain}/bonuses", cart.bonuses),
         web.post("/api/settings", _settings),
         web.get("/api/stores", _stores),
         web.get("/api/search", _search),
