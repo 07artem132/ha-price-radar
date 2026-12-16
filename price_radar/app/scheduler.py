@@ -7,11 +7,17 @@ from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 
+from .accounts.budget import RequestBudget
+from .accounts.silpo_mcp import SilpoMcp
+from .accounts.silpo_prices import overlay_price
+from .accounts.store import AccountStore
+from .accounts.sync import AccountSync, can_use_account
 from .analysis import Evaluation, best_offer
 from .clock import KYIV, Clock
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
 from .geo import distance_km
+from .http import http_attempt_budget
 from .matching import Matching
 from .messages import deal_id, messages
 from .payloads import evaluation_payload, json_fields, offer_payload
@@ -33,12 +39,14 @@ def next_run(now: datetime, scan_times: Sequence[time] = DEFAULT_TIMES) -> datet
 
 class Scheduler:
     def __init__(self, database: Database, discovery: Discovery, matching: Matching, clock: Clock,
-                 scan_times: Sequence[str]) -> None:
+                 scan_times: Sequence[str], accounts: AccountStore, sync: AccountSync, silpo_prices: SilpoMcp) -> None:
         self._db = database
         self._discovery = discovery
         self._matching = matching
         self._clock = clock
-        self._times = tuple(time.fromisoformat(value) for value in scan_times)
+        self._times = tuple(time.fromisoformat(value) for value in scan_times) or DEFAULT_TIMES
+        self._accounts, self._sync, self._silpo_prices = accounts, sync, silpo_prices
+        self.price_diagnostics: dict[str, dict] = {}
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[bool] | None = None
 
@@ -64,12 +72,15 @@ class Scheduler:
     async def _run_scans(self) -> None:
         while True:
             now = self._clock.now()
-            await self._clock.sleep((next_run(now, self._times) - now).total_seconds())
+            scheduled = next_run(now, self._times)
+            await self._clock.sleep((scheduled - now).total_seconds())
             # Один скан покриває всі планові запуски, пропущені до готовності БД.
             while True:
                 await self._db.wait_ready()
                 await self.start()
                 if await asyncio.shield(self._task):
+                    if scheduled.astimezone(KYIV).time() == min(self._times):
+                        await self._sync.start_connected()
                     break
 
     async def _run_prune(self) -> None:
@@ -87,6 +98,7 @@ class Scheduler:
         try:
             if not await self._db.check_ready():
                 return False
+            self.price_diagnostics.clear()
             if not await self._discovery.enabled_chains():
                 return True
             active = await self._db.active_watch_products()
@@ -234,20 +246,52 @@ class Scheduler:
         observed = []
         error = None
         answered = False
+        stop_provider = None
+        budget = None
+        catalog = {}
+        if store.chain == "silpo":
+            silpo = next(row for row in await self._accounts.list() if row["chain"] == "silpo")
+            if can_use_account(silpo) and silpo["reason"] in (None, "tools_changed"):
+                budget = RequestBudget(self._db, self._clock, store.chain, "prices", len(products) + 20)
+                catalog = await self._db.products_by_key([key for key, _ in products])
+        divergences = 0
+        used_fallback = False
         for key, ref in products:
-            try:
-                offer = await provider.fetch_offer(store, ref)
-            except ProviderError as exc:
-                error = exc
-                if exc.kind in ("blocked", "paused"):
+            offer = None
+            failure = stop_provider
+            if failure is None:
+                try:
+                    offer = await provider.fetch_offer(store, ref)
+                except ProviderError as exc:
+                    failure = error = exc
+                    if exc.kind in ("blocked", "paused"):
+                        stop_provider = exc
+            if budget is None and failure is not None:
+                if stop_provider is not None:
                     break
                 continue
-            answered = True
+            answered |= failure is None
             now = self._clock.now()
-            if offer is None:
+            from_mcp = False
+            if budget is not None:
+                product = catalog[key]
+                with http_attempt_budget(budget.charge):
+                    result = await overlay_price(self._silpo_prices, store, key, offer, failure, now,
+                                                 product_title=product["title"], product_url=product["url"])
+                offer, from_mcp = result.offer, result.from_mcp
+                divergences += result.divergence
+                used_fallback |= result.source == "mcp"
+            if offer is not None:
+                answered = True
+                observed_offer = await self._db.record_observation(offer, now, from_mcp=from_mcp)
+                if from_mcp and abs(offer.price - observed_offer.price) > observed_offer.price / 100:
+                    divergences += 1
+                observed.append((observed_offer, store))
+            elif failure is None:
                 await self._db.mark_not_found(key, store.store_id, now)
-            else:
-                await self._db.record_observation(offer, now)
-                observed.append((offer, store))
+        if budget is not None:
+            self.price_diagnostics[store.chain] = {
+                "price_divergences": divergences, **({"source": "mcp"} if used_fallback else {}),
+            }
         await self._discovery.report_scan(store, error, failed=not answered)
         return observed, store.chain if error is not None else None

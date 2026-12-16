@@ -14,7 +14,11 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, w
 
 from .accounts import CHAINS
 from .accounts.browser_login import LoginBusy, LoginManager
+from .accounts.silpo import SilpoAdapter
+from .accounts.silpo_mcp import SilpoMcp
+from .accounts.silpo_oauth import SILPO_BASE_URL, SilpoOAuth
 from .accounts.store import AccountStore
+from .accounts.sync import AccountSync
 from .accounts.vault import Vault
 from .analysis import history_summary
 from .browser import BrowserEngine, BrowserTransport
@@ -41,6 +45,9 @@ PORT = 8097
 DATABASE = web.AppKey("database", Database)
 ACCOUNTS = web.AppKey("accounts", AccountStore)
 LOGIN_MANAGER = web.AppKey("login_manager", LoginManager)
+ACCOUNT_SYNC = web.AppKey("account_sync", AccountSync)
+SILPO_OAUTH = web.AppKey("silpo_oauth", SilpoOAuth)
+SILPO_MCP = web.AppKey("silpo_mcp", SilpoMcp)
 DISCOVERY = web.AppKey("discovery", Discovery)
 MATCHING = web.AppKey("matching", Matching)
 SCHEDULER = web.AppKey("scheduler", Scheduler)
@@ -88,6 +95,7 @@ async def _scheduler_context(app: web.Application):
                 await task
         finally:
             await scheduler.close()
+            await app[ACCOUNT_SYNC].close()
 
 
 async def _health(request: web.Request) -> web.Response:
@@ -100,12 +108,15 @@ async def _health(request: web.Request) -> web.Response:
             browser_hosts = await database.browser_hosts()
             last_scan = await database.last_scan()
     browser = request.app.get(BROWSER)
+    provider_errors = request.app[DISCOVERY].errors
+    for chain, diagnostics in request.app[SCHEDULER].price_diagnostics.items():
+        provider_errors[chain] = {**provider_errors.get(chain, {}), **diagnostics}
     return web.json_response({
         "api_version": API_VERSION,
         "database": database.state,
         "schema_version": database.schema_version,
         "last_scan": last_scan,
-        "providers": request.app[DISCOVERY].errors,
+        "providers": provider_errors,
         "host_pauses": {host: {"until": pause.until.isoformat(), "step": pause.step}
                         for host, pause in pauses.items()},
         "hosts": {host: {"transport": "browser", "until": until.isoformat()}
@@ -132,6 +143,11 @@ async def _logout_account(request: web.Request) -> web.Response:
         return web.json_response(await store.logout(chain))
     except LoginBusy:
         return web.json_response({"error": "login_active"}, status=409)
+
+
+async def _sync_account(request: web.Request) -> web.Response:
+    result, status = await request.app[ACCOUNT_SYNC].start_manual(request.match_info["chain"])
+    return web.json_response({"started": True} if status == 202 else {"error": result}, status=status)
 
 
 async def _settings(request: web.Request) -> web.Response:
@@ -283,6 +299,11 @@ async def _watchlist(request: web.Request) -> web.Response:
     return web.json_response(rows)
 
 
+async def _list_receipts(request: web.Request) -> web.Response:
+    today = request.app[CLOCK].today()
+    return web.json_response(await request.app[DATABASE].recent_receipts(today - timedelta(days=90), today))
+
+
 async def _import_receipt(request: web.Request) -> web.Response:
     try:
         data = await request.json()
@@ -291,9 +312,11 @@ async def _import_receipt(request: web.Request) -> web.Response:
     if (not isinstance(data, dict) or set(data) not in ({"text"}, {"url"})
             or not isinstance(value := next(iter(data.values())), str) or not value.strip()):
         return web.json_response({"error": "invalid_receipt"}, status=400)
+    receipt_url = None
     if "url" in data:
+        receipt_url = value.strip()
         try:
-            url = checkbox_receipt_url(value.strip())
+            url = checkbox_receipt_url(receipt_url)
         except ValueError:
             return web.json_response({"error": "invalid_receipt_url"}, status=400)
         try:
@@ -306,7 +329,9 @@ async def _import_receipt(request: web.Request) -> web.Response:
     receipt = parse_receipt(value)
     if not receipt.items:
         return web.json_response({"error": "no_receipt_items", "unparsed": receipt.unparsed}, status=400)
-    receipt_id, duplicate, items = await request.app[DATABASE].import_receipt(receipt)
+    receipt_id, duplicate, items = await request.app[DATABASE].import_receipt(
+        receipt, source="checkbox" if receipt_url else "text", receipt_url=receipt_url,
+    )
     return web.json_response({
         "id": receipt_id, "duplicate": duplicate, "unparsed": receipt.unparsed,
         "items": [json_fields({"title": item.title, "qty": item.qty, "price": item.price, "total": item.total})
@@ -569,7 +594,7 @@ def create_app(
     database_url: str, *, schema: str = "price_radar", clock: Clock | None = None,
     migrations: Path = MIGRATIONS, transport: Transport | None = None, browser: BrowserTransport | None = None,
     browser_fallback: bool = True, data_dir: Path = Path("/data"), abkit_host: Path | None = None,
-    scan_times: tuple[str, ...] = (), panel_port: int | None = None,
+    scan_times: tuple[str, ...] = (), panel_port: int | None = None, silpo_base_url: str = SILPO_BASE_URL,
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
@@ -584,7 +609,15 @@ def create_app(
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
         discovery = app[DISCOVERY] = Discovery(database, clock, create_registry(http, clock, product_codes=database))
         matching = app[MATCHING] = Matching(database, discovery, clock)
-        app[SCHEDULER] = Scheduler(database, discovery, matching, clock, scan_times)
+        accounts = app[ACCOUNTS]
+        oauth = app[SILPO_OAUTH] = SilpoOAuth(http, accounts, clock, silpo_base_url)
+        mcp = app[SILPO_MCP] = SilpoMcp(http, oauth, accounts)
+        sync = app[ACCOUNT_SYNC] = AccountSync(database, accounts, clock)
+        accounts.before_logout(sync.cancel)
+        silpo = SilpoAdapter(mcp)
+        sync.register_adapter("silpo", silpo, prepare=silpo.prepare_sync)
+        app[SCHEDULER] = Scheduler(database, discovery, matching, clock, scan_times,
+                                   accounts, sync, SilpoMcp(http, oauth, accounts))
 
     if transport is not None:
         configure(app, transport, browser)
@@ -631,6 +664,7 @@ def create_app(
         web.get("/api/chains", _chains),
         web.get("/api/accounts", _accounts),
         web.delete("/api/accounts/{chain}", _logout_account),
+        web.post("/api/accounts/{chain}/sync", _sync_account),
         web.post("/api/settings", _settings),
         web.get("/api/stores", _stores),
         web.get("/api/search", _search),
@@ -640,6 +674,7 @@ def create_app(
         web.post("/api/watchlist", _add_watch),
         web.post("/api/watchlist/{id}/reject", _reject_watch_match),
         web.post("/api/shopping", _shopping),
+        web.get("/api/receipts", _list_receipts),
         web.post("/api/receipts", _import_receipt),
         web.delete("/api/watchlist/{id}", _delete_watch),
         web.get("/api/history", _history),

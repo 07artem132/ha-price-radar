@@ -1,0 +1,137 @@
+"""Позачергова і планова синхронізація підключених кабінетів."""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
+
+from aiohttp import ClientError
+
+from ..clock import Clock
+from ..db import Database, DatabaseUnavailable
+from ..http import HostBlocked, HostPaused, http_attempt_budget
+from . import CHAINS, AccountReason
+from .adapters import AccountFailure, SessionExpired, SyncAdapter
+from .budget import BudgetExhausted, RequestBudget
+from .store import AccountStore
+
+_LOGGER = logging.getLogger(__name__)
+_MANUAL_INTERVAL = timedelta(minutes=10)
+_PURCHASE_LOOKBACK = timedelta(days=90)
+
+
+def can_use_account(row: dict) -> bool:
+    return row["state"] == "connected" or (row["state"] == "error" and row["connected_at"] is not None)
+
+
+class AccountSync:
+    def __init__(self, db: Database, store: AccountStore, clock: Clock) -> None:
+        self._db, self._store, self._clock = db, store, clock
+        self._adapters: dict[str, tuple[SyncAdapter, Callable[[], Awaitable[None]] | None]] = {}
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._manual = asyncio.Lock()
+
+    def register_adapter(self, chain: str, adapter: SyncAdapter, *,
+                         prepare: Callable[[], Awaitable[None]] | None = None) -> None:
+        if chain not in CHAINS:
+            raise ValueError("Невідома мережа")
+        self._adapters[chain] = adapter, prepare
+
+    def _start(self, row: dict) -> None:
+        chain = row["chain"]
+        if chain not in self._tasks:
+            self._tasks[chain] = asyncio.create_task(self._run(row))
+
+    async def start_connected(self) -> None:
+        async with self._manual:
+            try:
+                for row in await self._store.list():
+                    if row["chain"] in self._adapters and can_use_account(row):
+                        self._start(row)
+            except DatabaseUnavailable:
+                pass
+
+    async def start_manual(self, chain: str) -> tuple[str, int]:
+        if chain not in CHAINS:
+            return "unknown_chain", 404
+        if chain not in self._adapters:
+            return "unsupported", 501
+        async with self._manual:
+            now = self._clock.now()
+            row = next(row for row in await self._store.list() if row["chain"] == chain)
+            if not can_use_account(row):
+                return "account_not_connected", 409
+            async with self._db.acquire() as connection:
+                last = await connection.fetchval("SELECT manual_sync_at FROM chain_accounts WHERE chain = $1", chain)
+                if last is not None and now - last < _MANUAL_INTERVAL:
+                    return "sync_rate_limited", 429
+                if chain in self._tasks:
+                    return "sync_running", 409
+                await connection.execute("UPDATE chain_accounts SET manual_sync_at = $2 WHERE chain = $1", chain, now)
+            self._start(row)
+            return "started", 202
+
+    async def cancel(self, chain: str) -> None:
+        async with self._manual:
+            if (task := self._tasks.get(chain)) is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                self._tasks.pop(chain, None)
+
+    async def close(self) -> None:
+        await asyncio.gather(*(self.cancel(chain) for chain in tuple(self._tasks)))
+
+    async def _run(self, row: dict) -> None:
+        chain = row["chain"]
+        try:
+            adapter, prepare = self._adapters[chain]
+            began = self._clock.now()
+            since = datetime.fromisoformat(row["last_sync"]) if row["last_sync"] else began - _PURCHASE_LOOKBACK
+            budget = RequestBudget(self._db, self._clock, chain, "sync", 200)
+            reasons: list[AccountReason] = []
+            purchases_done = False
+            with http_attempt_budget(budget.charge):
+                if prepare is not None:
+                    await prepare()
+                try:
+                    async for receipt in adapter.purchases(since):
+                        await self._db.import_account_receipt(receipt)
+                    purchases_done = True
+                except SessionExpired:
+                    raise
+                except AccountFailure as exc:
+                    reasons.append(exc.reason)
+                try:
+                    await self._store.set_bonuses(chain, await adapter.bonuses())
+                except SessionExpired:
+                    raise
+                except AccountFailure as exc:
+                    reasons.append(exc.reason)
+                product_ids = [ref for owner, _, ref, _ in await self._db.active_watch_products() if owner == chain]
+                if product_ids:
+                    try:
+                        await adapter.personal_prices(product_ids)
+                    except SessionExpired:
+                        raise
+                    except AccountFailure as exc:
+                        reasons.append(exc.reason)
+            if purchases_done:
+                await self._store.mark_synced(chain, began)
+            if reasons:
+                await self._store.set_state(chain, "error", reasons[0])
+            else:
+                await self._store.set_state(chain, "connected")
+        except SessionExpired:
+            await self._store.set_state(chain, "expired")
+        except AccountFailure as exc:
+            await self._store.set_state(chain, "error", exc.reason)
+        except (HostPaused, HostBlocked):
+            await self._store.set_state(chain, "error", "blocked")
+        except (ClientError, OSError):
+            await self._store.set_state(chain, "error", "network")
+        except (BudgetExhausted, DatabaseUnavailable):
+            pass
+        except Exception:
+            _LOGGER.error("Не вдалося синхронізувати акаунт %s.", chain)
+        finally:
+            self._tasks.pop(chain, None)
