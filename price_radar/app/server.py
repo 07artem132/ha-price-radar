@@ -50,8 +50,8 @@ from .recipe_sitemap_jobs import SitemapJobs
 from .render_cache import RenderCache
 from .scheduler import Scheduler
 from .settings import (
-    MAX_HISTORY_DAYS, PLAN_FIELDS, PROMOTION_EVIDENCE, SCAN_TIMES, InvalidSettings, PolicyField, PolicyRegistry,
-    account_sync_field,
+    MAX_HISTORY_DAYS, PLAN_FIELDS, PRODUCTS_ENABLED, PROMOTION_EVIDENCE, SCAN_TIMES,
+    InvalidSettings, PolicyField, PolicyRegistry, account_sync_field,
 )
 
 API_VERSION = 1
@@ -726,7 +726,7 @@ def create_app(
         cart.register_adapter("silpo", SilpoCart(mcp, clock, silpo.bonuses))
         policy = PolicyRegistry(registry.keys(), addon_values,
                                 extra_fields=(account_sync_field(sync.supports), *recipe_policy_fields(registry.keys()),
-                                              *policy_fields))
+                                              PRODUCTS_ENABLED, *policy_fields))
         recipes = app[RECIPE_POLICIES] = RecipePolicies(policy)
         discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
         matching = app[MATCHING] = Matching(database, discovery, clock)

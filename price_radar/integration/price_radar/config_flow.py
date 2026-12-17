@@ -190,7 +190,7 @@ def _whole_days(value: object, maximum: int) -> bool:
     return type(value) in (int, float) and 1 <= value <= maximum and int(value) == value
 
 
-def _recipe_display(key, value, selectors):
+def _feature_display(key, value, selectors):
     if type(value) is bool:
         label = "on" if value else "off"
     elif key == "recipe_chains":
@@ -255,7 +255,7 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             return self.async_abort(reason="cannot_connect")
 
         strings = await translation.async_get_translations(self.hass, self.hass.config.language, "entity", [DOMAIN])
-        placeholders = {"panel_url": account_panel_url(self.config_entry)}
+        placeholders = {"panel_url": f"{account_panel_url(self.config_entry)}/accounts"}
         for chain in ACCOUNT_CHAINS:
             state = states.get(chain, "needs_login")
             placeholders[chain] = strings[f"component.{DOMAIN}.entity.sensor.account.state.{state}"]
@@ -265,7 +265,12 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         )
 
     async def async_step_settings(self, user_input=None):
-        return self.async_show_menu(step_id="settings", menu_options=[*SETTINGS_GROUPS, "reset_settings", "settings_back"])
+        return self.async_show_menu(step_id="settings", menu_options=[
+            *SETTINGS_GROUPS, "products_enabled", "reset_settings", "settings_back",
+        ])
+
+    async def async_step_products_enabled(self, user_input=None):
+        return await self._policy_form("products_enabled", "products_enabled", user_input)
 
     async def async_step_settings_back(self, user_input=None):
         return await self.async_step_init()
@@ -326,8 +331,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         def display(value, *, key):
             if key == CONF_QUIET_HOURS:
                 return f"{value['start']}–{value['end']}"
-            if key == CONF_RECIPE_SENSOR or key in RECIPE_POLICY_FIELDS:
-                return _recipe_display(key, value, selectors)
+            if key in (CONF_RECIPE_SENSOR, "products_enabled") or key in RECIPE_POLICY_FIELDS:
+                return _feature_display(key, value, selectors)
             if key == "plan_mode" or (key == "plan_max_distance_km" and value is None):
                 return selectors[f"{source_prefix}pickup_plan_value.options.{value or 'unlimited'}"]
             if key == "account_sync_days" and value == "off":
@@ -638,7 +643,7 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         })
         return self.async_show_form(
             step_id=key, data_schema=fields, errors=errors, description_placeholders={
-                "current": _recipe_display(key, effective["value"], strings),
+                "current": _feature_display(key, effective["value"], strings),
                 "source": strings[f"component.{DOMAIN}.selector.settings_source.options.{effective['source']}"],
             },
         )
@@ -720,6 +725,7 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             errors.setdefault("base", "unsupported_settings")
         boolean = key in ("promotion_evidence_enabled", "package_history_enabled")
         distance = key == "plan_max_distance_km"
+        boolean = key in ("products_enabled", "promotion_evidence_enabled")
         unlimited = distance and user_input is not None and user_input.get("unlimited", False)
         value = user_input.get(key) if user_input is not None else None
         inherit = user_input is not None and user_input.get("inherit", False)
@@ -735,7 +741,10 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
                     errors[key] = "invalid_policy_value"
                 elif step_size == 1:
                     value = int(value)
-            elif (type(value) is not bool if boolean else value not in ("cheapest", "deals_first")):
+            elif boolean:
+                if not ADDON_FIELDS[key].accepts(value):
+                    errors[key] = "invalid_policy_value"
+            elif value not in ("cheapest", "deals_first"):
                 errors[key] = "invalid_policy_value"
             if not errors:
                 if chain:
@@ -774,6 +783,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
                 current = _recipe_display(key, current, strings)
             elif key == "plan_mode" or (distance and current is None):
                 current = strings[f"{prefix}.pickup_plan_value.options.{current or 'unlimited'}"]
+            elif boolean:
+                current = _feature_display(key, current, strings)
         suggested = user_input.get(key) if user_input is not None else (effective or {}).get("value")
         if key in _POLICY_NUMBERS:
             lower, upper, step_size, unit = _POLICY_NUMBERS[key]

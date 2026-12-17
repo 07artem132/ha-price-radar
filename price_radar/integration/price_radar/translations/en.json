@@ -129,7 +129,7 @@
         "title": "Price Radar settings",
         "menu_options": {"scanning": "Scanning", "discounts": "Discount analysis", "pickup_plan": "Pickup plan",
                          "notifications": "Notifications", "retention": "Retention", "account_settings": "Accounts",
-                         "recipes": "Recipes", "reset_settings": "Reset to defaults",
+                         "recipes": "Recipes", "products_enabled": "Products panel", "reset_settings": "Reset to defaults",
                          "settings_back": "Back to the main menu"}
       },
       "recipes": {
@@ -142,6 +142,11 @@
           "recipe_pantry_enabled": "Use pantry", "recipe_sensor": "Home Assistant recipe sensor",
           "recipe_panel": "Sites, pantry defaults, and conversions", "settings": "Back to settings"
         }
+      },
+      "products_enabled": {
+        "title": "Products panel",
+        "description": "Current value: {current} ({source}). Disabling products does not delete data or disable recipes or store accounts.",
+        "data": {"products_enabled": "Show products", "inherit": "Inherit the add-on value"}
       },
       "recipes_enabled": {
         "title": "Enable recipes",

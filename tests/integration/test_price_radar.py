@@ -938,7 +938,7 @@ async def test_expired_varus_links_to_panel_until_reconnected_or_logged_out(hass
     await tick(hass, frozen, 30)
     repair = issue.async_get_issue(DOMAIN, "account_expired_varus")
     assert repair is not None
-    assert repair.learn_more_url == "homeassistant://app/1234abcd_price_radar"
+    assert repair.learn_more_url == "homeassistant://app/1234abcd_price_radar/accounts"
     assert repair.translation_key == "account_expired"
     assert repair.translation_placeholders == {"chain": "Varus"}
     assert not repair.is_fixable
@@ -972,7 +972,7 @@ async def test_options_show_all_account_states_and_discovered_panel(hass, addon)
     assert "Сільпо: Підключено" in description
     assert "АТБ: Потрібен вхід" in description
     assert "Varus: Сеанс завершився" in description
-    assert "[Відкрити панель акаунтів](/app/abcd1234_price_radar)" in description
+    assert "[Відкрити панель акаунтів](/app/abcd1234_price_radar/accounts)" in description
     result = await select_step(hass, result)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options == options_before

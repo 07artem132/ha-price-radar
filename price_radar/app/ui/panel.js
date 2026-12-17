@@ -18,6 +18,7 @@ const keys = new Set();
 let socket = null;
 let ready = false;
 let pending = false;
+let accountsRequest;
 
 function button(label, action, disabled) {
   const element = document.createElement("button");
@@ -29,10 +30,15 @@ function button(label, action, disabled) {
 }
 
 async function refresh() {
+  if (accountSection.hidden) return;
+  accountsRequest?.abort();
+  const request = new AbortController();
+  accountsRequest = request;
   try {
-    const response = await fetch("api/accounts", {cache: "no-store"});
+    const response = await fetch("api/accounts", {cache: "no-store", signal: request.signal});
     if (!response.ok) throw new Error();
     const accounts = await response.json();
+    if (request.signal.aborted) return;
     list.replaceChildren(...accounts.map(account => {
       const row = document.createElement("li");
       const {chain, state, label, login_supported: supported} = account;
@@ -46,7 +52,9 @@ async function refresh() {
       return row;
     }));
   } catch {
-    status.textContent = "Не вдалося завантажити акаунти.";
+    if (!request.signal.aborted) status.textContent = "Не вдалося завантажити акаунти.";
+  } finally {
+    if (accountsRequest === request) accountsRequest = undefined;
   }
 }
 
@@ -183,7 +191,9 @@ document.querySelector("#cancel").addEventListener("click", () => {
   socket?.close();
 });
 window.addEventListener("pagehide", () => socket?.close());
-window.addEventListener("pageshow", () => void refresh());
+window.addEventListener("pageshow", event => {
+  if (event.persisted) void refresh();
+});
 
 const accountSection = document.querySelector("#account-section");
 const recipeSection = document.querySelector("#recipe-section");
@@ -871,7 +881,6 @@ let recipeSettingsRequest = null;
 let recipeSettingsSnapshot = null;
 let recipeSettingsSaving = false;
 let recipeSettingsStale = false;
-let recipeSettingsTrigger = null;
 
 for (const group of recipeSettingsForm.querySelectorAll("[data-recipe-setting]")) {
   const key = group.dataset.recipeSetting;
@@ -1109,68 +1118,9 @@ async function saveRecipeSettings(values, reset, trigger) {
   }
 }
 
-const packageSection = document.getElementById("package-section");
-const showPackages = document.getElementById("show-packages");
-
-function closePackages() {
-  if (packageSection.hidden) return;
-  packageSection.hidden = true;
-  showPackages.setAttribute("aria-pressed", "false");
-  packageHistory.leave();
-  if (location.hash === "#packages") history.replaceState(null, "", location.pathname + location.search);
-}
-
-function openPackages() {
-  selectRecipes(false);
-  accountSection.hidden = true;
-  showAccounts.setAttribute("aria-pressed", "false");
-  packageSection.hidden = false;
-  showPackages.setAttribute("aria-pressed", "true");
-  if (location.hash !== "#packages") history.replaceState(null, "", "#packages");
-  document.getElementById("package-title").focus();
-  packageHistory.enter();
-}
-
-function openRecipeSettings(event) {
-  closePackages();
-  recipeSettingsTrigger = event?.currentTarget ?? recipeSettingsOpen;
-  clearSearch();
-  accountSection.hidden = true;
-  recipeSection.hidden = true;
-  showAccounts.setAttribute("aria-pressed", "false");
-  showRecipes.setAttribute("aria-pressed", "true");
-  recipeSettingsSection.hidden = false;
-  if (location.hash !== "#recipe-settings") history.replaceState(null, "", "#recipe-settings");
-  recipeSettingsTitle.focus();
-  if (!recipeSettingsSaving) void loadRecipeSettings();
-}
-
-function selectRecipes(selected) {
-  closePackages();
-  if (location.hash === "#recipe-settings") history.replaceState(null, "", location.pathname + location.search);
-  if (!recipeSettingsSection.hidden) {
-    recipeSettingsSection.hidden = true;
-    recipeSettingsRequest?.abort();
-    recipeSettingsRequest = null;
-    recipeSettingsSection.removeAttribute("aria-busy");
-  }
-  accountSection.hidden = selected;
-  recipeSection.hidden = !selected;
-  showAccounts.setAttribute("aria-pressed", String(!selected));
-  showRecipes.setAttribute("aria-pressed", String(selected));
-  if (selected) void loadRecipeSources();
-}
-
-showAccounts.addEventListener("click", () => selectRecipes(false));
-showRecipes.addEventListener("click", () => selectRecipes(true));
-showPackages.addEventListener("click", openPackages);
-if (location.hash === "#packages") openPackages();
-recipeSettingsOpen.addEventListener("click", openRecipeSettings);
-recipeSettingsAction.addEventListener("click", openRecipeSettings);
-recipeSettingsBack.addEventListener("click", () => {
-  selectRecipes(true);
-  (recipeSettingsTrigger?.hidden ? recipeSettingsOpen : recipeSettingsTrigger).focus();
-});
+recipeSettingsOpen.addEventListener("click", event => navigate("recipe-settings", { trigger: event.currentTarget }));
+recipeSettingsAction.addEventListener("click", event => navigate("recipe-settings", { trigger: event.currentTarget }));
+recipeSettingsBack.addEventListener("click", () => backTo("recipes", recipeSettingsOpen));
 recipeSettingsReload.addEventListener("click", () => {
   if (recipeSettingsStale && !window.confirm("Завантажити актуальні налаштування й відкинути незбережені правки?")) return;
   recipeSettingsTitle.focus();
@@ -1221,19 +1171,181 @@ window.addEventListener("pagehide", () => {
   clearSearch();
   closeRecipePreview();
 });
-window.addEventListener("hashchange", () => {
-  if (location.hash === "#recipe-settings") openRecipeSettings();
+const panelMain = document.getElementById("panel-main");
+const showProducts = document.getElementById("show-products");
+const showMore = document.getElementById("show-more");
+const moreOptions = document.getElementById("more-options");
+const sections = new Map([
+  ["products", document.getElementById("product-section")],
+  ["recipes", recipeSection],
+  ["accounts", accountSection],
+  ["packages", document.getElementById("package-section")],
+  ["recipe-settings", recipeSettingsSection],
+]);
+const entries = new Map();
+let nextEntry = 0;
+let currentEntry;
+const products = createProductView({
+  openDetail: detail => navigate("products", { detail }),
+  closeDetail: () => backTo("products"),
+  setEnabled: enabled => {
+    showProducts.hidden = !enabled;
+    if (!enabled && currentEntry.route === "products") navigate("recipes", { replace: true });
+  },
 });
-if (location.hash === "#recipe-settings") {
-  openRecipeSettings();
-} else if (window.parent !== window) {
-  let recipeSettingsRoute = false;
+
+function setMore(open) {
+  moreOptions.hidden = !open;
+  showMore.setAttribute("aria-expanded", String(open));
+}
+
+function remember(entry, trigger = document.activeElement) {
+  entry.top = window.scrollY;
+  entry.trigger = trigger;
+}
+
+function leave(route) {
+  if (route === "products" || showProducts.hidden) products.leave();
+  if (route === "packages") packageHistory.leave();
+  if (route === "accounts") {
+    accountsRequest?.abort();
+    socket?.close();
+  }
+  if (route === "recipes") {
+    sourcesRequest?.abort();
+    sourcesRequest = null;
+    libraryRequest?.abort();
+    libraryRequest = null;
+    refreshRecipes = false;
+    searchRequest?.controller.abort();
+    searchRequest = null;
+    recipeSearch.removeAttribute("aria-busy");
+    if (importRequest) closeRecipePreview();
+  }
+  if (route === "recipe-settings") {
+    recipeSettingsRequest?.abort();
+    recipeSettingsRequest = null;
+    recipeSettingsSection.removeAttribute("aria-busy");
+  }
+}
+
+async function renderRoute(entry, { restore = false, initial = false, focus } = {}) {
+  const previous = currentEntry;
+  currentEntry = entry;
+  if (previous && previous.route !== entry.route) leave(previous.route);
+  setMore(false);
+  for (const [route, section] of sections) section.hidden = route !== entry.route;
+  for (const button of [showProducts, showRecipes]) {
+    if (entry.route === button.dataset.route || (button === showRecipes && entry.route === "recipe-settings")) {
+      button.setAttribute("aria-current", "page");
+    } else {
+      button.removeAttribute("aria-current");
+    }
+  }
+
+  const section = sections.get(entry.route);
+  const heading = section.querySelector("h2");
+  let target = focus ?? heading;
+  if (entry.route === "products") {
+    target = products.select(entry.detail ?? null);
+    if (entry.detail == null && (previous?.detail || previous?.route !== "products")) {
+      const loading = products.load();
+      if (restore && previous?.detail) {
+        await loading;
+        if (currentEntry !== entry) return;
+      }
+    }
+    if (restore && entry.detail == null && entry.detailOrigin != null) target = products.focusTarget(entry.detailOrigin);
+  } else if (entry.route === "accounts") {
+    void refresh();
+  } else if (entry.route === "recipes") {
+    void loadRecipeSources();
+  } else if (entry.route === "packages") {
+    packageHistory.enter();
+  } else if (!recipeSettingsSaving) {
+    void loadRecipeSettings();
+  }
+
+  if (restore && entry.detailOrigin == null && entry.trigger?.isConnected &&
+      !entry.trigger.closest("[hidden]") && entry.trigger !== document.body) {
+    target = entry.trigger;
+  }
+  if (!initial) {
+    target.focus({ preventScroll: true });
+    window.scrollTo(0, restore ? entry.top : (entry.detail ? heading.offsetTop : 0));
+    if (entry.detail || entry.detailOrigin) target.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function navigate(route, { detail, trigger, replace = false, initial = false, focus } = {}) {
+  if (route === "products" && showProducts.hidden) route = "recipes";
+  if (!replace && currentEntry?.route === route && currentEntry.detail === detail) return;
+  if (currentEntry && !replace) {
+    remember(currentEntry, trigger);
+    currentEntry.detailOrigin = detail;
+  }
+  const previous = replace ? currentEntry?.parent : currentEntry?.id;
+  const entry = { id: ++nextEntry, route, detail, parent: previous, top: 0 };
+  if (replace && currentEntry) entries.delete(currentEntry.id);
+  entries.set(entry.id, entry);
+  history[replace ? "replaceState" : "pushState"]({ panelEntry: entry.id }, "", `#${route}`);
+  void renderRoute(entry, { initial, focus });
+}
+
+function backTo(route, focus) {
+  const parent = entries.get(currentEntry.parent);
+  if (parent?.route === route) history.back();
+  else navigate(route, { replace: true, focus });
+}
+
+function routeFromHash() {
+  const route = location.hash.slice(1);
+  return sections.has(route) ? route : "products";
+}
+
+history.scrollRestoration = "manual";
+window.addEventListener("popstate", event => {
+  const entry = entries.get(event.state?.panelEntry);
+  if (!entry) {
+    navigate(routeFromHash(), { replace: true });
+    return;
+  }
+  remember(currentEntry);
+  if (entry.route === "products" && showProducts.hidden) navigate("recipes", { replace: true });
+  else void renderRoute(entry, { restore: true });
+});
+showProducts.addEventListener("click", () => navigate("products"));
+showRecipes.addEventListener("click", () => navigate("recipes"));
+showAccounts.addEventListener("click", () => navigate("accounts", { trigger: showMore }));
+document.getElementById("show-packages").addEventListener("click", () => navigate("packages", { trigger: showMore }));
+showMore.addEventListener("click", () => setMore(moreOptions.hidden));
+document.addEventListener("pointerdown", event => {
+  if (!moreOptions.hidden && !showMore.parentElement.contains(event.target)) setMore(false);
+});
+showMore.parentElement.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !moreOptions.hidden) {
+    setMore(false);
+    showMore.focus();
+  }
+});
+document.getElementById("skip-panel").addEventListener("click", event => {
+  event.preventDefault();
+  panelMain.focus();
+});
+window.addEventListener("focus", () => {
+  if (currentEntry.route === "products" || showProducts.hidden) void products.load();
+});
+navigate(routeFromHash(), { replace: true, initial: !location.hash });
+if (window.parent !== window) {
+  let parentRoute;
   window.addEventListener("message", event => {
     if (event.source !== window.parent || event.origin !== location.origin ||
         event.data?.type !== "home-assistant/properties") return;
-    const selected = event.data.route?.path === "/recipe-settings";
-    if (selected && !recipeSettingsRoute && recipeSettingsSection.hidden) openRecipeSettings();
-    recipeSettingsRoute = selected;
+    const route = event.data.route?.path?.slice(1);
+    if (route !== parentRoute && (route === "recipe-settings" || route === "accounts")) {
+      navigate(route, { replace: true });
+    }
+    parentRoute = route;
   });
   window.parent.postMessage({type: "home-assistant/subscribe-properties"}, location.origin);
 }
