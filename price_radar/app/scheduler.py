@@ -26,7 +26,7 @@ from .payloads import evaluation_payload, json_fields, offer_payload
 from .providers.base import Offer, ProviderError, Stock, Store
 from .purchases import Habit, PurchaseStats, purchase_stats
 from .render_cache import RenderCache
-from .settings import DEFAULT_SCAN_TIMES, NEED_CANDIDATE_LIMIT, NEED_MATCH_INTERVAL_DAYS
+from .settings import DEFAULT_SCAN_TIMES, NEED_CANDIDATE_LIMIT, NEED_MATCH_INTERVAL_DAYS, PROMOTION_EVIDENCE
 
 DEFAULT_TIMES = tuple(map(time.fromisoformat, DEFAULT_SCAN_TIMES))
 _LOGGER = logging.getLogger(__name__)
@@ -240,7 +240,8 @@ class Scheduler:
                 latest = await self._db.plan_offers(list(watches), other_stores, scopes)
                 observed.extend((offer, by_location[chain, store_id]) for (chain, store_id, _), offer in latest.items())
             snapshots, best, best_habitual = (
-                await self._snapshots(observed, watches, scanned, settings, self._matching.discount_thresholds(values))
+                await self._snapshots(observed, watches, scanned, settings, self._matching.discount_thresholds(values),
+                                      registry.resolve(PROMOTION_EVIDENCE.key, values, settings)["value"])
                 if observed else ([], {}, {})
             )
             await self._db.finish_scan(now, snapshots, best, best_habitual, scanned=scanned, enabled=enabled)
@@ -255,7 +256,8 @@ class Scheduler:
 
     async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, dict[int, str | None]],
                          scanned: set[str], settings: dict,
-                         thresholds: Mapping[str, int | float]) -> tuple[list[dict], dict[int, dict], dict[int, dict]]:
+                         thresholds: Mapping[str, int | float],
+                         show_promotion_evidence: bool) -> tuple[list[dict], dict[int, dict], dict[int, dict]]:
         home = (settings["latitude"], settings["longitude"])
         candidates: dict[int, list[Offer]] = defaultdict(list)
         stores = {}
@@ -279,10 +281,12 @@ class Scheduler:
 
         def winner(item):
             offer, evaluation = item
-            return {**offer_payload(offer), "evaluation": evaluation_payload(evaluation), "not_found_since": None}
+            return {**offer_payload(offer), "evaluation": evaluation_payload(evaluation, include_evidence=False),
+                    "not_found_since": None}
 
         for watch_id, evaluated in (await self._confirm_deal_stock(
-                candidates, stores, purchases, scanned, thresholds)).items():
+                candidates, stores, purchases, scanned, thresholds,
+                show_promotion_evidence=show_promotion_evidence)).items():
             habit = Habit(bought.get(watch_id, ()), today) if watch_id in needs else None
             habitual = {offer.product_key for offer, _ in evaluated
                         if habit is not None and habit.matches(offer.title, offer.brand)}
@@ -321,8 +325,10 @@ class Scheduler:
     async def _confirm_deal_stock(self, candidates: dict[int, list[Offer]], stores: dict[tuple[str, str], Store],
                                   purchases: dict[int, PurchaseStats],
                                   scanned: set[str],
-                                  thresholds: Mapping[str, int | float]) -> dict[int, list[tuple[Offer, Evaluation]]]:
-        evaluated = await self._matching.evaluate_groups(candidates, thresholds, purchases)
+                                  thresholds: Mapping[str, int | float], *,
+                                  show_promotion_evidence: bool) -> dict[int, list[tuple[Offer, Evaluation]]]:
+        evaluated = await self._matching.evaluate_groups(candidates, thresholds, purchases,
+                                                        show_promotion_evidence=show_promotion_evidence)
         checked = set()
 
         async def check(store: Store, offers: list[Offer]) -> dict[str, Stock]:
@@ -360,7 +366,8 @@ class Scheduler:
                                   if offer.product_key in resolved else offer for offer in offers]
                        for watch_id, offers in candidates.items() if any(o.product_key in resolved for o in offers)}
             candidates.update(changed)
-            evaluated.update(await self._matching.evaluate_groups(changed, thresholds, purchases))
+            evaluated.update(await self._matching.evaluate_groups(changed, thresholds, purchases,
+                                                                 show_promotion_evidence=show_promotion_evidence))
 
     async def _scan_store(self, store: Store, products: list[tuple[str, str]]
                           ) -> tuple[list[tuple[Offer, Store]], str | None]:
