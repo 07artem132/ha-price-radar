@@ -350,7 +350,7 @@ class Database:
 
     async def price_target_scan_rows(self) -> list[asyncpg.Record]:
         async with self._connection() as connection:
-            return await connection.fetch("SELECT * FROM price_targets WHERE enabled AND definition->>'kind' = 'unit'")
+            return await connection.fetch("SELECT * FROM price_targets WHERE enabled")
 
     async def price_target_matching(self, definitions: Sequence[dict]) -> References:
         async with self._connection() as connection:
