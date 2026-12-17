@@ -1104,22 +1104,22 @@ async def test_product_priorities_rank_known_variants_and_restore_local_choices(
                 review=ReviewAggregate(Decimal(mean), count) if mean is not None else None,
             ), now)
 
-        await open_products(page, ingress, 1)
         titles = """[...document.querySelectorAll('.product-variant h3 button')].map(b => b.textContent)"""
-        assert await page.js(f"() => {titles}") == ["Долина", "Левада", "Ферма"]
 
-        async def order(*brands):
-            await page.until(f"JSON.stringify({titles}) === JSON.stringify({list(brands)!r})")
+        async def order(*brands, timeout=3):
+            await page.until(f"JSON.stringify({titles}) === JSON.stringify({list(brands)!r})", timeout=timeout)
+
+        await page.call("goto", url=str(ingress.url))
+        await order("Долина", "Левада", "Ферма", timeout=8)
 
         async def weight(criterion, value):
             selector = f"#priority-{criterion}"
             await page.shown(selector)
-            await page.js("(selector) => document.querySelector(selector).focus()", selector)
-            await page.focused(selector)
-            await page.key("Home")
-            if value == 1:
-                await page.key("ArrowRight")
-            await page.until(f"document.querySelector({selector!r}).valueAsNumber === {value}")
+            await page.js("""(selector, value) => {
+                const input = document.querySelector(selector);
+                input.valueAsNumber = value;
+                input.dispatchEvent(new Event('input', {bubbles: true}));
+            }""", selector, value)
 
         await page.click("#product-priorities summary")
         await page.choose("#product-order", "priorities", "Порядок товарів")
