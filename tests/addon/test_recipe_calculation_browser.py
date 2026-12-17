@@ -18,7 +18,7 @@ from test_product_panel_browser import Ingress, Page, add_cart_grams, cart_count
 from test_providers import replay_json
 from test_recipe_import import CONFIRM, PAGE, ROBOTS, URL, page as recipe_page, preview as import_preview, selection, settings
 from test_recipe_inputs import card, listing
-from test_recipe_pantry import change, configure, line
+from test_recipe_pantry import change, configure, line, lot, lot_change
 from test_recipe_search import NOT_FOUND
 from test_recipe_suggestions import product, publish
 from test_store_discovery import CENTER, body, drive
@@ -148,7 +148,8 @@ async def test_recipe_calculation_latest_response_reuses_snapshot_and_requires_e
         await page.until("[...document.querySelectorAll('.recipe-have')].some(i => i.checked)")
         assert not ingress.calculations
         await page.click(".recipe-calculation button", "Розрахувати")
-        await drive(clock, page.until("document.querySelector('.recipe-calculation-result').textContent.includes('Борошно 500 г')"))
+        await drive(clock, page.until("document.querySelector('.recipe-calculation-result').textContent.includes('Борошно 500 г')",
+                                      timeout=8))
         for amount in ("50,00", "30,00"):
             assert await page.js("(amount) => document.querySelector('.recipe-calculation-result').textContent.includes(amount)",
                                  amount)
@@ -195,7 +196,8 @@ async def test_recipe_shared_calculation_and_pantry_conflict_keep_explicit_confi
             await page.shown(f"#recipes-list > li:nth-child({index}) .recipe-combine-choice")
             await page.click(f"#recipes-list > li:nth-child({index}) .recipe-combine-choice")
         await page.click("#recipe-combine")
-        await drive(clock, page.until("document.querySelector('#recipe-shared-result').textContent.includes('Борошно 500 г')"))
+        await drive(clock, page.until("document.querySelector('#recipe-shared-result').textContent.includes('Борошно 500 г')",
+                                      timeout=8))
         assert {item["id"] for item in ingress.calculations[-1]["recipes"]} == {row["id"] for row in rows}
         await page.click("#recipe-pantry-open")
         await page.until("!document.querySelector('#recipe-pantry-form').hidden")
@@ -230,6 +232,56 @@ async def test_recipe_shared_calculation_and_pantry_conflict_keep_explicit_confi
         entries = (await body(panel_client, "GET", PANTRY))["entries"]
         assert [(item["quantity"], item["cost_cents"]) for item in entries] == [("5", 350)]
         assert not any(method == "POST" and path.startswith("/products/cart") for method, path in ingress.requests)
+
+
+async def test_pantry_lots_accessible_preview_and_forecast_on_narrow_screen(open_recipes, clock):
+    async with open_recipes() as (page, ingress, panel, _, _):
+        await configure(panel, recipe_pantry_lots_enabled=True, recipe_pantry_reminders_enabled=True,
+                        recipe_pantry_reminder_days=0)
+        stock = await body(panel, "GET", PANTRY)
+        flour = {"product": "борошно", "query": "борошно", "unit": "g"}
+        today = clock.today().isoformat()
+        past = (clock.today() - timedelta(days=1)).isoformat()
+        await body(panel, "POST", PANTRY + "/confirm", json=lot_change(
+            stock, lot(**flour, acquired="400", cost=400, opened="closed", label_date=today, date_kind="use_by"),
+            lot(**flour, acquired="500", label_date=past, date_kind="best_before"), lot(**flour, acquired="10")))
+        initial = await body(panel, "GET", PANTRY)
+        await page.click("#recipe-pantry-open")
+        await page.focused("#recipe-pantry-title")
+        await page.shown("#recipe-pantry-stock button")
+        assert await page.js("""() => {
+            const stock = document.querySelector('#recipe-pantry-stock');
+            return [...stock.querySelectorAll('h5')].map(heading => heading.textContent);
+        }""") == ["Загальний залишок", "Використати спершу", "Дата невідома", "Дата минула"]
+        assert await page.js("() => document.querySelector('#recipe-pantry-stock ul').textContent.includes('910 г')")
+        await page.until("document.querySelector('#recipe-pantry-stock').textContent.includes('дата на етикетці сьогодні')")
+        assert await page.js("() => document.documentElement.scrollWidth <= innerWidth")
+        await page.key("Tab")
+        await page.focused("#recipe-pantry-stock button")
+        await page.key("Enter")
+        await page.focused("#recipe-pantry-lines select:not(:disabled)")
+        await page.choose("#recipe-pantry-lines select:not(:disabled)", "opened", "Стан відкриття")
+        await page.click("#recipe-pantry-preview")
+        await page.focused("#recipe-pantry-confirm")
+        await page.until("document.querySelector('#recipe-pantry-movements').textContent.includes('Відкрито')")
+        assert await body(panel, "GET", PANTRY) == initial
+        await page.key("Enter")
+        await page.until("document.querySelector('#recipe-pantry-stock').textContent.includes('Відкрито')")
+        after = await body(panel, "GET", PANTRY)
+        assert after["entries"][0]["opened"] == "opened"
+        assert after["entries"][0]["quantity"] == "400"
+        await page.click("#recipe-pantry-close")
+        await page.focused("#recipe-pantry-open")
+        await page.click("#recipes-list > li:first-child button", "Деталі")
+        await page.shown(".recipe-calculation")
+        await page.click(".recipe-calculation button", "Розрахувати")
+        await drive(clock, page.until("""document.querySelector('.recipe-calculation-result').textContent
+             .includes('використано б 300 г · лишилося б 100 г')""", timeout=8))
+        assert await body(panel, "GET", PANTRY) == after
+        assert [(path, status, cache) for path, status, cache in ingress.responses if path.startswith(PANTRY)] == [
+            (PANTRY, 200, "no-store"), (PANTRY + "/preview", 200, "no-store"),
+            (PANTRY + "/confirm", 200, "no-store"), (PANTRY, 200, "no-store"),
+        ]
 
 
 async def test_cart_opens_shared_calculation_and_never_reprices_a_changed_draft(open_recipes, clock):

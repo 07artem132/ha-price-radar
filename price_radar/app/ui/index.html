@@ -646,6 +646,22 @@
           <legend>Комора</legend>
           <label><input id="recipe-setting-pantry-enabled" type="checkbox" data-value> Враховувати запаси комори</label>
         </fieldset>
+        <fieldset data-recipe-setting="recipe_pantry_lots_enabled">
+          <legend>Партії комори</legend>
+          <label><input id="recipe-setting-pantry-lots" type="checkbox" data-value> Розрізняти партії та дати з етикетки</label>
+          <p>Діє, лише якщо увімкнено рецепти й комору.</p>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_pantry_reminders_enabled">
+          <legend>Нагадування про дати</legend>
+          <label><input id="recipe-setting-pantry-reminders" type="checkbox" data-value> Показувати нагадування в коморі</label>
+          <p>Лише в панелі та лише в режимі партій.</p>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_pantry_reminder_days">
+          <legend>Вікно нагадувань</legend>
+          <label for="recipe-setting-pantry-days">За скільки днів нагадувати</label>
+          <input id="recipe-setting-pantry-days" type="number" min="0" max="30" step="1" required data-value>
+          <p>0 — лише в день, указаний на етикетці.</p>
+        </fieldset>
         <fieldset data-recipe-setting="recipe_have_by_default">
           <legend>«Вже є» за замовчуванням</legend>
           <label for="recipe-setting-have-by-default">Назви складників (масив JSON)</label>

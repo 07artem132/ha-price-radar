@@ -4,6 +4,7 @@ import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import date
 from decimal import Decimal
 from fractions import Fraction
 
@@ -47,12 +48,30 @@ class BasketNeed:
 
 
 @dataclass(frozen=True, slots=True)
+class PantryLot:
+    id: str
+    opened: str
+    label_date: date | None
+    date_kind: str | None
+
+    def order(self, today: date) -> tuple:
+        day = self.label_date
+        return (1 if day is None else 2 if day < today else 0, day,
+                day is None or self.opened != "opened", self.id)
+
+    def payload(self) -> dict:
+        return {"id": self.id, "opened": self.opened, "date_kind": self.date_kind,
+                "label_date": self.label_date.isoformat() if self.label_date else None}
+
+
+@dataclass(frozen=True, slots=True)
 class PantryStock:
     product: str
     query: str
     quantity: Fraction
     unit: str
     cost_cents: int | Fraction | None  # Точна собівартість усієї цієї кількості.
+    lot: PantryLot | None = None
 
 
 @dataclass(slots=True)
@@ -84,6 +103,7 @@ class DemandGroup:
     fixed: CartSku | None = None
     fixed_candidate: SKUKey | None = None
     fixed_shares: dict[str, Fraction] = field(default_factory=dict)
+    pantry_lots: list[dict] = field(default_factory=list)
 
     @property
     def remaining(self) -> Fraction | None:
@@ -105,7 +125,8 @@ def _convert(policy: RecipePolicy, product: str, quantity: Fraction, source: str
 
 
 def group_demands(recipes: Sequence[dict], portions: Sequence[DishPortions], basket: Sequence[BasketNeed],
-                  policy: RecipePolicy, pantry: Sequence[PantryStock] = ()) -> tuple[DemandGroup, ...]:
+                  policy: RecipePolicy, pantry: Sequence[PantryStock] = (), *,
+                  pantry_day: date | None = None) -> tuple[DemandGroup, ...]:
     compatible = defaultdict(list)
     groups: list[DemandGroup] = []
 
@@ -149,12 +170,17 @@ def group_demands(recipes: Sequence[dict], portions: Sequence[DishPortions], bas
     for row in basket:
         add(_Part(None, row.id, row.query, row.quantity), canonical_product(row.product), row.query, row.unit)
 
-    _apply_pantry(groups, policy, pantry)
+    _apply_pantry(groups, policy, pantry, pantry_day)
     return tuple(groups)
 
 
-def _apply_pantry(groups: Sequence[DemandGroup], policy: RecipePolicy, pantry: Sequence[PantryStock]) -> None:
+def _apply_pantry(groups: Sequence[DemandGroup], policy: RecipePolicy, pantry: Sequence[PantryStock],
+                  today: date | None) -> None:
     if pantry and policy.pantry_enabled:
+        if today is not None:
+            pantry = sorted((stock for stock in pantry
+                             if stock.lot.label_date is None or stock.lot.label_date >= today),
+                            key=lambda stock: stock.lot.order(today))
         # Один і той самий фізичний запас не можна відняти вдруге навіть в іншій одиниці.
         left = [stock.quantity for stock in pantry]
         for group in groups:
@@ -164,9 +190,11 @@ def _apply_pantry(groups: Sequence[DemandGroup], policy: RecipePolicy, pantry: S
                 if not left[i] or (stock.product, _fold_query(stock.query)) != (group.product, _fold_query(group.query)):
                     continue
                 converted = _convert(policy, group.product, left[i], stock.unit, group.unit)
-                if not isinstance(converted.quantity, Fraction) or not converted.quantity:
+                if (not isinstance(converted.quantity, Fraction) or not converted.quantity
+                        or (today is not None and converted.approximate)):
                     continue
-                factor = converted.quantity / left[i]
+                before = left[i]
+                factor = converted.quantity / before
                 for part in group.parts:
                     if part.remaining is None or not part.remaining or not left[i]:
                         continue
@@ -179,6 +207,10 @@ def _apply_pantry(groups: Sequence[DemandGroup], policy: RecipePolicy, pantry: S
                         part.unknown_home_cost = True
                     else:
                         part.pantry_cost += Fraction(stock.cost_cents) * used / stock.quantity
+                if today is not None and left[i] != before:
+                    group.pantry_lots.append({**stock.lot.payload(), "unit": stock.unit,
+                                              "used": str(before - left[i]), "leftover": str(left[i]),
+                                              "recommended": stock.lot.label_date is not None})
 
 
 def _sale(offer: Offer, price: Decimal, key: tuple[str, str, str]) -> RecipeSale:
@@ -242,7 +274,7 @@ def _optimizer_stores(snapshot: RecipeInputs) -> tuple[RecipeStore, ...]:
 
 def shared_inputs(recipes: Sequence[dict], portions: Sequence[DishPortions], basket: Sequence[BasketNeed],
                   fixed: Sequence[CartSku], policy: RecipePolicy, pantry: Sequence[PantryStock],
-                  snapshot: RecipeInputs, max_stores: int):
+                  snapshot: RecipeInputs, max_stores: int, *, pantry_day: date | None = None):
     """Покриття закріпленим вмістом залежить від області, решту покриває комора."""
     sales, by_query = _candidate_sales(snapshot)
     stores = _optimizer_stores(snapshot)
@@ -300,7 +332,7 @@ def shared_inputs(recipes: Sequence[dict], portions: Sequence[DishPortions], bas
                         left -= used
             if left:
                 group.fixed_shares[identity] = left
-        _apply_pantry(groups, policy, pantry)
+        _apply_pantry(groups, policy, pantry, pantry_day)
         return (*groups, *fixed_groups)
 
     combined = scope(None)
@@ -443,6 +475,7 @@ def costing_payload(groups: Sequence[DemandGroup], portions: Sequence[DishPortio
         group_payload.append({"id": group.key, "unit": group.unit, "product": group.product, "query": group.query,
                               **({"fixed": {"chain": fixed.chain, "store_id": fixed.store_id,
                                             "product_key": fixed.product_key}} if fixed is not None else {}),
+                              **({"pantry_lots": group.pantry_lots} if group.pantry_lots else {}),
                               "needed": _quantity(need), "shortage": _quantity(shortage),
                               "leftover": None if computed is None else str(computed.leftover), "purchases": purchases,
                               "collection": [{"chain": row.store.chain, "store_id": row.store.store_id,
