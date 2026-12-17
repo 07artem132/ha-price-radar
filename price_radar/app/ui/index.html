@@ -52,7 +52,7 @@
     }
     #panel-nav button { min-width: 0; border-color: transparent; font-weight: 650; }
     main { min-width: 0; padding: 1.25rem clamp(.75rem, 3vw, 2rem) calc(5rem + env(safe-area-inset-bottom)); }
-    main > section > h2 { margin: 0 0 .4rem; font-size: clamp(1.55rem, 4vw, 2.2rem); }
+    main > section > h2, #saved-section h2 { margin: 0 0 .4rem; font-size: clamp(1.55rem, 4vw, 2.2rem); }
     li { margin: .75rem 0; }
     .product-coverage { margin: 0 0 1.25rem; color: var(--muted); }
     #product-search { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; margin-block: 0 .85rem; }
@@ -305,7 +305,7 @@
         <p class="product-coverage">Спільне з Home Assistant. Додавання не запускає пошук і не оновлює ціни одразу.</p>
         <form id="watch-need-form" autocomplete="off">
           <label for="watch-query">Потреба для стеження</label>
-          <input id="watch-query" type="text" maxlength="256" required>
+          <input id="watch-query" type="text" maxlength="150" required>
           <button id="watch-add-need" type="submit">Стежити за потребою</button>
         </form>
         <p id="watch-status" role="status"></p>
