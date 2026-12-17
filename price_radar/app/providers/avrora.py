@@ -16,6 +16,7 @@ from aiohttp import ClientError
 from ..clock import Clock
 from ..http import HostBlocked, HostPaused, HttpClient, HttpResponse
 from ..normalize import normalize
+from ..quantity_offers import PublicQuantityOffer
 from .base import Coordinates, Offer, ProviderError, Stock, Store
 from .zakaz import _coordinate, _parse_rows, _text
 
@@ -176,7 +177,8 @@ def _offer(store: Store, card: _Card, seen_at: datetime) -> Offer:
                  urljoin(ROOT, _text(card.url)), "unknown", seen_at, old_price=item.old_price,
                  image=urljoin(ROOT, card.image) if card.image else None, size_value=item.size_value,
                  size_unit=item.size_unit, unit_price=item.unit_price, unit_price_unit=item.unit_price_unit,
-                 conditional_offer=card.condition or None, sale_kind=item.sale_kind, pack_count=item.pack_count)
+                 conditional_offer=card.condition or None, sale_kind=item.sale_kind, pack_count=item.pack_count,
+                 public_quantity=PublicQuantityOffer(card.condition) if card.condition else None)
 
 
 class AvroraProvider:

@@ -2,6 +2,12 @@
   "title": "Ціновий радар",
   "options": {"step": {
     "init": {"menu_options": {"accounts": "Акаунти мереж"}},
+    "pickup_plan": {"menu_options": {"conditional_explanations_enabled": "Пояснення кількісних акцій"}},
+    "conditional_explanations_enabled": {
+      "title": "Пояснення кількісних акцій",
+      "description": "Чинне значення: {current} ({source}). Показує довідку в збережених планах, не змінюючи склад, ціни або кошик.",
+      "data": {"conditional_explanations_enabled": "Показувати пояснення", "inherit": "Успадковувати значення add-on’а"}
+    },
     "settings": {"menu_options": {"retention": "Зберігання", "recipes": "Рецепти", "products_enabled": "Панель товарів", "reset_settings": "Скинути до типових"}},
     "products_enabled": {
       "title": "Панель товарів",

@@ -12,7 +12,7 @@ import test_avrora as avrora
 import test_eva as eva
 from test_price_collection import wait_for_scan
 from test_providers import replay_json
-from test_silpo import LOCAL, OTHER, catalog, catalog_ready, control, fixture, search_route
+from test_silpo import LOCAL, OTHER, catalog, catalog_ready, control, detail_route, fixture, search_route
 from test_silpo_account import run
 from test_six_chains import ATB_DETAIL, ATB_KEY, rescan, watch
 from test_store_discovery import CENTER, body, drive, health, open_ready
@@ -51,6 +51,53 @@ async def test_plan_checks_atb_stock_and_survives_restart(open_client, postgres_
     error = {"error": "План не знайдено або він застарів"}
     for unknown in (path, f"/api/plan/{uuid4()}", "/api/plan/невідомий"):
         assert await body(client, "GET", unknown, status=404) == error
+
+
+async def set_quantity_explanations(client, enabled):
+    path = "/api/settings"
+    revision = (await body(client, "GET", path))["policy"]["revision"]
+    await body(client, "POST", path, json={"policy": {
+        "schema_version": 1, "revision": revision, "values": {"conditional_explanations_enabled": enabled},
+    }})
+
+
+async def test_plan_explanation_uses_public_store_cache_and_expires_without_replanning(open_client, postgres_dsn, clock):
+    product = {**fixture("product"), "stock": 10, "specialPrices": [{"type": "from", "count": 3, "price": 10}]}
+    sku = str(product["externalProductId"])
+    key = f"silpo:{sku}"
+    replay = ReplayTransport({
+        **catalog(), control(LOCAL): catalog_ready(LOCAL), control(OTHER): catalog_ready(OTHER),
+        detail_route(LOCAL, sku): replay_json(200, product),
+        search_route(LOCAL, "гречка", 20): replay_json(200, {"items": [product]}),
+    })
+    client = await open_ready(open_client, postgres_dsn, replay, scan_times=("01:00",))
+    await drive(clock, body(client, "POST", "/api/settings", json={
+        **CENTER, "chains": ["silpo"], "store_overrides": {"silpo": LOCAL},
+    }))
+    last = await wait_for_scan(client)
+    await watch(client, clock, key, "гречка")
+    await rescan(client, clock, last)
+    args = {"items": [{"product_key": key, "amount": 4}]}
+    off = await drive(clock, body(client, "POST", "/api/plan", json=args))
+    assert off["total"] == 656 and "quantity_explanations" not in off["stores"][0]
+    path = f"/api/plan/{off['plan_id']}"
+
+    await set_quantity_explanations(client, True)
+    calls = list(replay.requests)
+    saved = await body(client, "GET", path)
+    row, = saved["stores"][0].pop("quantity_explanations")
+    assert (row["selected"], row["threshold"], row["reached"], row["extra_price_unknown"]) == (4, 3, True, True)
+    assert saved == off and replay.requests == calls
+    on = await drive(clock, body(client, "POST", "/api/plan", json=args))
+    assert on["stores"][0].pop("quantity_explanations") == [row]
+    assert on.pop("plan_id") != off["plan_id"]
+    assert on == {key: value for key, value in off.items() if key != "plan_id"}
+
+    clock.advance(timedelta(hours=25))
+    saved = await body(client, "GET", path)
+    expired, = saved["stores"][0].pop("quantity_explanations")
+    assert expired == {**{key: row[key] for key in ("product_key", "title", "text")}, "kind": "reference"}
+    assert saved == off
 
 
 async def test_policy_plan_distance_and_explicit_no_limit(open_client, postgres_dsn, clock):

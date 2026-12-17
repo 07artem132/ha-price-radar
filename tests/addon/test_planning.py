@@ -17,6 +17,7 @@ from price_radar.app.planning import (
     plan,
 )
 from price_radar.app.providers.base import Offer, Store
+from price_radar.app.quantity_offers import PublicQuantityOffer, QuantityTerm
 from price_radar.app.server import _parse_plan
 
 _NOW = datetime(2026, 12, 15, 12, tzinfo=UTC)
@@ -73,6 +74,96 @@ def _only(result):
     store, = result["stores"]
     row, = store["items"]
     return store, row
+
+
+@pytest.mark.parametrize(("amount", "reached"), [("2", False), ("3", True), ("4", True)])
+def test_quantity_threshold_explains_selection_without_changing_prices(amount, reached):
+    silpo = _store("silpo")
+    fact = PublicQuantityOffer("від 3 шт — 10.00 ₴", (
+        QuantityTerm("threshold", "piece", _NOW + timedelta(hours=1), threshold=Decimal(3)),
+    ))
+    offer = _offer(silpo, "20", qty="10")
+    baseline = _plan((silpo,), _position(offer, amount=amount))
+    with_fact = replace(offer, offer=replace(offer.offer, public_quantity=fact))
+    actual = _plan((silpo,), _position(with_fact, amount=amount))
+    explanation, = actual["stores"][0].pop("quantity_explanations")
+    assert explanation["reached"] is reached
+    assert explanation["selected"] == float(amount)
+    assert explanation["threshold"] == 3
+    assert "bundles" not in explanation
+    assert actual == baseline
+
+
+def test_threshold_explanations_never_add_units_from_another_store():
+    local = _store("silpo", store_id="local")
+    other = _store("silpo", store_id="other")
+    fact = PublicQuantityOffer("від 3 шт", (
+        QuantityTerm("threshold", "piece", _NOW + timedelta(hours=1), threshold=Decimal(3)),
+    ))
+    result = _plan(
+        (local, other),
+        _position(_offer(local, "20", qty=2, public_quantity=fact), amount="2"),
+        _position(_offer(other, "20", qty=2, public_quantity=fact), amount="2"),
+        max_stores=2, store_penalty_uah=Decimal(0),
+    )
+    left, right = result["stores"]
+    for store in (left, right):
+        condition, = store["quantity_explanations"]
+        assert (condition["selected"], condition["reached"]) == (2, False)
+
+
+def test_threshold_keeps_different_conditions_separate_for_same_sku_and_store():
+    silpo = _store("silpo")
+    expiry = _NOW + timedelta(hours=1)
+    first, second = (
+        _offer(silpo, "20", qty=10, public_quantity=PublicQuantityOffer(f"від {n} шт", (
+            QuantityTerm("threshold", "piece", expiry, threshold=Decimal(n)),
+        ))) for n in (3, 4)
+    )
+    result = _plan((silpo,), _position(first, amount="2"), _position(second, amount="2"))
+    explanations = result["stores"][0]["quantity_explanations"]
+    assert [(row["threshold"], row["selected"], row["reached"]) for row in explanations] == [
+        (3, 2, False), (4, 2, False),
+    ]
+
+
+@pytest.mark.parametrize(("rows", "maximum", "bundles", "remaining", "uncertain"), [
+    (("3",), 1, 1, 0, False),
+    (("5",), None, 1, 2, False),
+    (("7",), 1, 1, 4, False),
+    (("7",), 2, 2, 1, False),
+    (("7",), None, 1, 4, True),
+    (("1", "2"), 1, 1, 0, False),
+])
+def test_two_plus_one_combines_only_chosen_units(rows, maximum, bundles, remaining, uncertain):
+    silpo = _store("silpo")
+    expiry = _NOW + timedelta(hours=1)
+    fact = PublicQuantityOffer("купуєте 2, третя така сама одиниця безплатно", (
+        QuantityTerm("two_plus_one", "piece", expiry, max_bundles=maximum),
+    ))
+    offer = _offer(silpo, "20", qty="10", public_quantity=fact)
+    result = _plan((silpo,), *(_position(offer, amount=amount) for amount in rows))
+    explanation, = result["stores"][0]["quantity_explanations"]
+    assert explanation["bundles"] == bundles
+    assert explanation["remaining"] == remaining
+    assert explanation["repeat_unknown"] is uncertain
+    assert result["total"] == sum(int(amount) * 20 for amount in rows)
+
+
+@pytest.mark.parametrize(("stock", "weighted", "age", "expires"), [
+    ("unknown", False, 0, 1), ("in_stock", True, 0, 1),
+    ("in_stock", False, 25, 1), ("in_stock", False, 0, 0),
+])
+def test_unconfirmed_or_expired_term_never_claims_threshold(stock, weighted, age, expires):
+    silpo = _store("silpo")
+    fact = PublicQuantityOffer("від 3 шт", (
+        QuantityTerm("threshold", "piece", _NOW + timedelta(hours=expires), threshold=Decimal(3)),
+    ))
+    offer = _offer(silpo, "20", stock=stock, weighted=weighted, age=age, public_quantity=fact)
+    result = _plan((silpo,), _position(offer, amount="3", unit="kg" if weighted else "pack"))
+    explanation, = result["stores"][0]["quantity_explanations"]
+    assert explanation["kind"] == "reference"
+    assert "reached" not in explanation
 
 
 @pytest.mark.parametrize(("amount", "chain", "packs", "total"), [("2", "silpo", 2, 109.80), ("4", "atb", 5, 199.50)])
