@@ -5,7 +5,7 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
 from .client import AddonError
-from .const import DOMAIN, LEGACY_HISTORY_DAYS, MAX_HISTORY_DAYS
+from .const import DOMAIN, LEGACY_HISTORY_DAYS, LEGACY_MAX_HISTORY_DAYS
 from .media import ADDON_MEDIA, MEDIA_ROOT, addon_media_request
 
 
@@ -32,7 +32,8 @@ class MediaView(HomeAssistantView):
             status, body = await client.async_media(path, content_type, params=params)
             if status == 400 and params is not None:
                 days = params.get("days", "")
-                if len(days) == 3 and days.isdecimal() and LEGACY_HISTORY_DAYS < int(days) <= MAX_HISTORY_DAYS:
+                if (len(days) == 3 and days.isdecimal()
+                        and LEGACY_HISTORY_DAYS < int(days) <= LEGACY_MAX_HISTORY_DAYS):
                     params["days"] = str(LEGACY_HISTORY_DAYS)
                     status, body = await client.async_media(path, content_type, params=params)
         except AddonError as error:

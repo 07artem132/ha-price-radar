@@ -9,7 +9,7 @@ from price_radar.app.providers.base import Offer
 from price_radar.app.server import DATABASE
 
 from test_eva import locations as eva_locations
-from test_price_collection import Catalogue, METRO, OTHER, request, scan, wait_for_scan
+from test_price_collection import Catalogue, METRO, OTHER, read_png, request, scan, wait_for_scan
 from test_product_panel import PREFIX, ready
 from test_product_panel_search import configure, ingress
 from test_retention import patch
@@ -50,6 +50,8 @@ async def test_history_reads_exact_store_sku_and_only_elapsed_public_observation
         await db.record_observation(replace(offer, seen_at=seen, price=Decimal(price), **fields), seen,
                                     from_mcp=from_mcp)
 
+    await record(-timedelta(days=1100), "0.50")
+    await record(-timedelta(days=900), "3.50", from_mcp=True)
     await record(-timedelta(days=24), "29.90")
     await record(-timedelta(days=13), "42.50")
     await record(-timedelta(days=3), "52.00", old_price=Decimal("60.00"))
@@ -63,7 +65,7 @@ async def test_history_reads_exact_store_sku_and_only_elapsed_public_observation
     async with ingress(api, clock, tmp_path) as panel:
         result = await panel_history(panel, offer, 14)
         assert result == {
-            "days": 14, "retained_days": 180, "from_day": (today - timedelta(days=13)).isoformat(),
+            "days": 14, "retained_days": None, "from_day": (today - timedelta(days=13)).isoformat(),
             "to_day": today.isoformat(), "price_scope": "store", "store_name": METRO_NAME,
             "points": [
                 {"day": (today - timedelta(days=13)).isoformat(), "price": 42.5, "old_price": None},
@@ -78,6 +80,14 @@ async def test_history_reads_exact_store_sku_and_only_elapsed_public_observation
             *result["points"],
         ]
         assert expanded["summary"] == result["summary"]
+        all_history = await panel_history(panel, offer, "all")
+        assert all_history == {
+            **expanded, "days": "all", "from_day": (today - timedelta(days=1100)).isoformat(),
+            "points": [
+                {"day": (today - timedelta(days=1100)).isoformat(), "price": 0.5, "old_price": None},
+                *expanded["points"],
+            ],
+        }
         clock.advance(timedelta(seconds=1))
         visible = await panel_history(panel, offer, 14)
         assert visible["points"][-1] == {"day": today.isoformat(), "price": 5.0, "old_price": None}
@@ -85,8 +95,15 @@ async def test_history_reads_exact_store_sku_and_only_elapsed_public_observation
         await panel_history(panel, offer, 14, store_id=OTHER, status=409)
         await panel_history(panel, offer, 14, product_key="metro:absent", status=404)
 
-    legacy = await request(api, "GET", "/api/history", params={"product_key": offer.product_key, "store_id": METRO})
-    assert [point["price"] for point in legacy["points"]] == [29.9, 42.5, 52.0, 1.0, 5.0]
+    params = {"product_key": offer.product_key, "store_id": METRO}
+    default = await request(api, "GET", "/api/history", params=params)
+    assert await request(api, "GET", "/api/history", params={**params, "days": "all"}) == default
+    assert [point["price"] for point in default["points"]] == [0.5, 3.5, 29.9, 42.5, 52.0, 1.0, 5.0]
+    assert default["points"][0]["day"] == (today - timedelta(days=1100)).isoformat()
+    finite = await request(api, "GET", "/api/history", params={**params, "days": 901})
+    assert finite == {**default, "points": default["points"][1:]}
+    assert default["ref_price"] == 36.2  # API також бачить спостереження MCP за 2 дні до сьогодні.
+    assert default["min_price_90d"] == 1
     assert catalogue.transport.requests == network
     assert await wait_for_scan(api) == last
     assert await request(api, "GET", "/api/watchlist") == []
@@ -141,3 +158,14 @@ async def test_active_retention_keeps_inclusive_boundary_and_empty_window(
             "to_day": today.isoformat(), "price_scope": "store", "store_name": METRO_NAME,
             "points": points, "summary": {"ref_price": value, "min_price_90d": value, "pre_promo_min": None},
         }
+        all_history = await panel_history(panel, offer, "all")
+        assert all_history["points"] == points
+        assert all_history["from_day"] == (points[0]["day"] if points else today.isoformat())
+    params = {"product_key": offer.product_key, "store_id": METRO, "days": "all"}
+    assert (await request(api, "GET", "/api/history", params=params))["points"] == points
+    chart_path = f"/api/chart/{offer.product_key}.png"
+    chart_params = {"store_id": METRO, "days": "all"}
+    if points:
+        await read_png(api, chart_path, (800, 400), params=chart_params)
+    else:
+        assert await request(api, "GET", chart_path, params=chart_params, status=404) == {"error": "Історії цін немає"}

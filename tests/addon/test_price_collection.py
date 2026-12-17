@@ -14,6 +14,7 @@ from PIL import Image
 from price_radar.app.db import MIGRATIONS
 from price_radar.app.http import HttpResponse, ReplayTransport
 from price_radar.app.providers.base import Offer
+from price_radar.app.render import render_chart
 from price_radar.app.server import DATABASE
 
 from test_providers import FIXTURES, ROOT, replay_json
@@ -213,8 +214,39 @@ async def test_chart_follows_selected_price_history_and_refreshes_after_scan(ope
     await read_png(client, path, (800, 400), params={"days": 14})
     await read_png(client, path, (800, 400), params={"days": 180})
     await read_png(client, path, (800, 400), params={"days": 365})
-    for days in ("13", "366", "невідомо"):
+    await read_png(client, path, (800, 400), params={"days": 366})
+    for days in ("13", "0", "невідомо"):
         assert await request(client, "GET", path, params={"days": days}, status=400) == {"error": "invalid_days"}
+
+
+async def test_chart_all_keeps_multi_year_extrema_and_recent_reference_prices(open_client, postgres_dsn, clock):
+    catalog = Catalogue()
+    client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",))
+    await expect_database(client, "ok")
+    await catalog.settings(client)
+    await wait_for_scan(client)
+    now, today = clock.now(), clock.today()
+    db = client.app[DATABASE]
+    offer = Offer("metro", METRO, "store", "long-chart", "Гречка", Decimal(60),
+                  "https://example.invalid/product", "in_stock", now)
+    points = []
+    # Перші п'ять дат потрапляють в один піксель: кожна є межею або екстремумом.
+    for offset, price, old in ((3000, 60, None), (2999, 10, None), (2998, 100, None),
+                               (2997, 25, 130), (2996, 55, None), (100, 1, None), (90, 40, None),
+                               (10, 50, None), (0, 45, 70)):
+        seen = now - timedelta(days=offset)
+        price = Decimal(price)
+        old = Decimal(old) if old is not None else None
+        await db.record_observation(replace(offer, price=price, old_price=old, seen_at=seen), seen)
+        points.append({"day": today - timedelta(days=offset), "price": price, "old_price": old})
+
+    path = f"/api/chart/{offer.product_key}.png"
+    size = (800, 400)
+    all_chart = await read_png(client, path, size, params={"store_id": METRO, "days": "all"})
+    assert all_chart == render_chart(points, today=today, days=3001, ref_price=Decimal(45),
+                                    pre_promo_min=Decimal(50))
+    assert await read_png(client, path, size, params={"store_id": METRO, "days": 3001}) == all_chart
+    assert await read_png(client, path, size, params={"store_id": METRO}) != all_chart
 
 
 async def test_package_history_preserves_the_winning_observation(open_client, postgres_dsn, clock, tmp_path):

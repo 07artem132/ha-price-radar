@@ -247,8 +247,8 @@
       },
       "retention": {
         "title": "Retention",
-        "description": "Current days (defaults): price history {history_retention_days} (180), deal snapshots and cards {deal_retention_days} (30), pickup plans {plan_retention_days} (7).\n\nPending, days: {pending}. Longer periods take effect immediately but do not restore deleted data. To cancel a pending reduction, enter the current period again.",
-        "data": {"history_retention_days": "Price history, days", "deal_retention_days": "Deal snapshots and cards, days",
+        "description": "Current periods (defaults): price history {history_retention_days} (unlimited), deal snapshots and cards {deal_retention_days} (30), pickup plans {plan_retention_days} (7).\n\nFor price history, enter 0 for unlimited retention (∞), or at least 90 days. Pending reductions, days: {pending}. Longer periods take effect immediately but do not restore deleted data. To cancel a pending reduction, enter the current period again.",
+        "data": {"history_retention_days": "Price history, days (0 = unlimited)", "deal_retention_days": "Deal snapshots and cards, days",
                  "plan_retention_days": "Pickup plans, days", "back": "Back to settings without saving"}
       },
       "retention_confirm": {

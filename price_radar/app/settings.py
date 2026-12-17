@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from .analysis import DEFAULT_MIN_REAL_DISCOUNT
@@ -150,11 +151,13 @@ CONDITIONAL_EXPLANATIONS = PolicyField(
     False, "next_request", public=True, resettable=True,
 )
 
-MAX_HISTORY_DAYS = 365
+_UNLIMITED = "unlimited"
 
 
-def _retention(key: str, default: int, minimum: int, maximum: int) -> PolicyField:
-    def parse(value: object) -> int:
+def _retention(key: str, default: int | str, minimum: int, maximum: int) -> PolicyField:
+    def parse(value: object) -> int | str:
+        if default == _UNLIMITED and value == _UNLIMITED:
+            return _UNLIMITED
         if type(value) is not int or not minimum <= value <= maximum:
             raise ValueError("invalid_retention_days")
         return value
@@ -162,7 +165,11 @@ def _retention(key: str, default: int, minimum: int, maximum: int) -> PolicyFiel
     return PolicyField(key, "retention", parse, default, "confirmed_shortening", public=True, resettable=True)
 
 
-HISTORY_RETENTION = _retention("history_retention_days", 180, 90, MAX_HISTORY_DAYS)
+def _shortens_retention(target: int | str, active: int | str) -> bool:
+    return type(target) is int and (type(active) is not int or target < active)
+
+
+HISTORY_RETENTION = _retention("history_retention_days", _UNLIMITED, 90, date.max.toordinal())
 DEAL_RETENTION = _retention("deal_retention_days", 30, 1, 90)
 PLAN_RETENTION = _retention("plan_retention_days", 7, 1, 30)
 RETENTION_FIELDS = (HISTORY_RETENTION, DEAL_RETENTION, PLAN_RETENTION)
@@ -282,7 +289,7 @@ class PolicyRegistry:
                 raise InvalidSettings(str(error), field=key) from error
             if field.apply == "confirmed_shortening":
                 target = self.resolve(key, values, {})["value"]
-                if target < self.resolve(key, previous, {})["value"]:
+                if _shortens_retention(target, self.resolve(key, previous, {})["value"]):
                     shortenings[key] = confirmed[key] = target
                     queued[key] = value
                     if key in previous:
@@ -341,7 +348,7 @@ class PolicyRegistry:
                 projected = self.resolve(key, target, discovery)
                 global_changes[key] = projected
                 if (field.apply == "confirmed_shortening"
-                        and projected["value"] < self.resolve(key, values, discovery)["value"]):
+                        and _shortens_retention(projected["value"], self.resolve(key, values, discovery)["value"])):
                     shortenings[key] = projected["value"]
             else:
                 for slug in values[key]:

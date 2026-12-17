@@ -8,7 +8,7 @@ from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .analysis import PricePoint
+from .analysis import PricePoint, history_window_start
 
 _INK = "#172534"
 _MUTED = "#526273"
@@ -21,6 +21,8 @@ _MIN = "#7142a3"
 _BADGES = {"great": ("Дуже вигідно", "#157349"), "good": ("Вигідно", "#116c71"),
            "fake": ("Фейкова знижка", "#a92936")}
 _CHART_SIZE = (800, 400)
+_CHART_BOUNDS = (86, 82, 744, 326)
+CHART_COLUMNS = _CHART_BOUNDS[2] - _CHART_BOUNDS[0]
 _CARD_SIZE = (800, 420)
 
 
@@ -78,9 +80,10 @@ def _plot(draw: ImageDraw.ImageDraw, points: Sequence[PricePoint], start: date, 
         if full:
             draw.text((left - 10, level), f"{amount:.2f}", anchor="rm", font=axis_font, fill=_MUTED)
     ticks = 6 if full else 2
+    date_format = "%d.%m.%Y" if days > 365 else "%d.%m"
     for tick in range(ticks):
         when = start + timedelta(days=round(tick * (days - 1) / (ticks - 1)))
-        draw.text((x(when) + day_width / 2, bottom + 8), when.strftime("%d.%m"),
+        draw.text((x(when) + day_width / 2, bottom + 8), when.strftime(date_format),
                   anchor="mt", font=axis_font, fill=_MUTED)
 
     legend_x = left
@@ -99,20 +102,22 @@ def _plot(draw: ImageDraw.ImageDraw, points: Sequence[PricePoint], start: date, 
 
     # Пунктир об'єднує суміжні дні лише там, де справді спостерігали ту саму стару ціну.
     old = None
-    old_start = old_end = start
+    old_start = old_end = x(start)
     previous_x, previous_y = x(points[0]["day"]), y(points[0]["price"])
+    previous_day = points[0]["day"]
     for point in points:
         day, amount = point["day"], point["old_price"]
         day_x, day_y = x(day), y(point["price"])
-        if amount != old or day != old_end:
+        if amount != old or (day - previous_day).days != 1:
             if old is not None:
-                _dash(draw, x(old_start), x(old_end), y(old), _OLD)
-            old_start, old = day, amount
-        old_end = day + timedelta(days=1)
+                _dash(draw, old_start, old_end, y(old), _OLD)
+            old_start, old = day_x, amount
+        old_end = day_x + day_width
+        previous_day = day
         draw.line(((previous_x, previous_y), (day_x, previous_y), (day_x, day_y)), fill=_PRICE, width=3)
         previous_x, previous_y = day_x, day_y
     if old is not None:
-        _dash(draw, x(old_start), x(old_end), y(old), _OLD)
+        _dash(draw, old_start, old_end, y(old), _OLD)
     draw.line((previous_x, previous_y, previous_x + day_width, previous_y), fill=_PRICE, width=3)
 
     marker = previous_x + day_width / 2
@@ -128,21 +133,22 @@ def _plot(draw: ImageDraw.ImageDraw, points: Sequence[PricePoint], start: date, 
 
 
 def _window(history: Sequence[PricePoint], today: date, days: int) -> tuple[date, list[PricePoint]]:
-    start = today - timedelta(days=days - 1)
+    start = history_window_start(today, days)
     return start, [point for point in history if start <= point["day"] <= today]
 
 
 def render_chart(history: Sequence[PricePoint], *, today: date, days: int, ref_price: Decimal | None,
-                 pre_promo_min: Decimal | None) -> bytes:
+                 pre_promo_min: Decimal | None, observed_days: int | None = None) -> bytes:
     """Малює графік для непорожнього вікна спостережень."""
     start, points = _window(history, today, days)
     with Image.new("RGB", _CHART_SIZE, "white") as image:
         draw = ImageDraw.Draw(image)
         draw.text((28, 21), "Історія цін", anchor="lt", font=_font(21, True), fill=_INK)
         draw.text((28, 57), "грн", anchor="lt", font=_font(12), fill=_MUTED)
-        if len(points) < 14:
-            draw.text((772, 29), f"Історія лише {len(points)} днів", anchor="rm", font=_font(13), fill=_MUTED)
-        _plot(draw, points, start, days, (86, 82, 744, 326), full=True,
+        count = len(points) if observed_days is None else observed_days
+        if count < 14:
+            draw.text((772, 29), f"Історія лише {count} днів", anchor="rm", font=_font(13), fill=_MUTED)
+        _plot(draw, points, start, days, _CHART_BOUNDS, full=True,
               ref_price=ref_price, pre_promo_min=pre_promo_min)
         return _png(image)
 
