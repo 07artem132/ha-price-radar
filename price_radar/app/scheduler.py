@@ -23,10 +23,12 @@ from .http import http_attempt_budget
 from .matching import Matching
 from .messages import deal_id, messages
 from .payloads import evaluation_payload, json_fields, offer_payload
+from .price_targets import PRICE_TARGETS_KEY
 from .providers.base import Offer, ProviderError, Stock, Store
 from .purchases import Habit, PurchaseStats, purchase_stats
 from .render_cache import RenderCache
 from .settings import DEFAULT_SCAN_TIMES, NEED_CANDIDATE_LIMIT, NEED_MATCH_INTERVAL_DAYS, PROMOTION_EVIDENCE
+from .target_scan import TargetScan
 
 DEFAULT_TIMES = tuple(map(time.fromisoformat, DEFAULT_SCAN_TIMES))
 _LOGGER = logging.getLogger(__name__)
@@ -199,26 +201,36 @@ class Scheduler:
             if not scanned:
                 _LOGGER.info("Скан пропущено: немає увімкнених мереж")
                 return scanned
+            target_rows = await self._db.price_target_scan_rows() if values.get(PRICE_TARGETS_KEY) is True else ()
+            targets = TargetScan(target_rows) if target_rows else None
             active = await self._db.active_watch_products()
             registry = self._discovery.policy
             interval = registry.resolve(NEED_MATCH_INTERVAL_DAYS.key, values, settings)["value"]
             observed = []
+            stores = ()
             stores_scanned = 0
             failed = set()
+            matching_failures = set()
             if active or await self._matching.due_needs(scanned, interval):
                 stores = await self._discovery.selected_stores(refresh=True, chains=scanned)
                 # Оновлення вибору магазину може заново зробити потребу доступною до підбору.
                 if stores and (due := await self._matching.due_needs(scanned, interval)):
                     limits = {chain: registry.resolve(NEED_CANDIDATE_LIMIT.key, values, settings, chain)["value"]
                               for chain in scanned}
-                    await self._matching.refresh_needs(stores, due, enabled=enabled, limits=limits)
+                    await self._matching.refresh_needs(stores, due, enabled=enabled, limits=limits,
+                                                       matching_failures=matching_failures if targets is not None else None)
                     active = await self._db.active_watch_products()
                 products = defaultdict(list)
                 for chain, key, ref, _ in active:
                     products[chain].append((key, ref))
-                results = await asyncio.gather(*(self._scan_store(store, products[store.chain])
-                                                 for store in stores if store.chain in products),
-                                               return_exceptions=True)
+                required = defaultdict(dict) if targets is not None else None
+                if required is not None:
+                    for chain, key, _, watch_ids in active:
+                        required[chain][key] = watch_ids
+                results = await asyncio.gather(*(
+                    self._scan_store(store, products[store.chain], targets, required[store.chain] if required else None)
+                    for store in stores if store.chain in products
+                ), return_exceptions=True)
                 stores_scanned = len(results)
                 for result in results:
                     if isinstance(result, BaseException):
@@ -228,8 +240,21 @@ class Scheduler:
                     if failed_chain is not None:
                         failed.add(failed_chain)
                 if stores:
-                    await self._matching.refresh(stores, observed, failed)
+                    count = len(observed)
+                    await self._matching.refresh(stores, observed, failed,
+                                                 matching_failures=matching_failures if targets is not None else None)
                     active = await self._db.active_watch_products()
+                    if targets is not None and count < len(observed):
+                        active_keys = {key: watch_ids for _, key, _, watch_ids in active}
+                        for index in range(count, len(observed)):
+                            offer, store = observed[index]
+                            location = store.chain, store.store_id
+                            if (offer.store_id == store.store_id and offer.chain == store.chain
+                                    and (scope := targets.watches.get(location)) is not None
+                                    and not scope.isdisjoint(active_keys[offer.product_key])):
+                                targets.public[location].setdefault(offer.product_key, (offer, offer.seen_at))
+            elif targets is not None:
+                stores = await self._discovery.selected_stores(chains=scanned)
             now = self._clock.now()
             await self._discovery.prune()
             watches = {key: units for _, key, _, units in active}
@@ -241,10 +266,16 @@ class Scheduler:
                 observed.extend((offer, by_location[chain, store_id]) for (chain, store_id, _), offer in latest.items())
             snapshots, best, best_habitual = (
                 await self._snapshots(observed, watches, scanned, settings, self._matching.discount_thresholds(values),
-                                      registry.resolve(PROMOTION_EVIDENCE.key, values, settings)["value"])
+                                      registry.resolve(PROMOTION_EVIDENCE.key, values, settings)["value"], targets)
                 if observed else ([], {}, {})
             )
-            await self._db.finish_scan(now, snapshots, best, best_habitual, scanned=scanned, enabled=enabled)
+            target_results = ()
+            if targets is not None:
+                await targets.collect_stock(stores, self._discovery, self._clock)
+                refs = await self._db.price_target_matching(targets.definitions)
+                target_results = targets.results(refs, stores, scanned, failed | matching_failures, self._clock.now())
+            await self._db.finish_scan(now, snapshots, best, best_habitual, scanned=scanned, enabled=enabled,
+                                       target_results=target_results)
         except DatabaseUnavailable:
             _LOGGER.warning("Скан перервано: PostgreSQL недоступний")
             return None
@@ -257,7 +288,8 @@ class Scheduler:
     async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, dict[int, str | None]],
                          scanned: set[str], settings: dict,
                          thresholds: Mapping[str, int | float],
-                         show_promotion_evidence: bool) -> tuple[list[dict], dict[int, dict], dict[int, dict]]:
+                         show_promotion_evidence: bool, targets: TargetScan | None = None,
+                         ) -> tuple[list[dict], dict[int, dict], dict[int, dict]]:
         home = (settings["latitude"], settings["longitude"])
         candidates: dict[int, list[Offer]] = defaultdict(list)
         stores = {}
@@ -286,7 +318,7 @@ class Scheduler:
 
         for watch_id, evaluated in (await self._confirm_deal_stock(
                 candidates, stores, purchases, scanned, thresholds,
-                show_promotion_evidence=show_promotion_evidence)).items():
+                show_promotion_evidence=show_promotion_evidence, targets=targets)).items():
             habit = Habit(bought.get(watch_id, ()), today) if watch_id in needs else None
             habitual = {offer.product_key for offer, _ in evaluated
                         if habit is not None and habit.matches(offer.title, offer.brand)}
@@ -326,7 +358,8 @@ class Scheduler:
                                   purchases: dict[int, PurchaseStats],
                                   scanned: set[str],
                                   thresholds: Mapping[str, int | float], *,
-                                  show_promotion_evidence: bool) -> dict[int, list[tuple[Offer, Evaluation]]]:
+                                  show_promotion_evidence: bool,
+                                  targets: TargetScan | None = None) -> dict[int, list[tuple[Offer, Evaluation]]]:
         evaluated = await self._matching.evaluate_groups(candidates, thresholds, purchases,
                                                         show_promotion_evidence=show_promotion_evidence)
         checked = set()
@@ -339,7 +372,11 @@ class Scheduler:
             except ProviderError as exc:
                 _LOGGER.warning("Перевірка наявності в мережі %s: помилка провайдера (%s)", store.chain, exc.kind)
                 self._discovery.record_provider_result(store.chain, exc)
+                if targets is not None:
+                    targets.record_stock(store, offers, {}, started, provider)
                 return {}
+            if targets is not None:
+                targets.record_stock(store, offers, stocks, started, provider)
             await self._db.record_availability(store.store_id, {k: (s, None) for k, s in stocks.items()
                                                                 if s != "unknown"}, started)
             return stocks
@@ -369,9 +406,13 @@ class Scheduler:
             evaluated.update(await self._matching.evaluate_groups(changed, thresholds, purchases,
                                                                  show_promotion_evidence=show_promotion_evidence))
 
-    async def _scan_store(self, store: Store, products: list[tuple[str, str]]
+    async def _scan_store(self, store: Store, products: list[tuple[str, str]], targets: TargetScan | None = None,
+                          target_watches: Mapping[str, Mapping[int, str | None]] | None = None,
                           ) -> tuple[list[tuple[Offer, Store]], str | None]:
         provider = self._discovery.registry[store.chain].provider
+        location = store.chain, store.store_id
+        required = targets.needed(location, target_watches) if targets is not None and target_watches else None
+        facts = targets.public[location] if required else None
         observed = []
         error = None
         warned = set()
@@ -399,6 +440,9 @@ class Scheduler:
                         warned.add(exc.kind)
                     if exc.kind in ("blocked", "paused"):
                         stop_provider = exc
+            if (facts is not None and key in required and failure is None and
+                    (offer is None or (offer.product_key == key and offer.store_id == store.store_id))):
+                facts[key] = offer, self._clock.now()
             if budget is None and failure is not None:
                 if stop_provider is not None:
                     break
