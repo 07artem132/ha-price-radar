@@ -10,7 +10,7 @@ import pytest
 from aiohttp import ClientSession, WSMsgType, web
 from aiohttp.test_utils import TestServer
 
-from price_radar.app.browser import AbHost
+from price_radar.app.browser import AbHost, BrowserCallError
 from price_radar.app.panel import create_panel
 from price_radar.app.recipe_search import SHUBA, RecipeSearchSettings
 from price_radar.app.server import (
@@ -118,9 +118,17 @@ class Page:
     async def until(self, expression):
         try:
             async with asyncio.timeout(3):
-                while not (value := await self.js(f"() => ({expression})")):
+                while True:
+                    try:
+                        value = await self.js(f"() => ({expression})")
+                    except BrowserCallError as error:
+                        # ABKit's goto acknowledges the command before the next document commits.
+                        if error.kind != "failed" or error.message != "eval: the page navigated away before the function returned":
+                            raise
+                    else:
+                        if value:
+                            return value
                     await asyncio.sleep(0.01)
-                return value
         except TimeoutError:
             pytest.fail(f"Панель не виконала умову: {expression}")
 
