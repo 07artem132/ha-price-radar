@@ -141,6 +141,38 @@ def test_always_on_sale_ignores_days_without_observations():
     result = evaluate(replace(OFFER, price=Decimal(99), old_price=Decimal(150)), points, today=TODAY)
     assert result.verdict == "fake"
     assert "always_on_sale" in result.flags
+    evidence = evaluate(replace(OFFER, price=Decimal(99), old_price=Decimal(150)),
+                        points, today=TODAY, show_promotion_evidence=True).promotion_evidence
+    assert (evidence["frequency"]["promo_days"], evidence["frequency"]["observed"],
+            evidence["frequency"]["days"]) == (6, 6, 14)
+
+
+def test_suspicious_promotion_shows_prices_gaps_and_observed_days():
+    offer = replace(OFFER, price=Decimal(88), old_price=Decimal(110))
+    points = history((60, 80, None), end=34) + history((4, 110, None), end=4) + history((1, 88, 110), end=2)
+    plain = evaluate(offer, points, today=TODAY)
+    detailed = evaluate(offer, points, today=TODAY, show_promotion_evidence=True)
+    assert replace(detailed, promotion_evidence=None) == plain
+    assert detailed.verdict == "fake"
+    evidence = detailed.promotion_evidence
+    assert evidence["earlier"]["median"] == 80
+    assert (evidence["before"]["maximum"], evidence["before"]["maximum_days"]) == (110, 4)
+    assert (evidence["before"]["observed"], evidence["before"]["days"]) == (4, 30)
+    assert evidence["promotion"] == {
+        "start": "2025-06-29", "end": "2025-07-01", "observed": 2, "days": 3,
+        "gaps": [["2025-06-30", "2025-06-30"]], "price": 88, "old_price": 110,
+    }
+
+
+def test_evidence_does_not_fill_a_sparse_early_window_or_extend_a_maximum():
+    offer = replace(OFFER, price=Decimal(109), old_price=Decimal(199))
+    points = history((13, 120, None), (1, 129, None))
+    result = evaluate(offer, points, today=TODAY, show_promotion_evidence=True)
+    evidence = result.promotion_evidence
+    assert evidence["earlier"]["median"] is None
+    assert (evidence["earlier"]["observed"], evidence["earlier"]["days"]) == (0, 60)
+    assert (evidence["before"]["maximum"], evidence["before"]["maximum_days"]) == (129, 1)
+    assert (evidence["reference"]["observed"], evidence["reference"]["days"]) == (14, 90)
 
 
 def test_messages_explain_amounts_and_keep_structured_and_plain_content_equal():
@@ -152,7 +184,7 @@ def test_messages_explain_amounts_and_keep_structured_and_plain_content_equal():
     assert "Сир 3*200г — онлайн-ціна 109.00 ₴" in message
     assert "METRO Почайна" in message and store.address in message and "4.25 км" in message
     assert "реально −9.2% від звичної 120.00 ₴" in message
-    assert "стара ціна 199.00 ₴ не діяла (макс. за 90 днів 129.00 ₴)" in evaluation.reasons
+    assert "199.00 ₴ не спостерігали (макс. 129.00 ₴; 45 з 90 днів) за 02.04.2025–30.06.2025" in evaluation.reasons
     assert any(part["style"] == "bold" and "109.00 ₴" in part["text"] for part in parts)
     assert parts[-1] == {"style": "link", "text": offer.url, "href": offer.url}
     assert message.splitlines()[-1] == offer.url

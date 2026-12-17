@@ -108,6 +108,16 @@ SCAN_TIMES = PolicyField("scan_times", "scanning", scan_times, DEFAULT_SCAN_TIME
 MIN_REAL_DISCOUNT = PolicyField("min_real_discount", "discounts", _discount, DEFAULT_MIN_REAL_DISCOUNT,
                                 "next_evaluation", public=True, resettable=True, per_chain=True)
 
+
+def _promotion_evidence_enabled(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("invalid_promotion_evidence_enabled")
+    return value
+
+
+PROMOTION_EVIDENCE = PolicyField("promotion_evidence_enabled", "discounts", _promotion_evidence_enabled,
+                                 False, "next_evaluation", public=True, resettable=True)
+
 MAX_HISTORY_DAYS = 365
 
 
@@ -169,7 +179,8 @@ class PolicyRegistry:
     """Приймає поля від можливостей при створенні застосунку; власник — add-on."""
 
     def __init__(self, chains: Collection[str], addon_values: Mapping[str, Any],
-                 fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, NEED_MATCH_INTERVAL_DAYS,
+                 fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, PROMOTION_EVIDENCE,
+                                                  NEED_MATCH_INTERVAL_DAYS,
                                                   NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, *DISCOVERY_FIELDS,
                                                   PRICE_TARGETS_ENABLED, *RETENTION_FIELDS), *,
                  extra_fields: Sequence[PolicyField] = ()) -> None:

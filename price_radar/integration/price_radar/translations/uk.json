@@ -270,7 +270,13 @@
       },
       "discounts": {
         "title": "Аналіз знижок",
-        "menu_options": {"discount_global": "Загальний поріг", "discount_chain": "Поріг мережі", "settings": "До груп налаштувань"}
+        "menu_options": {"discount_global": "Загальний поріг", "discount_chain": "Поріг мережі",
+                         "promotion_evidence": "Шкала доказів акції", "settings": "До груп налаштувань"}
+      },
+      "promotion_evidence": {
+        "title": "Шкала доказів акції",
+        "description": "Показує спостережені ціни, покриття й прогалини поруч із підозрілими акціями. Не змінює вердиктів.",
+        "data": {"promotion_evidence_enabled": "Показувати шкалу", "inherit": "Успадковувати значення add-on’а"}
       },
       "discount_global": {
         "title": "Загальний поріг знижки",

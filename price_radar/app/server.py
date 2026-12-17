@@ -49,7 +49,8 @@ from .recipe_sitemap_jobs import SitemapJobs
 from .render_cache import RenderCache
 from .scheduler import Scheduler
 from .settings import (
-    MAX_HISTORY_DAYS, PLAN_FIELDS, SCAN_TIMES, InvalidSettings, PolicyField, PolicyRegistry, account_sync_field,
+    MAX_HISTORY_DAYS, PLAN_FIELDS, PROMOTION_EVIDENCE, SCAN_TIMES, InvalidSettings, PolicyField, PolicyRegistry,
+    account_sync_field,
 )
 
 API_VERSION = 1
@@ -216,7 +217,10 @@ async def _search(request: web.Request) -> web.Response:
     payload = [offer_payload(offer) for offer in offers]
     await _personalize(request.app[DATABASE], payload)
     if offers and evaluate:
-        evaluated = await matching.evaluate_groups({index: [offer] for index, offer in enumerate(offers)}, thresholds)
+        evaluated = await matching.evaluate_groups(
+            {index: [offer] for index, offer in enumerate(offers)}, thresholds,
+            show_promotion_evidence=discovery.policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"],
+        )
         for index, row in enumerate(payload):
             row["evaluation"] = evaluation_payload(evaluated[index][0][1])
     return web.json_response({"offers": payload, "errors": errors})
@@ -239,7 +243,8 @@ async def _compare(request: web.Request) -> web.Response:
     if found is None:
         return web.json_response({"error": "product_not_found"}, status=404)
     offers, errors = found
-    evaluated = (await matching.evaluate_groups({0: offers}, thresholds))[0] if offers else []
+    evidence = request.app[DISCOVERY].policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"]
+    evaluated = (await matching.evaluate_groups({0: offers}, thresholds, show_promotion_evidence=evidence))[0] if offers else []
     payload = [{**offer_payload(offer), "evaluation": evaluation_payload(evaluation)}
                for offer, evaluation in evaluated]
     await _personalize(request.app[DATABASE], payload)
@@ -628,8 +633,12 @@ async def _deals(request: web.Request) -> web.Response:
     deals, fakes = [], []
     database = request.app[DATABASE]
     entries = await database.latest_deals()
+    _, policy = await database.settings_state()
+    evidence = request.app[DISCOVERY].policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"]
     personal = await database.personal_offers({entry["offer"]["product_key"] for entry in entries})
     for entry in entries:
+        if not evidence:
+            entry["evaluation"].pop("promotion_evidence", None)
         rows = personalize_payload(entry["offer"], personal)
         if rows:
             parts = entry["message_parts"]
