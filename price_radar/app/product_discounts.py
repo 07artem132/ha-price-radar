@@ -60,7 +60,7 @@ def local_offer(row) -> Offer:
         row["stock"], row["seen_at"], ean=row["ean"], unit_price=row["unit_price"],
         unit_price_unit=row["unit_price_unit"], promotion_ends_at=row["promotion_ends_at"],
         old_price=row.get("old_price"), size_value=row.get("size_value"), size_unit=row.get("size_unit"),
-        category=row.get("category"), image=row.get("image"),
+        category=row.get("category"), image=row.get("image"), sale_kind=row["sale_kind"],
     )
 
 
@@ -68,6 +68,7 @@ def offer_row(offer: Offer, store_name: str, discount: dict | None) -> dict:
     return json_fields({
         "chain": offer.chain, "store_id": offer.store_id, "store_name": store_name, "product_key": offer.product_key,
         "title": offer.title, "price": offer.price, "price_scope": offer.price_scope, "stock": offer.stock,
+        "sale_kind": offer.sale_kind,
         "size_value": offer.size_value, "size_unit": offer.size_unit,
         "unit_price": offer.unit_price, "unit_price_unit": offer.unit_price_unit,
         "seen_at": offer.seen_at, "valid_until": price_valid_until(offer),

@@ -43,6 +43,7 @@ SETTINGS = "/config/integrations/integration/price_radar"
 PRODUCTS = "/products"
 PRODUCT_SEARCH = PRODUCTS + "/search"
 BOOKMARKS = PRODUCTS + "/bookmarks"
+CART = PRODUCTS + "/cart"
 MILK = "молоко"
 ACCOUNT_LIST = "/api/accounts"
 LOGIN = ACCOUNT_LIST + "/silpo/login"
@@ -487,13 +488,13 @@ async def test_products_start_with_only_ready_routes_and_fit_viewport(open_panel
         collected = list(catalog.transport.requests)
         await open_products(page, ingress, 1)
         assert ingress.requests.count(("GET", PRODUCTS)) == 1
-        assert all(method == "GET" and (path in {"/", PRODUCTS} or path.startswith(PRODUCTS + "/photo/")
+        assert all(method == "GET" and (path in {"/", PRODUCTS, CART} or path.startswith(PRODUCTS + "/photo/")
                                         or path.endswith((".js", ".css")))
                    for method, path in ingress.requests)
         assert (PRODUCTS, 200, "no-store") in ingress.responses
         assert await page.js("() => document.baseURI") == str(ingress.url)
         assert await page.js("() => document.querySelector('[data-route=products]').getAttribute('aria-current')") == "page"
-        assert await page.js("""() => [...document.querySelectorAll('nav :is(button, a)')]
+        assert await page.js("""() => [...document.querySelectorAll('nav :is(button, a):not(#show-cart)')]
             .filter(e => e.getClientRects().length).map(e => e.textContent.trim())""") == ["Товари", "Збережене", "Рецепти"]
         assert await page.js("() => document.querySelector('header #show-more').textContent.trim()") == "Ще"
         assert await page.js("""() => !document.querySelector('#product-more').getClientRects().length &&
@@ -1236,6 +1237,188 @@ async def test_manual_bookmark_empty_unavailable_and_live_policy_at_320px(open_p
         await expect_empty_bookmarks(page)
         assert [method for method, path in ingress.requests if path == BOOKMARKS and method != "GET"] == ["POST", "DELETE"]
         assert catalog.transport.requests == collected
+
+
+async def open_cart(page):
+    await page.shown("button#show-cart")
+    await page.click("#show-cart")
+    await page.shown("#cart-section")
+    await page.focused("#cart-heading")
+
+
+async def reload_cart(page):
+    time_origin = await page.js("() => performance.timeOrigin")
+    await page.call("nav", go="reload")
+    await page.until(f"performance.timeOrigin !== {time_origin!r}")
+    await page.shown("#cart-section")
+
+
+async def cart_count(page, count):
+    await page.until(f"""document.querySelector('#cart-count')?.textContent.trim() === '{count}' &&
+        document.querySelectorAll('#cart-lines .cart-row').length === {count}""")
+
+
+async def fill_cart_input(page, selector, value):
+    await page.click(selector)
+    await page.js("selector => document.querySelector(selector).select()", selector)
+    await page.call("input", events=[{"type": "text", "text": value}])
+
+
+async def add_cart_grams(page, query, quantity):
+    await fill_cart_input(page, "#cart-need-query", query)
+    await fill_cart_input(page, "#cart-need-quantity", quantity)
+    await page.choose("#cart-need-unit", "g", "Одиниця потреби")
+    await page.click("#cart-add-need")
+
+
+async def cart_row(page, title, quantity, unit_pattern):
+    selector = await page.js("""(title, quantity, unit) => {
+        const row = [...document.querySelectorAll('#cart-lines .cart-row')].find(e =>
+            e.innerText.includes(title) && new RegExp(unit, 'iu').test(e.innerText) &&
+            !e.innerText.includes('₴') && Number(e.querySelector('.cart-quantity')?.value) === quantity);
+        if (!row) return null;
+        return '#cart-lines .cart-row:nth-child(' + ([...row.parentElement.children].indexOf(row) + 1) + ')';
+    }""", title, quantity, unit_pattern)
+    assert selector is not None, (title, quantity, unit_pattern)
+    return selector
+
+
+async def cart_http(client, ingress, method, **kwargs):
+    async with client.request(method, ingress.upstream.make_url(CART),
+                              headers={"X-Ingress-Path": PREFIX}, **kwargs) as response:
+        assert response.status == 200, await response.text()
+        return await response.json()
+
+
+@pytest.mark.parametrize("width", [320, 1280])
+async def test_local_cart_persists_pack_and_gram_need_without_provider_actions(open_panel, postgres_dsn, clock, width):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=width) as (api, ingress, page):
+        store = (await select_search_stores(api, clock, catalog, ["metro"]))["metro"]
+        offer = replace(local_offer(store, "cart-pack", "Крупа гречана в упаковці", clock.now()),
+                        sale_kind="packaged", pack_count=4, explicit_package=True)
+        database = api.app[DATABASE]
+        await database.record_observation(offer, offer.seen_at)
+        collected = catalog.transport.requests.copy()
+
+        await open_products(page, ingress, 1)
+        await page.shown("button#show-cart")
+        for _ in range(10):
+            await page.key("Tab")
+            if await page.js("() => document.activeElement.id === 'show-cart'"):
+                break
+        await page.focused("#show-cart")
+        assert await page.js("""width => {
+            const button = document.activeElement;
+            const rect = button.getBoundingClientRect();
+            return button.matches(':focus-visible') && button.textContent.includes('Кошик') && innerWidth === width &&
+                document.documentElement.scrollWidth === width &&
+                rect.width >= 44 && rect.height >= 44 && rect.left >= 0 && rect.right <= width;
+        }""", width)
+        await page.key("Enter")
+        await page.focused("#cart-heading")
+        await cart_count(page, 0)
+        await page.until("/порожн|немає.*рядк/i.test(document.querySelector('#cart-section')?.innerText)")
+        await page.back()
+        await page.shown("#product-section")
+        await page.focused("#show-cart")
+
+        await page.click("#product-list button", offer.title)
+        await page.focused("#product-detail-heading")
+        await fill_cart_input(page, "#cart-product-quantity", "2")
+        await page.click("#cart-add-product")
+        await page.until("document.querySelector('#cart-count')?.textContent.trim() === '1'")
+
+        await open_cart(page)
+        await cart_count(page, 1)
+        await cart_row(page, offer.title, 2, r"упак|уп\.")
+        need = "Яблука для пирога"
+        await add_cart_grams(page, need, "350")
+        await cart_count(page, 2)
+        await cart_row(page, need, 350, r"(?:^|\s)г(?:\s|$)")
+        assert await page.js("""width => {
+            const section = document.querySelector('#cart-section');
+            const controls = [...section.querySelectorAll('input, select, button')].filter(e => e.getClientRects().length);
+            return innerWidth === width && document.documentElement.scrollWidth === width &&
+                !/₴|порахувати|підсумок|загалом|до сплати|оформити|оплатити|купити|кошик мережі/i.test(section.innerText) &&
+                controls.every(e => {
+                    const rect = e.getBoundingClientRect();
+                    return rect.left >= 0 && rect.right <= width && (e.tagName !== 'BUTTON' || rect.height >= 44);
+                });
+        }""", width)
+
+        await reload_cart(page)
+        await cart_count(page, 2)
+        sku_row = await cart_row(page, offer.title, 2, r"упак|уп\.")
+        assert not await page.js("selector => /Намір/i.test(document.querySelector(selector).innerText)", sku_row)
+        row = await cart_row(page, need, 350, r"(?:^|\s)г(?:\s|$)")
+        await fill_cart_input(page, row + " .cart-quantity", "425")
+        await page.click(row + " .cart-update")
+        await page.until("/кількість збережено/i.test(document.querySelector('#cart-status')?.innerText)")
+        async with ClientSession() as client:
+            draft = await cart_http(client, ingress, "GET")
+        sku, = [line for line in draft["lines"] if line["kind"] == "sku"]
+        gram_need, = [line for line in draft["lines"] if line["kind"] == "need"]
+        assert (sku["chain"], sku["store_id"], sku["product_key"], sku["unit"]) == (
+            offer.chain, offer.store_id, offer.product_key, "pack",
+        )
+        assert Decimal(sku["quantity"]) == 2
+        assert gram_need["unit"] == "g" and Decimal(gram_need["quantity"]) == 425
+
+        await database.mark_not_found(offer.product_key, offer.store_id, clock.now())
+        await reload_cart(page)
+        await cart_count(page, 2)
+        await page.until("""[document.querySelector('#cart-status'), ...document.querySelectorAll('.cart-row')]
+            .some(e => /Намір/i.test(e?.innerText))""")
+        row = await cart_row(page, offer.title, 2, r"упак|уп\.")
+        await page.click(row + " .cart-remove")
+        await cart_count(page, 1)
+        row = await cart_row(page, need, 425, r"(?:^|\s)г(?:\s|$)")
+        await page.click(row + " .cart-remove")
+        await cart_count(page, 0)
+        await page.until("/порожн|немає.*рядк/i.test(document.querySelector('#cart-section')?.innerText)")
+        assert [(method, path) for method, path in ingress.requests if method != "GET"] == [("POST", CART)] * 5
+        assert catalog.transport.requests == collected
+
+
+async def test_local_cart_revision_conflict_keeps_quantity_until_explicit_retry(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=320) as (_, ingress, page):
+        await open_products(page, ingress, 0)
+        await open_cart(page)
+        await cart_count(page, 0)
+        collected = catalog.transport.requests.copy()
+        need = "Борошно для тіста"
+        another = "Цукор для крему"
+        await add_cart_grams(page, need, "350")
+        await cart_count(page, 1)
+        row = await cart_row(page, need, 350, r"(?:^|\s)г(?:\s|$)")
+        await fill_cart_input(page, row + " .cart-quantity", "425")
+
+        async with ClientSession() as other:
+            opened = await cart_http(other, ingress, "GET")
+            latest = await cart_http(other, ingress, "POST", json={
+                "mutation_id": str(uuid4()), "expected_revision": opened["cart_revision"], "action": "add",
+                "kind": "need", "query": another, "quantity": "100", "unit": "g",
+            })
+            await page.click(row + " .cart-update")
+            await cart_count(page, 2)
+            assert (CART, 409, "no-store") in ingress.responses
+            await page.until("/кошик змінився|конфлікт/i.test(document.querySelector('#cart-status')?.innerText)")
+            await cart_row(page, another, 100, r"(?:^|\s)г(?:\s|$)")
+            row = await cart_row(page, need, 425, r"(?:^|\s)г(?:\s|$)")
+            assert await cart_http(other, ingress, "GET") == latest
+            assert ingress.requests.count(("POST", CART)) == 2
+
+            await page.click(row + " .cart-update")
+            await page.until("/кількість збережено/i.test(document.querySelector('#cart-status')?.innerText)")
+            current = await cart_http(other, ingress, "GET")
+            assert {line["query"]: Decimal(line["quantity"]) for line in current["lines"]} == {
+                need: Decimal(425), another: Decimal(100),
+            }
+            await cart_count(page, 2)
+            assert ingress.requests.count(("POST", CART)) == 3
+            assert catalog.transport.requests == collected
 
 
 async def test_explicit_watches_share_ha_state_and_confirm_dismissal_at_320px(open_panel, postgres_dsn, clock):

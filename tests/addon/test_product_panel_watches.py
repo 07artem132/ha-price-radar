@@ -16,7 +16,7 @@ from test_store_discovery import drive
 PATH = "/products/watches"
 BOOKMARKS = "/products/bookmarks"
 OFFER_FIELDS = {
-    "chain", "store_id", "store_name", "product_key", "title", "price", "price_scope", "stock",
+    "chain", "store_id", "store_name", "product_key", "title", "price", "price_scope", "stock", "sale_kind",
     "size_value", "size_unit", "unit_price", "unit_price_unit", "seen_at", "valid_until", "category", "discount",
 }
 

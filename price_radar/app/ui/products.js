@@ -1,6 +1,6 @@
 "use strict";
 
-function createProductView({ openDetail, closeDetail, setEnabled }) {
+function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   const byId = (id) => document.getElementById(id);
   const heading = byId("product-heading");
   const list = byId("product-list");
@@ -939,6 +939,7 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
       const watch = watchProductControl(row.offer.product_key);
       detailContent.append(watch.group);
       releaseWatch = watch.release;
+      detailContent.append(cart.productControl(row.offer, searched?.refreshToken));
       const evidence = proof(row.offer);
       if (evidence) detailContent.append(evidence);
       detailContent.append(detailActions(row.offer));
