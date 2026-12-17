@@ -109,6 +109,16 @@ MIN_REAL_DISCOUNT = PolicyField("min_real_discount", "discounts", _discount, DEF
                                 "next_evaluation", public=True, resettable=True, per_chain=True)
 
 
+def _products_enabled(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("invalid_products_enabled")
+    return value
+
+
+PRODUCTS_ENABLED = PolicyField("products_enabled", "products", _products_enabled, True, "next_request",
+                               public=True, resettable=True)
+
+
 def _promotion_evidence_enabled(value: object) -> bool:
     if type(value) is not bool:
         raise ValueError("invalid_promotion_evidence_enabled")
