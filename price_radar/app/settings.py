@@ -109,6 +109,16 @@ MIN_REAL_DISCOUNT = PolicyField("min_real_discount", "discounts", _discount, DEF
                                 "next_evaluation", public=True, resettable=True, per_chain=True)
 
 
+def _package_history_enabled(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("invalid_package_history_enabled")
+    return value
+
+
+PACKAGE_HISTORY = PolicyField("package_history_enabled", "discounts", _package_history_enabled,
+                              False, "next_evaluation", public=True, resettable=True)
+
+
 def _products_enabled(value: object) -> bool:
     if type(value) is not bool:
         raise ValueError("invalid_products_enabled")
@@ -189,7 +199,7 @@ class PolicyRegistry:
     """Приймає поля від можливостей при створенні застосунку; власник — add-on."""
 
     def __init__(self, chains: Collection[str], addon_values: Mapping[str, Any],
-                 fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, PROMOTION_EVIDENCE,
+                 fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, PROMOTION_EVIDENCE, PACKAGE_HISTORY,
                                                   NEED_MATCH_INTERVAL_DAYS,
                                                   NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, *DISCOVERY_FIELDS,
                                                   PRICE_TARGETS_ENABLED, *RETENTION_FIELDS), *,

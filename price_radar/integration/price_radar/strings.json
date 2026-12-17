@@ -8,7 +8,15 @@
       "description": "Чинне значення: {current} ({source}). Вимкнення не видаляє даних і не вимикає рецепти або акаунти мереж.",
       "data": {"products_enabled": "Показувати товари", "inherit": "Успадковувати значення add-on’а"}
     },
-    "discounts": {"menu_options": {"promotion_evidence": "Шкала доказів акції"}},
+    "discounts": {
+      "title": "Аналіз знижок",
+      "menu_options": {"promotion_evidence": "Шкала доказів акції", "package_history": "Історія фасування"}
+    },
+    "package_history": {
+      "title": "Історія фасування",
+      "description": "Діє зараз: {current} ({source}). Налаштування змінюється без перезапуску.",
+      "data": {"package_history_enabled": "Записувати й показувати фасування", "inherit": "Використовувати типове"}
+    },
     "promotion_evidence": {
       "title": "Шкала доказів акції",
       "description": "Показує спостережені ціни, покриття й прогалини поруч із підозрілими акціями. Не змінює вердиктів.",
