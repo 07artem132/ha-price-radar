@@ -57,7 +57,16 @@ async def test_pantry_receipt_calculation_consumption_and_replay(recipe_panel):
     garlic, = stocked["entries"]
     assert garlic["quantity"] == "9" and garlic["cost_cents"] == 90
 
-    await cart(panel, mutation(0, "add", kind="need", query="часник", quantity="3", unit="clove"))
+    draft = await cart(panel, mutation(0, "add", kind="need", query="часник", quantity="4", unit="clove"))
+    garlic_need, = draft["lines"]
+    with_oil = await cart(panel, mutation(draft["cart_revision"], "add", kind="need", query="олія",
+                                         quantity="100", unit="ml"))
+    oil_need = with_oil["lines"][1]
+    edited = await cart(panel, mutation(with_oil["cart_revision"], "update", line_id=garlic_need["id"], quantity="3"))
+    assert await call(panel, "GET", PANTRY) == stocked
+    await cart(panel, mutation(edited["cart_revision"], "remove", line_id=oil_need["id"]))
+    assert await call(panel, "GET", PANTRY) == stocked
+
     need = {"include_cart": True}
     calculated = await call(panel, "POST", CALCULATE, json=need)
     result = calculated["combined"]
