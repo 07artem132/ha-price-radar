@@ -6,6 +6,7 @@ import logging
 import re
 from collections.abc import Callable
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
@@ -28,7 +29,7 @@ from .plan_view import read_plan
 from .planning import PlanCriteria
 from .product_panel import known_products
 from .product_photos import ProductPhotos
-from .product_search import search_products
+from .product_search import ProductSearch
 from .recipe_calculator import RecipeCalculator
 from .recipe_inputs import RecipeNeed
 from .recipe_library import RecipeLibraryError
@@ -68,6 +69,9 @@ def create_panel(
     pantry = RecipePantry(database)
     photos = ProductPhotos(database, discovery, clock, images) if (
         discovery is not None and clock is not None and images is not None
+    ) else None
+    product_search = ProductSearch(database, discovery, matching, clock) if (
+        discovery is not None and matching is not None and clock is not None
     ) else None
 
     @web.middleware
@@ -134,11 +138,14 @@ def create_panel(
         if discovery is None or clock is None:
             raise web.HTTPServiceUnavailable()
         try:
-            return product_response(await known_products(database, discovery, clock, request.query.get("cursor")))
+            query = request.query
+            return product_response(await known_products(database, discovery, clock, query.get("cursor"),
+                                                         chain=query.get("chain"), category=query.get("category"),
+                                                         deal=query.get("deal", "all")))
         except InvalidSettings as exc:
             if exc.status == 409:
-                raise web.HTTPConflict(text="Вибрані магазини змінилися. Оновіть список товарів.") from None
-            raise web.HTTPBadRequest(text="Некоректне продовження списку товарів.") from None
+                raise web.HTTPConflict(text="Вибрані магазини або фільтри змінилися. Оновіть список товарів.") from None
+            raise web.HTTPBadRequest(text="Некоректний фільтр або продовження списку товарів.") from None
 
     async def json_object(request: web.Request, message: str, *, loads=json.loads) -> dict:
         if request.content_type != "application/json":
@@ -154,13 +161,14 @@ def create_panel(
     async def recipe_json(request: web.Request, *, loads=json.loads) -> dict:
         return await json_object(request, "Некоректний запит рецепта", loads=loads)
 
-    async def products_search(request: web.Request) -> web.Response:
+    async def products_search(request: web.Request, *, refresh: bool = False) -> web.Response:
         check_product_ingress(request)
-        if discovery is None or matching is None or clock is None:
+        if product_search is None:
             raise web.HTTPServiceUnavailable()
         try:
             payload = await json_object(request, "Некоректний пошук товарів")
-            return product_response(await search_products(database, discovery, matching, clock, payload))
+            operation = product_search.refresh if refresh else product_search.search
+            return product_response(await operation(payload))
         except web.HTTPBadRequest:
             return web.json_response({"error": "invalid_search"}, status=400)
         except InvalidSettings as exc:
@@ -544,6 +552,7 @@ def create_panel(
         web.get("/api/plans/{plan_id}", saved_plan),
         web.get(_PRODUCTS_PATH, products),
         web.post(f"{_PRODUCTS_PATH}/search", products_search),
+        web.post(f"{_PRODUCTS_PATH}/search/refresh", partial(products_search, refresh=True)),
         web.get(f"{_PRODUCTS_PATH}/photo/{{token}}", product_photo, allow_head=False),
         web.post(f"{_PRODUCTS_PATH}/photo/{{token}}", product_photo),
         web.get(_RECIPES_PATH, recipes),

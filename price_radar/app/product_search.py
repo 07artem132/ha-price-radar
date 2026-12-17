@@ -1,75 +1,132 @@
-"""Явний пошук публічних пропозицій у вибраних магазинах."""
+"""Явний пошук і локальна переоцінка його публічних пропозицій."""
 
-from datetime import UTC, timedelta
+from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
 
 from .clock import Clock
 from .db import Database
 from .discovery import Discovery
 from .matching import Matching
-from .media import is_provider_cdn
-from .payloads import json_fields
+from .product_discounts import (
+    DiscountPolicy,
+    Locations,
+    normalized_category,
+    offer_row,
+    panel_discounts,
+    store_locations,
+    store_row,
+)
 from .providers.base import Offer
 from .settings import PRODUCTS_ENABLED, InvalidSettings
 
-
-async def _enabled(database: Database, discovery: Discovery) -> bool:
-    settings, policy = await database.settings_state()
-    return discovery.policy.resolve(PRODUCTS_ENABLED.key, policy["values"], settings)["value"]
+_SNAPSHOT_LIMIT = 32
+_SNAPSHOT_AGE = timedelta(hours=24)
 
 
-def _offer_row(offer: Offer, store_name: str) -> dict:
-    valid_until = offer.seen_at + timedelta(days=1)
-    if offer.promotion_ends_at is not None:
-        valid_until = min(valid_until, offer.promotion_ends_at)
-    return json_fields({
-        "chain": offer.chain, "store_id": offer.store_id, "store_name": store_name, "product_key": offer.product_key,
-        "title": offer.title, "price": offer.price, "price_scope": offer.price_scope, "stock": offer.stock,
-        "size_value": offer.size_value, "size_unit": offer.size_unit,
-        "unit_price": offer.unit_price, "unit_price_unit": offer.unit_price_unit,
-        "seen_at": offer.seen_at, "valid_until": valid_until, "_has_photo": is_provider_cdn(offer.image),
-    })
+@dataclass(frozen=True, slots=True)
+class _SearchSnapshot:
+    expires_at: datetime
+    selection: Locations
+    offers: list[Offer]
+    stores: list[dict]
 
 
-async def search_products(database: Database, discovery: Discovery, matching: Matching, clock: Clock, body: object) -> dict:
-    if not isinstance(body, dict) or body.keys() - {"query", "chains"}:
-        raise InvalidSettings("invalid_search")
-    raw_query = body.get("query")
-    if not isinstance(raw_query, str) or not 1 <= len(query := raw_query.strip()) <= 150 or not query.isprintable():
-        raise InvalidSettings("invalid_query", field="query")
-    requested = None
-    if "chains" in body:
-        chains = body["chains"]
-        if not isinstance(chains, list) or any(not isinstance(chain, str) or chain not in discovery.registry
-                                               for chain in chains):
-            raise InvalidSettings("invalid_chains", field="chains")
-        requested = set(chains)
+class ProductSearch:
+    def __init__(self, database: Database, discovery: Discovery, matching: Matching, clock: Clock) -> None:
+        self._db = database
+        self._discovery = discovery
+        self._matching = matching
+        self._clock = clock
+        self._snapshots: OrderedDict[str, _SearchSnapshot] = OrderedDict()
 
-    def response(enabled: bool, *, offers: list | None = None, stores: list | None = None) -> dict:
-        return {"enabled": enabled, "offers": offers if offers is not None else [],
-                "stores": stores if stores is not None else [], "observed_at": clock.now().astimezone(UTC).isoformat()}
+    def _enabled(self, settings: dict, values: dict) -> bool:
+        return self._discovery.policy.resolve(PRODUCTS_ENABLED.key, values, settings)["value"]
 
-    selected = await discovery.selected_stores(refresh=False)
-    if not await _enabled(database, discovery):
-        return response(False)
-    stores = selected if requested is None else [store for store in selected if store.chain in requested]
-    incomplete: set[str] = set()
-    offers, errors = await matching.search_stores(query, stores, incomplete=incomplete) if stores else ([], {})
+    def _now(self) -> datetime:
+        return self._clock.now().astimezone(UTC)
 
-    current = await discovery.selected_stores(refresh=False)
-    if not await _enabled(database, discovery):
-        return response(False)
-    if [(store.chain, store.store_id) for store in current] != [(store.chain, store.store_id) for store in selected]:
-        raise InvalidSettings("selection_changed", status=409)
+    def _prune(self, now: datetime) -> None:
+        while self._snapshots and next(iter(self._snapshots.values())).expires_at <= now:
+            self._snapshots.popitem(last=False)
 
-    with_results = {(offer.chain, offer.store_id) for offer in offers}
-    names = {(store.chain, store.store_id): store.name for store in stores}
-    store_rows = []
-    for (chain, store_id), name in names.items():
-        row = {"chain": chain, "store_id": store_id, "name": name}
-        if error := errors.get(chain):
-            row.update(status="incomplete" if chain in incomplete else "error", error=error["kind"])
-        else:
-            row["status"] = "results" if (chain, store_id) in with_results else "empty"
-        store_rows.append(row)
-    return response(True, offers=[_offer_row(offer, names[offer.chain, offer.store_id]) for offer in offers],
-                    stores=store_rows)
+    def _disabled(self) -> dict:
+        return {"enabled": False, "offers": [], "stores": [], "categories": [], "observed_at": self._now().isoformat()}
+
+    async def search(self, body: dict) -> dict:
+        if body.keys() - {"query", "chains"}:
+            raise InvalidSettings("invalid_search")
+        raw_query = body.get("query")
+        if not isinstance(raw_query, str) or not 1 <= len(query := raw_query.strip()) <= 150 or not query.isprintable():
+            raise InvalidSettings("invalid_query", field="query")
+        requested = None
+        if "chains" in body:
+            chains = body["chains"]
+            if not isinstance(chains, list) or any(not isinstance(chain, str) or chain not in self._discovery.registry
+                                                   for chain in chains):
+                raise InvalidSettings("invalid_chains", field="chains")
+            requested = set(chains)
+
+        settings, policy = await self._db.settings_state()
+        if not self._enabled(settings, policy["values"]):
+            return self._disabled()
+        selected = await self._discovery.selected_stores(refresh=False)
+        stores = selected if requested is None else [store for store in selected if store.chain in requested]
+        incomplete: set[str] = set()
+        offers, errors = await self._matching.search_stores(query, stores, incomplete=incomplete) if stores else ([], {})
+        with_results = {(offer.chain, offer.store_id) for offer in offers}
+        store_rows = []
+        for store in stores:
+            row = store_row(self._discovery, store)
+            if error := errors.get(store.chain):
+                row.update(status="incomplete" if store.chain in incomplete else "error", error=error["kind"])
+            else:
+                row["status"] = "results" if (store.chain, store.store_id) in with_results else "empty"
+            store_rows.append(row)
+
+        snapshot = _SearchSnapshot(self._now() + _SNAPSHOT_AGE, store_locations(self._discovery, selected),
+                                   offers, store_rows)
+        token = token_urlsafe(24)
+        result = await self._render(snapshot, token)
+        if result["enabled"]:
+            self._prune(self._now())
+            self._snapshots[token] = snapshot
+            if len(self._snapshots) > _SNAPSHOT_LIMIT:
+                self._snapshots.popitem(last=False)
+        return result
+
+    async def refresh(self, body: dict) -> dict:
+        token = body.get("token")
+        if body.keys() != {"token"} or not isinstance(token, str) or len(token) != 32:
+            raise InvalidSettings("invalid_search_token")
+        now = self._now()
+        self._prune(now)
+        snapshot = self._snapshots.get(token)
+        if snapshot is None or snapshot.expires_at <= now:
+            raise InvalidSettings("search_expired", status=404)
+        return await self._render(snapshot, token)
+
+    async def _render(self, snapshot: _SearchSnapshot, token: str) -> dict:
+        settings, policy = await self._db.settings_state()
+        values = policy["values"]
+        if not self._enabled(settings, values):
+            return self._disabled()
+        now = self._now()
+        discount_policy = DiscountPolicy.read(self._discovery, settings, values, snapshot.selection)
+        discounts = await panel_discounts(self._db, self._discovery, snapshot.selection, snapshot.offers,
+                                          now, discount_policy, from_search=True)
+        current = await self._discovery.selected_stores(refresh=False)
+        settings, policy = await self._db.settings_state()
+        if not self._enabled(settings, policy["values"]):
+            return self._disabled()
+        if store_locations(self._discovery, current) != snapshot.selection:
+            raise InvalidSettings("selection_changed", status=409)
+        if snapshot.expires_at <= self._now():
+            raise InvalidSettings("search_expired", status=404)
+        names = {(row["chain"], row["store_id"]): row["name"] for row in snapshot.stores}
+        categories = {category for offer in snapshot.offers if (category := normalized_category(offer.category))}
+        return {"enabled": True, "offers": [offer_row(offer, names[offer.chain, offer.store_id],
+                                                   discounts.get(offer.product_key)) for offer in snapshot.offers],
+                "stores": snapshot.stores, "categories": sorted(categories), "observed_at": now.isoformat(),
+                "refresh_token": token}

@@ -18,7 +18,6 @@ import asyncpg
 from .analysis import PricePoint
 from .clock import KYIV, Clock
 from .http import HostPause
-from .media import is_provider_cdn
 from .needs import NeedQuery
 from .package_history import observation_package, package_view
 from .personal_offers import PERSONAL_AGE, PersonalOffer, PersonalOffers
@@ -54,6 +53,22 @@ _PLAN_DAYS_SQL = _retention_days_sql(PLAN_RETENTION)
 _PACKAGE_HISTORY_SQL = (
     f"COALESCE((SELECT value::boolean FROM settings WHERE key = 'policy.{PACKAGE_HISTORY.key}'), false)"
 )
+
+_PANEL_STORES = "unnest($1::text[], $2::text[], $3::text[]) AS s(chain, store_id, price_scope)"
+_PANEL_CATEGORY = "NULLIF(btrim(p.category), '')"
+_PANEL_AVAILABLE = """
+    o.stock IN ('in_stock', 'running_out') AND o.not_found_since IS NULL
+    AND o.seen_at <= $4::timestamptz AND o.seen_at > $4 - INTERVAL '24 hours'
+    AND (o.promotion_ends_at IS NULL OR o.promotion_ends_at > $4)
+    -- Для ціни мережі денний запис може належати іншому магазину. Сільпо має акаунтний резерв.
+    AND ((s.price_scope = 'chain' AND p.chain <> 'silpo') OR EXISTS (
+        SELECT FROM prices h
+        WHERE h.product_key = o.product_key AND NOT h.from_mcp
+          AND h.scope_id = CASE s.price_scope WHEN 'store' THEN o.store_id ELSE '*' END
+          AND h.day = (o.seen_at AT TIME ZONE 'Europe/Kyiv')::date
+          AND h.seen_at = o.seen_at AND h.price = o.price
+    ))
+"""
 
 _PERSONAL_UPSERT = """
     INSERT INTO personal_offers (chain, product_key, kind, price, auto_applied, conditions, valid_until, fetched_at, store_id)
@@ -593,42 +608,103 @@ class Database:
             )
         return [Store(*row.values()) for row in rows]
 
-    async def known_product_offers(
+    async def known_product_categories(
         self, locations: Sequence[tuple[str, str, PriceScope]], now: datetime,
-        after: tuple[datetime, str, str, str] | None, limit: int,
-    ) -> list[dict]:
-        chains, store_ids, price_scopes = zip(*locations)
+    ) -> list[str | None]:
         async with self._connection() as connection:
-            rows = await connection.fetch("""
-                SELECT p.chain, o.store_id, p.product_key, p.title, o.price, p.size_value, p.size_unit, p.image,
-                       o.unit_price, o.unit_price_unit, s.price_scope, o.stock, o.seen_at,
-                       LEAST(o.seen_at + INTERVAL '24 hours', o.promotion_ends_at) AS valid_until
-                FROM unnest($1::text[], $2::text[], $3::text[]) AS s(chain, store_id, price_scope)
+            rows = await connection.fetch(f"""
+                SELECT DISTINCT {_PANEL_CATEGORY} AS category
+                FROM {_PANEL_STORES}
                 JOIN products p ON p.chain = s.chain
                 JOIN offers o ON o.product_key = p.product_key AND o.store_id = s.store_id
-                WHERE o.stock IN ('in_stock', 'running_out') AND o.not_found_since IS NULL
-                  AND o.seen_at <= $4::timestamptz AND o.seen_at > $4 - INTERVAL '24 hours'
-                  AND (o.promotion_ends_at IS NULL OR o.promotion_ends_at > $4)
-                  -- Тільки Сільпо має акаунтний fallback. Денна ціна може бути публічною,
-                  -- навіть якщо останній запис offers для того самого SKU прийшов з акаунта.
-                  AND (p.chain <> 'silpo' OR EXISTS (
-                      SELECT FROM prices h
-                      WHERE h.product_key = o.product_key AND NOT h.from_mcp
-                        AND h.scope_id = CASE s.price_scope WHEN 'store' THEN o.store_id ELSE '*' END
-                        AND h.day = (o.seen_at AT TIME ZONE 'Europe/Kyiv')::date
-                        AND h.seen_at = o.seen_at AND h.price = o.price
-                  ))
+                WHERE {_PANEL_AVAILABLE}
+                """, *zip(*locations), now)
+        return [row["category"] for row in rows]
+
+    async def known_product_offers(
+        self, locations: Sequence[tuple[str, str, PriceScope]], now: datetime,
+        after: tuple[datetime, str, str, str] | None, limit: int, *, category: str | None = None,
+    ) -> list[asyncpg.Record]:
+        async with self._connection() as connection:
+            return await connection.fetch(f"""
+                SELECT p.chain, o.store_id, p.product_key, p.product_id, p.ean, p.title, o.price, o.old_price,
+                       p.size_value, p.size_unit, p.image, {_PANEL_CATEGORY} AS category,
+                       o.unit_price, o.unit_price_unit, s.price_scope, o.stock, o.seen_at, o.promotion_ends_at
+                FROM {_PANEL_STORES}
+                JOIN products p ON p.chain = s.chain
+                JOIN offers o ON o.product_key = p.product_key AND o.store_id = s.store_id
+                WHERE {_PANEL_AVAILABLE}
+                  AND ($10::text IS NULL OR {_PANEL_CATEGORY} = $10)
                   AND ($5::timestamptz IS NULL OR o.seen_at < $5
                        OR (o.seen_at = $5 AND (p.chain, o.store_id, p.product_key) > ($6::text, $7::text, $8::text)))
                 ORDER BY o.seen_at DESC, p.chain, o.store_id, p.product_key
                 LIMIT $9
-                """, chains, store_ids, price_scopes, now, *(after or (None, None, None, None)), limit)
-        offers = []
+                """, *zip(*locations), now, *(after or (None, None, None, None)), limit, category)
+
+    async def panel_price_history(
+        self, scopes: Collection[tuple[str, str]], now: datetime, today: date,
+    ) -> dict[tuple[str, str], list[PricePoint]]:
+        async with self._connection() as connection:
+            rows = await connection.fetch(f"""
+                SELECT h.product_key, h.scope_id, h.day, h.price, h.old_price
+                FROM unnest($1::text[], $2::text[]) AS s(product_key, scope_id)
+                JOIN prices h USING (product_key, scope_id)
+                WHERE NOT h.from_mcp AND h.day > $3::date - {_HISTORY_DAYS_SQL}
+                  AND h.day < $3 AND h.seen_at <= $4
+                ORDER BY h.day
+                """, *zip(*scopes), today, now)
+        histories = defaultdict(list)
         for row in rows:
-            offer = dict(row)
-            offer["_has_photo"] = is_provider_cdn(offer.pop("image"))
-            offers.append(offer)
-        return offers
+            histories[row["product_key"], row["scope_id"]].append(
+                {"day": row["day"], "price": row["price"], "old_price": row["old_price"]}
+            )
+        return histories
+
+    async def panel_offer_peers(
+        self, locations: Sequence[tuple[str, str, PriceScope]], now: datetime,
+        identities: Sequence[tuple[str, str, str | None, str | None]], search_keys: Collection[str],
+    ) -> list[asyncpg.Record]:
+        async with self._connection() as connection:
+            return await connection.fetch(f"""
+                WITH stores AS (SELECT * FROM {_PANEL_STORES}),
+                targets AS (
+                    SELECT * FROM unnest($5::text[], $6::text[], $7::text[], $8::text[])
+                        AS t(product_key, chain, ean, gtin)
+                ), peers AS (
+                    SELECT t.product_key AS target, p.product_key, p.chain
+                    FROM targets t JOIN products p ON p.ean = t.gtin
+                    WHERE p.chain <> t.chain AND p.product_key <> ALL($9::text[])
+                    UNION
+                    SELECT t.product_key, p.product_key, p.chain
+                    FROM targets t
+                    JOIN products source ON source.product_key = t.product_key AND source.ean IS NOT DISTINCT FROM t.ean
+                    CROSS JOIN LATERAL (
+                        SELECT b AS peer, checked_at FROM product_links WHERE a = t.product_key AND method = 'fuzzy'
+                        UNION ALL
+                        SELECT a, checked_at FROM product_links WHERE b = t.product_key AND method = 'fuzzy'
+                    ) AS link
+                    JOIN products p ON p.product_key = link.peer
+                    JOIN stores s ON s.chain = p.chain
+                    JOIN stores origin ON origin.chain = t.chain
+                    WHERE (t.ean IS NULL OR p.ean IS NULL OR p.ean = t.ean)
+                      AND EXISTS (
+                          SELECT FROM product_match_checks c WHERE c.checked_at = link.checked_at AND (
+                              (c.product_key, c.chain, c.store_id) = (t.product_key, p.chain, s.store_id)
+                                  AND c.ean IS NOT DISTINCT FROM t.ean
+                              OR (c.product_key, c.chain, c.store_id) = (p.product_key, t.chain, origin.store_id)
+                                  AND c.ean IS NOT DISTINCT FROM p.ean
+                          )
+                      )
+                )
+                SELECT peers.target, p.chain, s.store_id, s.price_scope, p.product_key, p.product_id, p.title,
+                       p.ean, o.price, o.stock, o.seen_at, o.unit_price, o.unit_price_unit, o.promotion_ends_at,
+                       (o.seen_at IS NOT NULL AND {_PANEL_AVAILABLE}) AS available
+                FROM peers
+                JOIN products p USING (product_key, chain)
+                JOIN stores s ON s.chain = p.chain
+                LEFT JOIN offers o ON o.product_key = p.product_key AND o.store_id = s.store_id
+                WHERE p.product_key = ANY($9::text[]) OR ({_PANEL_AVAILABLE} AND o.unit_price IS NOT NULL)
+                """, *zip(*locations), now, *zip(*identities), search_keys)
 
     async def product_panel_image(self, chain: str, product_key: str) -> str | None:
         async with self._connection() as connection:
