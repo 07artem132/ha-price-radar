@@ -43,6 +43,7 @@ from .recipe_library import RecipeLibraryError
 from .recipe_pantry import RecipePantry
 from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError, RecipeSearchSettings
 from .recipe_settings import RecipePolicies
+from .recipe_suggestions import RecipeSuggestions
 from .settings import PRODUCTS_ENABLED, InvalidSettings
 from .target_panel import add_target_routes
 from .watchlist import Watchlist
@@ -92,9 +93,12 @@ def create_panel(
     recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
     recipe_policies: RecipePolicies | None = None, discovery: Discovery | None = None, clock: Clock | None = None,
     images: ImageCache | None = None, listex: Listex | None = None,
+    recipe_suggestions: RecipeSuggestions | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
+    if recipe_suggestions is None and all(dep is not None for dep in (discovery, clock, recipe_search, recipe_policies)):
+        recipe_suggestions = RecipeSuggestions(database, discovery, clock, recipe_search, recipe_policies)
     photos = ProductPhotos(database, discovery, clock, images) if (
         discovery is not None and clock is not None and images is not None
     ) else None
@@ -419,6 +423,11 @@ def create_panel(
             return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))
         except RecipeLibraryError as exc:
             return library_error(exc)
+
+    async def suggestions(request: web.Request) -> web.Response:
+        if recipe_suggestions is None:
+            return web.json_response({"message": "Поради щодо рецептів недоступні."}, status=503)
+        return await recipe_suggestions.get(request, panel=True)
 
     async def calculate_recipes(request: web.Request) -> web.Response:
         calculator = request.app.get(RECIPE_CALCULATOR)
@@ -787,6 +796,7 @@ def create_panel(
         web.get(f"{_RECIPES_PATH}/settings", configure_recipes),
         web.post(f"{_RECIPES_PATH}/settings", configure_recipes),
         web.get(f"{_RECIPES_PATH}/sources", recipe_sources),
+        web.get(f"{_RECIPES_PATH}/suggestions", suggestions),
         web.post(f"{_RECIPES_PATH}/search", search_recipes),
         web.post(f"{_RECIPES_PATH}/sitemap/cancel", cancel_sitemap),
         web.post(f"{_RECIPES_PATH}/compare", compare_recipe_sku),

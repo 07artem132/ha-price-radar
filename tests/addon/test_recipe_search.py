@@ -12,6 +12,7 @@ from price_radar.app.http import USER_AGENT, HostPaused, HttpResponse, ReplayRes
 from price_radar.app.panel import create_panel
 from price_radar.app.recipe_network import XML_BYTES, RecipeResourceError, recipe_body_reader
 from price_radar.app.recipe_search import BUILTIN_RECIPE_PROFILES, SHUBA, RecipeJsonApi, RecipeSearchSettings, RecipeSiteProfile
+from price_radar.app.recipe_suggestions import RecipeSuggestions
 from price_radar.app.recipe_urls import RecipeURLPolicy, RecipeURLSource, validate_recipe_url
 from price_radar.app.server import (
     ACCOUNTS, DATABASE, DISCOVERY, HTTP, LOGIN_MANAGER, MATCHING, RECIPE_NETWORK, RECIPE_POLICIES, RECIPE_SEARCH,
@@ -34,7 +35,7 @@ RESULTS = HttpResponse(200, b'''<a href="/recipes/1-test?utm_source=search">&lt;
 
 @pytest.fixture
 async def recipe_panel(open_client, postgres_dsn, tmp_path, clock):
-    async def open_(transport, *, settings=lambda: RecipeSearchSettings(profiles=(SHUBA,))):
+    async def open_(transport, *, settings=lambda: RecipeSearchSettings(profiles=(SHUBA,)), seasonal=None):
         browser = ReplayTransport({})
         api = await open_client(postgres_dsn, transport=transport, browser=browser, panel_port=0,
                                 data_dir=tmp_path, recipe_settings=settings)
@@ -43,7 +44,9 @@ async def recipe_panel(open_client, postgres_dsn, tmp_path, clock):
         panel = TestClient(TestServer(create_panel(api.app[LOGIN_MANAGER], api.app[ACCOUNTS], api.app[DATABASE],
                                                   allowed_peer="127.0.0.1", recipe_search=api.app[RECIPE_SEARCH],
                                                   recipe_policies=api.app[RECIPE_POLICIES], discovery=api.app[DISCOVERY],
-                                                  matching=api.app[MATCHING], clock=clock)))
+                                                  matching=api.app[MATCHING], clock=clock, recipe_suggestions=RecipeSuggestions(
+                                                      api.app[DATABASE], api.app[DISCOVERY], clock, api.app[RECIPE_SEARCH],
+                                                      api.app[RECIPE_POLICIES], seasonal=seasonal))))
         await panel.start_server()
         panels.append(panel)
         return api, panel, browser

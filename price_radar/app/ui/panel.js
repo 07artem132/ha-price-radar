@@ -204,6 +204,12 @@ const recipeStatus = document.querySelector("#recipes-status");
 const recipeFilter = document.querySelector("#recipes-filter");
 const recipeRetry = document.querySelector("#recipes-retry");
 const recipeLibrary = document.querySelector("#recipe-library");
+const suggestionList = document.getElementById("recipe-suggestions-list");
+const suggestionStatus = document.getElementById("recipe-suggestions-status");
+const recipeSeasonal = document.getElementById("recipe-seasonal");
+const recipeSeasonalOption = document.getElementById("recipe-seasonal-option");
+let suggestionRequest;
+let suggestionExpiry;
 const recipeAvailability = document.querySelector("#recipe-availability");
 const recipeSettingsAction = document.querySelector("#recipe-settings-action");
 const recipeSearch = document.querySelector("#recipe-search");
@@ -915,6 +921,7 @@ async function moveRecipePantry(action, draft) {
       recipePantryLines.replaceChildren();
       newPantryRow();
       invalidateRecipeCalculations("Запаси комори змінилися. Оновіть ціни.");
+      void loadRecipeSuggestions();
       recipePantryStatus.textContent = "Збережено.";
       const current = await recipeResponse("recipes/pantry", undefined, controller.signal);
       if (pantryRequest === controller) showPantryStock(current);
@@ -926,6 +933,7 @@ async function moveRecipePantry(action, draft) {
       if (error.data?.current) showPantryStock(error.data.current);
       recipePantryStatus.textContent = `Комора змінилася. ${error.message} Перевірте залишки й перегляньте рух знову.`;
       invalidateRecipeCalculations("Запаси комори змінилися. Оновіть ціни.");
+      void loadRecipeSuggestions();
     } else if (action === "confirm" && pantryDraft) {
       recipePantryStatus.textContent = `${error.message} Повторити можна лише те саме підтвердження.`;
       recipePantryConfirm.textContent = "Повторити підтвердження";
@@ -1202,6 +1210,7 @@ async function openRecipeDetails(row, details, control) {
       }
       render(openId, saved);
       invalidateRecipeCalculations("Товарний відповідник змінився. Оновіть ціни.");
+      void loadRecipeSuggestions();
       recipeStatus.textContent = message;
     }
     render();
@@ -1305,6 +1314,56 @@ async function openRecipePreview(url, source = null) {
   }
 }
 
+function clearRecipeSuggestions(message = "") {
+  clearTimeout(suggestionExpiry);
+  suggestionList.replaceChildren();
+  suggestionStatus.textContent = message;
+  for (const [, , badge] of savedRecipes ?? []) badge.hidden = true;
+}
+
+async function loadRecipeSuggestions() {
+  if (recipeLibrary.hidden || savedRecipes === null) return;
+  suggestionRequest?.abort();
+  const controller = new AbortController();
+  suggestionRequest = controller;
+  clearRecipeSuggestions("Підбираємо з відомих цін…");
+  const started = performance.now();
+  try {
+    const params = recipeSeasonal.checked ? "?seasonal=true" : "";
+    const data = await recipeResponse(`recipes/suggestions${params}`, undefined, controller.signal);
+    if (suggestionRequest !== controller || recipeLibrary.hidden || savedRecipes === null) return;
+    recipeSeasonalOption.hidden = !data.seasonal_available;
+    if (!data.seasonal_available) recipeSeasonal.checked = false;
+    const ttl = data.valid_for_seconds === null ? null : data.valid_for_seconds * 1000 - (performance.now() - started);
+    if (ttl !== null && ttl <= 0) {
+      clearRecipeSuggestions("Строк актуальності порад сплив. Оновіть їх.");
+      return;
+    }
+    const badges = new Set(data.badges);
+    for (const [, , badge, id] of savedRecipes) badge.hidden = !badges.has(id);
+    const money = value => `${recipeMoney.format(value)} грн`;
+    for (const row of data.suggestions) {
+      const item = recipeElement("li");
+      const source = recipeElement("p");
+      source.append("Джерело: ", recipeLink(row.source.name, row.source.url));
+      item.append(recipeElement("h5", row.title), source,
+        recipeElement("p", `${row.servings} порц. · Чек ${money(row.checkout_uah)} (${money(row.checkout_per_serving_uah)} за порцію) · Використано ${money(row.used_uah)} (${money(row.used_per_serving_uah)} за порцію)`),
+        recipeElement("p", `Магазини: ${row.stores.map(store => store.name).join(", ")}`),
+        recipeElement("p", `Вигода: ${row.deals.map(deal => `${deal.ingredient} — ${deal.verdict === "great" ? "дуже вигідно" : "вигідно"}`).join(", ")}`));
+      if (row.seasonal?.length) item.append(recipeElement("p", `Сезонна знахідка: ${row.seasonal.join(", ")}`));
+      suggestionList.append(item);
+    }
+    suggestionStatus.textContent = data.reason ?? (data.truncated ? "Показано частину порад." : "");
+    if (ttl !== null) suggestionExpiry = setTimeout(() => {
+      clearRecipeSuggestions("Строк актуальності порад сплив. Оновіть їх.");
+    }, ttl);
+  } catch {
+    if (suggestionRequest === controller) clearRecipeSuggestions("Не вдалося отримати поради. Спробуйте оновити їх.");
+  } finally {
+    if (suggestionRequest === controller) suggestionRequest = undefined;
+  }
+}
+
 function filterRecipes() {
   if (savedRecipes === null) return;
   const query = recipeFilter.value.trim().toLocaleLowerCase("uk");
@@ -1324,6 +1383,9 @@ async function loadRecipes() {
   }
   const request = new AbortController();
   libraryRequest = request;
+  suggestionRequest?.abort();
+  suggestionRequest = undefined;
+  clearRecipeSuggestions();
   savedRecipes = null;
   recipeRetry.hidden = true;
   for (const form of recipeForms.values()) {
@@ -1352,13 +1414,17 @@ async function loadRecipes() {
     if (changed) showRecipeSelection(true);
     savedRecipes = rows.map(row => {
       const item = recipeCard(row);
+      const badge = recipeElement("strong", "Зараз вигідно");
+      badge.hidden = true;
+      item.querySelector("h4").after(badge);
       const details = recipeElement("div");
       const control = recipeButton("Деталі", () => void openRecipeDetails(row, details, control));
       item.append(control, details);
       recipeList.append(item);
-      return [item, `${row.title}\n${row.site_name}`.toLocaleLowerCase("uk")];
+      return [item, `${row.title}\n${row.site_name}`.toLocaleLowerCase("uk"), badge, row.id];
     });
     filterRecipes();
+    void loadRecipeSuggestions();
   } catch {
     if (request !== libraryRequest) return;
     recipeStatus.textContent = "Не вдалося прочитати збережені рецепти.";
@@ -1383,6 +1449,11 @@ function clearSearch() {
 }
 
 function hideRecipeLibrary() {
+  suggestionRequest?.abort();
+  suggestionRequest = undefined;
+  clearRecipeSuggestions();
+  recipeSeasonal.checked = false;
+  recipeSeasonalOption.hidden = true;
   libraryRequest?.abort();
   libraryRequest = null;
   refreshRecipes = false;
@@ -1870,8 +1941,13 @@ recipeSettingsReset.addEventListener("click", () => {
 });
 recipeFilter.addEventListener("input", filterRecipes);
 recipeRetry.addEventListener("click", () => void loadRecipes());
+recipeSeasonal.addEventListener("change", () => void loadRecipeSuggestions());
+document.getElementById("recipe-suggestions-refresh").addEventListener("click", () => void loadRecipeSuggestions());
 window.addEventListener("focus", () => {
-  if (!recipeSection.hidden) void loadRecipeSources();
+  if (!recipeSection.hidden) {
+    void loadRecipeSources();
+    void loadRecipeSuggestions();
+  }
 });
 recipePaste.addEventListener("submit", event => {
   event.preventDefault();

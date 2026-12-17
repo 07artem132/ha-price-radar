@@ -252,6 +252,12 @@ class EvaProvider:
     async def availability(self, store: Store, offers: Sequence[Offer]) -> dict[str, Stock]:
         return {offer.product_key: offer.stock for offer in offers}
 
+    def cached_pickup_terms(self, store: Store, product_ref: str) -> PickupTerms | None:
+        city = self._city_refs.get(store.city) if store.city is not None else None
+        if city is None or self._shipping_day != self._clock.today():
+            return None
+        return self._shipping.get((city, product_ref))
+
     async def pickup_terms(self, store: Store, product_ref: str) -> PickupTerms | None:
         if store.city is None:
             return None

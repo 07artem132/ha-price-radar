@@ -1855,6 +1855,20 @@ class Database:
                 """, keys, chains, queries)
         return tuple(row["token"] for row in rows)
 
+    async def recipe_offer_keys(self, stores: Sequence[Store], earliest: datetime) -> tuple[str, ...]:
+        if not stores:
+            return ()
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT DISTINCT o.product_key FROM offers o JOIN products p USING (product_key)
+                JOIN unnest($1::text[], $2::text[]) s(chain, store_id)
+                    ON (s.chain, s.store_id) = (p.chain, o.store_id)
+                WHERE o.not_found_since IS NULL AND o.seen_at > $3
+                  AND o.stock IN ('in_stock', 'running_out') AND (o.stock_qty IS NULL OR o.stock_qty > 0)
+                ORDER BY o.product_key
+                """, [s.chain for s in stores], [s.store_id for s in stores], earliest)
+        return tuple(row["product_key"] for row in rows)
+
     async def plan_offers(self, keys: Sequence[str], stores: Sequence[Store],
                           scopes: Mapping[str, PriceScope]) -> dict[tuple[str, str, str], Offer]:
         if not keys or not stores:
