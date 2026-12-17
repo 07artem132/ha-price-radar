@@ -1166,7 +1166,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
 
   function priorityFact(id, value) {
     if (id === "price") return `${currency.format(value.amount)} / ${units[value.unit]} · ${value.store}`;
-    if (id === "public") return `${rating.format(value.mean)}/5 · ${quantity.format(value.count)} голосів · ${value.source}`;
+    if (id === "public") return `${rating.format(value.mean)}/5 · Голосів: ${quantity.format(value.count)} · ${value.source}`;
     return `${value}/5`;
   }
 
@@ -1182,8 +1182,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
         line.textContent = `${label}: ${priorityFact(id, signal.value)} · Поза спільним розрахунком`;
       } else {
         const part = weight / ranking.total;
-        line.textContent = `${label}: ${priorityFact(id, signal.value)} · Вага ${percent.format(part)} · ${
-          scoreFormat.format(part * signal.points)} бала`;
+        line.textContent = `${label}: ${priorityFact(id, signal.value)} · Вага: ${percent.format(part)} · Внесок: ${
+          scoreFormat.format(part * signal.points)}`;
       }
       evidence.append(line);
     }
