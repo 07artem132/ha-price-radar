@@ -19,12 +19,15 @@ from .clock import Clock
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
 from .matching import Matching
+from .media import ImageCache
 from .needs import NeedQuery
 from .package_panel import add_package_routes
 from .payloads import offer_payload, personalize_payload
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria
 from .product_panel import known_products
+from .product_photos import ProductPhotos
+from .product_search import search_products
 from .recipe_calculator import RecipeCalculator
 from .recipe_inputs import RecipeNeed
 from .recipe_library import RecipeLibraryError
@@ -50,14 +53,22 @@ def _is_recipe_path(path: str) -> bool:
     return path == _RECIPES_PATH or path.startswith(_RECIPES_PATH + "/")
 
 
+def _is_product_path(path: str) -> bool:
+    return path == _PRODUCTS_PATH or path.startswith(_PRODUCTS_PATH + "/")
+
+
 def create_panel(
     manager: LoginManager, store: AccountStore, database: Database, *, allowed_peer: str = INGRESS_PEER,
     recipe_search: RecipeSearch | None = None, matching: Matching | None = None,
     recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
     recipe_policies: RecipePolicies | None = None, discovery: Discovery | None = None, clock: Clock | None = None,
+    images: ImageCache | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
+    photos = ProductPhotos(database, discovery, clock, images) if (
+        discovery is not None and clock is not None and images is not None
+    ) else None
 
     @web.middleware
     async def ingress_only(request: web.Request, handler):
@@ -93,28 +104,68 @@ def create_panel(
     async def targets_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "targets.js")
 
-    async def products(request: web.Request) -> web.Response:
+    def product_response(payload: dict) -> web.Response:
+        if photos is not None:
+            photos.decorate(payload)
+        else:
+            for offer in payload.get("offers", ()):
+                offer.pop("_has_photo", None)
+        return web.json_response(payload)
+
+    def check_product_ingress(request: web.Request) -> None:
         if not _PREFIX.fullmatch(request.headers.get("X-Ingress-Path", "")):
             raise web.HTTPBadRequest()
+        if database.state != "ok":
+            raise web.HTTPServiceUnavailable()
+
+    async def products(request: web.Request) -> web.Response:
+        check_product_ingress(request)
         if discovery is None or clock is None:
             raise web.HTTPServiceUnavailable()
         try:
-            return web.json_response(await known_products(database, discovery, clock, request.query.get("cursor")))
+            return product_response(await known_products(database, discovery, clock, request.query.get("cursor")))
         except InvalidSettings as exc:
             if exc.status == 409:
                 raise web.HTTPConflict(text="Вибрані магазини змінилися. Оновіть список товарів.") from None
             raise web.HTTPBadRequest(text="Некоректне продовження списку товарів.") from None
 
-    async def recipe_json(request: web.Request, *, loads=json.loads) -> dict:
+    async def json_object(request: web.Request, message: str, *, loads=json.loads) -> dict:
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType()
         try:
             payload = await request.json(loads=loads)
         except (ValueError, RecursionError, LookupError):
-            raise web.HTTPBadRequest(text="Некоректний запит рецепта") from None
+            raise web.HTTPBadRequest(text=message) from None
         if not isinstance(payload, dict):
-            raise web.HTTPBadRequest(text="Некоректний запит рецепта")
+            raise web.HTTPBadRequest(text=message)
         return payload
+
+    async def recipe_json(request: web.Request, *, loads=json.loads) -> dict:
+        return await json_object(request, "Некоректний запит рецепта", loads=loads)
+
+    async def products_search(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        if discovery is None or matching is None or clock is None:
+            raise web.HTTPServiceUnavailable()
+        try:
+            payload = await json_object(request, "Некоректний пошук товарів")
+            return product_response(await search_products(database, discovery, matching, clock, payload))
+        except web.HTTPBadRequest:
+            return web.json_response({"error": "invalid_search"}, status=400)
+        except InvalidSettings as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+
+    async def product_photo(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        if photos is None:
+            raise web.HTTPNotFound()
+        fetch = request.method == "POST"
+        if fetch and await json_object(request, "Некоректний запит фото"):
+            raise web.HTTPBadRequest(text="Некоректний запит фото")
+        body = await photos.read(request.match_info["token"], fetch=fetch)
+        if body is None:
+            raise web.HTTPNotFound()
+        return web.Response(body=body, content_type="image/jpeg", headers={"X-Content-Type-Options": "nosniff"})
 
     def library():
         if recipe_search is None:
@@ -395,7 +446,7 @@ def create_panel(
             raise web.HTTPForbidden(text="Рецепти вимкнено") from None
 
     async def prevent_data_caching(request: web.Request, response: web.StreamResponse) -> None:
-        if request.path == _PRODUCTS_PATH or _is_recipe_path(request.path):
+        if _is_product_path(request.path) or _is_recipe_path(request.path):
             response.headers["Cache-Control"] = "no-store"
 
     async def accounts(_: web.Request) -> web.Response:
@@ -480,6 +531,9 @@ def create_panel(
         web.get("/products.js", products_javascript),
         web.get("/targets.js", targets_javascript),
         web.get(_PRODUCTS_PATH, products),
+        web.post(f"{_PRODUCTS_PATH}/search", products_search),
+        web.get(f"{_PRODUCTS_PATH}/photo/{{token}}", product_photo, allow_head=False),
+        web.post(f"{_PRODUCTS_PATH}/photo/{{token}}", product_photo),
         web.get(_RECIPES_PATH, recipes),
         web.get(f"{_RECIPES_PATH}/settings", configure_recipes),
         web.post(f"{_RECIPES_PATH}/settings", configure_recipes),

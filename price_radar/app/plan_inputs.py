@@ -16,7 +16,7 @@ from .geo import distance_km
 from .matching import SEARCH_LIMIT, Matching
 from .needs import NeedQuery
 from .normalize import gtin13
-from .planning import PlanCandidate, PlanCriteria, PlanInputs, PlanItem, PlanPosition, PlanStore
+from .planning import PlanCandidate, PlanCriteria, PlanInputs, PlanItem, PlanPosition, PlanStore, pickup_rate
 from .providers.atb import AtbProvider
 from .providers.avrora import AvroraProvider
 from .providers.base import Offer, Provider, ProviderError, Store
@@ -51,14 +51,11 @@ class _Shop:
             return PlanStore(self.store, self.distance_km, site)
 
         # Для одного тарифу магазину не занижуємо плату, якщо товари мають різні умови.
-        paid_terms = {term for offer in chain((first,), offers) if offer.stock != "out_of_stock"
-                      and (term := self.terms[offer.product_key]) is not None and term.fee > 0}
-        if not paid_terms:
-            return PlanStore(self.store, self.distance_km, site)
-        free_from = None if any(term.free_from is None for term in paid_terms) else max(
-            term.free_from for term in paid_terms if term.free_from is not None
-        )
-        return PlanStore(self.store, self.distance_km, site, max(term.fee for term in paid_terms), free_from)
+        terms = ((term.fee, term.free_from) for offer in chain((first,), offers) if offer.stock != "out_of_stock"
+                 and (term := self.terms[offer.product_key]) is not None)
+        fee, free_from = pickup_rate(terms)
+        return PlanStore(self.store, self.distance_km, site, fee, free_from) if fee else PlanStore(
+            self.store, self.distance_km, site)
 
 
 async def _confirm_stock(provider: Provider, store: Store, offer: Offer) -> Offer:

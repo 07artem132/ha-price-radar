@@ -7,6 +7,7 @@ from collections.abc import Collection, Mapping, Sequence
 from datetime import timedelta
 from time import perf_counter
 
+from .accounts.budget import BudgetExhausted
 from .analysis import Evaluation, evaluate
 from .clock import Clock
 from .db import Database, DueNeed
@@ -85,12 +86,22 @@ class Matching:
         if error is not None:
             errors[store.chain] = error.as_dict()
 
-    async def _search_selected(self, stores: Sequence[Store], query: str, errors: dict) -> list[list[Offer]]:
+    async def _search_selected(
+        self, stores: Sequence[Store], query: str, errors: dict, incomplete: set[str] | None = None,
+    ) -> list[list[Offer]]:
         async def search(store: Store) -> list[Offer]:
             try:
                 result = await self._search(store, query)
             except ProviderError as exc:
+                if incomplete is not None and isinstance(exc.__cause__, TimeoutError):
+                    incomplete.add(store.chain)
                 self._report(store, exc, errors)
+                return []
+            except (TimeoutError, BudgetExhausted):
+                if incomplete is None:
+                    raise
+                incomplete.add(store.chain)
+                self._report(store, ProviderError("unavailable"), errors)
                 return []
             self._report(store, None, errors)
             return result
@@ -98,9 +109,14 @@ class Matching:
         return await asyncio.gather(*(search(store) for store in stores))
 
     async def search(self, query: str, chains: Collection[str]) -> tuple[list[Offer], dict]:
-        errors = {}
         stores = [s for s in await self._discovery.selected_stores() if not chains or s.chain in chains]
-        groups = await self._search_selected(stores, query, errors)
+        return await self.search_stores(query, stores)
+
+    async def search_stores(
+        self, query: str, stores: Sequence[Store], *, incomplete: set[str] | None = None,
+    ) -> tuple[list[Offer], dict]:
+        errors = {}
+        groups = await self._search_selected(stores, query, errors, incomplete)
         offers = [offer for group in groups for offer in group]
         await self._db.remember_products(offers)
         return offers, errors
