@@ -307,6 +307,56 @@ async def open_products(page, ingress, count):
     await page.until(f"document.querySelectorAll('#product-list li').length === {count}")
 
 
+async def test_product_details_history_and_explicit_compare_at_320px(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    catalog.offer(METRO, price=8500, verbose_stock="in_stock")
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        await drive(clock, catalog.settings(api, store_overrides={"metro": METRO}))
+        await wait_for_scan(api, clock=clock)
+        db = api.app[DATABASE]
+        now = clock.now()
+        offer = Offer("metro", METRO, "store", catalog.ean, "Гречка для порівняння", Decimal(85),
+                      "https://example.invalid/product", "in_stock", now, ean=catalog.ean)
+        for days, price in ((20, 105), (5, 90), (2, 95), (0, 85)):
+            seen = now - timedelta(days=days)
+            await db.record_observation(replace(offer, price=Decimal(price), seen_at=seen), seen)
+        baseline = len(catalog.transport.requests)
+
+        await open_products(page, ingress, 1)
+        await page.click("#product-list button", offer.title)
+        await page.focused("#product-detail-heading")
+        assert catalog.transport.requests[baseline:] == []
+        assert ("POST", "/products/compare") not in ingress.requests
+        assert ("GET", "/products/history") not in ingress.requests
+
+        await page.click("#product-history-toggle", "Історія ціни")
+        await page.until("document.querySelectorAll('#product-history tbody tr').length === 3")
+        await page.focused("#product-history-toggle")
+        assert await page.js("""() => {
+            const section = document.querySelector('#product-history');
+            const table = section.querySelector('table');
+            return table.caption.textContent.includes('14') &&
+              /прогалин/i.test(section.innerText) &&
+              table.innerText.includes('₴') && !table.innerText.includes('105,00');
+        }""")
+        await page.choose("#product-history-days", "30", "Період")
+        await page.until("document.querySelectorAll('#product-history tbody tr').length === 4")
+        assert await page.js("() => document.querySelector('#product-history table').innerText.includes('105,00')")
+        assert catalog.transport.requests[baseline:] == []
+
+        await page.click("#product-compare-button", "Порівняти в магазинах")
+        await drive(clock, page.until("""document.querySelector('#product-compare-results')?.innerText
+            .includes('Вибраний товар')"""))
+        await page.focused("#product-compare-button")
+        assert catalog.detail_route(METRO) in catalog.transport.requests[baseline:]
+        assert ingress.requests.count(("POST", "/products/compare")) == 1
+        assert await page.js("() => document.documentElement.scrollWidth === innerWidth")
+        await page.capture("history-compare", 320, 720, slice_="pp4")
+        await page.back()
+        await page.focused("#product-list button")
+        assert not await page.js("() => document.querySelector('#product-history')?.getClientRects().length")
+
+
 async def test_saved_plan_keyboard_explanation_and_live_switch(open_panel, postgres_dsn, clock):
     catalog = Catalogue()
     async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):

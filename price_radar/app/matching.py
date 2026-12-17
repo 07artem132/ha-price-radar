@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from datetime import timedelta
 from time import perf_counter
+from typing import Literal
 
 from .accounts.budget import BudgetExhausted
 from .analysis import Evaluation, evaluate
@@ -17,11 +18,13 @@ from .normalize import gtin13
 from .product_identity import ProductIdentity, brand_dictionary, fuzzy_score
 from .providers.base import Offer, ProviderError, Store
 from .purchases import Habit, PurchaseStats
-from .settings import MIN_REAL_DISCOUNT
+from .settings import MIN_REAL_DISCOUNT, InvalidSettings
 
 MATCH_INTERVAL = timedelta(days=7)
 SEARCH_LIMIT = 20
 _LOGGER = logging.getLogger(__name__)
+
+type ComparisonMatch = tuple[Offer, Literal["source", "exact", "similar"]]
 
 
 class Matching:
@@ -124,8 +127,35 @@ class Matching:
     async def compare(
         self, *, query: str, key: str, need: NeedQuery | None = None, chains: Collection[str] | None = None,
     ) -> tuple[list[Offer], dict] | None:
-        errors = {}
         stores = await self._discovery.selected_stores(chains=chains)
+        result = await self._compare(stores, query=query, key=key, need=need)
+        if result is None:
+            return None
+        matches, errors = result
+        return sorted((offer for offer, _ in matches),
+                      key=lambda o: (o.unit_price is None, o.unit_price, o.price, o.product_key)), errors
+
+    async def compare_stores(
+        self, stores: Sequence[Store], source: Store, product_key: str,
+    ) -> tuple[list[ComparisonMatch], dict]:
+        result = await self._compare(stores, key=product_key, source_store=source)
+        if result is None:
+            raise InvalidSettings("invalid_product", status=404)
+        return result
+
+    async def _compare(
+        self, stores: Sequence[Store], *, key: str, query: str = "", need: NeedQuery | None = None,
+        source_store: Store | None = None,
+    ) -> tuple[list[ComparisonMatch], dict] | None:
+        errors = {}
+
+        def report_failure(store: Store, error: ProviderError | TimeoutError | BudgetExhausted) -> None:
+            if not isinstance(error, ProviderError):
+                if source_store is None:
+                    raise error
+                error = ProviderError("unavailable")
+            self._report(store, error, errors)
+
         excluded = frozenset()
         if need is not None:
             roles = (await self._db.recipe_watch_products((need.normalized,))).get(need.normalized, {})
@@ -149,13 +179,23 @@ class Matching:
                 ean = None
             else:
                 source_chain, ref, ean = product
-            store = next((s for s in stores if s.chain == source_chain), None)
+            if source_store is None:
+                store = next((s for s in stores if s.chain == source_chain), None)
+            else:
+                if source_store.chain != source_chain:
+                    return None
+                store = source_store
             if store is not None:
                 try:
                     anchor = await self._details(store, ref)
-                except ProviderError as exc:
-                    self._report(store, exc, errors)
+                except (ProviderError, TimeoutError, BudgetExhausted) as exc:
+                    report_failure(store, exc)
                 else:
+                    if source_store is not None and anchor is not None and (
+                        anchor.product_key != key or anchor.store_id != store.store_id
+                    ):
+                        self._report(store, ProviderError("format_changed"), errors)
+                        return [], errors
                     self._report(store, None, errors)
                     if anchor is not None:
                         if need is not None and (anchor.product_key != key or not eligible(anchor)):
@@ -165,7 +205,8 @@ class Matching:
                         return None
             elif need is not None:
                 return [], errors
-            if need is not None and anchor is None:
+            # Без перевіреної пропозиції не порівнюємо за раніше збереженим EAN.
+            if (need is not None or source_store is not None) and anchor is None:
                 return [], errors
         elif ean is None:
             groups = await self._search_selected(stores, query, errors)
@@ -189,15 +230,17 @@ class Matching:
                 return None
             try:
                 result = await self._find(store, ean, listings.get(store.chain, ()))
-            except ProviderError as exc:
-                self._report(store, exc, errors)
+            except (ProviderError, TimeoutError, BudgetExhausted) as exc:
+                report_failure(store, exc)
                 return None
             self._report(store, None, errors)
             return result
 
         matches = await asyncio.gather(*(exact(store) for store in stores))
-        offers = [offer for offer in matches if offer is not None]
-        exemplar = anchor or next(iter(offers), None)
+        results: list[ComparisonMatch] = [
+            (offer, "source" if offer is anchor else "exact") for offer in matches if offer is not None
+        ]
+        exemplar = anchor or (results[0][0] if results else None)
         if exemplar is not None:
             source = ProductIdentity.from_offer(exemplar)
             targets = [store for store, match in zip(stores, matches, strict=True)
@@ -209,19 +252,19 @@ class Matching:
                     try:
                         match, _ = await self._find_fuzzy(store, source, dictionary,
                                                          listings.get(store.chain, ()), previous_query=query)
-                    except ProviderError as exc:
-                        self._report(store, exc, errors)
+                    except (ProviderError, TimeoutError, BudgetExhausted) as exc:
+                        report_failure(store, exc)
                         return None
                     self._report(store, None, errors)
                     return match
 
-                offers.extend(offer for offer in await asyncio.gather(*(fuzzy(store) for store in targets))
-                              if offer is not None)
+                results.extend((offer, "similar") for offer in await asyncio.gather(*(fuzzy(store) for store in targets))
+                               if offer is not None)
         if need is None:
-            await self._db.remember_products(offers)
+            await self._db.remember_products([offer for offer, _ in results])
         else:
-            offers = [offer for offer in offers if eligible(offer)]
-        return sorted(offers, key=lambda o: (o.unit_price is None, o.unit_price, o.price, o.product_key)), errors
+            results = [(offer, match) for offer, match in results if eligible(offer)]
+        return results, errors
 
     async def due_needs(self, chains: Collection[str], interval_days: int) -> list[DueNeed]:
         cutoff = self._clock.now() - timedelta(days=interval_days)

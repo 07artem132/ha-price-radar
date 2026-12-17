@@ -114,6 +114,20 @@
     .product-proof h4 { margin: .75rem 0 .4rem; }
     .product-proof ul { padding-inline-start: 1.3rem; }
     .product-proof li { margin: .4rem 0; }
+    .product-detail-actions { display: grid; gap: .75rem; margin-block-start: .85rem; }
+    .product-detail-actions section, .product-comparison-rows li { min-width: 0; overflow-wrap: anywhere; }
+    .product-detail-actions label { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block-start: .5rem; }
+    .product-detail-actions figure { margin: .5rem 0; }
+    .product-comparison-rows { list-style: none; margin: .45rem 0 0; padding: 0; }
+    .product-comparison-rows li { padding-block: .65rem; border-top: 1px solid var(--line); }
+    .product-history-chart { display: block; width: 100%; height: auto; margin-block: .5rem; color: var(--green); border: 1px solid var(--line); }
+    .product-history-chart line { stroke: currentColor; stroke-width: 2; }
+    .product-history-chart circle { fill: currentColor; }
+    .product-history-table { width: 100%; border-collapse: collapse; font-size: .875rem; }
+    .product-history-table caption, .product-history-table th, .product-history-table td {
+      text-align: start; padding: .35rem; overflow-wrap: anywhere;
+    }
+    .product-history-table td, .product-history-table th { border-bottom: 1px solid var(--line); }
     .product-thumbnail, .product-photo {
       display: block; object-fit: contain; aspect-ratio: 4/3; margin-block: 0 .65rem; border-radius: .5rem;
     }

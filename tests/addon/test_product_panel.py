@@ -10,7 +10,7 @@ from price_radar.app.browser import BrowserEngine
 from price_radar.app.http import ReplayTransport
 from price_radar.app.panel import create_panel
 from price_radar.app.providers.base import Offer
-from price_radar.app.server import ACCOUNTS, DATABASE, DISCOVERY
+from price_radar.app.server import ACCOUNTS, DATABASE, DISCOVERY, MATCHING
 
 from test_eva import STORE as EVA_STORE, locations as eva_locations
 from test_price_collection import Catalogue, MEGAMARKET, METRO, OTHER, request, wait_for_scan
@@ -27,7 +27,8 @@ PREFIX = {"X-Ingress-Path": "/api/hassio_ingress/example"}
 def ingress(api, clock, tmp_path, *, peer="127.0.0.1"):
     accounts = api.app[ACCOUNTS]
     panel = create_panel(LoginManager(BrowserEngine(tmp_path, api.session), accounts, clock, tmp_path),
-                         accounts, api.app[DATABASE], allowed_peer=peer, discovery=api.app[DISCOVERY], clock=clock)
+                         accounts, api.app[DATABASE], allowed_peer=peer, discovery=api.app[DISCOVERY], clock=clock,
+                         matching=api.app[MATCHING])
     return TestClient(TestServer(panel))
 
 
@@ -184,6 +185,61 @@ async def test_products_chain_price_does_not_transfer_stock(open_client, postgre
         assert (observed["store_id"], observed["stock"], observed["price_scope"]) == (other, "in_stock", "chain")
 
 
+async def test_product_compare_drops_response_after_selected_store_changes(open_client, postgres_dsn, clock, tmp_path):
+    catalog = Catalogue()
+    api = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",), data_dir=tmp_path)
+    await ready(api)
+    await drive(clock, catalog.settings(api, store_overrides={"metro": METRO}))
+    await wait_for_scan(api, timeout=15)
+    now = clock.now()
+    base = Offer("metro", METRO, "store", catalog.ean, "Тестова крупа", Decimal(100),
+                 "https://example.invalid/product", "in_stock", now, ean=catalog.ean)
+    await api.app[DATABASE].record_observation(base, now)
+    identity = {"chain": "metro", "store_id": METRO, "product_key": base.product_key}
+    compare = f"{PATH}/compare"
+    baseline = len(catalog.transport.requests)
+
+    async with ingress(api, clock, tmp_path) as panel:
+        async with api.post(compare, json=identity) as response:
+            assert response.status == 404
+        async with panel.post(compare, headers=PREFIX, json={**identity, "query": "інший товар"}) as response:
+            assert response.status == 400
+        assert len(catalog.transport.requests) == baseline
+
+        route = catalog.detail_route(METRO)
+        detail = catalog.responses[route]
+        started = asyncio.Event()
+        reply = asyncio.get_running_loop().create_future()
+
+        async def held_response():
+            started.set()
+            return await reply
+
+        async def compare_original():
+            async with panel.post(compare, headers=PREFIX, json=identity) as response:
+                assert response.status == 409, await response.text()
+                assert response.headers["Cache-Control"] == "no-store"
+                assert await response.json() == {"error": "selection_changed"}
+
+        clock.advance(timedelta(seconds=1))
+        exchange = held_response()
+        catalog.responses[route] = exchange
+        pending = asyncio.create_task(compare_original())
+        try:
+            async with asyncio.timeout(10):
+                await started.wait()
+                await catalog.settings(api, store_overrides={"metro": OTHER})
+                reply.set_result(detail)
+                await pending
+        finally:
+            pending.cancel()
+            reply.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            if not started.is_set():
+                exchange.close()
+    assert catalog.transport.requests[baseline:].count(route) == 1
+
+
 async def test_products_live_policy_security_and_database_failure(open_client, postgres_dsn, clock, tmp_path):
     catalog = Catalogue()
     async with DatabaseProxy(postgres_dsn) as proxy:
@@ -208,12 +264,27 @@ async def test_products_live_policy_security_and_database_failure(open_client, p
                     "values": {"products_enabled": value},
                 }})
 
+            history = f"{PATH}/history"
+            identity = {"chain": "metro", "store_id": METRO, "product_key": "metro:sku", "days": "14"}
+            async with api.get(history, params=identity) as response:
+                assert response.status == 404
+            async with panel.get(history, headers={**PREFIX, "Sec-Fetch-Site": "cross-site"}, params=identity) as response:
+                assert response.status == 403
+                assert response.headers["Cache-Control"] == "no-store"
+            async with panel.get(history, headers=PREFIX, params={**identity, "days": "16"}) as response:
+                assert response.status == 400
             await set_enabled(False)
             assert await products(panel) == {"enabled": False}
+            async with panel.get(history, headers=PREFIX, params=identity) as response:
+                assert response.status == 403
+                assert response.headers["Cache-Control"] == "no-store"
             assert await request(panel, "GET", "/recipes") == []
             assert await request(panel, "GET", "/api/accounts")
             await set_enabled(None)
             assert (await products(panel))["enabled"] is True
             await proxy.disconnect()
             await products(panel, status=503)
+            async with panel.get(history, headers=PREFIX, params=identity) as response:
+                assert response.status == 503
+                assert response.headers["Cache-Control"] == "no-store"
             assert not catalog.transport.requests
