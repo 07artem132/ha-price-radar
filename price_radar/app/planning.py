@@ -14,6 +14,7 @@ from .normalize import unit_basis
 from .payloads import personal_payload
 from .providers.base import Offer, Store
 from .providers.zakaz import ZAKAZ_CHAINS
+from .quantity_offers import PlanQuantityExplanations
 
 _ZERO = Decimal(0)
 _CENT = Decimal("0.01")
@@ -275,6 +276,7 @@ def _item_row(position: PlanPosition, pick: _Pick, options: list[_Pick], stale: 
            "stock": offer.stock,
            "size_value": _number(offer.size_value), "size_unit": offer.size_unit, "requested": _requested(item),
            "packs": float(pick.packs), "quantity": float(pick.quantity), "available_qty": _number(offer.stock_qty),
+           "sale_unit": "kg" if offer.weighted else "piece",
            "price": float(pick.price), "sum": float(pick.cost), "savings": _number(savings),
            "verdict": pick.candidate.verdict, "notes": notes}
     if pick.price < offer.price:
@@ -328,6 +330,7 @@ def plan(inputs: PlanInputs, criteria: PlanCriteria) -> dict:
     options = [_options(position, stores, criteria) for position in inputs.positions]
     chosen = _select(options, stores, criteria)
     items: dict[_StoreKey, list[dict]] = defaultdict(list)
+    explanations: dict[_StoreKey, PlanQuantityExplanations] = {}
     subtotals: dict[_StoreKey, Decimal] = defaultdict(Decimal)
     partial, unavailable = [], []
     stale: dict[tuple[_StoreKey, str], dict] = {}
@@ -348,6 +351,10 @@ def plan(inputs: PlanInputs, criteria: PlanCriteria) -> dict:
             savings += saved
         row = _item_row(position, pick, picks, is_stale, saved)
         items[pick.store].append(row)
+        if offer.public_quantity is not None:
+            if (projection := explanations.get(pick.store)) is None:
+                explanations[pick.store] = projection = PlanQuantityExplanations(inputs.now)
+            projection.include(offer, pick.quantity)
         subtotals[pick.store] += pick.cost
         if not pick.full:
             partial.append(row)
@@ -357,6 +364,9 @@ def plan(inputs: PlanInputs, criteria: PlanCriteria) -> dict:
         fee = _fee(store, subtotals[key])
         subtotal = subtotals[key] + fee
         total += subtotal
-        ordered.append({"store": _store_row(store), "items": items[key], "fee": float(fee), "sum": float(subtotal)})
+        row = {"store": _store_row(store), "items": items[key], "fee": float(fee), "sum": float(subtotal)}
+        if (projection := explanations.get(key)) is not None:
+            row["quantity_explanations"] = projection.rows()
+        ordered.append(row)
     return {"stores": ordered, "total": float(total), "savings": float(savings), "partial": partial,
             "unavailable": unavailable, "stale": list(stale.values())}

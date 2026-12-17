@@ -4,17 +4,18 @@ import asyncio
 import json
 import re
 from collections.abc import Sequence
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from math import isfinite
 from urllib.parse import quote
 
 from aiohttp import ClientError
 
-from ..clock import Clock
+from ..clock import KYIV, Clock
 from ..geo import distance_km
 from ..http import HostBlocked, HostPaused, HttpClient, HttpResponse
 from ..normalize import gtin13, normalize
+from ..quantity_offers import PublicQuantityOffer, QuantityTerm
 from .base import Coordinates, Offer, ProviderError, Stock, Store
 
 _SITE = "https://varus.ua/"
@@ -102,8 +103,8 @@ def _active_price(row: dict, kind: str, today: date) -> Decimal | None:
     return price
 
 
-def _conditional(row: dict, today: date, weighted: bool) -> str | None:
-    labels = []
+def _conditional(row: dict, today: date, now: datetime, weighted: bool, confirmed: bool) -> PublicQuantityOffer | None:
+    labels, terms = [], []
     for kind in ("promo_price", "wholesale_price"):
         price = _active_price(row, kind, today)
         threshold = row.get(f"{kind}_threshold")
@@ -113,7 +114,12 @@ def _conditional(row: dict, today: date, weighted: bool) -> str | None:
         label = f"від {quantity.normalize():f} {unit} — {price:.2f} ₴"
         if label not in labels:
             labels.append(label)
-    return "; ".join(labels) or None
+        if confirmed and (weighted or quantity == quantity.to_integral_value()):
+            until = now + timedelta(hours=24)
+            if end := row.get(f"{kind}_to_date"):
+                until = min(until, datetime.combine(date.fromisoformat(end) + timedelta(days=1), time.min, KYIV))
+            terms.append(QuantityTerm("threshold", "kg" if weighted else "piece", until, threshold=quantity))
+    return PublicQuantityOffer("; ".join(labels), tuple(terms)) if labels else None
 
 
 def _offer(store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime) -> Offer:
@@ -128,6 +134,7 @@ def _offer(store: Store, product_id: str, row: dict, local: dict, today: date, n
     )
     title, path = _text(row["name"]), _text(row["url_path"])
     weighted = "вагов" in title.casefold()
+    condition = _conditional(local, today, now, weighted, in_stock is True or qty is not None and qty > 0)
     item = normalize(title, special if special is not None else regular,
                      old_price=regular if special is not None else None, weighted=weighted)
     sku, stamp = row.get("sku"), row.get("fv_image_timestamp")
@@ -137,7 +144,8 @@ def _offer(store: Store, product_id: str, row: dict, local: dict, today: date, n
         title=title, url=_SITE + quote(path.lstrip("/")), image=image, brand=(row.get("brand_data") or {}).get("name"),
         price=item.price, old_price=item.old_price, size_value=item.size_value, size_unit=item.size_unit,
         unit_price=item.unit_price, unit_price_unit=item.unit_price_unit, stock=stock, stock_qty=qty,
-        ean=gtin13(row.get("barCode") or ""), conditional_offer=_conditional(local, today, weighted), seen_at=now,
+        ean=gtin13(row.get("barCode") or ""), conditional_offer=condition.text if condition else None, seen_at=now,
+        public_quantity=condition,
         weighted=weighted, sale_kind=item.sale_kind, pack_count=item.pack_count,
     )
 

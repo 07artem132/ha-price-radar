@@ -233,7 +233,10 @@ class RadarAPI(llm.API):
     async def _plan(self, items: list[dict], **criteria) -> dict:
         for item in items:
             _identifier(item)
-        return await self._client.async_plan(items, criteria)
+        result = await self._client.async_plan(items, criteria)
+        if result.get("plan_id"):
+            result["plan_panel_hint"] = "Відкрийте панель Цінового радара, розділ «Ще» → «План покупок», і введіть ID."
+        return result
 
     async def _prepare_cart(self, plan_id: str, chain: str, mode: str | None = None) -> dict:
         result = await self._client.async_prepare_cart(chain, plan_id, mode)

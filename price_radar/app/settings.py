@@ -138,6 +138,18 @@ def _promotion_evidence_enabled(value: object) -> bool:
 PROMOTION_EVIDENCE = PolicyField("promotion_evidence_enabled", "discounts", _promotion_evidence_enabled,
                                  False, "next_evaluation", public=True, resettable=True)
 
+
+def _conditional_explanations_enabled(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("invalid_conditional_explanations_enabled")
+    return value
+
+
+CONDITIONAL_EXPLANATIONS = PolicyField(
+    "conditional_explanations_enabled", "pickup_plan", _conditional_explanations_enabled,
+    False, "next_request", public=True, resettable=True,
+)
+
 MAX_HISTORY_DAYS = 365
 
 
@@ -201,7 +213,8 @@ class PolicyRegistry:
     def __init__(self, chains: Collection[str], addon_values: Mapping[str, Any],
                  fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, PROMOTION_EVIDENCE, PACKAGE_HISTORY,
                                                   NEED_MATCH_INTERVAL_DAYS,
-                                                  NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, *DISCOVERY_FIELDS,
+                                                  NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, CONDITIONAL_EXPLANATIONS,
+                                                  *DISCOVERY_FIELDS,
                                                   PRICE_TARGETS_ENABLED, *RETENTION_FIELDS), *,
                  extra_fields: Sequence[PolicyField] = ()) -> None:
         self.chains = chains
