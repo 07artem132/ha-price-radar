@@ -1603,6 +1603,20 @@ class Database:
             row = await connection.fetchrow("SELECT chain, product_id, ean FROM products WHERE product_key = $1", key)
         return tuple(row) if row is not None else None
 
+    async def search_review_metadata(self, offer: Offer) -> asyncpg.Record | None:
+        async with self._connection() as connection:
+            return await connection.fetchrow("""
+                SELECT p.ean, p.title, p.size_value, p.size_unit,
+                       CASE WHEN o.seen_at >= $3 THEN o.unit_price_unit ELSE $4 END AS unit_price_unit,
+                       CASE WHEN o.seen_at >= $3 THEN o.weighted ELSE $5 END AS weighted,
+                       CASE WHEN o.seen_at >= $3 THEN o.pack_count ELSE $6 END AS pack_count
+                FROM products p
+                LEFT JOIN offers o ON o.product_key = p.product_key AND o.store_id = $2
+                WHERE p.product_key = $1 AND (o.not_found_since IS NULL OR o.not_found_since < $3)
+                  AND (o.seen_at IS NULL OR o.seen_at < $3 OR o.stock IN ('in_stock', 'running_out'))
+                """, offer.product_key, offer.store_id, offer.seen_at, offer.unit_price_unit, offer.weighted,
+                offer.pack_count)
+
     async def products_by_key(self, keys: Sequence[str]) -> dict[str, asyncpg.Record]:
         async with self._connection() as connection:
             rows = await connection.fetch("""

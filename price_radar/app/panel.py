@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
@@ -19,20 +19,24 @@ from .accounts.store import AccountStore
 from .clock import Clock
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
+from .listex import Listex, ListexUnavailable
 from .local_cart import LocalCart
 from .matching import Matching
 from .media import ImageCache
 from .needs import NeedQuery
 from .package_panel import add_package_routes
-from .payloads import offer_payload, personalize_payload
+from .payloads import json_fields, offer_payload, personalize_payload
 from .plan_inputs import prepare_plan_inputs
 from .plan_view import read_plan
 from .planning import PlanCriteria
 from .product_comparison import compare_panel_product
+from .product_discounts import store_locations
+from .product_external_reviews import review_variant, verified_review_gtin
 from .product_history import panel_product_history
 from .product_panel import known_products, saved_products
 from .product_photos import ProductPhotos
 from .product_search import ProductSearch
+from .providers.base import Store
 from .recipe_calculator import RecipeCalculator
 from .recipe_inputs import RecipeNeed
 from .recipe_library import RecipeLibraryError
@@ -87,7 +91,7 @@ def create_panel(
     recipe_search: RecipeSearch | None = None, matching: Matching | None = None,
     recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
     recipe_policies: RecipePolicies | None = None, discovery: Discovery | None = None, clock: Clock | None = None,
-    images: ImageCache | None = None,
+    images: ImageCache | None = None, listex: Listex | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
@@ -301,6 +305,28 @@ def create_panel(
         except InvalidSettings as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
 
+    def product_scope(data, registry, extra: set[str]) -> tuple[str, str, str]:
+        required = {"chain", "store_id", "product_key"} | extra
+        if len(data) != len(required) or data.keys() != required or any(
+            not isinstance(value, str) or not 1 <= len(value) <= 256 or not value.isprintable()
+            for value in data.values()
+        ):
+            raise InvalidSettings("invalid_product")
+        chain, store_id, key = data["chain"], data["store_id"], data["product_key"]
+        if chain not in registry or not key.startswith(f"{chain}:"):
+            raise InvalidSettings("invalid_product")
+        return chain, store_id, key
+
+    async def selected_product_stores(current_discovery: Discovery) -> list[Store]:
+        await require_products_enabled(current_discovery)
+        return await current_discovery.selected_stores(refresh=False)
+
+    def product_source(stores: Sequence[Store], chain: str, store_id: str) -> Store:
+        source = next((store for store in stores if (store.chain, store.store_id) == (chain, store_id)), None)
+        if source is None:
+            raise InvalidSettings("selection_changed", status=409)
+        return source
+
     async def product_detail_data(request: web.Request) -> web.Response:
         check_product_ingress(request)
         compare = request.method == "POST"
@@ -308,39 +334,59 @@ def create_panel(
             raise web.HTTPServiceUnavailable()
         try:
             data = await json_object(request, "Некоректний запит деталей товару") if compare else request.query
-            required = {"chain", "store_id", "product_key"}
-            if not compare:
-                required.add("days")
-            if len(data) != len(required) or data.keys() != required or any(
-                not isinstance(value, str) or not 1 <= len(value) <= 256 or not value.isprintable()
-                for value in data.values()
-            ):
-                raise InvalidSettings("invalid_product")
-            chain, store_id, key = data["chain"], data["store_id"], data["product_key"]
-            if chain not in discovery.registry or not key.startswith(f"{chain}:"):
-                raise InvalidSettings("invalid_product")
+            chain, store_id, key = product_scope(data, discovery.registry, set() if compare else {"days"})
             if not compare and data["days"] not in {"14", "30", "90"}:
                 raise InvalidSettings("invalid_period")
-
-            async def selected():
-                await require_products_enabled(discovery)
-                return await discovery.selected_stores(refresh=False)
-
-            before = await selected()
-            source = next((store for store in before if (store.chain, store.store_id) == (chain, store_id)), None)
-            if source is None:
-                raise InvalidSettings("selection_changed", status=409)
+            before = await selected_product_stores(discovery)
+            source = product_source(before, chain, store_id)
             identity = await database.product_identity(key)
             if identity is None or identity[0] != chain:
                 raise InvalidSettings("invalid_product", status=404)
             result = (await compare_panel_product(matching, clock, before, source, key) if compare else
                       await panel_product_history(database, discovery, clock, source, key, int(data["days"])))
-            after = await selected()
+            after = await selected_product_stores(discovery)
             if (compare and before != after) or (not compare and source not in after):
                 raise InvalidSettings("selection_changed", status=409)
             return web.json_response(result)
         except InvalidSettings as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
+
+    async def product_reviews(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        if discovery is None or clock is None or listex is None:
+            raise web.HTTPServiceUnavailable()
+        headers = {"Cache-Control": "no-store"}
+        try:
+            if request.query:
+                raise InvalidSettings("invalid_product")
+            data = await json_object(request, "Некоректний запит оцінки товару", loads=_load_unique_json)
+            extra = {"group_key"} | ({"search_token"} if "search_token" in data else set())
+            chain, store_id, key = product_scope(data, discovery.registry, extra)
+            group, token = review_variant(data)
+
+            before = await selected_product_stores(discovery)
+            source = product_source(before, chain, store_id)
+            gtin = await verified_review_gtin(database, clock, product_search, store_locations(discovery, before),
+                                              source, key, group, token)
+            aggregate = await listex.lookup(gtin)
+            observed_at = clock.now()
+            after = await selected_product_stores(discovery)
+            if source not in after:
+                raise InvalidSettings("selection_changed", status=409)
+            current = await verified_review_gtin(database, clock, product_search, store_locations(discovery, after),
+                                                 source, key, group, token)
+            if current != gtin:
+                raise InvalidSettings("invalid_product", status=404)
+            review = None if aggregate is None else json_fields({
+                "source": "Listex", "mean": aggregate.mean, "count": aggregate.count, "observed_at": observed_at,
+            })
+            return web.json_response({"review": review}, headers=headers)
+        except web.HTTPBadRequest:
+            return web.json_response({"error": "invalid_product"}, status=400, headers=headers)
+        except InvalidSettings as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status, headers=headers)
+        except ListexUnavailable:
+            return web.json_response({"error": "reviews_unavailable"}, status=503, headers=headers)
 
     async def product_photo(request: web.Request) -> web.Response:
         check_product_ingress(request)
@@ -725,6 +771,7 @@ def create_panel(
         web.post(f"{_PRODUCTS_PATH}/search/refresh", partial(products_search, refresh=True)),
         web.get(f"{_PRODUCTS_PATH}/history", product_detail_data),
         web.post(f"{_PRODUCTS_PATH}/compare", product_detail_data),
+        web.post(f"{_PRODUCTS_PATH}/reviews", product_reviews),
         web.get(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.post(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.delete(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),

@@ -49,6 +49,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   let retryQuery;
   let releasePhoto;
   let releaseDetails;
+  let reviewRequest;
+  const externalReviews = new Map();
   let releaseBookmark;
   let releaseWatch;
   let firstPage;
@@ -973,6 +975,58 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     return line;
   }
 
+  function externalRating(offer) {
+    const section = document.createElement("section");
+    const button = document.createElement("button");
+    button.id = "product-listex";
+    button.type = "button";
+    button.textContent = "Перевірити рейтинг у Listex";
+    const message = document.createElement("div");
+    message.className = "product-meta";
+    message.textContent = "До Listex буде надіслано лише штрихкод товару.";
+    message.setAttribute("role", "status");
+    const { chain, store_id, product_key, group_key } = offer;
+    const current = externalReviews.get(group_key);
+    if (current) message.replaceChildren(reviewLine(current));
+    section.append(button, message);
+    button.addEventListener("click", async () => {
+      if (reviewRequest) return;
+      const controller = new AbortController();
+      reviewRequest = controller;
+      button.setAttribute("aria-busy", "true");
+      message.textContent = "Перевіряємо штрихкод у Listex…";
+      try {
+        const response = await fetch(new URL("products/reviews", document.baseURI), {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chain, store_id, product_key, group_key, search_token: searched?.refreshToken }),
+          signal: controller.signal, cache: "no-store",
+        });
+        if (controller.signal.aborted) return;
+        if (response.status === 404 || response.status === 409) {
+          message.textContent = "Не вдалося підтвердити товар. Оновіть пропозиції.";
+          return;
+        }
+        if (!response.ok) throw new Error();
+        const { review } = await response.json();
+        if (controller.signal.aborted) return;
+        if (review) {
+          externalReviews.set(group_key, review);
+          message.replaceChildren(reviewLine(review));
+        } else {
+          externalReviews.delete(group_key);
+          message.textContent = "У Listex немає підтвердженої оцінки за цим штрихкодом.";
+        }
+        renderCards();
+      } catch {
+        if (!controller.signal.aborted) message.textContent = "Listex недоступний. Спробуйте пізніше.";
+      } finally {
+        if (reviewRequest === controller) reviewRequest = undefined;
+        button.removeAttribute("aria-busy");
+      }
+    });
+    return section;
+  }
+
   function variantCard(offers, grouped) {
     const variant = document.createElement("article");
     variant.className = "product-variant";
@@ -984,6 +1038,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       if (photos.checked) observer.observe(variant);
     }
     const reviews = new Map();
+    const external = externalReviews.get(lead.group_key);
+    if (external) reviews.set(external.source, external);
     for (const { offer } of offers) {
       const review = offer.review;
       if (review && (!reviews.has(review.source) || review.observed_at > reviews.get(review.source).observed_at)) {
@@ -1079,6 +1135,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     rows.get(activeDetail)?.button.removeAttribute("aria-current");
     releasePhoto?.();
     releasePhoto = undefined;
+    reviewRequest?.abort();
+    reviewRequest = undefined;
     releaseDetails?.();
     releaseDetails = undefined;
     releaseBookmark?.();
@@ -1101,6 +1159,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     if (row) {
       if (row.offer.photo_token) detailContent.prepend(photoControl(row.offer, row));
       if (row.offer.review) detailContent.append(reviewLine(row.offer.review));
+      if (row.offer.group_key.startsWith("gtin:")) detailContent.append(externalRating(row.offer));
       const bookmark = bookmarkControl(row.offer.product_key);
       detailContent.append(bookmark.group);
       releaseBookmark = bookmark.release;
@@ -1421,6 +1480,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
 
   function disable() {
     clear();
+    externalReviews.clear();
     setSource(null);
     filters.hidden = true;
     retryQuery = undefined;

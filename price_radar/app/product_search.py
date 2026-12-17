@@ -21,7 +21,8 @@ from .product_discounts import (
     store_locations,
     store_row,
 )
-from .providers.base import Offer
+from .product_groups import product_group_fields
+from .providers.base import Offer, Store
 from .settings import PRODUCTS_ENABLED, InvalidSettings
 
 _SNAPSHOT_LIMIT = 32
@@ -118,6 +119,38 @@ class ProductSearch:
         if unit is None or not offer.seen_at <= now < expires_at:
             return None
         return CartSearchEvidence(offer.title, unit, offer.seen_at, expires_at)
+
+    def review_offer(
+        self, token: str, selection: Locations, source: Store, key: str, group: str, now: datetime,
+    ) -> Offer | None:
+        self._prune(now)
+        snapshot = self._snapshots.get(token)
+        if snapshot is None or snapshot.selection != selection:
+            return None
+
+        def matching(snapshot: _SearchSnapshot):
+            return (offer for offer in snapshot.offers
+                    if (offer.chain, offer.store_id, offer.product_key) == (source.chain, source.store_id, key))
+
+        def eligible(offer: Offer) -> bool:
+            return (offer.stock in ("in_stock", "running_out") and offer.seen_at <= now < price_valid_until(offer)
+                    and product_group_fields(offer)["group_key"] == group)
+
+        matches = matching(snapshot)
+        offer = next(matches, None)
+        if offer is None or next(matches, None) is not None or not eligible(offer):
+            return None
+        # Новіший результат може замінити або відкликати поточний варіант цього SKU.
+        for current in reversed(self._snapshots.values()):
+            if current is snapshot:
+                break
+            if current.selection != selection:
+                continue
+            matches = matching(current)
+            newer = next(matches, None)
+            if newer is not None and newer.seen_at >= offer.seen_at:
+                return newer if next(matches, None) is None and eligible(newer) else None
+        return offer
 
     async def refresh(self, body: dict) -> dict:
         token = body.get("token")

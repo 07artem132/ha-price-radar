@@ -16,6 +16,7 @@ from aiohttp.test_utils import TestServer
 
 from price_radar.app.browser import AbHost, BrowserCallError
 from price_radar.app.http import HttpResponse
+from price_radar.app.listex import Listex
 from price_radar.app.matching import SEARCH_LIMIT
 from price_radar.app.panel import create_panel
 from price_radar.app.planning import PlanCriteria, PlanInputs, plan
@@ -23,10 +24,11 @@ from price_radar.app.providers.base import Offer
 from price_radar.app.quantity_offers import PublicQuantityOffer, QuantityTerm
 from price_radar.app.recipe_search import SHUBA, RecipeSearchSettings
 from price_radar.app.server import (
-    ACCOUNTS, DATABASE, DISCOVERY, IMAGES, LOGIN_MANAGER, MATCHING, RECIPE_POLICIES, RECIPE_SEARCH, SCHEDULER,
+    ACCOUNTS, DATABASE, DISCOVERY, HTTP, IMAGES, LOGIN_MANAGER, MATCHING, RECIPE_POLICIES, RECIPE_SEARCH, SCHEDULER,
 )
 
 import test_silpo as silpo
+from test_listex import listex_responses
 from test_media import IMAGE, png
 from test_product_panel_photos import SOURCE as METRO_IMAGE
 from test_plan_api import set_quantity_explanations
@@ -272,7 +274,8 @@ async def open_panel(open_client, clock, abkit_host, tmp_path):
             await app[DATABASE].wait_ready()
         panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], app[DATABASE], allowed_peer="127.0.0.1",
                              recipe_search=app[RECIPE_SEARCH], recipe_policies=app[RECIPE_POLICIES],
-                             matching=app[MATCHING], discovery=app[DISCOVERY], clock=clock, images=app[IMAGES])
+                             matching=app[MATCHING], discovery=app[DISCOVERY], clock=clock, images=app[IMAGES],
+                             listex=Listex(app[HTTP], clock))
         ingress = Ingress()
         if hold_products:
             ingress.hold_products = asyncio.Event()
@@ -1079,6 +1082,41 @@ async def test_brand_cards_keep_each_store_price_and_fetch_visible_photo_on_requ
             const text = document.querySelector('#product-list').innerText;
             return text.includes('43,00') && !text.includes('49,00') && !text.includes('Долина');
         }""")
+
+
+async def test_listex_rating_only_after_click_and_only_for_that_pack(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    catalog.responses.update(listex_responses())
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        stores = await select_search_stores(api, clock, catalog, ["metro"])
+        now = clock.now()
+        title = "Молоко Ферма пастеризоване 2,5% 840 г"
+        milk = replace(local_offer(stores["metro"], "4820272180196", title, now, price=57),
+                       brand="Ферма", ean="4820272180196", size_value=Decimal(840), size_unit="g")
+        other = replace(milk, product_id="other", title=title.replace("840", "900"),
+                        size_value=Decimal(900), ean=None)
+        for offer in (milk, other):
+            await api.app[DATABASE].record_observation(offer, now)
+        await open_products(page, ingress, 2)
+        await page.click("#product-list button", title)
+        await page.shown("#product-listex")
+        assert not any("listex.info" in url for _, url in catalog.transport.requests)
+        await page.click("#product-listex")
+        await drive(clock, page.until("""document.querySelector('#product-details .product-rating')
+            ?.innerText.includes('5,0 / 5 · Голосів: 1 · Listex')""", timeout=10))
+        await page.click("#product-back")
+        await page.focused("#product-list button")
+        assert await page.js("""title => {
+            const cards = [...document.querySelectorAll('.product-variant')];
+            return cards.length === 2 && cards.every(card =>
+                card.innerText.includes('Listex') === card.innerText.includes(title));
+        }""", title)
+        await page.js("() => document.querySelector('#product-list').scrollIntoView({block: 'center'})")
+        await page.capture("listex", 320, 720, slice_="cards")
+        await page.click("#product-list button", other.title)
+        await page.focused("#product-detail-heading")
+        assert not await page.js("() => document.querySelector('#product-details').innerText.includes('Listex')")
+        assert ingress.requests.count(("POST", "/products/reviews")) == 1
 
 
 async def test_local_filters_find_later_rows_and_restore_selected_view(open_panel, postgres_dsn, clock):
