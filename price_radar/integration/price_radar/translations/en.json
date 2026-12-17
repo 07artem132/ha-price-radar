@@ -129,7 +129,8 @@
         "title": "Price Radar settings",
         "menu_options": {"scanning": "Scanning", "discounts": "Discount analysis", "pickup_plan": "Pickup plan",
                          "notifications": "Notifications", "retention": "Retention", "account_settings": "Accounts",
-                         "recipes": "Recipes", "products_enabled": "Products panel", "reset_settings": "Reset to defaults",
+                         "recipes": "Recipes", "products_enabled": "Products panel", "price_targets_enabled": "Price targets",
+                         "reset_settings": "Reset to defaults",
                          "settings_back": "Back to the main menu"}
       },
       "recipes": {
@@ -142,6 +143,11 @@
           "recipe_pantry_enabled": "Use pantry", "recipe_sensor": "Home Assistant recipe sensor",
           "recipe_panel": "Sites, pantry defaults, and conversions", "settings": "Back to settings"
         }
+      },
+      "price_targets_enabled": {
+        "title": "Price targets",
+        "description": "Current value: {current} ({source}). Turning this off stops evaluation and notifications without deleting targets.",
+        "data": {"price_targets_enabled": "Evaluate price targets", "inherit": "Inherit the add-on value"}
       },
       "products_enabled": {
         "title": "Products panel",

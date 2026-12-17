@@ -17,7 +17,7 @@ from price_radar.app.server import (
     ACCOUNTS, DATABASE, DISCOVERY, LOGIN_MANAGER, MATCHING, RECIPE_POLICIES, RECIPE_SEARCH, SCHEDULER,
 )
 
-from test_price_collection import METRO, Catalogue, request
+from test_price_collection import METRO, Catalogue, request, wait_for_scan
 from test_providers import ROOT, replay_json
 from test_recipe_search import NOT_FOUND, QUERY, RESULTS, ROBOTS, SEARCH
 from test_silpo_account import serve_silpo
@@ -230,6 +230,68 @@ async def collect(api, clock, catalog, *, count=1):
     assert await request(api, "POST", "/api/scan") == {"started": True}
     await finish_scan()
     return store, {item["title"] for item in items}
+
+
+async def test_price_target_forms_preserve_draft_and_switch_live(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=390) as (api, ingress, page):
+        await catalog.settings(api)
+        last = await wait_for_scan(api, clock=clock, timeout=15)
+        watch = await catalog.watch(api, clock)
+        await page.call("goto", url=str(ingress.url))
+        await page.until("location.hash === '#products'")
+        await page.click("#show-more")
+        await page.shown("#show-targets")
+        await page.click("#show-targets")
+        await page.shown("#target-section")
+        await page.focused("#target-title")
+        await page.until("!document.querySelector('#targets-switch').disabled")
+        await page.click("#targets-switch")
+        await page.until("document.querySelector('#targets-switch').getAttribute('aria-checked') === 'true'")
+
+        async def enter(selector, text):
+            await page.click(selector)
+            await page.call("input", events=[{"type": "text", "text": text}])
+
+        async def name_and_limit(name, limit):
+            await enter("#targets-editor input[name=name]", name)
+            await enter("#targets-editor input[name=threshold]", limit)
+            await page.click("#targets-stores input[type=checkbox]")
+
+        await page.click("#targets-new")
+        await name_and_limit("Межа за кілограм", "700")
+        await page.click("#targets-items select[data-watch]")
+        await page.key("ArrowDown")
+        await page.key("Enter")
+        await page.click("#targets-editor button[type=submit]")
+        await page.until("document.querySelector('#targets-list').innerText.includes('Неповно · Межа 700,00 ₴ за кг')")
+        catalog.offer(METRO, price=160000, weight=2500)
+        clock.advance(timedelta(seconds=5))
+        await request(api, "POST", "/api/scan")
+        await wait_for_scan(api, last, clock=clock, timeout=15)
+        await page.click("#targets-reload")
+        await page.until("document.querySelector('#targets-list').innerText.includes('початкову ціну зафіксовано')")
+        candidates = await request(api, "GET", "/api/price-targets", params={"projection": "candidates"})
+        assert not candidates["candidates"]
+
+        plan = await drive(clock, request(api, "POST", "/api/plan", json={"items": [
+            {"product_key": watch["product_key"], "unit": "kg", "amount": 0.375},
+        ]}))
+        url = ingress.url.with_query(tab="targets", plan_id=plan["plan_id"])
+        await page.call("goto", url=str(url))
+        await page.until("location.hash === '#targets' && location.search.includes('plan_id=')")
+        draft_status = await page.until("document.querySelector('#targets-status').textContent")
+        assert draft_status.startswith("Чернетку завантажено"), (draft_status, ingress.responses[-6:])
+        await page.shown("#targets-confirm-import")
+        assert await page.js("() => document.querySelector('#targets-items input').value") == "0.375"
+        await name_and_limit("Фіксований список", "600")
+        await page.click("#targets-editor button[type=submit]")
+        await page.until("document.querySelector('#targets-editor-status').textContent.includes('Підтвердьте')")
+        await page.click("#targets-confirm-import input")
+        await page.click("#targets-editor button[type=submit]")
+        await page.until("document.querySelector('#targets-list').innerText.includes('Межа 600,00 ₴ за список')")
+        await page.click("#targets-switch")
+        await page.until("document.querySelector('#targets-list').innerText.match(/Вимкнено · Межа/g)?.length === 2")
 
 
 async def open_products(page, ingress, count):

@@ -588,7 +588,9 @@ async def _create_plan(request: web.Request) -> web.Response:
     payload = plan(inputs, criteria)
     plan_id = uuid4()
     payload["plan_id"] = str(plan_id)
-    await database.save_plan(plan_id, payload, clock.now())
+    original = [{"label": item.query or item.product_key, "product_key": item.product_key,
+                 "unit": item.unit, "amount": format(item.amount, "f")} for item in items]
+    await database.save_plan(plan_id, {**payload, "_target_inputs": original}, clock.now())
     await request.app[CART].add_plan_states(payload)
     return web.json_response(payload)
 

@@ -32,6 +32,7 @@ from .recipe_pantry import RecipePantry
 from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError, RecipeSearchSettings
 from .recipe_settings import RecipePolicies
 from .settings import InvalidSettings
+from .target_panel import add_target_routes
 
 PANEL_PORT = 8099
 INGRESS_PEER = "172.30.32.2"
@@ -88,6 +89,9 @@ def create_panel(
 
     async def products_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "products.js")
+
+    async def targets_javascript(_: web.Request) -> web.FileResponse:
+        return web.FileResponse(_UI / "targets.js")
 
     async def products(request: web.Request) -> web.Response:
         if not _PREFIX.fullmatch(request.headers.get("X-Ingress-Path", "")):
@@ -474,6 +478,7 @@ def create_panel(
         web.get("/panel.js", javascript),
         web.get("/packages.js", package_javascript),
         web.get("/products.js", products_javascript),
+        web.get("/targets.js", targets_javascript),
         web.get(_PRODUCTS_PATH, products),
         web.get(_RECIPES_PATH, recipes),
         web.get(f"{_RECIPES_PATH}/settings", configure_recipes),
@@ -499,4 +504,6 @@ def create_panel(
         web.get("/api/accounts/{chain}/login", login, allow_head=False),
     ])
     add_package_routes(app, database)
+    if discovery is not None and clock is not None:
+        add_target_routes(app, database, discovery, clock)
     return app
