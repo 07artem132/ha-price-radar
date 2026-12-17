@@ -104,6 +104,20 @@
       grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
     }
     .product-family > h3 { grid-column: 1 / -1; margin: .5rem 0 0; font-size: 1.1rem; }
+    .product-family > .product-priority-context { grid-column: 1 / -1; margin: 0; color: var(--muted); }
+    #product-priorities, #product-personal {
+      margin-block: .65rem; padding: .6rem .85rem; min-width: 0;
+      border: 1px solid var(--line); border-radius: .75rem;
+    }
+    #product-priorities summary, #product-personal summary { cursor: pointer; font-weight: 650; }
+    #product-priorities fieldset { min-inline-size: 0; margin: .5rem 0; }
+    #product-priorities label, #product-personal label { display: grid; gap: .2rem; margin-block: .5rem; }
+    #product-weights label { display: flex; justify-content: space-between; gap: .5rem; }
+    #product-priorities input[type="range"] { width: 100%; margin: 0; accent-color: var(--green); }
+    #product-personal textarea {
+      box-sizing: border-box; width: 100%; resize: vertical; font: inherit; color: inherit; background: var(--surface);
+    }
+    .product-priority-evidence { padding-inline-start: 1rem; margin-block: .3rem; font-size: .85rem; }
     .product-variant {
       min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: .9rem;
     }
@@ -267,6 +281,7 @@
     .plan-conditions { margin-block: .4rem; }
   </style>
   <script src="packages.js" defer></script>
+  <script src="product-priorities.js" defer></script>
   <script src="products.js" defer></script>
   <script src="cart.js" defer></script>
   <script src="targets.js" defer></script>
@@ -335,6 +350,28 @@
               </div>
             </div>
           </div>
+          <details id="product-priorities" hidden>
+            <summary>Мої пріоритети</summary>
+            <label>Порядок товарів
+              <select id="product-order">
+                <option value="default">Звичайний</option>
+                <option value="priorities">За моїми пріоритетами</option>
+              </select>
+            </label>
+            <fieldset id="product-weights" hidden>
+              <legend>Ваги критеріїв (0 — не враховувати)</legend>
+              <label for="priority-price">Ціна: <output for="priority-price">25</output></label>
+              <input id="priority-price" type="range" min="0" max="100" value="25">
+              <label for="priority-composition">Моя оцінка складу з етикетки: <output for="priority-composition">25</output></label>
+              <input id="priority-composition" type="range" min="0" max="100" value="25">
+              <label for="priority-public">Публічна оцінка: <output for="priority-public">25</output></label>
+              <input id="priority-public" type="range" min="0" max="100" value="25">
+              <label for="priority-experience">Власний досвід: <output for="priority-experience">25</output></label>
+              <input id="priority-experience" type="range" min="0" max="100" value="25">
+            </fieldset>
+            <p class="product-meta">Порівнюємо лише завантажені варіанти одного типу й фасування. Ваги й записи належать профілю браузера, не акаунту Home Assistant. На спільному пристрої використовуйте окремі профілі браузера.</p>
+            <p id="product-priority-status" class="product-meta" role="status"></p>
+          </details>
           <p id="product-status" role="status"></p>
           <p id="product-warning"></p>
           <ul id="product-stores" aria-label="Вибрані магазини"></ul>

@@ -63,6 +63,118 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   const bookmarkWrites = new Set();
   const productWatchWrites = new Set();
 
+  const priorityPanel = byId("product-priorities");
+  const priorityOrder = byId("product-order");
+  const priorityFields = byId("product-weights");
+  const priorityStatus = byId("product-priority-status");
+  const { criteria } = productPriorities;
+  const priorityLabels = {
+    price: ["Ціна", "Немає спільної підтвердженої ціни за одиницю"],
+    composition: ["Моя оцінка складу з етикетки", "Немає вашої оцінки складу з етикетки"],
+    public: ["Публічна оцінка", "Немає публічної оцінки з кількістю голосів"],
+    experience: ["Власний досвід", "Немає вашої оцінки досвіду"],
+  };
+  const weightInputs = criteria.map(id => byId(`priority-${id}`));
+  const weightOutputs = criteria.map(id => priorityFields.querySelector(`output[for="priority-${id}"]`));
+  const priorities = productPriorities.storage(() => localStorage, new URL(document.baseURI).pathname);
+  const scoreFormat = new Intl.NumberFormat("uk-UA", { maximumFractionDigits: 1 });
+  let enabledCriteria = [];
+  let profileSaveFailed = false;
+
+  const storedProfile = priorities.profile();
+  priorityOrder.value = storedProfile.order;
+  for (const [i, input] of weightInputs.entries()) input.value = storedProfile.weights[criteria[i]];
+
+  function setPriorityControls() {
+    priorityFields.hidden = priorityOrder.value !== "priorities";
+    enabledCriteria = [];
+    for (const [i, input] of weightInputs.entries()) {
+      weightOutputs[i].value = input.value;
+      if (!priorityFields.hidden && input.valueAsNumber > 0) {
+        enabledCriteria.push({ id: criteria[i], weight: input.valueAsNumber });
+      }
+    }
+    const empty = !priorityFields.hidden && !enabledCriteria.length;
+    priorityStatus.textContent = [
+      empty ? "Усі ваги дорівнюють нулю. Показано звичайний порядок." : "",
+      profileSaveFailed ? "Браузер не дозволив зберегти налаштування. Вони діють лише до закриття сторінки." : "",
+    ].filter(Boolean).join(" ");
+  }
+
+  function updatePriorities() {
+    profileSaveFailed = !priorities.saveProfile({
+      order: priorityOrder.value,
+      weights: Object.fromEntries(criteria.map((id, i) => [id, weightInputs[i].valueAsNumber])),
+    });
+    setPriorityControls();
+    renderCards();
+  }
+
+  setPriorityControls();
+  priorityOrder.addEventListener("change", updatePriorities);
+  priorityFields.addEventListener("input", updatePriorities);
+
+  function personalControl({ group_key }) {
+    const entry = priorities.entry(group_key);
+    const section = document.createElement("details");
+    section.id = "product-personal";
+    const label = document.createElement("summary");
+    label.textContent = "Мій досвід і склад";
+    const form = document.createElement("form");
+    function field(control, id, title) {
+      const label = document.createElement("label");
+      control.id = id;
+      label.append(title, control);
+      form.append(label);
+      return control;
+    }
+    function scale(id, title, value) {
+      const select = field(document.createElement("select"), id, title);
+      select.add(new Option("Без оцінки", ""));
+      for (let i = 1; i <= 5; i++) select.add(new Option(`${i} / 5`, i));
+      select.value = value ?? "";
+      return select;
+    }
+    const experience = scale("product-experience", "Власний досвід", entry?.experience);
+    const ingredients = field(document.createElement("textarea"), "product-ingredients", "Склад з етикетки");
+    ingredients.rows = 3;
+    ingredients.maxLength = 1000;
+    ingredients.value = entry?.ingredients ?? "";
+    const composition = scale("product-composition", "Оцінка складу з етикетки", entry?.composition);
+    const save = document.createElement("button");
+    save.type = "submit";
+    save.id = "product-save-personal";
+    save.textContent = "Зберегти мій запис";
+    const message = paragraph("");
+    message.id = "product-personal-status";
+    message.setAttribute("role", "status");
+    form.append(save, message);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const record = {
+        experience: Number(experience.value) || null,
+        ingredients: ingredients.value.trim(),
+        composition: Number(composition.value) || null,
+      };
+      if (record.composition != null && !record.ingredients) {
+        message.textContent = "Запишіть склад з етикетки, щоб зберегти його оцінку.";
+        ingredients.focus();
+        return;
+      }
+      const value = record.experience || record.ingredients ? record : null;
+      if (!priorities.saveEntry(group_key, value)) {
+        message.textContent = "Не вдалося зберегти запис у цьому браузері.";
+        return;
+      }
+      message.textContent = "Збережено лише в цьому браузері.";
+      if (enabledCriteria.length) renderCards();
+    });
+    section.append(label, paragraph(
+      "Оцініть саме цей варіант. Власний досвід — після використання; склад — за вашими уподобаннями, не висновок про безпечність. Запишіть лише дані з етикетки, без особистих даних.",
+    ), form);
+    return section;
+  }
+
   function key(offer) {
     return JSON.stringify([offer.chain, offer.store_id, offer.product_key]);
   }
@@ -1027,7 +1139,59 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     return section;
   }
 
-  function variantCard(offers, grouped) {
+  function variantReviews(offers) {
+    const reviews = new Map();
+    const external = externalReviews.get(offers[0].offer.group_key);
+    if (external) reviews.set(external.source, external);
+    for (const { offer: { review } } of offers) {
+      if (review && (!reviews.has(review.source) || review.observed_at > reviews.get(review.source).observed_at)) {
+        reviews.set(review.source, review);
+      }
+    }
+    return reviews;
+  }
+
+  function priorityPrices(offers, now) {
+    const prices = [];
+    for (const { offer } of offers) {
+      const amount = Number(offer.unit_price);
+      if (Number.isFinite(amount) && amount > 0 && ["kg", "l", "pcs"].includes(offer.unit_price_unit) &&
+          ["in_stock", "running_out"].includes(offer.stock) &&
+          Date.parse(offer.seen_at) <= now && now < liveUntil(offer)) {
+        prices.push({ amount, unit: offer.unit_price_unit, store: offer.store_name });
+      }
+    }
+    return prices;
+  }
+
+  function priorityFact(id, value) {
+    if (id === "price") return `${currency.format(value.amount)} / ${units[value.unit]} · ${value.store}`;
+    if (id === "public") return `${rating.format(value.mean)}/5 · ${quantity.format(value.count)} голосів · ${value.source}`;
+    return `${value}/5`;
+  }
+
+  function priorityExplanation(candidate, ranking) {
+    const evidence = document.createElement("ul");
+    evidence.className = "product-priority-evidence";
+    for (const { id, weight } of enabledCriteria) {
+      const [label, missing] = priorityLabels[id];
+      const line = document.createElement("li");
+      const signal = candidate.signals[id];
+      if (!signal) line.textContent = missing;
+      else if (candidate.score == null || !ranking.shared.some(criterion => criterion.id === id)) {
+        line.textContent = `${label}: ${priorityFact(id, signal.value)} · Поза спільним розрахунком`;
+      } else {
+        const part = weight / ranking.total;
+        line.textContent = `${label}: ${priorityFact(id, signal.value)} · Вага ${percent.format(part)} · ${
+          scoreFormat.format(part * signal.points)} бала`;
+      }
+      evidence.append(line);
+    }
+    return [paragraph(candidate.score == null ? "Без місця в рейтингу" : `За пріоритетами: ${
+      scoreFormat.format(candidate.score)} / 100`, "product-rating"), evidence];
+  }
+
+  function variantCard({ offers, reviews, explanation }, grouped) {
     const variant = document.createElement("article");
     variant.className = "product-variant";
     const lead = offers[0].offer;
@@ -1036,15 +1200,6 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     if (imageRow) {
       imageRow.thumbnail ??= thumbnail(imageRow.offer);
       if (photos.checked) observer.observe(variant);
-    }
-    const reviews = new Map();
-    const external = externalReviews.get(lead.group_key);
-    if (external) reviews.set(external.source, external);
-    for (const { offer } of offers) {
-      const review = offer.review;
-      if (review && (!reviews.has(review.source) || review.observed_at > reviews.get(review.source).observed_at)) {
-        reviews.set(review.source, review);
-      }
     }
     for (const [index, { node, button, offer }] of offers.entries()) {
       node.replaceChildren();
@@ -1058,6 +1213,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
         }
         for (const review of reviews.values()) node.append(reviewLine(review));
         if (grouped && !reviews.size) node.append(paragraph("Немає даних про оцінки", "product-rating"));
+        if (explanation) node.append(...explanation);
       }
       const line = document.createElement("div");
       line.className = "product-store-price";
@@ -1106,19 +1262,38 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       variants.push(offers);
     }
     const cards = document.createDocumentFragment();
-    for (const variants of families.values()) {
+    const now = Date.now() + clockOffset;
+    for (const family of families.values()) {
+      let variants = family.map(offers => ({ offers, reviews: variantReviews(offers) }));
       const card = document.createElement("li");
-      const first = variants[0][0].offer;
+      const first = family[0][0].offer;
       const grouped = variants.length > 1 && !!first.family_title;
       if (grouped) {
         card.className = "product-family";
         const heading = document.createElement("h3");
         heading.textContent = first.family_title;
         card.append(heading);
+        if (enabledCriteria.length) {
+          const hasPrice = enabledCriteria.some(({ id }) => id === "price");
+          const hasPersonal = enabledCriteria.some(({ id }) => id === "experience" || id === "composition");
+          const ranking = productPriorities.rank(variants.map(({ offers, reviews }) => ({
+            prices: hasPrice ? priorityPrices(offers, now) : null,
+            reviews: reviews.values(),
+            personal: hasPersonal ? priorities.entry(offers[0].offer.group_key) : null,
+          })), enabledCriteria);
+          const notice = ranking.shared.length
+            ? `Порівняно ${ranking.known} з ${variants.length} варіантів: ${
+              ranking.shared.map(({ id }) => priorityLabels[id][0]).join(", ")}. Враховано лише спільні дані.`
+            : "Недостатньо спільних даних для рейтингу. Показано звичайний порядок.";
+          card.append(paragraph(notice, "product-priority-context"));
+          variants = ranking.ordered.map(candidate => ({
+            ...variants[candidate.index], explanation: priorityExplanation(candidate, ranking),
+          }));
+        }
       }
-      for (const offers of variants) {
-        offers.sort((a, b) => Number(a.offer.price) - Number(b.offer.price));
-        card.append(variantCard(offers, grouped));
+      for (const variant of variants) {
+        variant.offers.sort((a, b) => Number(a.offer.price) - Number(b.offer.price));
+        card.append(variantCard(variant, grouped));
       }
       cards.append(card);
     }
@@ -1160,6 +1335,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       if (row.offer.photo_token) detailContent.prepend(photoControl(row.offer, row));
       if (row.offer.review) detailContent.append(reviewLine(row.offer.review));
       if (row.offer.group_key.startsWith("gtin:")) detailContent.append(externalRating(row.offer));
+      detailContent.append(personalControl(row.offer));
       const bookmark = bookmarkControl(row.offer.product_key);
       detailContent.append(bookmark.group);
       releaseBookmark = bookmark.release;
@@ -1270,6 +1446,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     replaceOptions(chain, selectedChains);
     replaceOptions(category, new Map(data.categories.map(value => [value, value])));
     filters.hidden = selectedChains.size === 0;
+    priorityPanel.hidden = filters.hidden;
     describeFilters();
   }
 
@@ -1483,6 +1660,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     externalReviews.clear();
     setSource(null);
     filters.hidden = true;
+    priorityPanel.hidden = true;
     retryQuery = undefined;
     query.value = "";
     setEnabled(false);
