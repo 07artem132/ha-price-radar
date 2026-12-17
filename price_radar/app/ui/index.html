@@ -490,6 +490,15 @@
         <p id="recipes-status" role="status"></p>
         <ul id="recipes-list"></ul>
         <button id="recipes-retry" type="button" hidden>Спробувати ще раз</button>
+        <section aria-labelledby="recipe-suggestions-title">
+          <h4 id="recipe-suggestions-title">Що приготувати дешево</h4>
+          <button id="recipe-suggestions-refresh" type="button">Оновити поради</button>
+          <label id="recipe-seasonal-option" hidden>
+            <input id="recipe-seasonal" type="checkbox"> Лише із сезонною знахідкою
+          </label>
+          <p id="recipe-suggestions-status" role="status"></p>
+          <ol id="recipe-suggestions-list"></ol>
+        </section>
         <div id="recipe-library-tools" class="recipe-tools" role="group" aria-label="Спільна калькуляція рецептів">
           <span id="recipe-selection-count" role="status">Вибрано рецептів: 0</span>
           <button id="recipe-combine" type="button" aria-controls="recipe-shared" disabled>Об’єднати</button>

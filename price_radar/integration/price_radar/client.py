@@ -118,6 +118,34 @@ class AddonClient:
             raise AddonError("invalid_price_targets")
         return [PriceTargetCandidate.from_payload(row) for row in data["candidates"]] if data["enabled"] else []
 
+    async def async_recipe_suggestions(self, *, servings: int | None = None, limit: int | None = None) -> dict:
+        params = {}
+        for key, value, maximum in (("servings", servings, 24), ("limit", limit, 10)):
+            if value is not None:
+                if type(value) is not int or not 1 <= value <= maximum:
+                    raise ValueError(f"invalid_{key}")
+                params[key] = str(value)
+        data = await self._request("GET", "/api/recipes/suggestions", params=params, timeout=3)
+        if not (isinstance(data, dict) and isinstance(data.get("suggestions"), list)
+                and (data.get("reason") is None or isinstance(data["reason"], str))
+                and type(data.get("truncated")) is bool):
+            raise AddonError("invalid_recipe_suggestions")
+        return data
+
+    async def async_recipe_suggestion_summary(self) -> dict:
+        data = await self._request("GET", "/api/recipes/suggestions", params={"summary": "true"}, timeout=3)
+        if isinstance(data, dict) and data.keys() == {"minimum_uah", "expires_at"}:
+            amount, expiry = data["minimum_uah"], data["expires_at"]
+            if amount is None and expiry is None:
+                return data
+            if type(amount) in (float, int) and 0 <= amount < float("inf") and isinstance(expiry, str):
+                try:
+                    if datetime.fromisoformat(expiry).utcoffset() is not None:
+                        return data
+                except ValueError:
+                    pass
+        raise AddonError("invalid_recipe_suggestion_summary")
+
     async def async_chains(self) -> list[dict]:
         return await self._request("GET", "/api/chains")
 

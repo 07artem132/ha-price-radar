@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 from aiohttp import web
@@ -19,6 +20,7 @@ from test_recipe_import import CONFIRM, PAGE, ROBOTS, URL, page as recipe_page, 
 from test_recipe_inputs import card, listing
 from test_recipe_pantry import change, configure, line
 from test_recipe_search import NOT_FOUND
+from test_recipe_suggestions import product, publish
 from test_store_discovery import CENTER, body, drive
 
 pytestmark = pytest.mark.browser
@@ -63,7 +65,7 @@ class RecipeIngress(Ingress):
 @pytest.fixture
 async def open_recipes(open_client, postgres_dsn, clock, abkit_host, tmp_path):
     @asynccontextmanager
-    async def open_():
+    async def open_(*, deals=False):
         _, _, routes, stock = atb.replay(clock)
         routes.update({
             ROBOTS: NOT_FOUND,
@@ -94,6 +96,9 @@ async def open_recipes(open_client, postgres_dsn, clock, abkit_host, tmp_path):
             for url in (URL, second_url):
                 preview = await drive(clock, import_preview(panel_client, clock, transport, url))
                 rows.append(await body(panel_client, "POST", CONFIRM, status=201, json=selection(preview)))
+            if deals:
+                offer = product(clock, "97606", "Борошно 500 г", expiry=clock.now() + timedelta(minutes=2))
+                await publish(app[DATABASE], clock, [(offer, "good")])
             async with asyncio.timeout(50):
                 host = await AbHost.start(abkit_host, tmp_path / "recipe-calculation-browser")
                 try:
@@ -112,6 +117,20 @@ async def open_recipes(open_client, postgres_dsn, clock, abkit_host, tmp_path):
                     await host.close()
 
     return open_
+
+
+async def test_recipe_suggestions_show_only_current_deal_badge(open_recipes, clock):
+    async with open_recipes(deals=True) as (page, _, _, replay, _):
+        await page.until("document.querySelectorAll('#recipe-suggestions-list > li').length === 1")
+        assert await page.js("() => document.querySelectorAll('#recipes-list strong:not([hidden])').length") == 1
+        assert await page.js("() => document.querySelector('#recipe-suggestions-list a').href.includes('id=43')")
+        assert await page.js("() => document.querySelector('#recipe-suggestions-list').textContent.includes('Використано')")
+        before = replay.requests[:]
+        clock.advance(timedelta(minutes=2))
+        await page.click("#recipe-suggestions-refresh")
+        await page.until("document.querySelector('#recipe-suggestions-status').textContent.includes('підтвердженою')")
+        assert await page.js("() => document.querySelectorAll('#recipes-list strong:not([hidden])').length") == 0
+        assert replay.requests == before
 
 
 async def enter(page, selector, value):

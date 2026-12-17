@@ -424,7 +424,8 @@
         "error": "Помилка"
       }
     },
-    "bonuses": {"name": "{chain}: баланс бонусів"}
+    "bonuses": {"name": "{chain}: баланс бонусів"},
+    "recipe_minimum": {"name": "Найменший чек за порцію"}
   }},
   "services": {
     "search": {

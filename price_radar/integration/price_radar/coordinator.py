@@ -2,8 +2,8 @@
 
 import asyncio
 import logging
-from dataclasses import dataclass
-from datetime import timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -12,7 +12,8 @@ from homeassistant.util import dt as dt_util
 
 from .client import AddonClient, AddonError
 from .const import (
-    CONF_POLL_INTERVAL, CONF_TODO_ENTITY, DEFAULT_POLL_MINUTES, DEFAULT_SETTINGS, DISCOVERY_OPTIONS, NAME, PRICE_LABEL,
+    CONF_POLL_INTERVAL, CONF_RECIPE_SENSOR, CONF_TODO_ENTITY, DEFAULT_POLL_MINUTES,
+    DEFAULT_SETTINGS, DISCOVERY_OPTIONS, NAME, PRICE_LABEL,
 )
 from .media import card_path, chart_path
 from .notifications import RadarNotifications
@@ -28,6 +29,13 @@ MAX_STALE = timedelta(hours=6)
 SCAN_WAIT_TIMEOUT = 600
 
 
+@dataclass(frozen=True, slots=True)
+class RecipeSummary:
+    minimum: int | float | None
+    expires_at: datetime | None
+    options_revision: int
+
+
 @dataclass(slots=True)
 class RadarData:
     health: dict
@@ -36,6 +44,7 @@ class RadarData:
     deals: list[dict]
     fakes: list[dict]
     accounts: dict[str, dict]
+    recipe_summary: RecipeSummary | None
 
 
 def _deal_details(deal: dict, stores: dict[tuple[str, str], dict]) -> dict:
@@ -78,6 +87,28 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         self._retry = 0
         self._scan_wait: asyncio.Task[None] | None = None
         self._scan_request = 0
+        self.recipe_sensor_enabled = entry.options.get(CONF_RECIPE_SENSOR, False)
+        self._recipe_sensor_revision = 0
+
+    @property
+    def recipe_summary(self) -> RecipeSummary | None:
+        if self.data is not None and (summary := self.data.recipe_summary) is not None:
+            if summary.options_revision == self._recipe_sensor_revision:
+                return summary
+        return None
+
+    async def _async_recipe_summary(self, health: dict) -> RecipeSummary | None:
+        if not self.recipe_sensor_enabled or health.get("recipes_enabled") is not True:
+            return None
+        revision = self._recipe_sensor_revision
+        try:
+            payload = await self.client.async_recipe_suggestion_summary()
+        except AddonError:
+            return None
+        if revision != self._recipe_sensor_revision:
+            return None
+        until = payload["expires_at"]
+        return RecipeSummary(payload["minimum_uah"], dt_util.parse_datetime(until) if until else None, revision)
 
     @staticmethod
     def _discovery_options(options: dict) -> dict:
@@ -107,6 +138,11 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
 
     async def async_options_changed(self, _hass: HomeAssistant, entry: ConfigEntry) -> None:
         options = entry.options
+        enabled = options.get(CONF_RECIPE_SENSOR, False)
+        if enabled != self.recipe_sensor_enabled:
+            self.recipe_sensor_enabled = enabled
+            self._recipe_sensor_revision += 1
+            self.async_update_listeners()
         old_entity = self._todo_entity
         self.todo_writer.async_options_changed()
         self._set_shopping(options)
@@ -200,6 +236,8 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
                 remaining = MAX_STALE - (dt_util.utcnow() - self._last_success)
                 if remaining > timedelta(0):
                     self.update_interval = min(self.update_interval, remaining)
+                    if self.data.recipe_summary is not None:
+                        return replace(self.data, recipe_summary=None)
                     return self.data
             raise UpdateFailed(str(error)) from error
         self._retry = 0
@@ -212,4 +250,8 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         self.repairs.async_check_accounts(accounts_by_chain)
         await self._notifications.async_update(health.get("last_scan"), deals, fakes)
         await self._target_delivery.async_poll()
-        return RadarData(health, {watch["id"]: watch for watch in watches}, stores_by_id, deals, fakes, accounts_by_chain)
+        recipe_summary = await self._async_recipe_summary(health)
+        return RadarData(
+            health, {watch["id"]: watch for watch in watches}, stores_by_id, deals, fakes, accounts_by_chain,
+            recipe_summary,
+        )

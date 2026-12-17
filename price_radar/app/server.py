@@ -50,9 +50,10 @@ from .recipe_commands import RecipeCommands
 from .recipe_library import RecipeLibraryError
 from .recipe_network import RecipeNetwork
 from .recipe_plans import RecipePlans
-from .recipe_search import RecipeSearch, RecipeSearchSettings
+from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchSettings
 from .recipe_settings import RecipePolicies, recipe_policy_fields
 from .recipe_sitemap_jobs import SitemapJobs
+from .recipe_suggestions import RecipeSuggestions, SeasonalSnapshot
 from .render_cache import RenderCache
 from .scheduler import Scheduler
 from .settings import (
@@ -83,6 +84,8 @@ RECIPE_SEARCH = web.AppKey("recipe_search", RecipeSearch)
 RECIPE_POLICIES = web.AppKey("recipe_policies", RecipePolicies)
 RECIPE_PLANS = web.AppKey("recipe_plans", RecipePlans)
 RECIPE_COMMANDS = web.AppKey("recipe_commands", RecipeCommands)
+RECIPE_SUGGESTIONS = web.AppKey("recipe_suggestions", RecipeSuggestions)
+RECIPE_SEASONAL = web.AppKey("recipe_seasonal", SeasonalSnapshot)
 SITEMAP_JOBS = web.AppKey("sitemap_jobs", SitemapJobs)
 RENDERS = web.AppKey("renders", RenderCache)
 
@@ -131,9 +134,16 @@ async def _health(request: web.Request) -> web.Response:
     provider_errors = request.app[DISCOVERY].errors
     for chain, diagnostics in request.app[SCHEDULER].price_diagnostics.items():
         provider_errors[chain] = {**provider_errors.get(chain, {}), **diagnostics}
+    try:
+        app_search = request.app[RECIPE_SEARCH]
+        app_search.require_enabled()
+        recipes_enabled = True
+    except RecipeSearchDisabled:
+        recipes_enabled = False
     return web.json_response({
         "api_version": API_VERSION,
         "database": database.state,
+        "recipes_enabled": recipes_enabled,
         "schema_version": database.schema_version,
         "last_scan": last_scan,
         "providers": provider_errors,
@@ -665,6 +675,10 @@ async def _deal_card(request: web.Request) -> web.Response:
     return web.Response(body=body, content_type="image/png")
 
 
+async def _recipe_suggestions(request: web.Request) -> web.Response:
+    return await request.app[RECIPE_SUGGESTIONS].get(request)
+
+
 async def _deals(request: web.Request) -> web.Response:
     deals, fakes = [], []
     database = request.app[DATABASE]
@@ -770,6 +784,8 @@ def create_app(
         recipes = app[RECIPE_POLICIES] = RecipePolicies(policy)
         discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
         app[RECIPE_PLANS] = RecipePlans(database, discovery, clock, recipe_search)
+        app[RECIPE_SUGGESTIONS] = RecipeSuggestions(database, discovery, clock, recipe_search, recipes,
+                                                    seasonal=lambda: app.get(RECIPE_SEASONAL))
         matching = app[MATCHING] = Matching(database, discovery, clock)
         app[WATCHLIST] = Watchlist(database, discovery, clock)
         scheduler = app[SCHEDULER] = Scheduler(database, discovery, matching, clock,
@@ -834,7 +850,8 @@ def create_app(
                                  matching=app[MATCHING], recipe_settings=live_recipe_settings,
                                  recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock,
                                  images=app[IMAGES], listex=Listex(app[HTTP], clock), cart_api=app[CART],
-                                 recipe_plans=app[RECIPE_PLANS], recipe_commands=commands)
+                                 recipe_plans=app[RECIPE_PLANS], recipe_commands=commands,
+                                 recipe_suggestions=app[RECIPE_SUGGESTIONS])
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:
@@ -877,6 +894,7 @@ def create_app(
         web.get("/api/image/{product_key}", _image),
         web.get("/api/chart/{product_key}.png", _chart),
         web.get("/api/deals", _deals),
+        web.get("/api/recipes/suggestions", _recipe_suggestions),
         web.get("/api/deals/{deal_id}/card.png", _deal_card),
         web.post("/api/plan", _create_plan),
         web.get("/api/plan/{plan_id}", _saved_plan),
