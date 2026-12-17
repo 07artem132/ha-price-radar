@@ -9,6 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from urllib.parse import quote, urlsplit
+from uuid import UUID
 
 import pytest
 import voluptuous as vol
@@ -63,6 +64,8 @@ class FakeAddonClient:
         self.watches = golden("watchlist")
         self.stores = golden("stores")
         self.deals = {"deals": [], "fakes": []}
+        self.targets = []
+        self.targets_online = True
         self.accounts = {
             chain: {
                 "chain": chain, "state": "needs_login", "ever_connected": False, "label": None,
@@ -95,6 +98,13 @@ class FakeAddonClient:
         if not self.online:
             raise self.error("cannot_connect")
         return self.health.copy()
+
+    async def async_price_target_candidates(self):
+        if not self.targets_online:
+            raise self.error("cannot_connect")
+        from custom_components.price_radar.client import PriceTargetCandidate
+
+        return [PriceTargetCandidate.from_payload(row) for row in self.targets]
 
     async def async_chains(self):
         return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"},
@@ -1918,6 +1928,165 @@ async def test_quiet_hours_queue_survives_reload_and_batches_at_end(hass, addon,
     assert len(sent) == 1 and "entity_id" not in sent[0]
     assert "79.90 ₴" in sent[0]["message"] and "74.90 ₴" in sent[0]["message"]
     assert len(events) == 2 and {event["id"] for event in events} == {deal["id"], second["id"]}
+
+
+def price_target(index, *, sequence=1, minutes_ago=0, ttl=24 * 60, kind="unit", amount="700.00"):
+    target_id = str(UUID(int=index))
+    crossed = dt_util.utcnow() - timedelta(minutes=minutes_ago)
+    return {
+        "key": f"{target_id}:1:{sequence}", "target_id": target_id, "name": f"Ціль {index} [тест]",
+        "kind": kind, "amount_uah": amount, "threshold_uah": "700.00" if kind == "unit" else "600.00",
+        "unit": "kg" if kind == "unit" else "list", "crossed_at": crossed.isoformat(),
+        "valid_until": (crossed + timedelta(minutes=ttl)).isoformat(), "link": f"?tab=targets&target={target_id}",
+        "items": ["private ingredient"], "address": "private address", "recipe": "private recipe",
+    }
+
+
+def listen_to_price_targets(hass):
+    events = []
+
+    @callback
+    def append(event):
+        events.append(dict(event.data))
+
+    hass.bus.async_listen("price_radar_price_target", append)
+    return events
+
+
+async def target_poll(hass):
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    return entry
+
+
+async def test_price_targets_quiet_crosses_midnight_and_keeps_other_notifications(hass, addon, frozen, monkeypatch, notices):
+    monkeypatch.setattr(hass.config, "time_zone", "Europe/Kyiv")
+    frozen.move_to("2025-01-21T21:45:00Z")  # 23:45 за Києвом
+    old, new = [], []
+    hass.services.async_register("notify", "old", lambda call: old.append(dict(call.data)))
+    hass.services.async_register("notify", "new", lambda call: new.append(dict(call.data)))
+    target_events, deal_events = listen_to_price_targets(hass), listen_to_deals(hass)
+    await install(hass, notify_target="notify.old", quiet_hours={"start": "23:00", "end": "08:00"})
+    original_scan = addon.health["last_scan"]
+    frozen.move_to("2025-01-21T22:05:00Z")
+    one, two, cancelled = price_target(1), price_target(2, kind="list", amount="599.00"), price_target(3)
+    addon.targets = [one, two, cancelled]
+    entry = await target_poll(hass)
+    assert old == new == target_events == deal_events == []
+    assert "price_radar_price_targets" not in notices
+
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "notify_target": "notify.new"})
+    await hass.async_block_till_done()
+    addon.targets = [{**two, "amount_uah": "595.00"}, one]
+    frozen.move_to("2025-01-22T05:59:59Z")
+    await target_poll(hass)
+    assert old == new == target_events == []
+    frozen.move_to("2025-01-22T06:00:00Z")
+    deal, = golden("deals")["deals"]
+    addon.deals = {"deals": [deal], "fakes": []}
+    await target_poll(hass)
+    assert addon.health["last_scan"] == original_scan
+    assert not old and len(new) == 2
+    assert len(deal_events) == 1 and deal_events[0]["id"] == deal["id"]
+    assert "price_radar_deals" in notices
+    summary = notices["price_radar_price_targets"]["message"]
+    assert "700.00 ₴ за кг" in summary and "595.00 ₴ за список" in summary and "Ціль 3" not in summary
+    assert [item["key"] for item in target_events] == [one["key"], two["key"]]
+    assert target_events[1] == {
+        "key": two["key"], "kind": "list", "amount_uah": "595.00", "threshold_uah": "600.00",
+        "unit": "list", "crossed_at": two["crossed_at"], "link": "/app/local_price_radar" + two["link"],
+    }
+    assert "private" not in summary and "private" not in str(new)
+
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await target_poll(hass)
+    assert len(target_events) == 2 and len(new) == 2
+
+
+async def test_price_targets_only_current_episodes_after_first_success(hass, addon, frozen, notices):
+    frozen.move_to("2025-01-21T12:00:00Z")
+    events = listen_to_price_targets(hass)
+    addon.targets_online = False
+    await install(hass, notify_target="")
+    frozen.move_to("2025-01-21T12:01:00Z")
+    old = price_target(1)
+    addon.targets = [old]
+    frozen.move_to("2025-01-21T12:02:00Z")
+    addon.targets_online = True
+    entry = await target_poll(hass)
+    assert events == []
+    frozen.move_to("2025-01-21T12:03:00Z")
+    first = price_target(1, sequence=2)
+    expired = price_target(2, ttl=1)
+    cancelled = price_target(3)
+    addon.targets = [first, expired, cancelled]
+    addon.targets_online = False
+    await target_poll(hass)
+    assert entry.runtime_data.last_update_success and events == []
+
+    frozen.move_to("2025-01-21T12:04:00Z")
+    addon.targets_online = True
+    addon.targets = [expired]  # Втрата повноти та скасована ціль не створюють черги HA.
+    await target_poll(hass)
+    assert events == [] and "price_radar_price_targets" not in notices
+    frozen.move_to("2025-01-21T12:05:00Z")
+    addon.targets = [first]  # Поточний повний знімок відновив той самий епізод.
+    await target_poll(hass)
+    assert [item["key"] for item in events] == [first["key"]]
+    assert "price_radar_price_targets" in notices
+
+
+async def test_price_target_failed_notify_is_not_retried_after_reload(hass, addon, frozen, notices):
+    frozen.move_to("2025-01-21T12:00:00Z")
+    attempted = []
+
+    async def reject(call):
+        attempted.append(call.data["message"])
+        raise HomeAssistantError("ambiguous delivery")
+
+    hass.services.async_register("notify", "broken", reject)
+    events = listen_to_price_targets(hass)
+    await install(hass, notify_target="notify.broken")
+    frozen.move_to("2025-01-21T12:01:00Z")
+    first = price_target(1, ttl=2)
+    addon.targets = [first]
+    entry = await target_poll(hass)
+    assert len(attempted) == 1 and events[0]["key"] == first["key"]
+    assert "price_radar_price_targets" in notices
+
+    frozen.move_to("2025-01-21T12:04:00Z")
+    addon.targets = [{**first, "valid_until": "2025-01-21T13:00:00+00:00"}]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await target_poll(hass)
+    assert len(attempted) == len(events) == 1
+    second = price_target(1, sequence=2)
+    addon.targets = [second]
+    await target_poll(hass)
+    assert len(attempted) == 2 and [item["key"] for item in events] == [first["key"], second["key"]]
+
+
+async def test_addon_client_rejects_invalid_price_target_feed(installation, frozen, socket_enabled):
+    from custom_components.price_radar.client import AddonClient, AddonError
+
+    candidate = price_target(1)
+    response = {"enabled": True, "candidates": [candidate]}
+
+    async def read(request):
+        assert request.query == {"projection": "candidates"}
+        return web.json_response(response)
+
+    site = web.Application()
+    site.router.add_get("/api/price-targets", read)
+    async with TestServer(site) as endpoint, ClientSession() as session:
+        client = AddonClient(session, str(endpoint.make_url("/")))
+        assert (await client.async_price_target_candidates())[0].link == candidate["link"]
+        for bad in ({"link": "//outside.example/path"}, {"crossed_at": "2025-01-32T05:00:00Z"}):
+            response["candidates"] = [{**candidate, **bad}]
+            with pytest.raises(AddonError, match="invalid_price_targets"):
+                await client.async_price_target_candidates()
+        response["enabled"] = False
+        assert await client.async_price_target_candidates() == []
 
 
 async def test_live_notification_options_keep_queue_history_and_entities(hass, addon, frozen, notices):

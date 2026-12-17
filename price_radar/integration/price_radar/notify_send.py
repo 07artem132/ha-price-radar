@@ -114,22 +114,25 @@ async def _async_signal(hass: HomeAssistant, client: AddonClient, target: str, d
 
 
 async def async_notify(hass: HomeAssistant, client: AddonClient, target: str, deals: list[dict]) -> None:
-    data = {}
-    entity_target = None
+    entity = hass.states.get(target) is not None
+    if entity and await _async_signal(hass, client, target, deals):
+        return
     styled = False
-    if hass.states.get(target):
-        if await _async_signal(hass, client, target, deals):
-            return
-        service = "send_message"
-        entity_target = {"entity_id": target}
-    else:
+    if not entity:
         service = target.removeprefix("notify.")
         registered = hass.services.async_services_for_domain("notify").get(service)
         signal = hass.data.get(NOTIFY_SERVICES, {}).get("signal_messenger", ())
-        if registered and getattr(registered.job.target, "__self__", None) in signal:
-            styled = True
-            data["data"] = {"text_mode": "styled"}
-    data["message"] = "\n\n".join(render(deal, styled=styled) for deal in deals)
+        styled = bool(registered and getattr(registered.job.target, "__self__", None) in signal)
+    message = "\n\n".join(render(deal, styled=styled) for deal in deals)
+    await async_notify_text(hass, target, message, styled=styled)
+
+
+async def async_notify_text(hass: HomeAssistant, target: str, message: str, *, styled: bool = False) -> None:
+    entity_target = {"entity_id": target} if hass.states.get(target) else None
+    service = "send_message" if entity_target else target.removeprefix("notify.")
+    data = {"message": message}
+    if styled:
+        data["data"] = {"text_mode": "styled"}
     try:
         await hass.services.async_call("notify", service, data, blocking=True, target=entity_target)
     except (HomeAssistantError, vol.Invalid, OSError, ClientError) as error:
