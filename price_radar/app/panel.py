@@ -23,6 +23,7 @@ from .needs import NeedQuery
 from .payloads import offer_payload, personalize_payload
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria
+from .product_panel import known_products
 from .recipe_calculator import PantrySnapshot, RecipeCalculator
 from .recipe_inputs import RecipeNeed
 from .recipe_library import RecipeLibraryError
@@ -37,6 +38,7 @@ _PREFIX = re.compile(r"(?:/[a-zA-Z0-9_-]+)*/?")
 _INPUT_TYPES = {"mouse", "wheel", "key", "text"}
 _LOGGER = logging.getLogger(__name__)
 _RECIPES_PATH = "/recipes"
+_PRODUCTS_PATH = "/products"
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
 RECIPE_CALCULATOR = web.AppKey("recipe_calculator", RecipeCalculator)
 
@@ -78,6 +80,21 @@ def create_panel(
 
     async def javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "panel.js")
+
+    async def products_javascript(_: web.Request) -> web.FileResponse:
+        return web.FileResponse(_UI / "products.js")
+
+    async def products(request: web.Request) -> web.Response:
+        if not _PREFIX.fullmatch(request.headers.get("X-Ingress-Path", "")):
+            raise web.HTTPBadRequest()
+        if discovery is None or clock is None:
+            raise web.HTTPServiceUnavailable()
+        try:
+            return web.json_response(await known_products(database, discovery, clock, request.query.get("cursor")))
+        except InvalidSettings as exc:
+            if exc.status == 409:
+                raise web.HTTPConflict(text="Вибрані магазини змінилися. Оновіть список товарів.") from None
+            raise web.HTTPBadRequest(text="Некоректне продовження списку товарів.") from None
 
     async def recipe_json(request: web.Request, *, loads=json.loads) -> dict:
         if request.content_type != "application/json":
@@ -340,8 +357,8 @@ def create_panel(
         except RecipeSearchDisabled:
             raise web.HTTPForbidden(text="Рецепти вимкнено") from None
 
-    async def prevent_recipe_caching(request: web.Request, response: web.StreamResponse) -> None:
-        if _is_recipe_path(request.path):
+    async def prevent_data_caching(request: web.Request, response: web.StreamResponse) -> None:
+        if request.path == _PRODUCTS_PATH or _is_recipe_path(request.path):
             response.headers["Cache-Control"] = "no-store"
 
     async def accounts(_: web.Request) -> web.Response:
@@ -418,11 +435,13 @@ def create_panel(
         extra = {} if recipe_pantry is None else {"pantry": recipe_pantry}
         app[RECIPE_CALCULATOR] = RecipeCalculator(database=database, discovery=discovery, matching=matching,
                                                  clock=clock, search=recipe_search, policies=recipe_policies, **extra)
-    app.on_response_prepare.append(prevent_recipe_caching)
+    app.on_response_prepare.append(prevent_data_caching)
     app.on_shutdown.append(shutdown)
     app.add_routes([
         web.get("/", index),
         web.get("/panel.js", javascript),
+        web.get("/products.js", products_javascript),
+        web.get(_PRODUCTS_PATH, products),
         web.get(_RECIPES_PATH, recipes),
         web.get(f"{_RECIPES_PATH}/settings", configure_recipes),
         web.post(f"{_RECIPES_PATH}/settings", configure_recipes),

@@ -2,7 +2,12 @@
   "title": "Ціновий радар",
   "options": {"step": {
     "init": {"menu_options": {"accounts": "Акаунти мереж"}},
-    "settings": {"menu_options": {"retention": "Зберігання", "recipes": "Рецепти", "reset_settings": "Скинути до типових"}},
+    "settings": {"menu_options": {"retention": "Зберігання", "recipes": "Рецепти", "products_enabled": "Панель товарів", "reset_settings": "Скинути до типових"}},
+    "products_enabled": {
+      "title": "Панель товарів",
+      "description": "Чинне значення: {current} ({source}). Вимкнення не видаляє даних і не вимикає рецепти або акаунти мереж.",
+      "data": {"products_enabled": "Показувати товари", "inherit": "Успадковувати значення add-on’а"}
+    },
     "recipes": {
       "title": "Рецепти",
       "menu_options": {

@@ -1,0 +1,502 @@
+import asyncio
+import os
+from base64 import b64decode
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+
+import pytest
+from aiohttp import ClientSession, WSMsgType, web
+from aiohttp.test_utils import TestServer
+
+from price_radar.app.browser import AbHost
+from price_radar.app.panel import create_panel
+from price_radar.app.recipe_search import SHUBA, RecipeSearchSettings
+from price_radar.app.server import (
+    ACCOUNTS, DATABASE, DISCOVERY, LOGIN_MANAGER, MATCHING, RECIPE_POLICIES, RECIPE_SEARCH, SCHEDULER,
+)
+
+from test_price_collection import METRO, Catalogue, request
+from test_providers import ROOT, replay_json
+from test_recipe_search import NOT_FOUND, QUERY, RESULTS, ROBOTS, SEARCH
+from test_silpo_account import serve_silpo
+from test_storage import DatabaseProxy
+from test_store_discovery import drive
+
+pytestmark = pytest.mark.browser
+PREFIX = "/api/hassio_ingress/panel-test"
+SETTINGS = "/config/integrations/integration/price_radar"
+PRODUCTS = "/products"
+ACCOUNT_LIST = "/api/accounts"
+LOGIN = ACCOUNT_LIST + "/silpo/login"
+
+
+class Ingress:
+    """Loopback ingress: forward the real panel with a path prefix and its login WebSocket."""
+
+    def __init__(self):
+        self.requests = []
+        self.responses = []
+        self.hold_products = None
+        self.login_closed = asyncio.Event()
+
+    async def forward(self, request):
+        if request.path == SETTINGS:
+            self.requests.append((request.method, request.path))
+            return web.Response(status=204)
+        path = request.match_info["path"]
+        self.requests.append((request.method, f"/{path}"))
+        url = self.upstream.make_url(f"/{path}").with_query(request.query)
+        headers = {"X-Ingress-Path": PREFIX}
+        for name in ("Content-Type", "Sec-Fetch-Site", "Origin"):
+            if name in request.headers:
+                headers[name] = request.headers[name]
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            return await self.websocket(request, url, headers)
+        async with self.session.request(request.method, url, headers=headers, data=await request.read(),
+                                        allow_redirects=False) as response:
+            result = web.Response(
+                status=response.status, body=await response.read(),
+                headers={name: response.headers[name] for name in ("Content-Type", "Cache-Control")
+                         if name in response.headers},
+            )
+        self.responses.append((f"/{path}", result.status, result.headers.get("Cache-Control")))
+        if path == "products" and self.hold_products is not None:
+            await self.hold_products.wait()
+        return result
+
+    async def websocket(self, request, url, headers):
+        async def relay(source, target):
+            async for message in source:
+                if message.type == WSMsgType.TEXT:
+                    await target.send_str(message.data)
+                elif message.type == WSMsgType.BINARY:
+                    await target.send_bytes(message.data)
+            if source is client:
+                self.login_closed.set()
+
+        async with self.session.ws_connect(url, headers=headers) as upstream:
+            client = web.WebSocketResponse()
+            await client.prepare(request)
+            self.responses.append((LOGIN, 101, None))
+            tasks = [asyncio.create_task(relay(client, upstream)), asyncio.create_task(relay(upstream, client))]
+            try:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        return client
+
+    @asynccontextmanager
+    async def serve(self, panel):
+        proxy = web.Application()
+        proxy.router.add_get(SETTINGS, self.forward)
+        proxy.router.add_route("*", PREFIX + "/{path:.*}", self.forward)
+        async with TestServer(panel) as self.upstream, ClientSession() as self.session, TestServer(proxy) as server:
+            self.url = server.make_url(PREFIX + "/")
+            try:
+                yield self
+            finally:
+                if self.hold_products is not None:
+                    self.hold_products.set()
+                await self.session.close()
+
+
+class Page:
+    def __init__(self, host, block):
+        self.host = host
+        self.block = block
+
+    async def call(self, op, **kwargs):
+        return await self.host.call(op, block=self.block, **kwargs)
+
+    async def js(self, function, *args):
+        return (await self.call("eval", function=function, args=args, world="page")).get("value")
+
+    async def until(self, expression):
+        try:
+            async with asyncio.timeout(3):
+                while not (value := await self.js(f"() => ({expression})")):
+                    await asyncio.sleep(0.01)
+                return value
+        except TimeoutError:
+            pytest.fail(f"Панель не виконала умову: {expression}")
+
+    async def shown(self, selector):
+        await self.until(f"document.querySelector({selector!r})?.getClientRects().length")
+
+    async def focused(self, selector):
+        await self.until(f"document.activeElement.matches({selector!r})")
+
+    async def key(self, key):
+        await self.call("input", events=[{"type": "key", "action": action, "key": key, "code": key}
+                                         for action in ("down", "up")])
+
+    async def click(self, selector, text=None):
+        point = await self.js("""(selector, text) => {
+            const element = [...document.querySelectorAll(selector)].find(e =>
+                e.getClientRects().length && !e.disabled && (text === null || e.textContent.trim() === text));
+            if (!element) return null;
+            const hit = () => {
+                const rect = element.getBoundingClientRect();
+                const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+                return element.contains(document.elementFromPoint(x, y)) ? {x, y} : null;
+            };
+            const current = hit();
+            if (current) return current;
+            element.scrollIntoView({block: 'center'});
+            return hit();
+        }""", selector, text)
+        assert point is not None, (selector, text)
+        await self.call("input", events=[{"type": "mouse", "action": action, "button": "left", "clicks": 1, **point}
+                                         for action in ("down", "up")])
+
+    async def back(self):
+        await self.call("nav", go="back")
+
+    async def capture(self, name, width, height):
+        if directory := os.environ.get("PRICE_RADAR_PANEL_SCREENSHOTS"):
+            image = await self.call("capture", format="png")
+            assert (image["width"], image["height"]) == (width, height)
+            path = Path(directory)
+            path.mkdir(parents=True, exist_ok=True)
+            (path / f"pp1-{name}-{width}x{height}.png").write_bytes(b64decode(image["data"]))
+
+
+@pytest.fixture
+async def open_panel(open_client, clock, abkit_host, tmp_path):
+    @asynccontextmanager
+    async def open_(dsn, catalog, *, width=1280, silpo_base_url=None, hold_products=False):
+        extra = {} if silpo_base_url is None else {"silpo_base_url": silpo_base_url}
+        api = await open_client(dsn, transport=catalog.transport, panel_port=0,
+                                data_dir=tmp_path, abkit_host=abkit_host, scan_times=("01:00",),
+                                recipe_settings=lambda: RecipeSearchSettings(profiles=(SHUBA,)), **extra)
+        app = api.app
+        async with asyncio.timeout(15):
+            await app[DATABASE].wait_ready()
+        panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], app[DATABASE], allowed_peer="127.0.0.1",
+                             recipe_search=app[RECIPE_SEARCH], recipe_policies=app[RECIPE_POLICIES],
+                             matching=app[MATCHING], discovery=app[DISCOVERY], clock=clock)
+        ingress = Ingress()
+        if hold_products:
+            ingress.hold_products = asyncio.Event()
+        async with ingress.serve(panel):
+            async with asyncio.timeout(50):
+                host = await AbHost.start(abkit_host, tmp_path / "product-panel-browser")
+                try:
+                    opened = await host.call("open", width=width, height=720)
+                    yield api, ingress, Page(host, opened["block"])
+                finally:
+                    await host.close()
+
+    return open_
+
+
+async def collect(api, clock, catalog, *, count=1):
+    items = [{**catalog.product, "ean": f"48200000000{i:02d}", "title": f"Крупа гречана добірна, зразок {i:02d}",
+              "verbose_stock": "in_stock"} for i in range(count)]
+    for item in items:
+        catalog.responses["GET", f"{ROOT}{METRO}/products/{item['ean']}/"] = replay_json(200, {"product": item})
+
+    async def finish_scan():
+        async with asyncio.timeout(15):
+            while api.app[SCHEDULER].running:
+                await asyncio.sleep(0.02)
+                clock.advance(timedelta(seconds=1))
+
+    settings = await drive(clock, catalog.settings(api, store_overrides={"metro": METRO}))
+    store, = settings["stores"]
+    await finish_scan()
+    for start in range(0, count, 13):
+        query = f"гречка {start}"
+        url = f"{ROOT}{METRO}/products/search/?{urlencode({'q': query})}"
+        batch = items[start:start + 13]
+        catalog.responses["GET", url] = replay_json(200, {"results": batch})
+        result = await drive(clock, request(api, "GET", "/api/search", params={"q": query, "chain": "metro"}))
+        assert len(result["offers"]) == len(batch)
+        for offer in result["offers"]:
+            await request(api, "POST", "/api/watchlist", json={"kind": "product", "product_key": offer["product_key"]})
+    clock.advance(timedelta(seconds=1))
+    assert await request(api, "POST", "/api/scan") == {"started": True}
+    await finish_scan()
+    return store, {item["title"] for item in items}
+
+
+async def open_products(page, ingress, count):
+    await page.call("goto", url=str(ingress.url))
+    await page.shown("#product-section")
+    await page.until(f"document.querySelectorAll('#product-list li').length === {count}")
+
+
+@pytest.mark.parametrize("width", [320, 1280])
+async def test_products_start_with_only_ready_routes_and_fit_viewport(open_panel, postgres_dsn, clock, width):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=width) as (api, ingress, page):
+        store, titles = await collect(api, clock, catalog)
+        title, = titles
+        collected = list(catalog.transport.requests)
+        await open_products(page, ingress, 1)
+        assert ingress.requests.count(("GET", PRODUCTS)) == 1
+        assert all(method == "GET" and (path in {"/", PRODUCTS} or path.endswith((".js", ".css")))
+                   for method, path in ingress.requests)
+        assert (PRODUCTS, 200, "no-store") in ingress.responses
+        assert await page.js("() => document.baseURI") == str(ingress.url)
+        assert await page.js("() => document.querySelector('[data-route=products]').getAttribute('aria-current')") == "page"
+        assert await page.js("""() => [...document.querySelectorAll('nav :is(button, a)')]
+            .filter(e => e.getClientRects().length).map(e => e.textContent.trim())""") == ["Товари", "Рецепти"]
+        assert await page.js("() => document.querySelector('header #show-more').textContent.trim()") == "Ще"
+        assert await page.js("""() => !document.querySelector('#product-more').getClientRects().length &&
+            document.querySelector('#product-section').innerText.includes('Не повний каталог') &&
+            !document.querySelector('#product-section').querySelector('form, img')""")
+        assert await page.js("""(width, title, store) => {
+            const row = document.querySelector('#product-list li');
+            const controls = ['[data-route=products]', '#show-recipes', '#show-more']
+                .map(selector => document.querySelector(selector).getBoundingClientRect());
+            if (!controls.every(r => r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= width)) return false;
+            const [products, recipes, more] = controls;
+            if (more.top < 0 || more.bottom > innerHeight) return false;
+            if (width === 320 ? !([products, recipes].every(r => r.bottom <= innerHeight && r.top >= innerHeight - 100) &&
+                products.right <= recipes.left) :
+                !(products.bottom <= recipes.top && recipes.right <= row.getBoundingClientRect().left)) return false;
+            const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+            let price;
+            for (let text; (text = walker.nextNode());) {
+                if (!text.data.includes('₴')) continue;
+                if (!text.data.includes('109')) continue;
+                const range = document.createRange();
+                range.selectNodeContents(text);
+                price = range.getBoundingClientRect();
+                break;
+            }
+            return innerWidth === width && document.documentElement.scrollWidth === width &&
+                row.querySelector('button').textContent.trim() === title && row.innerText.includes(store) &&
+                /1[\\s\\u00a0\\u202f]*000\\s*г|1\\s*кг/.test(row.innerText) &&
+                /в наявності/i.test(row.innerText) && !!row.querySelector('time[datetime]')?.innerText &&
+                price?.width > 0 && price.left >= 0 && price.right <= width &&
+                (width !== 320 || price.bottom <= controls[0].top) &&
+                !!document.elementFromPoint(price.x + price.width / 2, price.y + price.height / 2)?.closest('#product-list');
+        }""", width, title, store["name"])
+        await page.capture("list", width, 720)
+        await page.click("#product-list li button")
+        await page.focused("#product-detail-heading")
+        assert await page.js("""(title, store) => {
+            const details = document.querySelector('#product-details');
+            return document.activeElement.textContent.trim() === title && details.innerText.includes(store) &&
+                !!details.querySelector('time[datetime]') && details.innerText.includes('₴');
+        }""", title, store["name"])
+        await page.capture("details", width, 720)
+        assert catalog.transport.requests == collected
+
+
+async def test_details_restore_page_scroll_and_focus_through_both_back_actions(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        _, titles = await collect(api, clock, catalog, count=26)
+        collected = list(catalog.transport.requests)
+        await open_products(page, ingress, 24)
+        await page.click("#product-more")
+        await page.until("document.querySelectorAll('#product-list li').length === 26")
+        assert set(await page.js("() => Array.from(document.querySelectorAll('#product-list li button'), b => b.textContent.trim())")) == titles
+        target = "#product-list li:nth-child(25) button"
+        title = await page.js("selector => document.querySelector(selector).textContent.trim()", target)
+        for width, go_back in ((320, lambda: page.click("#product-back")), (1280, page.back)):
+            await page.call("viewport", width=width, height=600)
+            await page.until(f"innerWidth === {width}")
+            # Real browser scrolling, not restoration by the test: capture the position before opening.
+            scroll = await page.js("""selector => {
+                document.querySelector(selector).scrollIntoView({block: 'center'});
+                return scrollY;
+            }""", target)
+            assert scroll > 0
+            await page.click(target)
+            await page.focused("#product-detail-heading")
+            assert await page.js("() => document.activeElement.textContent.trim()") == title
+            assert await page.js("""width => {
+                const details = document.querySelector('#product-details').getBoundingClientRect();
+                const list = document.querySelector('#product-list').getBoundingClientRect();
+                return details.width > 0 && details.right <= innerWidth &&
+                    (width === 320 ? list.width === 0 : list.width > 0 && list.right <= details.left);
+            }""", width)
+            await go_back()
+            await page.focused(target)
+            assert await page.js("() => document.activeElement.textContent.trim()") == title
+            await page.until(f"Math.abs(scrollY - {scroll}) <= 2")
+            assert await page.js("() => document.querySelectorAll('#product-list li').length") == 26
+        await page.click(target)
+        await page.focused("#product-detail-heading")
+        await page.call("viewport", width=320, height=600)
+        await page.until("innerWidth === 320")
+        assert await page.js("() => document.activeElement.textContent.trim()") == title
+        assert catalog.transport.requests == collected
+        # Stop refreshing this row in the next scheduled scan without removing its observation.
+        watch, = [watch for watch in await request(api, "GET", "/api/watchlist") if watch["best"]["title"] == title]
+        await request(api, "DELETE", f"/api/watchlist/{watch['id']}", status=204)
+        clock.advance(timedelta(hours=24, minutes=5))
+        await page.back()
+        await page.focused("#product-heading")
+        assert await page.js("""title => !document.querySelector('#product-list').innerText.includes(title) &&
+            [...document.querySelectorAll('#product-section [role=status]')].some(node =>
+                node.getClientRects().length && /попередн|зник|неактуаль|не актуаль/i.test(node.textContent))""", title)
+
+
+async def test_more_keyboard_back_and_existing_account_recipe_settings_actions(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    catalog.responses.update({ROBOTS: NOT_FOUND, SEARCH: RESULTS})
+    async with serve_silpo() as (shop, base), open_panel(postgres_dsn, catalog, silpo_base_url=base) as (
+        api, ingress, page,
+    ):
+        shop.authorize_with_click = True
+        metadata = ("GET", base + "/.well-known/oauth-authorization-server")
+        registration = ("POST", base + "/register")
+        catalog.responses[metadata] = replay_json(200, {"issuer": base, "authorization_endpoint": base + "/authorize",
+                                                       "token_endpoint": base + "/token", "registration_endpoint": base + "/register"})
+        catalog.responses[registration] = replay_json(201, {"client_id": "local-browser-fixture"})
+        await collect(api, clock, catalog)
+        collected = len(catalog.transport.requests)
+        await open_products(page, ingress, 1)
+        history_length = await page.js("() => history.length")
+        for _ in range(10):
+            await page.key("Tab")
+            if await page.js("() => document.activeElement.id === 'show-more'"):
+                break
+        await page.focused("#show-more")
+        assert await page.js("""() => {
+            const e = document.activeElement, style = getComputedStyle(e);
+            return e.matches(':focus-visible') && (parseFloat(style.outlineWidth) > 0 || style.boxShadow !== 'none');
+        }""")
+        await page.key("Enter")
+        await page.shown("#show-accounts")
+        await page.key("Escape")
+        await page.focused("#show-more")
+        assert await page.js("() => !document.querySelector('#show-accounts').getClientRects().length && document.activeElement.getAttribute('aria-expanded') === 'false'")
+        assert await page.js("() => history.length") == history_length
+        assert not any(path.startswith(("/recipes", ACCOUNT_LIST)) for _, path in ingress.requests)
+
+        await page.key("Enter")
+        await page.click("#show-accounts")
+        await page.until("Array.from(document.querySelectorAll('#accounts button')).some(b => b.textContent === 'Увійти' && !b.disabled)")
+        assert not any(path.startswith("/recipes") or path == LOGIN for _, path in ingress.requests)
+        await page.click("#accounts button", "Увійти")
+        await page.shown("#browser")
+        await drive(clock, page.until("document.querySelector('#status').textContent === ''"))
+        assert (LOGIN, 101, None) in ingress.responses
+        assert shop.authorization and not shop.tokens
+        assert catalog.transport.requests[collected:] == [metadata, registration]
+        await page.click("#screen")
+        await page.focused("#keyboard")
+        await page.back()
+        await page.shown("#product-section")
+        await page.until("document.activeElement.id !== 'keyboard' && !document.querySelector('#browser').getClientRects().length")
+        async with asyncio.timeout(3):
+            await ingress.login_closed.wait()
+        assert not shop.tokens
+
+        await page.click("#show-recipes")
+        await page.shown("#recipe-search")
+        source = '#recipe-search input[value="shuba.life"]'
+        await page.shown(source)
+        if not await page.js("selector => document.querySelector(selector).checked", source):
+            await page.click(source)
+        await page.click("#recipe-query")
+        await page.call("input", events=[{"type": "text", "text": QUERY}])
+        assert catalog.transport.requests[collected:] == [metadata, registration]
+        await page.key("Enter")
+        await drive(clock, page.until("document.querySelector('#recipe-results a')?.textContent === '<Test>'"))
+        await page.back()
+        await page.shown("#product-section")
+        assert catalog.transport.requests[collected:] == [metadata, registration, ROBOTS, SEARCH]
+        await page.click("#show-more")
+        await page.shown(f'a[href="{SETTINGS}"]')
+        await page.click(f'a[href="{SETTINGS}"]')
+        async with asyncio.timeout(3):
+            after = 0
+            while ("GET", SETTINGS) not in ingress.requests:
+                batch = await page.call("events", after=after, wait=True)
+                if any(event["type"] == "newWindow" and urlsplit(event["url"]).path == SETTINGS
+                       for event in batch["events"]):
+                    break
+                after = batch["next"]
+
+        await page.click("#show-recipes")
+        await page.shown("#recipe-search")
+        policy = (await request(api, "GET", "/api/settings"))["policy"]
+        await request(api, "POST", "/api/settings", json={"policy": {
+            "schema_version": 1, "revision": policy["revision"], "values": {"products_enabled": False},
+        }})
+        await page.back()
+        await page.until("!document.querySelector('[data-route=products]').getClientRects().length")
+        assert not await page.js("() => document.querySelector('#product-section').getClientRects().length")
+        await page.click("#show-recipes")
+        await page.shown("#recipe-search")
+        await page.click("#show-more")
+        await page.shown(f'a[href="{SETTINGS}"]')
+        await page.click("#show-accounts")
+        await page.shown("#account-section #accounts button")
+        policy = (await request(api, "GET", "/api/settings"))["policy"]
+        await request(api, "POST", "/api/settings", json={"policy": {
+            "schema_version": 1, "revision": policy["revision"], "values": {"products_enabled": True},
+        }})
+        await page.call("goto", url=str(ingress.url))
+        await page.until("document.querySelector('#product-section').getClientRects().length && document.querySelectorAll('#product-list li').length === 1")
+        assert catalog.transport.requests[collected:] == [metadata, registration, ROBOTS, SEARCH]
+
+
+async def test_late_product_read_cannot_replace_recipes(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, hold_products=True) as (api, ingress, page):
+        await collect(api, clock, catalog)
+        collected = list(catalog.transport.requests)
+        await page.call("goto", url=str(ingress.url))
+        await page.shown("#show-recipes")
+        async with asyncio.timeout(3):
+            while not any(path == PRODUCTS and status == 200 for path, status, _ in ingress.responses):
+                await asyncio.sleep(0.01)
+        await page.click("#show-recipes")
+        await page.shown("#recipe-search")
+        await page.click("#recipe-query")
+        await page.focused("#recipe-query")
+        ingress.hold_products.set()
+        async with asyncio.timeout(3):
+            after, product_request = 0, None
+            while True:
+                batch = await page.call("events", after=after, wait=True)
+                after = batch["next"]
+                for event in batch["events"]:
+                    if event["type"] == "request" and urlsplit(event["url"]).path == PREFIX + PRODUCTS:
+                        product_request = event["id"]
+                    if event["type"] in {"requestFinished", "requestFailed"} and event["id"] == product_request:
+                        break
+                else:
+                    continue
+                break
+        assert await page.js("""() => document.activeElement.id === 'recipe-query' &&
+            !document.querySelector('#product-section').getClientRects().length""")
+        assert not any(path.startswith(ACCOUNT_LIST) for _, path in ingress.requests)
+        assert catalog.transport.requests == collected
+        await page.back()
+        await page.until("document.querySelector('#product-section').getClientRects().length && document.querySelectorAll('#product-list li').length === 1")
+
+
+async def test_local_failure_retries_to_distinct_empty_coverage(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with DatabaseProxy(postgres_dsn) as proxy:
+        proxy.available = True
+        async with open_panel(proxy.dsn, catalog) as (api, ingress, page):
+            await proxy.disconnect()
+            await page.call("goto", url=str(ingress.url))
+            await page.shown("#product-retry")
+            assert (PRODUCTS, 503, "no-store") in ingress.responses
+            assert not catalog.transport.requests
+            proxy.available = True
+            async with asyncio.timeout(15):
+                await drive(clock, api.app[DATABASE].wait_ready())
+            await page.click("#product-retry")
+            await page.shown(f'#product-section a[href="{SETTINGS}"]')
+            assert (PRODUCTS, 200, "no-store") in ingress.responses
+            assert not catalog.transport.requests
+            await drive(clock, catalog.settings(api, store_overrides={"metro": METRO}))
+            await page.call("nav", go="reload")
+            await page.until("document.querySelector('#product-section').innerText.includes('Не повний каталог') && /немає.*актуаль|свіж|відомих/i.test(document.querySelector('#product-section [role=status]')?.innerText)")
+            assert not await page.js(f"() => document.querySelector('#product-section a[href=\"{SETTINGS}\"]')?.getClientRects().length")

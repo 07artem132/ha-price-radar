@@ -957,7 +957,7 @@ async def test_options_show_all_account_states_and_discovered_panel(hass, addon)
     assert "Сільпо: Підключено" in description
     assert "АТБ: Потрібен вхід" in description
     assert "Varus: Сеанс завершився" in description
-    assert "[Відкрити панель акаунтів](/app/abcd1234_price_radar)" in description
+    assert "[Відкрити панель акаунтів](/app/abcd1234_price_radar/accounts)" in description
     result = await select_step(hass, result)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options == options_before

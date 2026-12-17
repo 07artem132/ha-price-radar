@@ -108,6 +108,17 @@ SCAN_TIMES = PolicyField("scan_times", "scanning", scan_times, DEFAULT_SCAN_TIME
 MIN_REAL_DISCOUNT = PolicyField("min_real_discount", "discounts", _discount, DEFAULT_MIN_REAL_DISCOUNT,
                                 "next_evaluation", public=True, resettable=True, per_chain=True)
 
+
+def _products_enabled(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("invalid_products_enabled")
+    return value
+
+
+PRODUCTS_ENABLED = PolicyField("products_enabled", "products", _products_enabled, True, "next_request",
+                               public=True, resettable=True)
+
+
 MAX_HISTORY_DAYS = 365
 
 
