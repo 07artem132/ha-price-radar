@@ -56,6 +56,7 @@ class Ingress:
         self.requests = []
         self.responses = []
         self.hold_products = None
+        self.held_cart_read = None
         self.held_searches = {}
         self.search_queries = []
         self.login_closed = asyncio.Event()
@@ -67,6 +68,15 @@ class Ingress:
             yield arrived, release
         finally:
             self.held_searches.pop(query)
+            release.set()
+
+    @asynccontextmanager
+    async def hold_cart_read(self):
+        arrived, release = self.held_cart_read = asyncio.Event(), asyncio.Event()
+        try:
+            yield arrived, release
+        finally:
+            self.held_cart_read = None
             release.set()
 
     async def forward(self, request):
@@ -97,6 +107,10 @@ class Ingress:
         self.responses.append((f"/{path}", result.status, result.headers.get("Cache-Control")))
         if path == "products" and self.hold_products is not None:
             await self.hold_products.wait()
+        if path == "products/cart" and request.method == "GET" and self.held_cart_read is not None:
+            arrived, release = self.held_cart_read
+            arrived.set()
+            await release.wait()
         if search:
             arrived, release = search
             arrived.set()
@@ -1326,6 +1340,25 @@ async def test_local_cart_persists_pack_and_gram_need_without_provider_actions(o
         await page.click("#product-list button", offer.title)
         await page.focused("#product-detail-heading")
         await fill_cart_input(page, "#cart-product-quantity", "2")
+        clock.advance(timedelta(seconds=1))
+        updated_offer = replace(offer, seen_at=clock.now(), price=Decimal("314.27"))
+        await database.record_observation(updated_offer, updated_offer.seen_at)
+        await page.js("() => window.dispatchEvent(new Event('focus'))")
+        await page.until("document.querySelector('#product-details')?.innerText.includes('314,27')")
+        await page.focused("#cart-product-quantity")
+        assert await page.js("() => document.querySelector('#cart-product-quantity').value") == "2"
+        clock.advance(timedelta(seconds=1))
+        weighted = replace(updated_offer, seen_at=clock.now(), sale_kind="weighted", pack_count=None)
+        await database.record_observation(weighted, weighted.seen_at)
+        await page.js("() => window.dispatchEvent(new Event('focus'))")
+        await page.until("document.querySelector('#product-details')?.innerText.includes('Попередній ввід: 2 уп.')")
+        assert await page.js("() => document.querySelector('#cart-product-quantity').value") == ""
+        clock.advance(timedelta(seconds=1))
+        packaged = replace(updated_offer, seen_at=clock.now(), price=Decimal("315.27"))
+        await database.record_observation(packaged, packaged.seen_at)
+        await page.js("() => window.dispatchEvent(new Event('focus'))")
+        await page.until("document.querySelector('#product-details')?.innerText.includes('315,27')")
+        assert await page.js("() => document.querySelector('#cart-product-quantity').value") == "2"
         await page.click("#cart-add-product")
         await page.until("document.querySelector('#cart-count')?.textContent.trim() === '1'")
 
@@ -1381,6 +1414,45 @@ async def test_local_cart_persists_pack_and_gram_need_without_provider_actions(o
         assert catalog.transport.requests == collected
 
 
+async def test_local_cart_pending_get_does_not_overwrite_new_availability(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        store = (await select_search_stores(api, clock, catalog, ["metro"]))["metro"]
+        offer = replace(local_offer(store, "cart-coverage", "Гречана крупа", clock.now()), sale_kind="piece")
+        database = api.app[DATABASE]
+        await database.record_observation(offer, offer.seen_at)
+        await open_products(page, ingress, 1)
+        await page.click("#product-list button", offer.title)
+        await fill_cart_input(page, "#cart-product-quantity", "2")
+        await page.click("#cart-add-product")
+        await page.until("document.querySelector('#cart-count')?.textContent.trim() === '1'")
+        await open_cart(page)
+        await cart_count(page, 1)
+        row = await cart_row(page, offer.title, 2, r"шт\.")
+        await page.until("!document.querySelector('#cart-lines').hasAttribute('aria-busy')")
+        line_id = await page.js("selector => document.querySelector(selector).dataset.lineId", row)
+        await fill_cart_input(page, row + " .cart-quantity", "3")
+        async with ClientSession() as other:
+            initial = await cart_http(other, ingress, "GET")
+            prior = await cart_http(other, ingress, "POST", json={
+                "mutation_id": str(uuid4()), "expected_revision": initial["cart_revision"], "action": "update",
+                "line_id": line_id, "quantity": "2",
+            })
+            assert prior["lines"][0]["available"] is True
+            async with ingress.hold_cart_read() as (arrived, release):
+                await page.js("() => window.dispatchEvent(new Event('focus'))")
+                await asyncio.wait_for(arrived.wait(), timeout=3)
+                await database.mark_not_found(offer.product_key, offer.store_id, clock.now())
+                await page.click(row + " .cart-update")
+                await page.until("/кошик змінився/i.test(document.querySelector('#cart-status')?.innerText)")
+                await page.until(f"document.querySelector({row!r}).innerText.includes('Намір покупки')")
+                release.set()
+        # The GET and conflict both carried the same revision, but only the conflict knew the SKU was gone.
+        await page.until("!document.querySelector('#cart-lines').hasAttribute('aria-busy')")
+        assert await page.js("selector => document.querySelector(selector).innerText.includes('Намір покупки')", row)
+        await cart_row(page, offer.title, 3, r"шт\.")
+
+
 async def test_local_cart_revision_conflict_keeps_quantity_until_explicit_retry(open_panel, postgres_dsn, clock):
     catalog = Catalogue()
     async with open_panel(postgres_dsn, catalog, width=320) as (_, ingress, page):
@@ -1401,6 +1473,10 @@ async def test_local_cart_revision_conflict_keeps_quantity_until_explicit_retry(
                 "mutation_id": str(uuid4()), "expected_revision": opened["cart_revision"], "action": "add",
                 "kind": "need", "query": another, "quantity": "100", "unit": "g",
             })
+            latest = await cart_http(other, ingress, "POST", json={
+                "mutation_id": str(uuid4()), "expected_revision": latest["cart_revision"], "action": "update",
+                "line_id": opened["lines"][0]["id"], "quantity": "425",
+            })
             await page.click(row + " .cart-update")
             await cart_count(page, 2)
             assert (CART, 409, "no-store") in ingress.responses
@@ -1409,6 +1485,13 @@ async def test_local_cart_revision_conflict_keeps_quantity_until_explicit_retry(
             row = await cart_row(page, need, 425, r"(?:^|\s)г(?:\s|$)")
             assert await cart_http(other, ingress, "GET") == latest
             assert ingress.requests.count(("POST", CART)) == 2
+            await cart_http(other, ingress, "POST", json={
+                "mutation_id": str(uuid4()), "expected_revision": latest["cart_revision"], "action": "update",
+                "line_id": opened["lines"][0]["id"], "quantity": "500",
+            })
+            await page.js("() => window.dispatchEvent(new Event('focus'))")
+            await page.until(f"document.querySelector({row!r}).innerText.includes('500 г')")
+            row = await cart_row(page, need, 425, r"(?:^|\s)г(?:\s|$)")
 
             await page.click(row + " .cart-update")
             await page.until("/кількість збережено/i.test(document.querySelector('#cart-status')?.innerText)")

@@ -56,6 +56,7 @@ class CartSkuRequest:
     store_id: str
     product_key: str
     quantity: Decimal
+    unit: SkuUnit
     search_token: str | None
 
 
@@ -128,7 +129,7 @@ def _parse(body: dict) -> CartMutation:
             raise InvalidSettings("invalid_cart_need")
         change = CartNeed(str(uuid4()), query, _quantity(body["quantity"]), unit)
     elif action == "add" and body.get("kind") == "sku":
-        expected = common | {"kind", "chain", "store_id", "product_key", "quantity"}
+        expected = common | {"kind", "chain", "store_id", "product_key", "quantity", "unit"}
         if body.keys() != expected and body.keys() != expected | {"search_token"}:
             raise InvalidSettings("invalid_cart_mutation")
         token = _text(body["search_token"], 32) if "search_token" in body else None
@@ -136,7 +137,10 @@ def _parse(body: dict) -> CartMutation:
         prefix = f"{chain}:"
         if not product_key.startswith(prefix) or len(product_key) == len(prefix):
             raise InvalidSettings("invalid_cart_product")
-        change = CartSkuRequest(chain, store_id, product_key, _quantity(body["quantity"]), token)
+        unit = body["unit"]
+        if unit not in ("piece", "pack", "kg"):
+            raise InvalidSettings("invalid_cart_product")
+        change = CartSkuRequest(chain, store_id, product_key, _quantity(body["quantity"]), unit, token)
     elif action == "update" and body.keys() == common | {"line_id", "quantity"}:
         change = CartEdit(_uuid(body["line_id"]), _quantity(body["quantity"]))
     elif action == "remove" and body.keys() == common | {"line_id"}:

@@ -21,6 +21,7 @@ function createCartView({ disable }) {
   const saleUnits = { piece: "piece", packaged: "pack", weighted: "kg" };
   let revision;
   let reading;
+  let readAbort;
   let writing = false;
   let uncertain;
 
@@ -84,13 +85,18 @@ function createCartView({ disable }) {
     form.autocomplete = "off";
     form.append(namedField(input, "Кількість"), update, remove);
     node.append(title, summary, coverage, form);
+    const row = { node, title, summary, coverage, input, dirty: false };
+    input.addEventListener("input", () => { row.dirty = input.value !== input.defaultValue; });
     form.addEventListener("submit", event => {
       event.preventDefault();
       const quantity = quantityOf(input, status);
       if (quantity == null) return;
       const entered = input.value;
       void mutate({ action: "update", line_id: line.id, quantity }, update, status, "Кількість збережено.", () => {
-        if (input.value === entered) input.value = input.defaultValue;
+        if (input.value === entered) {
+          input.value = input.defaultValue;
+          row.dirty = false;
+        }
       });
     });
     remove.addEventListener("click", () => {
@@ -99,7 +105,7 @@ function createCartView({ disable }) {
         showDetached();
       });
     });
-    return { node, title, summary, coverage, input };
+    return row;
   }
 
   function showDetached() {
@@ -121,10 +127,12 @@ function createCartView({ disable }) {
       if (!row) {
         row = newRow(line);
         rows.set(line.id, row);
-        row.input.value = detached.get(line.id)?.amount ?? line.quantity;
+        const draft = detached.get(line.id);
+        row.dirty = draft != null;
+        row.input.value = draft?.amount ?? line.quantity;
         detached.delete(line.id);
         list.append(row.node);
-      } else if (row.input.value === row.input.defaultValue) {
+      } else if (!row.dirty) {
         row.input.value = line.quantity;
       }
       row.input.defaultValue = line.quantity;
@@ -136,7 +144,7 @@ function createCartView({ disable }) {
     }
     for (const [id, row] of rows) {
       if (current.has(id)) continue;
-      if (row.input.value !== row.input.defaultValue) {
+      if (row.dirty) {
         detached.set(id, { title: row.title.textContent, amount: row.input.value });
       }
       const focused = row.node.contains(document.activeElement);
@@ -150,26 +158,34 @@ function createCartView({ disable }) {
   }
 
   function load() {
-    if (!reading && !writing) reading = read();
+    if (!reading && !writing) {
+      readAbort = new AbortController();
+      reading = read(readAbort.signal);
+    }
     return reading;
   }
 
-  async function read() {
+  async function read(signal) {
     const first = revision == null;
     if (first && !uncertain) status.textContent = "Завантажуємо кошик…";
     list.setAttribute("aria-busy", "true");
     try {
-      const response = await fetch("products/cart", { cache: "no-store" });
+      const response = await fetch("products/cart", { cache: "no-store", signal });
+      if (signal.aborted) return;
       if (response.status === 403) return disable();
       if (!response.ok) throw new Error("cart read");
-      show(await response.json());
+      const draft = await response.json();
+      if (signal.aborted) return;
+      show(draft);
       if (document.activeElement === refresh) heading.focus();
       refresh.hidden = true;
       if (!writing && !uncertain && (first || status.textContent === "Не вдалося оновити кошик.")) status.textContent = "";
     } catch {
+      if (signal.aborted) return;
       if (!writing && !uncertain) status.textContent = "Не вдалося оновити кошик.";
       refresh.hidden = false;
     } finally {
+      readAbort = undefined;
       reading = undefined;
       list.removeAttribute("aria-busy");
     }
@@ -193,6 +209,8 @@ function createCartView({ disable }) {
     control.setAttribute("aria-disabled", "true");
     announce(output, "Зберігаємо кошик…");
     try {
+      // Наявність може змінитися без нової ревізії: пізній GET не має перекрити POST.
+      readAbort?.abort();
       const response = await fetch("products/cart", { method: "POST", cache: "no-store",
         headers: { "Content-Type": "application/json" }, body: attempt.body });
       if (response.status >= 500) throw new Error("cart write");
@@ -258,7 +276,7 @@ function createCartView({ disable }) {
     void send(uncertain, retry, status);
   });
 
-  function productControl(offer, searchToken) {
+  function productControl(offer, searchToken, draft) {
     const group = element("div");
     const unit = saleUnits[offer.sale_kind];
     if (!unit || !["in_stock", "running_out"].includes(offer.stock)) {
@@ -270,10 +288,19 @@ function createCartView({ disable }) {
     form.autocomplete = "off";
     const input = quantityField(unit);
     input.id = "cart-product-quantity";
+    draft.input = input;
+    if (draft.unit === unit) input.value = draft.value;
+    input.addEventListener("input", () => {
+      draft.unit = unit;
+      draft.value = input.value;
+    });
     const add = button("Додати до кошика", "cart-add", "submit");
     add.id = "cart-add-product";
     const feedback = element("p");
     feedback.setAttribute("role", "status");
+    if (draft.value && draft.unit !== unit) {
+      feedback.textContent = `Одиниця продажу змінилася. Попередній ввід: ${draft.value} ${units[draft.unit]}.`;
+    }
     form.append(namedField(input, `Кількість для кошика (${units[unit]})`), add);
     group.append(form, feedback);
     form.addEventListener("submit", event => {
@@ -282,8 +309,11 @@ function createCartView({ disable }) {
       if (quantity == null) return;
       const entered = input.value;
       void mutate({ action: "add", kind: "sku", chain: offer.chain, store_id: offer.store_id,
-        product_key: offer.product_key, quantity, search_token: searchToken }, add, feedback, "Товар додано до кошика.", () => {
-        if (input.value === entered) form.reset();
+        product_key: offer.product_key, quantity, unit, search_token: searchToken }, add, feedback, "Товар додано до кошика.", () => {
+        if (draft.unit === unit && draft.value === entered) {
+          draft.value = "";
+          if (draft.input.value === entered) draft.input.value = "";
+        }
       });
     });
     return group;

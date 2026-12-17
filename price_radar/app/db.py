@@ -761,6 +761,8 @@ class Database:
             if proof is None and (not local["available"] or local["unit"] is None):
                 raise InvalidSettings("invalid_cart_product")
             title, unit = (proof.title, proof.unit) if proof is not None else (local["title"], local["unit"])
+            if unit != change.unit:
+                raise InvalidSettings("invalid_cart_product")
             require_cart_quantity(change.quantity, unit)
             await connection.execute("""
                 INSERT INTO local_cart_lines (id, added_revision, kind, title, quantity, unit, chain, store_id,
@@ -781,7 +783,7 @@ class Database:
         await connection.execute("UPDATE local_cart SET revision = $1", revision)
         await connection.execute("INSERT INTO local_cart_receipts (mutation_id, fingerprint) VALUES ($1, $2)",
                                  mutation.id, mutation.fingerprint)
- 
+
     async def known_product_categories(
         self, locations: Sequence[tuple[str, str, PriceScope]], now: datetime,
     ) -> list[str | None]:

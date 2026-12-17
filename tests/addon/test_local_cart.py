@@ -48,15 +48,23 @@ async def test_exact_cart_draft_survives_restart_and_rejects_lost_updates(open_c
                   promotion_ends_at=now + timedelta(minutes=5))
     await db.record_observation(offer, now)
     await db.record_observation(replace(offer, store_id=OTHER), now)
-    sku = dict(kind="sku", chain="metro", store_id=METRO, product_key=offer.product_key, quantity="2")
+    sku = dict(kind="sku", chain="metro", store_id=METRO, product_key=offer.product_key, quantity="2", unit="pack")
     add_sku = mutation(0, "add", **sku)
     add_need = mutation(1, "add", kind="need", query="пшеничне борошно", quantity="350", unit="g")
     async with ingress(api, clock, tmp_path) as panel:
         baseline = catalog.transport.requests.copy()
-        before = await unrelated_data(db)
         assert await cart(panel) == {"cart_revision": 0, "lines": []}
         await cart(panel, mutation(0, "add", **{**sku, "store_id": OTHER}), status=400)
         await cart(panel, mutation(0, "add", **{**sku, "quantity": "1.5"}), status=400)
+        clock.advance(timedelta(seconds=1))
+        await db.record_observation(replace(offer, seen_at=clock.now(), sale_kind="weighted"), clock.now())
+        before = await unrelated_data(db)
+        await cart(panel, add_sku, status=400)
+        assert await cart(panel) == {"cart_revision": 0, "lines": []}
+        assert await unrelated_data(db) == before
+        clock.advance(timedelta(seconds=1))
+        await db.record_observation(replace(offer, seen_at=clock.now()), clock.now())
+        before = await unrelated_data(db)
         for invalid in (0, "0", "NaN", "1e3", "-1"):
             await cart(panel, {**add_need, "expected_revision": 0, "quantity": invalid}, status=400)
         first, duplicate = await asyncio.gather(cart(panel, add_sku), cart(panel, add_sku))
@@ -123,7 +131,7 @@ async def test_live_search_token_proves_exact_weighted_sku_and_stales_without_wr
     await wait_for_scan(api, timeout=15)
     db = api.app[DATABASE]
     async with ingress(api, clock, tmp_path) as panel, ingress(api, clock, tmp_path, peer="172.30.32.2") as direct:
-        payload = dict(kind="sku", chain="metro", store_id=METRO, product_key=f"metro:{catalog.ean}",
+        payload = dict(kind="sku", chain="metro", store_id=METRO, product_key=f"metro:{catalog.ean}", unit="kg",
                        quantity="0.123456789012345678901234567890123456789")
         denied = mutation(0, "add", **payload)
         await cart(direct, status=403)
@@ -142,7 +150,7 @@ async def test_live_search_token_proves_exact_weighted_sku_and_stales_without_wr
         before = await unrelated_data(db)
         await cart(panel, denied, status=400)
         for moved in ({"store_id": OTHER}, {"product_key": "metro:absent"}, {"product_key": "metro:9876543210"},
-                      {"search_token": "A" * 32}):
+                      {"search_token": "A" * 32}, {"unit": "pack", "quantity": "2"}):
             await cart(panel, mutation(0, "add", **{**payload, "search_token": result["refresh_token"], **moved}),
                        status=400)
 
