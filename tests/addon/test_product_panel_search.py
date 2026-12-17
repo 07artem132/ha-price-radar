@@ -114,6 +114,7 @@ async def test_search_distinguishes_empty_unknown_stock_and_exhausted_retries(op
             "product_key": "silpo:123456", "title": milk["title"], "price": milk["price"], "price_scope": "store",
             "size_value": 900, "size_unit": "g", "unit_price": 182.22, "unit_price_unit": "kg", "stock": "unknown",
             "seen_at": seen_at.isoformat(), "valid_until": (seen_at + timedelta(days=1)).isoformat(),
+            "category": "grechka-4872", "discount": None,
         }
         assert seen_at <= datetime.fromisoformat(data["observed_at"]) <= clock.now()
         assert (await products(panel))["offers"] == []

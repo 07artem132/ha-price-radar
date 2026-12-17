@@ -5,14 +5,17 @@ import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from datetime import UTC, datetime
 from hashlib import sha256
+from itertools import islice
 
 from .clock import Clock
 from .db import Database
 from .discovery import Discovery
-from .payloads import json_fields
-from .settings import PRODUCTS_ENABLED, InvalidSettings
+from .product_discounts import DiscountPolicy, local_offer, offer_row, panel_discounts, store_locations, store_row
+from .settings import HISTORY_RETENTION, PRODUCTS_ENABLED, InvalidSettings
 
 _PAGE_SIZE = 24
+_DEAL_BUDGET = _PAGE_SIZE * 2
+_DEALS = {"all": frozenset(), "good": {"good", "great"}, "fake": {"fake"}}
 _CURSOR = re.compile(r"[A-Za-z0-9_-]{1,1024}")
 
 
@@ -42,38 +45,61 @@ def _encode_cursor(selection: str, row) -> str:
     return urlsafe_b64encode(json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode()).decode().rstrip("=")
 
 
-async def known_products(database: Database, discovery: Discovery, clock: Clock, cursor: str | None) -> dict:
+async def known_products(
+    database: Database, discovery: Discovery, clock: Clock, cursor: str | None,
+    *, chain: str | None = None, category: str | None = None, deal: str = "all",
+) -> dict:
     settings, policy = await database.settings_state()
     if not discovery.policy.resolve(PRODUCTS_ENABLED.key, policy["values"], settings)["value"]:
         return {"enabled": False}
 
+    if (chain is not None and chain not in discovery.registry or deal not in _DEALS
+            or category is not None and (not 1 <= len(category) <= 1024 or not category.isprintable())):
+        raise InvalidSettings("invalid_product_filter")
+
     selected = await discovery.selected_stores(refresh=False)
-    locations = [(store.chain, store.store_id, discovery.registry[store.chain].price_scope) for store in selected]
-    # Продовження залежить від точного набору магазинів, а не від їхніх назв чи помилок.
-    selection = sha256(json.dumps(locations, separators=(",", ":")).encode()).hexdigest()
+    locations = store_locations(discovery, selected)
+    discount_policy = DiscountPolicy.read(discovery, settings, policy["values"], locations)
+    # Зміна порогів може змінити межі сторінок, а зміна доказів — дані вже відкритих рядків.
+    retention = discovery.policy.resolve(HISTORY_RETENTION.key, policy["values"], settings)["value"]
+    context = (locations, chain, category, deal, discount_policy.thresholds, discount_policy.evidence, retention)
+    selection = sha256(json.dumps(context, separators=(",", ":")).encode()).hexdigest()
     after = _decode_cursor(cursor, selection) if cursor is not None else None
     now = clock.now().astimezone(UTC)
-    rows = await database.known_product_offers(locations, now, after, _PAGE_SIZE + 1) if locations else []
-    next_cursor = _encode_cursor(selection, rows[_PAGE_SIZE - 1]) if len(rows) > _PAGE_SIZE else None
-    if next_cursor is not None:
-        rows.pop()
-    known = bool(rows) or (bool(locations) and after is not None
-                           and bool(await database.known_product_offers(locations, now, None, 1)))
+    categories = await database.known_product_categories(locations, now) if locations else []
+    scoped = locations if chain is None else [location for location in locations if location[0] == chain]
+    verdicts = _DEALS[deal]
+    budget = _DEAL_BUDGET if verdicts else _PAGE_SIZE
+    rows = await database.known_product_offers(scoped, now, after, budget + 1, category=category) if scoped else []
+    batch = [local_offer(row) for row in islice(rows, budget)]
+    discounts = await panel_discounts(database, discovery, locations, batch, now, discount_policy)
 
     diagnostics = discovery.errors
     stores = []
     names = {}
     for store in selected:
-        row = {"chain": store.chain, "store_id": store.store_id, "name": store.name}
+        row = store_row(discovery, store)
         if error := diagnostics.get(store.chain):
             row["error"] = error["kind"]
         stores.append(row)
         names[store.chain, store.store_id] = store.name
+    offers = []
+    next_cursor = None
+    for index, offer in enumerate(batch):
+        discount = discounts.get(offer.product_key)
+        if not verdicts or discount is not None and discount["verdict"] in verdicts:
+            offers.append(offer_row(offer, names[offer.chain, offer.store_id], discount))
+        if len(offers) == _PAGE_SIZE or index + 1 == len(batch):
+            if index + 1 < len(rows):
+                next_cursor = _encode_cursor(selection, rows[index])
+            break
     return {
         "enabled": True,
-        "offers": [json_fields({**row, "store_name": names[row["chain"], row["store_id"]]}) for row in rows],
+        "offers": offers,
         "stores": stores,
-        "coverage": "known" if known else "no_offers" if stores else "no_stores",
+        "categories": sorted(category for category in categories if category is not None),
+        "coverage": "known" if categories else "no_offers" if stores else "no_stores",
         "next_cursor": next_cursor,
+        "filter_context": selection,
         "observed_at": now.isoformat(),
     }

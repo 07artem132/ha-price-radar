@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
@@ -18,6 +19,7 @@ from price_radar.app.http import HttpResponse
 from price_radar.app.matching import SEARCH_LIMIT
 from price_radar.app.panel import create_panel
 from price_radar.app.planning import PlanCriteria, PlanInputs, plan
+from price_radar.app.providers.base import Offer
 from price_radar.app.quantity_offers import PublicQuantityOffer, QuantityTerm
 from price_radar.app.recipe_search import SHUBA, RecipeSearchSettings
 from price_radar.app.server import (
@@ -202,6 +204,22 @@ class Page:
         await self.click("#product-query")
         await self.key("End")
         await self.call("input", events=[{"type": "text", "text": text}])
+
+    async def choose(self, selector, value, label):
+        await self.shown(selector)
+        assert await self.js("""(selector, value, label) => {
+            const select = document.querySelector(selector);
+            if (!(select instanceof HTMLSelectElement) ||
+                !Array.from(select.labels).some(node => {
+                    const copy = node.cloneNode(true);
+                    copy.querySelector('select')?.remove();
+                    return copy.textContent.trim() === label;
+                }) ||
+                !Array.from(select.options).some(option => option.value === value && !option.disabled)) return false;
+            select.value = value;
+            select.dispatchEvent(new Event('change', {bubbles: true}));
+            return true;
+        }""", selector, value, label), (selector, value, label)
 
     async def search_finished(self, after):
         async with asyncio.timeout(3):
@@ -924,3 +942,260 @@ async def test_late_product_search_cannot_replace_current_view(open_panel, postg
             await page.until("!document.querySelector('#product-list li') && "
                              "/немає.*актуаль/i.test(document.querySelector('#product-status')?.innerText)")
             assert catalog.transport.requests[baseline:] == [silpo_search(query) for query in queries]
+
+
+async def wait_for_titles(page, titles):
+    await page.until(f"""!document.querySelector('#product-list').hasAttribute('aria-busy') &&
+        JSON.stringify([...document.querySelectorAll('#product-list li button')]
+            .filter(button => button.getClientRects().length)
+            .map(button => button.textContent.trim()).sort()) === JSON.stringify({sorted(titles)!r})""")
+
+
+def local_offer(store, sku, title, at, *, category=None, price=100, old_price=None):
+    return Offer(store["chain"], store["store_id"], "store", sku, title, Decimal(price),
+                 "https://example.invalid/synthetic", "in_stock", at, category=category,
+                 old_price=Decimal(old_price) if old_price is not None else None)
+
+
+async def test_local_filters_find_later_rows_and_restore_selected_view(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        stores = await select_search_stores(api, clock, catalog, ["metro", "megamarket"])
+        database = api.app[DATABASE]
+        now = clock.now()
+        first = [f"Крупа добірна, зразок {i:02d}" for i in range(24)]
+        later = [f"Молоко фасоване, зразок {i:02d}" for i in range(12)]
+        category = "Молочні продукти"
+        other = "Борошно пшеничне"
+        for i, title in enumerate(first):
+            await database.record_observation(
+                local_offer(stores["metro"], f"grain-{i:02d}", title, now, category="Бакалія"), now)
+        earlier = now - timedelta(minutes=1)
+        # Both the chain and the category first occur after the unfiltered first page.
+        for i, title in enumerate([*later, other]):
+            await database.record_observation(
+                local_offer(stores["megamarket"], f"late-{i:02d}", title, earlier,
+                            category=category if title != other else "Бакалія"), earlier)
+        collected = catalog.transport.requests.copy()
+        await open_products(page, ingress, 24)
+        await wait_for_titles(page, first)
+        await page.click("#product-filter-toggle", "Фільтри")
+        assert not await page.js("() => document.querySelector('#product-stock')?.getClientRects().length")
+
+        await page.choose("#product-chain", "megamarket", "Мережа")
+        await wait_for_titles(page, [*later, other])
+        await page.choose("#product-chain", "", "Мережа")
+        await wait_for_titles(page, first)
+        await page.choose("#product-category", category, "Категорія")
+        await wait_for_titles(page, later)
+        await page.choose("#product-chain", "megamarket", "Мережа")
+        await wait_for_titles(page, later)
+        await page.capture("local-filtered", 320, 720, slice_="pp3")
+        target = "#product-list li:last-child button"
+        title, scroll = await page.js("""selector => {
+            const button = document.querySelector(selector);
+            button.scrollIntoView({block: 'center'});
+            return [button.textContent.trim(), scrollY];
+        }""", target)
+        assert title in later and scroll > 0
+        await page.click(target)
+        await page.focused("#product-detail-heading")
+        assert await page.js("() => document.activeElement.textContent.trim()") == title
+
+        await page.back()
+        await page.focused(target)
+        await page.until(f"Math.abs(scrollY - {scroll}) <= 2")
+        await wait_for_titles(page, later)
+        assert await page.js("""() => [
+            document.activeElement.textContent.trim(),
+            document.querySelector('#product-chain').value,
+            document.querySelector('#product-category').value,
+        ]""") == [title, "megamarket", category]
+        assert catalog.transport.requests == collected
+        assert not ingress.search_queries
+
+
+async def test_search_filters_keep_partial_coverage_without_another_search(open_panel, postgres_dsn, clock):
+    catalog = milk_catalogue()
+    unknown = {**milk_rows()[0], "icon": None}
+    catalog.responses[silpo_search(MILK)] = replay_json(200, {"items": [unknown]})
+    async with open_panel(postgres_dsn, catalog) as (api, ingress, page):
+        stores = await select_search_stores(api, clock, catalog, ["metro", "megamarket", "silpo"])
+        metro = zakaz_search(stores["metro"]["store_id"], MILK)
+        failed = zakaz_search(stores["megamarket"]["store_id"], MILK)
+        confirmed, scarce, absent = "Молоко звичайне", "Молоко фермерське", "Молоко безлактозне"
+        confirmed_sku, absent_sku = "4820000000001", "4820000000003"
+        for sku, title in ((confirmed_sku, confirmed), (absent_sku, absent)):
+            for days in range(14, 0, -1):
+                observed = clock.now() - timedelta(days=days)
+                await api.app[DATABASE].record_observation(
+                    local_offer(stores["metro"], sku, title, observed, category="Молоко"), observed)
+        catalog.responses.update({
+            metro: replay_json(200, {"results": [
+                {**catalog.product, "ean": confirmed_sku, "title": confirmed, "category": "Молоко", "price": 8000,
+                 "in_stock": True, "available_for_cart": True, "verbose_stock": "in_stock"},
+                {**catalog.product, "ean": "4820000000002", "title": scarce, "category": "Свіжі напої",
+                 "in_stock": True, "available_for_cart": True, "verbose_stock": "running_out"},
+                {**catalog.product, "ean": absent_sku, "title": absent, "category": "Молоко", "price": 8000,
+                 "in_stock": False, "available_for_cart": False},
+            ]}),
+            failed: HttpResponse(400, b"", {}),
+        })
+        baseline = len(catalog.transport.requests)
+        await open_products(page, ingress, 0)
+        await page.type_query(MILK)
+        await page.key("Enter")
+        await drive(clock, wait_for_titles(page, [unknown["title"], confirmed, scarce, absent]))
+
+        await page.choose("#product-stock", "unknown", "Наявність")
+        await wait_for_titles(page, [unknown["title"]])
+        assert await page.js("""() => /наявність не підтверджено/i.test(
+            document.querySelector('#product-list').innerText)""")
+        await page.choose("#product-stock", "out_of_stock", "Наявність")
+        await wait_for_titles(page, [absent])
+        assert await page.js("""() => /немає в наявності/i.test(
+            document.querySelector('#product-list').innerText)""")
+        await page.choose("#product-stock", "in_stock", "Наявність")
+        await wait_for_titles(page, [confirmed, scarce])
+        await page.choose("#product-category", "Молоко", "Категорія")
+        await wait_for_titles(page, [confirmed])
+        await page.capture("search-stock", 1280, 720, slice_="pp3")
+        await page.choose("#product-category", "", "Категорія")
+        await page.choose("#product-chain", "silpo", "Мережа")
+        await wait_for_titles(page, [])
+        assert await page.js("""failed => {
+            const warning = document.querySelector('#product-warning');
+            const store = [...document.querySelectorAll('#product-stores li')].find(
+                node => node.innerText.includes(failed));
+            return warning.getClientRects().length && /не всі|частин/i.test(warning.innerText) &&
+                store?.getClientRects().length && /збій|помилк|недоступ|не вдалося|пауз|не заверш/i.test(store.innerText);
+        }""", stores["megamarket"]["name"])
+        assert not await page.js("() => document.querySelector('#product-more').getClientRects().length")
+        await page.choose("#product-stock", "", "Наявність")
+        await wait_for_titles(page, [unknown["title"]])
+        await page.choose("#product-chain", "", "Мережа")
+        await wait_for_titles(page, [unknown["title"], confirmed, scarce, absent])
+        await page.click("#product-deal-good", "Вигідні")
+        await wait_for_titles(page, [confirmed])
+        await page.click("#show-recipes")
+        await page.shown("#recipe-search")
+        await update_product_policy(api, min_real_discount=50)
+        await page.back()
+        await page.shown("#product-return-local")
+        await wait_for_titles(page, [])
+        await page.click("#product-deal-all", "Усі")
+        await wait_for_titles(page, [unknown["title"], confirmed, scarce, absent])
+        assert await page.js("() => document.querySelector('#product-query').value") == MILK
+        assert ingress.search_queries == [MILK]
+        assert Counter(catalog.transport.requests[baseline:]) == Counter([silpo_search(MILK), metro, failed])
+
+
+async def update_product_policy(api, **values):
+    policy = (await request(api, "GET", "/api/settings"))["policy"]
+    await request(api, "POST", "/api/settings", json={"policy": {
+        "schema_version": policy["schema_version"], "revision": policy["revision"], "values": values,
+    }})
+
+
+async def test_deal_views_show_evidence_continuation_and_live_policy(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog) as (api, ingress, page):
+        stores = await select_search_stores(api, clock, catalog, ["metro"])
+        database = api.app[DATABASE]
+        now = clock.now()
+        ordinary = [f"Чай чорний, зразок {i:02d}" for i in range(48)]
+        for i, title in enumerate(ordinary):
+            await database.record_observation(local_offer(stores["metro"], f"tea-{i:02d}", title, now), now)
+        great, good, fake = "Кава з доведеною вигодою", "Какао з доведеною вигодою", "Цикорій із завищеною знижкою"
+        for sku, title, price, old_price in (("coffee", great, 80, 125), ("cocoa", good, 80, None),
+                                              ("chicory", fake, 95, 150)):
+            offer = local_offer(stores["metro"], sku, title, now - timedelta(minutes=1),
+                                price=price, old_price=old_price)
+            for days in range(14, 0, -1):
+                observed = now - timedelta(days=days)
+                prior = 65 if title == good and days == 14 else 100
+                await database.record_observation(
+                    replace(offer, seen_at=observed, price=Decimal(prior), old_price=None), observed)
+            await database.record_observation(offer, offer.seen_at)
+        short = "Кавовий напій із короткою історією"
+        observed = now - timedelta(days=1)
+        await database.record_observation(
+            local_offer(stores["metro"], "short", short, observed, category="Напої"), observed)
+        observed = now - timedelta(minutes=1)
+        await database.record_observation(
+            local_offer(stores["metro"], "short", short, observed, category="Напої", price=40, old_price=160),
+            observed)
+        collected = catalog.transport.requests.copy()
+        await open_products(page, ingress, 24)
+        await wait_for_titles(page, ordinary[:24])
+        await page.shown("#product-deal-good")
+        assert await page.js("""() => {
+            const group = document.querySelector('#product-deal-good').closest('[role=group], fieldset');
+            const label = group?.getAttribute('aria-label') ??
+                document.getElementById(group?.getAttribute('aria-labelledby'))?.textContent ??
+                group?.querySelector('legend')?.textContent;
+            return label?.trim() === 'Оцінка знижки' &&
+                Array.from(group.querySelectorAll('button'), button => button.textContent.trim()).join('/') ===
+                    'Усі/Вигідні/Оманливі';
+        }""")
+
+        async def continue_empty_page():
+            await wait_for_titles(page, [])
+            await page.shown("#product-more")
+            assert await page.js("""() => /продовж|ще|не заверш|перевір\\S* далі/i.test(
+                document.querySelector('#product-status').innerText)""")
+            await page.click("#product-more")
+
+        await page.click("#product-deal-good", "Вигідні")
+        await continue_empty_page()
+        await wait_for_titles(page, [great, good])
+        await page.click("#product-list li button", great)
+        await page.focused("#product-detail-heading")
+        assert await page.js("""() => {
+            const text = document.querySelector('#product-details').innerText;
+            return /(?:реальн|фактичн)[^%]*20(?:[,.]0+)?\\s*%/i.test(text) &&
+                /заявлен[^%]*36(?:[,.]0+)?\\s*%/i.test(text) &&
+                /поріг[^%]*15(?:[,.]0+)?\\s*%/i.test(text) &&
+                /днів спостереження:\\s*14|14\\s*дн/i.test(text) &&
+                /медіана власної історії/i.test(text);
+        }""")
+        await page.capture("deal-evidence", 1280, 720, slice_="pp3")
+        await page.click("#product-back")
+        await wait_for_titles(page, [great, good])
+        await page.click("#product-deal-fake", "Оманливі")
+        await continue_empty_page()
+        await wait_for_titles(page, [fake])
+        await page.click("#product-deal-all", "Усі")
+        await wait_for_titles(page, ordinary[:24])
+        await page.choose("#product-category", "Напої", "Категорія")
+        await wait_for_titles(page, [short])
+        await page.click("#product-list li button", short)
+        await page.focused("#product-detail-heading")
+        assert await page.js("""() => /мало історії: 1 із 14/i.test(
+            document.querySelector('#product-details').innerText)""")
+        await page.click("#product-back")
+        await wait_for_titles(page, [short])
+        await page.choose("#product-category", "", "Категорія")
+        await wait_for_titles(page, ordinary[:24])
+        await page.click("#product-deal-good", "Вигідні")
+        await continue_empty_page()
+        await wait_for_titles(page, [great, good])
+
+        await page.click("#show-recipes")
+        await page.shown("#recipe-search")
+        await update_product_policy(api, min_real_discount=50)
+        await page.back()
+        await page.shown("#product-section")
+        await continue_empty_page()
+        await wait_for_titles(page, [])
+        await page.until("""!document.querySelector('#product-more').getClientRects().length &&
+            /немає|не знайден|без збіг/i.test(document.querySelector('#product-status').innerText)""")
+        await page.click("#show-recipes")
+        await page.shown("#recipe-search")
+        await update_product_policy(api, products_enabled=False)
+        await page.back()
+        await page.until("!document.querySelector('[data-route=products]').getClientRects().length")
+        assert not await page.js("() => document.querySelector('#product-deal-good').getClientRects().length")
+        await page.shown("#recipe-search")
+        assert catalog.transport.requests == collected
+        assert not ingress.search_queries
