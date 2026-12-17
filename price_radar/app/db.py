@@ -1855,6 +1855,20 @@ class Database:
                 """, keys, chains, queries)
         return tuple(row["token"] for row in rows)
 
+    async def recipe_offer_keys(self, stores: Sequence[Store], earliest: datetime) -> tuple[str, ...]:
+        if not stores:
+            return ()
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT DISTINCT o.product_key FROM offers o JOIN products p USING (product_key)
+                JOIN unnest($1::text[], $2::text[]) s(chain, store_id)
+                    ON (s.chain, s.store_id) = (p.chain, o.store_id)
+                WHERE o.not_found_since IS NULL AND o.seen_at > $3
+                  AND o.stock IN ('in_stock', 'running_out') AND (o.stock_qty IS NULL OR o.stock_qty > 0)
+                ORDER BY o.product_key
+                """, [s.chain for s in stores], [s.store_id for s in stores], earliest)
+        return tuple(row["product_key"] for row in rows)
+
     async def plan_offers(self, keys: Sequence[str], stores: Sequence[Store],
                           scopes: Mapping[str, PriceScope]) -> dict[tuple[str, str, str], Offer]:
         if not keys or not stores:
@@ -1890,12 +1904,13 @@ class Database:
             await connection.execute("INSERT INTO plans (plan_id, payload, created_at) VALUES ($1, $2, $3)",
                                      plan_id, payload, now)
 
-    async def saved_plan(self, plan_id: UUID, now: datetime) -> dict | None:
+    async def saved_plan(self, plan_id: UUID, now: datetime, *, include_recipe_inputs: bool = False) -> dict | None:
+        private = ["_target_inputs"] if include_recipe_inputs else ["_target_inputs", "_recipe_inputs"]
         async with self._connection() as connection:
             return await connection.fetchval(f"""
-                SELECT payload - '_target_inputs' FROM plans
+                SELECT payload - $3::text[] FROM plans
                 WHERE plan_id = $1 AND created_at > $2::timestamptz - {_PLAN_DAYS_SQL} * interval '24 hours'
-                """, plan_id, now)
+                """, plan_id, now, private)
 
     async def target_plan_draft(self, plan_id: UUID, now: datetime) -> list[dict] | None:
         async with self._connection() as connection, connection.transaction(isolation="repeatable_read", readonly=True):

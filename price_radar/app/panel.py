@@ -13,6 +13,7 @@ from aiohttp import WSMsgType, web
 
 from .accounts import CHAINS
 from .accounts.browser_login import LoginBusy, LoginManager
+from .accounts.cart import CartApi
 from .accounts.flows import LoginNeedsLogout, LoginResult
 from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
@@ -41,8 +42,10 @@ from .recipe_calculator import RecipeCalculator
 from .recipe_inputs import RecipeNeed
 from .recipe_library import RecipeLibraryError
 from .recipe_pantry import RecipePantry
+from .recipe_plans import RecipePlans
 from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError, RecipeSearchSettings
 from .recipe_settings import RecipePolicies
+from .recipe_suggestions import RecipeSuggestions
 from .settings import PRODUCTS_ENABLED, InvalidSettings
 from .target_panel import add_target_routes
 from .watchlist import Watchlist
@@ -92,9 +95,14 @@ def create_panel(
     recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
     recipe_policies: RecipePolicies | None = None, discovery: Discovery | None = None, clock: Clock | None = None,
     images: ImageCache | None = None, listex: Listex | None = None,
+    cart_api: CartApi | None = None, recipe_plans: RecipePlans | None = None,
+    recipe_suggestions: RecipeSuggestions | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
+    pantry_clock = clock if clock is not None else Clock()
+    if recipe_suggestions is None and all(dep is not None for dep in (discovery, clock, recipe_search, recipe_policies)):
+        recipe_suggestions = RecipeSuggestions(database, discovery, clock, recipe_search, recipe_policies)
     photos = ProductPhotos(database, discovery, clock, images) if (
         discovery is not None and clock is not None and images is not None
     ) else None
@@ -420,6 +428,11 @@ def create_panel(
         except RecipeLibraryError as exc:
             return library_error(exc)
 
+    async def suggestions(request: web.Request) -> web.Response:
+        if recipe_suggestions is None:
+            return web.json_response({"message": "Поради щодо рецептів недоступні."}, status=503)
+        return await recipe_suggestions.get(request, panel=True)
+
     async def calculate_recipes(request: web.Request) -> web.Response:
         calculator = request.app.get(RECIPE_CALCULATOR)
         if recipe_search is None or calculator is None:
@@ -452,6 +465,26 @@ def create_panel(
         except RecipeLibraryError as exc:
             return library_error(exc)
 
+    async def save_recipe_plan(request: web.Request) -> web.Response:
+        calculator = request.app.get(RECIPE_CALCULATOR)
+        if calculator is None or recipe_plans is None or cart_api is None:
+            return library_error(RecipeLibraryError(403, "Збереження плану рецепта недоступне",
+                                                   error="recipes_disabled"))
+        try:
+            payload = await recipe_plans.save(calculator, await recipe_json(request, loads=_load_unique_json))
+            await cart_api.add_plan_states(payload)
+            return web.json_response(payload, status=201)
+        except RecipeSearchDisabled:
+            return library_error(RecipeLibraryError(403, "Рецепти вимкнено", error="recipes_disabled"))
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
+    async def prepare_recipe_cart(request: web.Request) -> web.Response:
+        if cart_api is None:
+            return web.json_response({"error": "unsupported"}, status=501)
+        return await cart_api.prepare_plan(SILPO_CHAIN, await recipe_json(request, loads=_load_unique_json),
+                                           recipe_only=True)
+
     async def recipe_pantry(request: web.Request) -> web.Response:
         if recipe_search is None or recipe_policies is None:
             return library_error(RecipeLibraryError(403, "Комора недоступна"))
@@ -467,13 +500,15 @@ def create_panel(
                     raise RecipeLibraryError(409, "Налаштування рецептів змінилися. Перевірте запас ще раз")
 
             check_enabled()
+            today = pantry_clock.today() if policy.pantry_lots_enabled else None
             if request.method in {"GET", "HEAD"}:
-                result = await pantry.view()
+                result = await pantry.view(today=today, reminder_days=policy.pantry_reminder_days)
                 check_enabled()
             else:
                 data = await recipe_json(request)
                 check_enabled()
-                result = await pantry.adjust(data, check_enabled, confirm=request.path.endswith("/confirm"))
+                result = await pantry.adjust(data, check_enabled, confirm=request.path.endswith("/confirm"),
+                                             today=today, reminder_days=policy.pantry_reminder_days)
             return web.json_response(result)
         except RecipeSearchDisabled:
             return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))
@@ -801,11 +836,14 @@ def create_panel(
         web.get(f"{_RECIPES_PATH}/settings", configure_recipes),
         web.post(f"{_RECIPES_PATH}/settings", configure_recipes),
         web.get(f"{_RECIPES_PATH}/sources", recipe_sources),
+        web.get(f"{_RECIPES_PATH}/suggestions", suggestions),
         web.post(f"{_RECIPES_PATH}/search", search_recipes),
         web.post(f"{_RECIPES_PATH}/sitemap/cancel", cancel_sitemap),
         web.post(f"{_RECIPES_PATH}/compare", compare_recipe_sku),
         web.post(f"{_RECIPES_PATH}/calculate", calculate_recipes),
         web.post(f"{_RECIPES_PATH}/extra-servings", recipe_extra_servings),
+        web.post(f"{_RECIPES_PATH}/plan", save_recipe_plan),
+        web.post(f"{_RECIPES_PATH}/cart/prepare", prepare_recipe_cart),
         web.get(f"{_RECIPES_PATH}/pantry", recipe_pantry),
         web.post(f"{_RECIPES_PATH}/pantry/preview", recipe_pantry),
         web.post(f"{_RECIPES_PATH}/pantry/confirm", recipe_pantry),

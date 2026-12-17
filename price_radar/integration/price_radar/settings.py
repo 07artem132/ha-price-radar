@@ -24,6 +24,7 @@ RECIPE_INTEGER_LIMITS = {
     "recipe_sitemap_refresh_days": (1, 90),
     "recipe_servings": (1, 24),
     "recipe_suggestion_count": (1, 10),
+    "recipe_pantry_reminder_days": (0, 30),
 }
 RECIPE_CRITERIA = ("checkout", "unit_with_pantry")
 _RECIPE_PRIVATE_KEYS = (
@@ -80,6 +81,8 @@ RECIPE_POLICY_FIELDS = {
     "recipe_criterion": AddonField("recipe_criterion", lambda value: isinstance(value, str) and value in RECIPE_CRITERIA),
     "recipe_chains": AddonField("recipe_chains", _recipe_chains),
     "recipe_pantry_enabled": AddonField("recipe_pantry_enabled", _boolean),
+    "recipe_pantry_lots_enabled": AddonField("recipe_pantry_lots_enabled", _boolean),
+    "recipe_pantry_reminders_enabled": AddonField("recipe_pantry_reminders_enabled", _boolean),
 }
 
 

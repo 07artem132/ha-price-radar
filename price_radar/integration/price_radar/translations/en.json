@@ -140,7 +140,9 @@
           "recipe_sitemap_refresh_days": "Sitemap cache lifetime", "recipe_servings": "Default servings",
           "recipe_suggestion_count": "Number of suggestions", "recipe_round_packages": "Round up to whole packages",
           "recipe_criterion": "Price comparison criterion", "recipe_chains": "Retail chains",
-          "recipe_pantry_enabled": "Use pantry", "recipe_sensor": "Home Assistant recipe sensor",
+          "recipe_pantry_enabled": "Use pantry", "recipe_pantry_lots_enabled": "Pantry lots",
+          "recipe_pantry_reminders_enabled": "Label date reminders", "recipe_pantry_reminder_days": "Reminder window",
+          "recipe_sensor": "Home Assistant recipe sensor",
           "recipe_panel": "Sites, pantry defaults, and conversions", "settings": "Back to settings"
         }
       },
@@ -198,6 +200,21 @@
         "title": "Use pantry",
         "description": "Current value: {current} ({source}). Turning the pantry off keeps its contents but excludes them from calculations.",
         "data": {"recipe_pantry_enabled": "Use pantry", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_pantry_lots_enabled": {
+        "title": "Pantry lots",
+        "description": "Current: {current} ({source}). Requires recipes and pantry stock to be enabled.",
+        "data": {"recipe_pantry_lots_enabled": "Track lots and label dates", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_pantry_reminders_enabled": {
+        "title": "Label date reminders",
+        "description": "Current: {current} ({source}). Reminders only appear in the pantry panel.",
+        "data": {"recipe_pantry_reminders_enabled": "Show reminders", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_pantry_reminder_days": {
+        "title": "Reminder window",
+        "description": "Current: {current} ({source}). 0 to 30 days before the label date. 0 shows only the label day.",
+        "data": {"recipe_pantry_reminder_days": "Days to label date", "inherit": "Inherit the add-on value"}
       },
       "recipe_sensor": {
         "title": "Home Assistant recipe sensor",
@@ -414,7 +431,8 @@
         "error": "Error"
       }
     },
-    "bonuses": {"name": "{chain}: rewards balance"}
+    "bonuses": {"name": "{chain}: rewards balance"},
+    "recipe_minimum": {"name": "Lowest checkout cost per serving"}
   }},
   "services": {
     "search": {

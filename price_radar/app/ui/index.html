@@ -384,6 +384,7 @@
     <section id="cart-section" aria-labelledby="cart-heading" hidden>
       <h2 id="cart-heading" tabindex="-1">Кошик</h2>
       <p class="product-coverage">Локальна чернетка покупок. Нічого не надсилається в магазини.</p>
+      <p><button id="cart-calculate" type="button" aria-controls="recipe-shared" disabled>Порахувати</button></p>
       <form id="cart-need-form" class="cart-fields" autocomplete="off">
         <label class="cart-need-name">Що потрібно
           <input id="cart-need-query" type="text" maxlength="150" required>
@@ -489,6 +490,15 @@
         <p id="recipes-status" role="status"></p>
         <ul id="recipes-list"></ul>
         <button id="recipes-retry" type="button" hidden>Спробувати ще раз</button>
+        <section aria-labelledby="recipe-suggestions-title">
+          <h4 id="recipe-suggestions-title">Що приготувати дешево</h4>
+          <button id="recipe-suggestions-refresh" type="button">Оновити поради</button>
+          <label id="recipe-seasonal-option" hidden>
+            <input id="recipe-seasonal" type="checkbox"> Лише із сезонною знахідкою
+          </label>
+          <p id="recipe-suggestions-status" role="status"></p>
+          <ol id="recipe-suggestions-list"></ol>
+        </section>
         <div id="recipe-library-tools" class="recipe-tools" role="group" aria-label="Спільна калькуляція рецептів">
           <span id="recipe-selection-count" role="status">Вибрано рецептів: 0</span>
           <button id="recipe-combine" type="button" aria-controls="recipe-shared" disabled>Об’єднати</button>
@@ -639,6 +649,22 @@
         <fieldset data-recipe-setting="recipe_extra_servings_enabled">
           <legend>Додаткові порції</legend>
           <label><input type="checkbox" data-value> Показувати, на скільки додаткових порцій вистачить покупок</label>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_pantry_lots_enabled">
+          <legend>Партії комори</legend>
+          <label><input id="recipe-setting-pantry-lots" type="checkbox" data-value> Розрізняти партії та дати з етикетки</label>
+          <p>Діє, лише якщо увімкнено рецепти й комору.</p>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_pantry_reminders_enabled">
+          <legend>Нагадування про дати</legend>
+          <label><input id="recipe-setting-pantry-reminders" type="checkbox" data-value> Показувати нагадування в коморі</label>
+          <p>Лише в панелі та лише в режимі партій.</p>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_pantry_reminder_days">
+          <legend>Вікно нагадувань</legend>
+          <label for="recipe-setting-pantry-days">За скільки днів нагадувати</label>
+          <input id="recipe-setting-pantry-days" type="number" min="0" max="30" step="1" required data-value>
+          <p>0 — лише в день, указаний на етикетці.</p>
         </fieldset>
         <fieldset data-recipe-setting="recipe_have_by_default">
           <legend>«Вже є» за замовчуванням</legend>

@@ -168,9 +168,9 @@ def _flag(key: str):
     return parse
 
 
-def _number(key: str, maximum: int):
+def _number(key: str, maximum: int, *, minimum: int = 1):
     def parse(value: object) -> int:
-        if type(value) is not int or not 1 <= value <= maximum:
+        if type(value) is not int or not minimum <= value <= maximum:
             raise ValueError(f"invalid_{key}")
         return value
     return parse
@@ -240,6 +240,9 @@ def recipe_policy_fields(chains: Collection[str]) -> tuple[PolicyField, ...]:
                      ("recipe_criterion", _criterion, "checkout", True, None),
                      ("recipe_chains", chain_list, None, True, None),
                      ("recipe_pantry_enabled", _flag("recipe_pantry_enabled"), False, True, None),
+                     ("recipe_pantry_lots_enabled", _flag("recipe_pantry_lots_enabled"), False, True, None),
+                     ("recipe_pantry_reminders_enabled", _flag("recipe_pantry_reminders_enabled"), False, True, None),
+                     ("recipe_pantry_reminder_days", _number("recipe_pantry_reminder_days", 30, minimum=0), 3, True, None),
                      ("recipe_extra_servings_enabled", _flag("recipe_extra_servings_enabled"), False, True, None),
                      ("recipe_have_by_default", _pantry, (), False, len),
                      ("recipe_measure_overrides", _measures, MappingProxyType({}), False,
@@ -268,6 +271,8 @@ class RecipePolicy:
     have_by_default: frozenset[str]
     measure_overrides: Mapping
     produce_weight_overrides: Mapping
+    pantry_lots_enabled: bool = False
+    pantry_reminder_days: int | None = None
     extra_servings_enabled: bool = False
 
     def chains_for(self, active: Collection[str]) -> tuple[str, ...]:
@@ -289,6 +294,7 @@ class RecipePolicies:
     def _snapshot(self, values: dict, discovery: dict) -> RecipePolicy:
         effective = self._effective(values, discovery)
         v = {key: row["value"] for key, row in effective.items()}
+        lots = v["recipes_enabled"] and v["recipe_pantry_enabled"] and v["recipe_pantry_lots_enabled"]
         return RecipePolicy(
             RecipeSearchSettings(v["recipes_enabled"], tuple(map(_profile, v["recipe_sites"])),
                                  timedelta(hours=v["recipe_robots_ttl_hours"]), v["recipe_sitemap_refresh_days"]),
@@ -297,7 +303,8 @@ class RecipePolicies:
             None if v["recipe_chains"] is None else tuple(v["recipe_chains"]), v["recipe_pantry_enabled"],
             frozenset(v["recipe_have_by_default"] if v["recipe_pantry_enabled"] else ()),
             _freeze(v["recipe_measure_overrides"]), _freeze(v["recipe_produce_weight_overrides"]),
-            v["recipe_extra_servings_enabled"],
+            lots, v["recipe_pantry_reminder_days"] if lots and v["recipe_pantry_reminders_enabled"] else None,
+            extra_servings_enabled=v["recipe_extra_servings_enabled"],
         )
 
     def publish(self, discovery: dict, policy: dict) -> bool:

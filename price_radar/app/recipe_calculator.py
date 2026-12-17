@@ -3,13 +3,14 @@
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from itertools import chain as flat_chain
 from threading import Event
 from uuid import UUID, uuid4
 
-from .clock import Clock
+from .clock import KYIV, Clock
 from .db import Database
 from .discovery import Discovery
 from .fixed_basket_servings import fixed_basket_servings
@@ -105,7 +106,7 @@ def _criteria(raw: object, discovery: Discovery, settings: dict, values: dict,
                         store_penalty_uah=_decimal(penalty)), selected
 
 
-def _recipe_revision(rows: list[dict]) -> tuple:
+def recipe_revision(rows: list[dict]) -> tuple:
     return tuple((row["id"], row["revision"], tuple(r["correspondence"]["memory_revision"] for r in row["ingredients"]))
                  for row in rows)
 
@@ -119,6 +120,7 @@ class _Context:
     chains: tuple[str, ...]
     recipe_revision: tuple
     pantry_revision: int | None
+    pantry_day: date | None
     cart_revision: int | None
     queries: tuple[str, ...]
 
@@ -129,7 +131,12 @@ class RecipeCalculation:
     snapshot: RecipeInputs
     comparisons: RecipeComparisons
     payload: dict
+    expires_at: datetime
     _context: _Context
+
+    def plan_revision(self) -> dict:
+        return {"source": self.snapshot.source_revision(), "recipes": self._context.recipe_revision,
+                "pantry_revision": self._context.pantry_revision, "cart_revision": self._context.cart_revision}
 
 
 class RecipeCalculator:
@@ -152,11 +159,12 @@ class RecipeCalculator:
 
     async def _current(self, snapshot: RecipeInputs, context: _Context) -> bool:
         rows = await self._search.library.get_many(tuple(row[0] for row in context.recipe_revision))
-        return (context.policy is self._policies.current and _recipe_revision(rows) == context.recipe_revision
+        return (context.policy is self._policies.current and recipe_revision(rows) == context.recipe_revision
                 and await self._database.recipe_input_revision((), (), ()) == context.settings_revision
                 and (context.pantry_revision is None or await self._pantry.revision() == context.pantry_revision)
                 and await snapshot.matches_source(self._database, self._clock, revision=context)
                 and await self._cart_current(context)
+                and (context.pantry_day is None or context.pantry_day == self._clock.today())
                 and context.policy is self._policies.current)
 
     async def calculate(self, data: dict, generation: int) -> RecipeCalculation:
@@ -170,7 +178,8 @@ class RecipeCalculator:
             valid = {row["id"] for row in recipe["ingredients"]}
             if not (portion.have | portion.need) <= valid or (portion.base_servings is not None and recipe["servings"]):
                 raise _invalid()
-        pantry = await self._pantry.snapshot() if policy.pantry_enabled else None
+        pantry_day = self._clock.today() if policy.pantry_lots_enabled else None
+        pantry = await self._pantry.snapshot(lots_enabled=policy.pantry_lots_enabled) if policy.pantry_enabled else None
         cart = await self._database.local_cart_snapshot() if include_cart else None
         basket, fixed = [], []
         if cart is not None:
@@ -183,8 +192,9 @@ class RecipeCalculator:
         # Запити не залежать від порцій, вибору «вже є» чи того, чи відома міра.
         queries = tuple(sorted({q for recipe in recipes for row in recipe["ingredients"]
                                 if (q := row["correspondence"]["query"])} | {row.query for row in basket}))
-        context = _Context(generation, policy, settings_revision, criteria, chains, _recipe_revision(recipes),
-                           pantry.revision if pantry else None, cart.cart_revision if cart is not None else None, queries)
+        context = _Context(generation, policy, settings_revision, criteria, chains, recipe_revision(recipes),
+                           pantry.revision if pantry else None, pantry_day,
+                           cart.cart_revision if cart is not None else None, queries)
         if version is not None:
             previous = self._versions.get(version)
             if (previous is None or previous._context != context or previous._context.policy is not policy
@@ -202,7 +212,8 @@ class RecipeCalculator:
 
         def solve():
             groups, chain_groups, snapshot, opt_inputs, chain_demands = shared_inputs(
-                recipes, portions, basket, fixed, policy, pantry.entries if pantry else (), source, criteria.max_stores)
+                recipes, portions, basket, fixed, policy, pantry.entries if pantry else (), source, criteria.max_stores,
+                pantry_day=pantry_day)
             comparisons = optimize_recipes(
                 *opt_inputs, chain_demands=chain_demands, budget=self._budget, cancelled=cancelled.is_set,
                 criterion=policy.criterion, pantry_enabled=policy.pantry_enabled,
@@ -217,8 +228,13 @@ class RecipeCalculator:
             finally:
                 cancelled.set()
         current = await self._current(source, context)
-        # Неповний збір можна показати, але не якщо кошик змінився під час обчислень.
-        if not current and (source.coherent or version is not None or not await self._cart_current(context)):
+        # Неповний збір можна показати, але не зі старим кошиком або прогнозом за старими партіями.
+        if not current and (
+            source.coherent or version is not None or not await self._cart_current(context)
+            or (pantry_day is not None and await self._pantry.revision() != context.pantry_revision)
+        ):
+            raise _expired()
+        if pantry_day is not None and (pantry_day != self._clock.today() or policy is not self._policies.current):
             raise _expired()
         self._search.require_enabled(generation)
 
@@ -237,13 +253,16 @@ class RecipeCalculator:
 
         new_version = str(uuid4())
         combined = view(comparisons.combined, None)
+        expires_at = source.expires_at
+        if pantry_day is not None:
+            expires_at = min(expires_at, datetime.combine(pantry_day + timedelta(days=1), time(), KYIV))
         payload = {"version": new_version, "cart_revision": context.cart_revision,
-                   "observed_at": source.now.isoformat(), "valid_until": source.expires_at.isoformat(),
+                   "observed_at": source.now.isoformat(), "valid_until": expires_at.isoformat(),
                    "status": source.status, "criterion": policy.criterion if policy.pantry_enabled else "checkout",
                    "extra_servings_enabled": policy.extra_servings_enabled,
                    "optimal": combined["optimal"], "combined": combined,
                    "by_chain": {chain: view(result, chain) for chain, result in comparisons.by_chain.items()}}
-        result = RecipeCalculation(new_version, source, comparisons, payload, context)
+        result = RecipeCalculation(new_version, source, comparisons, payload, expires_at, context)
         self._versions[new_version] = result
         if len(self._versions) > _LIMIT:
             self._versions.popitem(last=False)

@@ -301,7 +301,7 @@ def _unavailable(position: PlanPosition, options: list[_Pick], stores: dict[_Sto
             **({"product_key": item.product_key} if item.product_key is not None else {"query": item.query})}
 
 
-def _store_row(value: PlanStore) -> dict:
+def plan_store_payload(value: PlanStore) -> dict:
     store = value.store
     place = ", ".join(part for part in (store.city, store.name, store.address) if part)
     if store.pickup_mode == "online_pickup":
@@ -364,7 +364,7 @@ def plan(inputs: PlanInputs, criteria: PlanCriteria) -> dict:
         fee = _fee(store, subtotals[key])
         subtotal = subtotals[key] + fee
         total += subtotal
-        row = {"store": _store_row(store), "items": items[key], "fee": float(fee), "sum": float(subtotal)}
+        row = {"store": plan_store_payload(store), "items": items[key], "fee": float(fee), "sum": float(subtotal)}
         if (projection := explanations.get(key)) is not None:
             row["quantity_explanations"] = projection.rows()
         ordered.append(row)
