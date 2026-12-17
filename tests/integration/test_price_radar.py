@@ -938,7 +938,7 @@ async def test_expired_varus_links_to_panel_until_reconnected_or_logged_out(hass
     await tick(hass, frozen, 30)
     repair = issue.async_get_issue(DOMAIN, "account_expired_varus")
     assert repair is not None
-    assert repair.learn_more_url == "homeassistant://app/1234abcd_price_radar"
+    assert repair.learn_more_url == "homeassistant://app/1234abcd_price_radar/accounts"
     assert repair.translation_key == "account_expired"
     assert repair.translation_placeholders == {"chain": "Varus"}
     assert not repair.is_fixable
