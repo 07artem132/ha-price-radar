@@ -50,7 +50,9 @@
         "recipe_sitemap_refresh_days": "Строк дії кешу карти сайту", "recipe_servings": "Типова кількість порцій",
         "recipe_suggestion_count": "Кількість рекомендацій", "recipe_round_packages": "Округлення до цілих упаковок",
         "recipe_criterion": "Критерій порівняння цін", "recipe_chains": "Торговельні мережі",
-        "recipe_pantry_enabled": "Враховувати комору", "recipe_sensor": "Сенсор рецептів Home Assistant",
+        "recipe_pantry_enabled": "Враховувати комору", "recipe_pantry_lots_enabled": "Партії комори",
+        "recipe_pantry_reminders_enabled": "Нагадування про дати", "recipe_pantry_reminder_days": "Вікно нагадувань",
+        "recipe_sensor": "Сенсор рецептів Home Assistant",
         "recipe_panel": "Сайти, типові запаси й перерахунок мір", "settings": "До налаштувань"
       }
     },
@@ -98,6 +100,21 @@
       "title": "Враховувати комору",
       "description": "Чинне значення: {current} ({source}). Вимкнення комори зберігає запаси, але не враховує їх у розрахунках.",
       "data": {"recipe_pantry_enabled": "Враховувати комору", "inherit": "Успадковувати значення add-on’а"}
+    },
+    "recipe_pantry_lots_enabled": {
+      "title": "Партії комори",
+      "description": "Чинне значення: {current} ({source}). Діє лише з увімкненими рецептами й коморою.",
+      "data": {"recipe_pantry_lots_enabled": "Розрізняти партії та дати з етикетки", "inherit": "Успадковувати значення add-on’а"}
+    },
+    "recipe_pantry_reminders_enabled": {
+      "title": "Нагадування про дати",
+      "description": "Чинне значення: {current} ({source}). Нагадування видно лише в панелі комори.",
+      "data": {"recipe_pantry_reminders_enabled": "Показувати нагадування", "inherit": "Успадковувати значення add-on’а"}
+    },
+    "recipe_pantry_reminder_days": {
+      "title": "Вікно нагадувань",
+      "description": "Чинне значення: {current} ({source}). Від 0 до 30 днів до дати; 0 — лише в день на етикетці.",
+      "data": {"recipe_pantry_reminder_days": "Дні до дати з етикетки", "inherit": "Успадковувати значення add-on’а"}
     },
     "recipe_sensor": {
       "title": "Сенсор рецептів Home Assistant",

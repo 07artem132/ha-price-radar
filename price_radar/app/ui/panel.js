@@ -407,6 +407,17 @@ function showRecipePurchases(group) {
     section.append(recipeElement("p", `Не вистачає: ${recipeAmount(group.shortage, group.unit)}`));
   }
   section.append(recipeElement("p", `Лишиться: ${recipeAmount(group.leftover, group.unit)}`));
+  if (group.pantry_lots?.length) {
+    const lots = recipeElement("ul");
+    for (const lot of group.pantry_lots) {
+      const text = `${pantryLabel(lot)} · використано б ${recipeAmount(lot.used, lot.unit)} · `
+        + `лишилося б ${recipeAmount(lot.leftover, lot.unit)}`;
+      const item = recipeElement("li", lot.recommended ? text : `${text} · без рекомендації за датою`);
+      item.title = lot.id;
+      lots.append(item);
+    }
+    section.append(recipeElement("p", "Прогноз по партіях (без списання)"), lots);
+  }
   return section;
 }
 
@@ -1140,6 +1151,15 @@ function pantryMoney(cents) {
   return cents == null ? "вартість невідома" : recipeCost(cents);
 }
 
+const pantryOpened = {unknown: "Стан відкриття невідомий", closed: "Не відкрито", opened: "Відкрито"};
+const pantryDateKinds = {use_by: "Вжити до", best_before: "Краще спожити до"};
+
+function pantryLabel(lot) {
+  const label = lot.label_date ? `${pantryDateKinds[lot.date_kind]}: ${lot.label_date}` : "Дата невідома";
+  const ref = (lot.id ?? lot.lot_id).slice(0, 8);
+  return `${label} · ${pantryOpened[lot.opened]} · партія ${ref}`;
+}
+
 function pantryConfirmationId() {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6] & 15) | 64;
@@ -1167,10 +1187,12 @@ function setPantryBusy(busy) {
 
 const pantryRowReaders = new WeakMap();
 
-function newPantryRow({product = "", query = "", unit = "g"} = {}) {
+function newPantryRow({product = "", query = "", unit = "g", id, opened, label_date, date_kind} = {}) {
   if (recipePantryLines.childElementCount >= 100) return;
+  const lots = pantrySnapshot && Object.hasOwn(pantrySnapshot, "policy_revision");
+  const lotId = lots ? id : undefined;
   const row = recipeElement("fieldset");
-  row.append(recipeElement("legend", "Рух складника"));
+  row.append(recipeElement("legend", lotId ? `Рух партії: ${product}` : lots ? "Нова партія" : "Рух складника"));
   const fields = recipeElement("div");
   fields.className = "recipe-tools";
   const productInput = recipeInput("text", "recipe-pantry-product", product);
@@ -1206,6 +1228,38 @@ function newPantryRow({product = "", query = "", unit = "g"} = {}) {
   correction.addEventListener("change", () => {
     correctedLabel.hidden = corrected.disabled = !correction.checked;
   });
+  const openedInput = lots ? recipeElement("select") : null;
+  const dateKindInput = lots ? recipeElement("select") : null;
+  const dateInput = lots ? recipeInput("date", "recipe-pantry-date", label_date ?? "") : null;
+  const removeLot = lotId ? recipeInput("checkbox", "recipe-pantry-remove-lot") : null;
+  if (lots) {
+    openedInput.append(...Object.entries(pantryOpened).map(([value, text]) => new Option(text, value)));
+    openedInput.value = opened ?? "unknown";
+    dateKindInput.append(new Option("Без дати", ""),
+      ...Object.entries(pantryDateKinds).map(([value, text]) => new Option(text, value)));
+    dateKindInput.value = date_kind ?? "";
+    dateInput.min = "0001-01-01";
+    dateInput.max = "9999-12-31";
+    const checkLabel = () => {
+      dateInput.required = Boolean(dateKindInput.value);
+      dateKindInput.setCustomValidity(dateInput.value && !dateKindInput.value ? "Укажіть тип дати." : "");
+    };
+    dateKindInput.addEventListener("input", checkLabel);
+    dateInput.addEventListener("input", checkLabel);
+    checkLabel();
+  }
+  if (lotId) {
+    productInput.readOnly = queryInput.readOnly = true;
+    units.disabled = true;
+    removeLot.addEventListener("change", () => {
+      used.disabled = correction.disabled = removeLot.checked;
+      if (removeLot.checked) {
+        used.value = "0";
+        correction.checked = false;
+        correctedLabel.hidden = corrected.disabled = true;
+      }
+    });
+  }
   const remove = recipeButton("Прибрати рядок", () => {
     row.remove();
     clearPantryPreview();
@@ -1214,37 +1268,83 @@ function newPantryRow({product = "", query = "", unit = "g"} = {}) {
     recipePantryAdd.focus();
   });
   fields.append(recipeLabel("Складник", productInput), recipeLabel("Товарний запит", queryInput),
-    recipeLabel("Міра", units), recipeLabel("Фактично придбано", acquired), recipeLabel("Фактично використано", used),
-    recipeLabel("Вартість надходження, коп. (порожньо — невідомо)", cost),
-    recipeLabel("Виправити загальну вартість залишку", correction), correctedLabel, remove);
+    recipeLabel("Міра", units));
+  if (!lotId) fields.append(recipeLabel("Фактично придбано", acquired),
+    recipeLabel("Вартість надходження, коп. (порожньо — невідомо)", cost));
+  fields.append(recipeLabel("Фактично використано", used),
+    recipeLabel(lots ? "Виправити вартість партії" : "Виправити загальну вартість залишку", correction),
+    correctedLabel);
+  if (lots) fields.append(recipeLabel("Стан відкриття", openedInput), recipeLabel("Тип дати", dateKindInput),
+    recipeLabel("Дата з етикетки", dateInput));
+  if (removeLot) fields.append(recipeLabel("Зняти весь залишок цієї партії", removeLot));
+  fields.append(remove);
   row.append(fields);
   recipePantryLines.append(row);
   const line = () => ({
     product: productInput.value.trim(), query: queryInput.value.trim(), unit: units.value,
     acquired: acquired.value, used: used.value, acquired_cost_cents: cost.value === "" ? null : cost.valueAsNumber,
     ...(correction.checked ? {corrected_cost_cents: corrected.value === "" ? null : corrected.valueAsNumber} : {}),
+    ...(lots ? {lot_id: lotId ?? null, opened: openedInput.value, date_kind: dateKindInput.value || null,
+      label_date: dateInput.value || null, ...(removeLot?.checked ? {remove_lot: true} : {})} : {}),
   });
   pantryRowReaders.set(row, line);
   recipePantryAdd.disabled = recipePantryLines.childElementCount >= 100;
-  return productInput;
+  return lotId ? openedInput : productInput;
 }
 
 function showPantryStock(snapshot) {
+  if (pantrySnapshot?.policy_revision !== snapshot.policy_revision) recipePantryLines.replaceChildren();
   pantrySnapshot = snapshot;
-  const list = recipeElement("ul");
+  const sections = new Map();
+  const lots = Object.hasOwn(snapshot, "policy_revision");
+  const contents = document.createDocumentFragment();
+  if (lots) {
+    contents.append(recipeElement("p", "Порядок за датою з етикетки не визначає безпечність їжі."));
+    if (snapshot.totals.length) {
+      const totals = recipeElement("ul");
+      for (const {product, query, quantity, unit} of snapshot.totals) {
+        totals.append(recipeElement("li", `${product} (${query}): ${recipeAmount(quantity, unit)}`));
+      }
+      contents.append(recipeElement("h5", "Загальний залишок"), totals);
+    }
+  }
+  const headings = {upcoming: "Використати спершу", unknown: "Дата невідома", past: "Дата минула"};
   for (const entry of snapshot.entries) {
+    const status = entry.date_status;
+    if (!sections.has(status)) {
+      const list = recipeElement("ul");
+      sections.set(status, list);
+      if (status) contents.append(recipeElement("h5", headings[status]));
+      contents.append(list);
+    }
     const item = recipeElement("li");
-    const edit = recipeButton("Записати рух", () => {
+    const action = lots ? "Змінити партію" : "Записати рух";
+    const edit = recipeButton(action, () => {
       if (pantryRequest) return;
       clearPantryPreview();
+      const existing = lots && Array.from(recipePantryLines.children).find(
+        row => pantryRowReaders.get(row)().lot_id === entry.id);
+      if (existing) {
+        existing.querySelector("select:not(:disabled)").focus();
+        return;
+      }
       removeEmptyPantryDraft();
       newPantryRow(entry)?.focus();
     });
-    edit.setAttribute("aria-label", `Записати рух: ${entry.product} (${entry.query}, ${recipeUnits[entry.unit]})`);
-    item.append(`${entry.product} (${entry.query}): ${recipeAmount(entry.quantity, entry.unit)} · ${pantryMoney(entry.cost_cents)} `, edit);
-    list.append(item);
+    edit.setAttribute("aria-label", `${action}: ${entry.product} (${entry.query}, ${recipeUnits[entry.unit]})${
+      lots ? ` · ${pantryLabel(entry)}` : ""}`);
+    item.append(`${entry.product} (${entry.query}): ${recipeAmount(entry.quantity, entry.unit)} · ${pantryMoney(entry.cost_cents)} `);
+    if (lots) {
+      item.title = entry.id;
+      item.append(recipeElement("p", pantryLabel(entry)));
+      if (entry.reminder) item.append(recipeElement("p",
+        entry.days_to_label === 0 ? "Нагадування: дата на етикетці сьогодні" : `Нагадування: днів до дати — ${entry.days_to_label}`));
+    }
+    item.append(edit);
+    sections.get(status).append(item);
   }
-  recipePantryStock.replaceChildren(snapshot.entries.length ? list : recipeElement("p", "Комора порожня."));
+  if (!snapshot.entries.length) contents.append(recipeElement("p", "Комора порожня."));
+  recipePantryStock.replaceChildren(contents);
   recipePantryForm.hidden = false;
   if (!recipePantryLines.childElementCount) newPantryRow();
 }
@@ -1254,7 +1354,8 @@ function removeEmptyPantryDraft() {
   const row = recipePantryLines.firstElementChild;
   const draft = pantryRowReaders.get(row)();
   if (!draft.product && !draft.query && draft.acquired === "0" && draft.used === "0" &&
-      draft.acquired_cost_cents === null && !Object.hasOwn(draft, "corrected_cost_cents")) row.remove();
+      draft.acquired_cost_cents === null && !Object.hasOwn(draft, "corrected_cost_cents") &&
+      !draft.label_date && !draft.date_kind && (!draft.opened || draft.opened === "unknown")) row.remove();
 }
 
 async function openRecipePantry(groups = []) {
@@ -1271,17 +1372,19 @@ async function openRecipePantry(groups = []) {
     const snapshot = await recipeResponse("recipes/pantry", undefined, controller.signal);
     if (pantryRequest !== controller) return;
     showPantryStock(snapshot);
-    const existing = new Set(Array.from(recipePantryLines.children, row => {
-      const draft = pantryRowReaders.get(row)();
-      return JSON.stringify([draft.product, draft.query, draft.unit]);
-    }));
-    for (const {product, query, unit} of groups) {
-      if (!product || !query || !Object.hasOwn(recipeUnits, unit) || unit === "pack" || unit === "piece") continue;
-      const key = JSON.stringify([product, query, unit]);
-      if (existing.has(key)) continue;
-      removeEmptyPantryDraft();
-      newPantryRow({product, query, unit});
-      existing.add(key);
+    if (groups.length && !Object.hasOwn(snapshot, "policy_revision")) {
+      const existing = new Set(Array.from(recipePantryLines.children, row => {
+        const draft = pantryRowReaders.get(row)();
+        return JSON.stringify([draft.product, draft.query, draft.unit]);
+      }));
+      for (const {product, query, unit} of groups) {
+        if (!product || !query || !Object.hasOwn(recipeUnits, unit) || unit === "pack" || unit === "piece") continue;
+        const key = JSON.stringify([product, query, unit]);
+        if (existing.has(key)) continue;
+        removeEmptyPantryDraft();
+        newPantryRow({product, query, unit});
+        existing.add(key);
+      }
     }
     recipePantryStatus.textContent = "";
   } catch (error) {
@@ -1310,8 +1413,13 @@ function closeRecipePantry(restoreFocus = true) {
 function showPantryMovements(result) {
   const lines = recipeElement("ul");
   for (const line of result.lines) {
-    lines.append(recipeElement("li", `${line.product} (${line.query}): ${line.before} + ${line.acquired} − ${
-      line.used} = ${recipeAmount(line.after, line.unit)} · залишок: ${pantryMoney(line.cost_cents)}`));
+    const preview = recipeElement("li", `${line.product} (${line.query}): ${line.before} + ${line.acquired} − ${
+      line.used} = ${recipeAmount(line.after, line.unit)} · залишок: ${pantryMoney(line.cost_cents)}`);
+    if (line.lot_id) {
+      preview.title = line.lot_id;
+      preview.append(recipeElement("p", pantryLabel(line)));
+    }
+    lines.append(preview);
   }
   recipePantryMovements.replaceChildren(
     recipeElement("p", "Було + придбано − використано = стало"), lines);
@@ -1348,6 +1456,14 @@ async function moveRecipePantry(action, draft) {
       recipePantryStatus.textContent = `Комора змінилася. ${error.message} Перевірте залишки й перегляньте рух знову.`;
       invalidateRecipeCalculations("Запаси комори змінилися. Оновіть ціни.");
       void loadRecipeSuggestions();
+    } else if (error.status === 403) {
+      clearPantryPreview();
+      pantrySnapshot = undefined;
+      recipePantryLines.replaceChildren();
+      recipePantryStock.replaceChildren();
+      recipePantryForm.hidden = true;
+      recipePantryStatus.textContent = `${error.message} Відкрийте комору знову.`;
+      invalidateRecipeCalculations("");
     } else if (action === "confirm" && pantryDraft) {
       recipePantryStatus.textContent = `${error.message} Повторити можна лише те саме підтвердження.`;
       recipePantryConfirm.textContent = "Повторити підтвердження";
@@ -1378,7 +1494,8 @@ recipePantryForm.addEventListener("submit", event => {
   event.preventDefault();
   clearPantryPreview();
   const lines = Array.from(recipePantryLines.children, row => pantryRowReaders.get(row)());
-  void moveRecipePantry("preview", {confirmation_id: pantryConfirmationId(), revision: pantrySnapshot.revision, lines});
+  const {revision, policy_revision} = pantrySnapshot;
+  void moveRecipePantry("preview", {confirmation_id: pantryConfirmationId(), revision, policy_revision, lines});
 });
 recipePantryConfirm.addEventListener("click", () => {
   if (pantryDraft) void moveRecipePantry("confirm", pantryDraft);

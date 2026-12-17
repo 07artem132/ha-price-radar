@@ -1579,6 +1579,31 @@ async def test_recipe_options_share_revision_and_keep_sensor_local(hass, addon):
     assert addon.policy_changes == [{"recipe_servings": None}] * 2
 
 
+async def test_pantry_lot_policy_uses_addon_and_diagnostics_exports_only_safe_values(hass, addon):
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["global"].update({
+        "recipe_pantry_lots_enabled": {"value": True, "source": "addon"},
+        "recipe_pantry_reminders_enabled": {"value": False, "source": "default"},
+        "recipe_pantry_reminder_days": {"value": 3, "source": "default"},
+        "recipe_pantry_entries": {"value": [{"label_date": "2042-01-01"}], "source": "addon"},
+    })
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    menu = await open_options(hass, "settings")
+    menu = await select_step(hass, menu, next_step_id="recipes")
+    form = await select_step(hass, menu, next_step_id="recipe_pantry_reminder_days")
+    assert form["description_placeholders"]["current"] == "3"
+    form = await select_step(hass, form, recipe_pantry_reminder_days=0.5, inherit=False)
+    assert form["errors"] == {"recipe_pantry_reminder_days": "invalid_recipe_value"}
+    assert not addon.policy_changes
+    assert (await select_step(hass, form, recipe_pantry_reminder_days=0.0, inherit=False))["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes == [{"recipe_pantry_reminder_days": 0}]
+    assert "recipe_pantry_reminder_days" not in entry.options
+    diagnostics = importlib.import_module("custom_components.price_radar.diagnostics")
+    result = await diagnostics.async_get_config_entry_diagnostics(hass, entry)
+    assert "2042-01-01" not in str(result)
+
+
 async def test_modern_addon_keeps_chain_radius_out_of_ha_options(hass, addon):
     addon.policy = golden("settings-policy")["policy"]
     addon.stores["stores"][0]["chain"] = "metro"

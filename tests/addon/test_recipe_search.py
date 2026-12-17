@@ -36,10 +36,11 @@ RESULTS = HttpResponse(200, b'''<a href="/recipes/1-test?utm_source=search">&lt;
 
 @pytest.fixture
 async def recipe_panel(open_client, postgres_dsn, tmp_path, clock):
-    async def open_(transport, *, settings=lambda: RecipeSearchSettings(profiles=(SHUBA,)), seasonal=None):
+    async def open_(transport, *, settings=lambda: RecipeSearchSettings(profiles=(SHUBA,)),
+                    seasonal=None, **database_options):
         browser = ReplayTransport({})
         api = await open_client(postgres_dsn, transport=transport, browser=browser, panel_port=0,
-                                data_dir=tmp_path, recipe_settings=settings)
+                                data_dir=tmp_path, recipe_settings=settings, **database_options)
         async with asyncio.timeout(5):
             await api.app[DATABASE].wait_ready()
         suggestions = api.app[RECIPE_SUGGESTIONS] if seasonal is None else RecipeSuggestions(
