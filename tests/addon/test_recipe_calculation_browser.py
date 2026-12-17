@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 from aiohttp.test_utils import TestClient
@@ -49,7 +50,7 @@ class RecipeIngress(Ingress):
 @pytest.fixture
 async def open_recipes(open_client, postgres_dsn, clock, abkit_host, tmp_path):
     @asynccontextmanager
-    async def open_():
+    async def open_(*, extra_servings=False):
         _, _, routes, stock = atb.replay(clock)
         routes.update({
             ROBOTS: NOT_FOUND,
@@ -75,7 +76,7 @@ async def open_recipes(open_client, postgres_dsn, clock, abkit_host, tmp_path):
             await drive(clock, body(api, "POST", "/api/settings", json={**CENTER, "chains": ["atb"],
                                                                        "store_overrides": {"atb": "1262"}}))
             await configure(panel_client, recipe_servings=4, recipe_pantry_enabled=True,
-                            recipe_have_by_default=["олія"])
+                            recipe_have_by_default=["олія"], recipe_extra_servings_enabled=extra_servings)
             rows = []
             for url in (URL, second_url):
                 preview = await drive(clock, import_preview(panel_client, clock, transport, url))
@@ -104,6 +105,31 @@ async def enter(page, selector, value):
     await page.key("Tab")
 
 
+async def test_extra_servings_are_cleared_when_the_selected_basket_changes(open_recipes, clock):
+    async with open_recipes(extra_servings=True) as (page, ingress, _, transport, _):
+        await page.click("#recipes-list > li:nth-child(2) button", "Деталі")
+        await page.shown(".recipe-calculation")
+        await page.click(".recipe-calculation button", "Розрахувати")
+        await drive(clock, page.until("document.querySelector('.recipe-calculation-result:not([hidden])')"
+                                     "?.textContent.includes('Лишиться: 200 г')"))
+        query_count = transport.requests.count(FLOUR)
+        await page.click(".recipe-extra-servings button", "Оцінити додаткові порції")
+        await page.until("document.querySelector('.recipe-extra-servings [role=status]').textContent"
+                         ".includes('Додаткові порції: 2')")
+        assert await page.js("() => document.querySelector('.recipe-extra-servings').textContent.includes('борошно: бракує 25 г')")
+        assert await page.js("() => document.querySelector('.recipe-servings-number').value === '4'")
+        assert await page.js("() => document.querySelector('.recipe-calculation-result').textContent.includes('50,00')")
+
+        await page.choose(".recipe-calculation-result select:first-of-type", "atb", "Мережа")
+        await page.until("!document.querySelector('.recipe-extra-servings').textContent.includes('Додаткові порції: 2')")
+        await page.click(".recipe-extra-servings button", "Оцінити додаткові порції")
+        await page.until("document.querySelector('.recipe-extra-servings').textContent.includes('Додаткові порції: 2')")
+        clock.advance(timedelta(hours=24))
+        await page.click(".recipe-extra-servings button", "Оцінити додаткові порції")
+        await page.until("document.querySelector('.recipe-extra-servings [role=status]').textContent.includes('змінилися')")
+        assert len(ingress.calculations) == 1 and transport.requests.count(FLOUR) == query_count
+
+
 async def test_recipe_calculation_latest_response_reuses_snapshot_and_requires_explicit_refresh(open_recipes, clock):
     async with open_recipes() as (page, ingress, panel_client, transport, _):
         await page.click("#recipes-list > li:first-child button", "Деталі")
@@ -116,6 +142,7 @@ async def test_recipe_calculation_latest_response_reuses_snapshot_and_requires_e
             assert await page.js("(amount) => document.querySelector('.recipe-calculation-result').textContent.includes(amount)",
                                  amount)
         assert await page.js("() => document.querySelector('.recipe-calculation-result').textContent.includes('Лишиться: 200 г')")
+        assert await page.js("() => document.querySelector('.recipe-extra-servings').hidden")
         await page.choose(".recipe-calculation-result select", "atb", "Мережа")
         await page.click(".recipe-per-serving")
         assert await page.js("() => document.querySelector('.recipe-calculation-result').textContent.includes('7,50')")
@@ -152,7 +179,7 @@ async def test_recipe_calculation_latest_response_reuses_snapshot_and_requires_e
 
 
 async def test_recipe_shared_calculation_and_pantry_conflict_keep_explicit_confirmation(open_recipes, clock):
-    async with open_recipes() as (page, ingress, panel_client, _, rows):
+    async with open_recipes(extra_servings=True) as (page, ingress, panel_client, _, rows):
         for index in (1, 2):
             await page.click(f"#recipes-list > li:nth-child({index}) button", "Деталі")
             await page.shown(f"#recipes-list > li:nth-child({index}) .recipe-combine-choice")
@@ -160,6 +187,16 @@ async def test_recipe_shared_calculation_and_pantry_conflict_keep_explicit_confi
         await page.click("#recipe-combine")
         await drive(clock, page.until("document.querySelector('#recipe-shared-result').textContent.includes('Борошно 500 г')"))
         assert {item["id"] for item in ingress.calculations[-1]["recipes"]} == {row["id"] for row in rows}
+        extra = "#recipe-shared-result .recipe-extra-servings"
+        await page.choose(f"{extra} select", rows[1]["id"], "Страва для додаткових порцій")
+        await page.click(f"{extra} button", "Оцінити додаткові порції")
+        await page.until(f"document.querySelector('{extra} [role=status]').textContent.includes('Додаткові порції: 5')")
+        await page.choose(f"{extra} select", rows[0]["id"], "Страва для додаткових порцій")
+        assert await page.js("(s) => !document.querySelector(s).textContent.includes('Додаткові порції: 5')", extra)
+        await page.click(f"{extra} button", "Оцінити додаткові порції")
+        await page.until(f"document.querySelector('{extra} [role=status]').textContent.includes('Додаткові порції: 0')")
+        assert await page.js("(s) => document.querySelector(s).textContent.includes('олія: бракує 25 мл')", extra)
+        assert len(ingress.calculations) == 1
         await page.click("#recipe-pantry-open")
         await page.until("!document.querySelector('#recipe-pantry-form').hidden")
         await enter(page, ".recipe-pantry-product", "часник")

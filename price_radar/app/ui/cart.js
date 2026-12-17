@@ -1,6 +1,6 @@
 "use strict";
 
-function createCartView({ disable }) {
+function createCartView({ disable, changed }) {
   const byId = id => document.getElementById(id);
   const heading = byId("cart-heading");
   const list = byId("cart-lines");
@@ -116,7 +116,9 @@ function createCartView({ disable }) {
 
   function show(draft) {
     if (revision != null && draft.cart_revision < revision) return;
+    const previous = revision;
     revision = draft.cart_revision;
+    if (previous !== revision) changed(revision, previous);
     count.textContent = draft.lines.length;
     count.hidden = false;
     tab.setAttribute("aria-label", `Кошик · рядків: ${draft.lines.length}`);

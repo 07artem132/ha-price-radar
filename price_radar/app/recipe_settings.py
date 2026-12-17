@@ -240,6 +240,7 @@ def recipe_policy_fields(chains: Collection[str]) -> tuple[PolicyField, ...]:
                      ("recipe_criterion", _criterion, "checkout", True, None),
                      ("recipe_chains", chain_list, None, True, None),
                      ("recipe_pantry_enabled", _flag("recipe_pantry_enabled"), False, True, None),
+                     ("recipe_extra_servings_enabled", _flag("recipe_extra_servings_enabled"), False, True, None),
                      ("recipe_have_by_default", _pantry, (), False, len),
                      ("recipe_measure_overrides", _measures, MappingProxyType({}), False,
                       lambda groups: sum(map(len, groups.values()))),
@@ -267,6 +268,7 @@ class RecipePolicy:
     have_by_default: frozenset[str]
     measure_overrides: Mapping
     produce_weight_overrides: Mapping
+    extra_servings_enabled: bool = False
 
     def chains_for(self, active: Collection[str]) -> tuple[str, ...]:
         return tuple(active) if self.chains is None else tuple(chain for chain in self.chains if chain in active)
@@ -295,6 +297,7 @@ class RecipePolicies:
             None if v["recipe_chains"] is None else tuple(v["recipe_chains"]), v["recipe_pantry_enabled"],
             frozenset(v["recipe_have_by_default"] if v["recipe_pantry_enabled"] else ()),
             _freeze(v["recipe_measure_overrides"]), _freeze(v["recipe_produce_weight_overrides"]),
+            v["recipe_extra_servings_enabled"],
         )
 
     def publish(self, discovery: dict, policy: dict) -> bool:

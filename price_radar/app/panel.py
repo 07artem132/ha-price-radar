@@ -438,6 +438,20 @@ def create_panel(
         except RecipeLibraryError as exc:
             return library_error(exc)
 
+    async def recipe_extra_servings(request: web.Request) -> web.Response:
+        calculator = request.app.get(RECIPE_CALCULATOR)
+        if recipe_search is None or calculator is None:
+            return library_error(RecipeLibraryError(403, "Калькуляція рецептів недоступна"))
+        try:
+            generation = recipe_search.require_enabled()
+            data = await recipe_json(request)
+            result = await recipe_search.while_enabled(lambda: calculator.extra_servings(data, generation), generation)
+            return web.json_response(result)
+        except RecipeSearchDisabled:
+            return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
     async def recipe_pantry(request: web.Request) -> web.Response:
         if recipe_search is None or recipe_policies is None:
             return library_error(RecipeLibraryError(403, "Комора недоступна"))
@@ -791,6 +805,7 @@ def create_panel(
         web.post(f"{_RECIPES_PATH}/sitemap/cancel", cancel_sitemap),
         web.post(f"{_RECIPES_PATH}/compare", compare_recipe_sku),
         web.post(f"{_RECIPES_PATH}/calculate", calculate_recipes),
+        web.post(f"{_RECIPES_PATH}/extra-servings", recipe_extra_servings),
         web.get(f"{_RECIPES_PATH}/pantry", recipe_pantry),
         web.post(f"{_RECIPES_PATH}/pantry/preview", recipe_pantry),
         web.post(f"{_RECIPES_PATH}/pantry/confirm", recipe_pantry),
