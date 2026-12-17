@@ -1,5 +1,7 @@
 """Публічна умова покупки; не джерело ціни або рішення для підбору."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
