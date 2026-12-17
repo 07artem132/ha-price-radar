@@ -42,6 +42,7 @@ PREFIX = "/api/hassio_ingress/panel-test"
 SETTINGS = "/config/integrations/integration/price_radar"
 PRODUCTS = "/products"
 PRODUCT_SEARCH = PRODUCTS + "/search"
+BOOKMARKS = PRODUCTS + "/bookmarks"
 MILK = "молоко"
 ACCOUNT_LIST = "/api/accounts"
 LOGIN = ACCOUNT_LIST + "/silpo/login"
@@ -493,7 +494,7 @@ async def test_products_start_with_only_ready_routes_and_fit_viewport(open_panel
         assert await page.js("() => document.baseURI") == str(ingress.url)
         assert await page.js("() => document.querySelector('[data-route=products]').getAttribute('aria-current')") == "page"
         assert await page.js("""() => [...document.querySelectorAll('nav :is(button, a)')]
-            .filter(e => e.getClientRects().length).map(e => e.textContent.trim())""") == ["Товари", "Рецепти"]
+            .filter(e => e.getClientRects().length).map(e => e.textContent.trim())""") == ["Товари", "Збережене", "Рецепти"]
         assert await page.js("() => document.querySelector('header #show-more').textContent.trim()") == "Ще"
         assert await page.js("""() => !document.querySelector('#product-more').getClientRects().length &&
             document.querySelector('#product-section').innerText.includes('Не повний каталог')""")
@@ -1145,6 +1146,121 @@ async def update_product_policy(api, **values):
     await request(api, "POST", "/api/settings", json={"policy": {
         "schema_version": policy["schema_version"], "revision": policy["revision"], "values": values,
     }})
+
+
+async def seed_bookmark_product(api, clock, catalog):
+    store = (await select_search_stores(api, clock, catalog, ["metro"]))["metro"]
+    offer = local_offer(store, "bookmark-grain", "Крупа гречана добірна", clock.now())
+    await api.app[DATABASE].record_observation(offer, offer.seen_at)
+    return store, offer
+
+
+async def bookmark_state(page, pressed):
+    await page.until(f"document.querySelector('button#bookmark-button')?.getAttribute('aria-pressed') === '{pressed}'")
+    assert await page.js("""() => {
+        const button = document.querySelector('#bookmark-button');
+        const ids = button.getAttribute('aria-labelledby');
+        const text = button.cloneNode(true);
+        text.querySelectorAll('[aria-hidden=true], [hidden]').forEach(node => node.remove());
+        const label = ids ? ids.split(/\\s+/).map(id => document.getElementById(id)?.textContent).join(' ')
+            : button.getAttribute('aria-label') ?? text.textContent;
+        return label.trim() === 'Обране' && !button.closest('[aria-hidden=true]');
+    }""")
+
+
+async def assert_bookmark_fits(page, selector):
+    assert await page.js("""selector => {
+        const rect = document.querySelector(selector)?.getBoundingClientRect();
+        return innerWidth === 320 && document.documentElement.scrollWidth === innerWidth &&
+            rect?.width >= 44 && rect.height >= 44 && rect.left >= 0 && rect.right <= innerWidth;
+    }""", selector), selector
+
+
+async def expect_empty_bookmarks(page):
+    await page.until("/немає товарів/i.test(document.querySelector('#bookmarks-status[role=status]')?.innerText)")
+    assert not await page.js("() => document.querySelector('.bookmark-row')")
+
+
+async def test_manual_bookmark_empty_unavailable_and_live_policy_at_320px(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        store, offer = await seed_bookmark_product(api, clock, catalog)
+        collected = catalog.transport.requests.copy()
+        await open_products(page, ingress, 1)
+        assert not any(path == BOOKMARKS for _, path in ingress.requests)
+        await assert_bookmark_fits(page, "#show-saved")
+
+        await page.click("#show-saved", "Збережене")
+        await page.shown("#saved-heading")
+        assert await page.js("() => document.querySelector('#saved-heading').innerText.trim()") == "Обране"
+        await expect_empty_bookmarks(page)
+
+        await page.back()
+        await page.shown("#product-section")
+        await page.click("#product-list li button", offer.title)
+        await bookmark_state(page, "false")
+        await assert_bookmark_fits(page, "#bookmark-button")
+        await page.click("#bookmark-button")
+        await bookmark_state(page, "true")
+
+        row_text = "() => document.querySelector('.bookmark-row')?.innerText"
+        await page.click("#show-saved")
+        await page.until("document.querySelector('.bookmark-row')?.innerText.includes('₴')")
+        current = await page.js(row_text)
+        assert offer.title in current and store["name"] in current
+
+        await page.click("#show-recipes")
+        await page.shown("#recipe-search")
+        await update_product_policy(api, products_enabled=False)
+        await page.back()
+        await page.until("!document.querySelector('#show-saved')?.getClientRects().length")
+        assert not await page.js("() => document.querySelector('#saved-section')?.getClientRects().length")
+        await page.shown("#recipe-search")
+
+        await api.app[DATABASE].mark_not_found(offer.product_key, offer.store_id, clock.now())
+        await update_product_policy(api, products_enabled=True)
+        await page.js("() => window.dispatchEvent(new Event('focus'))")
+        await page.shown("#show-saved")
+        await page.click("#show-saved")
+        await page.shown(".bookmark-row")
+        unavailable = await page.js(row_text)
+        assert "Немає актуальної пропозиції" in unavailable
+        assert offer.title in unavailable and "₴" not in unavailable and "в наявності" not in unavailable.lower()
+        await assert_bookmark_fits(page, ".bookmark-remove")
+
+        await page.focused("#saved-heading")
+        await page.key("Tab")
+        await page.focused(".bookmark-remove")
+        await page.key("Enter")
+        await page.focused("#saved-heading")
+        await expect_empty_bookmarks(page)
+        assert [method for method, path in ingress.requests if path == BOOKMARKS and method != "GET"] == ["POST", "DELETE"]
+        assert catalog.transport.requests == collected
+
+
+async def test_failed_bookmark_write_does_not_show_success(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with DatabaseProxy(postgres_dsn) as proxy:
+        proxy.available = True
+        async with open_panel(proxy.dsn, catalog) as (api, ingress, page):
+            _, offer = await seed_bookmark_product(api, clock, catalog)
+            collected = catalog.transport.requests.copy()
+            await open_products(page, ingress, 1)
+            await page.click("#product-list li button", offer.title)
+            await bookmark_state(page, "false")
+
+            await proxy.disconnect()
+            await page.click("#bookmark-button")
+            await page.until("""/не вдалося/i.test(document.querySelector('#bookmark-status[role=status]')?.innerText)""")
+            assert (BOOKMARKS, 503, "no-store") in ingress.responses
+            await bookmark_state(page, "false")
+
+            proxy.available = True
+            async with asyncio.timeout(15):
+                await drive(clock, api.app[DATABASE].wait_ready())
+            await page.click("#show-saved")
+            await expect_empty_bookmarks(page)
+            assert catalog.transport.requests == collected
 
 
 async def test_deal_views_show_evidence_continuation_and_live_policy(open_panel, postgres_dsn, clock):

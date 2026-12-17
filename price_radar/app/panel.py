@@ -29,7 +29,7 @@ from .plan_view import read_plan
 from .planning import PlanCriteria
 from .product_comparison import compare_panel_product
 from .product_history import panel_product_history
-from .product_panel import known_products
+from .product_panel import known_products, saved_products
 from .product_photos import ProductPhotos
 from .product_search import ProductSearch
 from .recipe_calculator import RecipeCalculator
@@ -125,12 +125,15 @@ def create_panel(
                                      status=404, headers={"Cache-Control": "no-store"})
         return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
-    def product_response(payload: dict) -> web.Response:
+    def prepare_product_offers(payload: dict) -> None:
         if photos is not None:
             photos.decorate(payload)
         else:
             for offer in payload.get("offers", ()):
                 offer.pop("_has_photo", None)
+
+    def product_response(payload: dict) -> web.Response:
+        prepare_product_offers(payload)
         return web.json_response(payload)
 
     def check_product_ingress(request: web.Request) -> None:
@@ -180,6 +183,48 @@ def create_panel(
         except InvalidSettings as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
 
+    async def require_products_enabled(current_discovery: Discovery) -> tuple[dict, dict]:
+        settings, policy = await database.settings_state()
+        values = policy["values"]
+        if not current_discovery.policy.resolve(PRODUCTS_ENABLED.key, values, settings)["value"]:
+            raise InvalidSettings("products_disabled", status=403)
+        return settings, values
+
+    async def product_bookmarks(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        if discovery is None or clock is None:
+            raise web.HTTPServiceUnavailable()
+        try:
+            await require_products_enabled(discovery)
+            if request.method in ("GET", "HEAD"):
+                data = request.query
+                if not data:
+                    return web.json_response(await saved_products(database, discovery, clock))
+            else:
+                if request.query:
+                    raise InvalidSettings("invalid_product")
+                data = await json_object(request, "Некоректний запит обраного товару")
+            if len(data) != 1 or "product_key" not in data:
+                raise InvalidSettings("invalid_product")
+            key = data["product_key"]
+            if not isinstance(key, str) or not 1 <= len(key) <= 256 or not key.isprintable():
+                raise InvalidSettings("invalid_product")
+            chain, _, sku = key.partition(":")
+            if chain not in discovery.registry or not sku:
+                raise InvalidSettings("invalid_product")
+            if request.method == "POST":
+                if not await database.save_product_bookmark(key, clock.now()):
+                    raise InvalidSettings("invalid_product", status=404)
+                saved = True
+            elif request.method == "DELETE":
+                await database.delete_product_bookmark(key)
+                saved = False
+            else:
+                saved = await database.product_bookmark_saved(key)
+            return web.json_response({"saved": saved})
+        except InvalidSettings as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+
     async def product_detail_data(request: web.Request) -> web.Response:
         check_product_ingress(request)
         compare = request.method == "POST"
@@ -202,9 +247,7 @@ def create_panel(
                 raise InvalidSettings("invalid_period")
 
             async def selected():
-                settings, policy = await database.settings_state()
-                if not discovery.policy.resolve(PRODUCTS_ENABLED.key, policy["values"], settings)["value"]:
-                    raise InvalidSettings("products_disabled", status=403)
+                await require_products_enabled(discovery)
                 return await discovery.selected_stores(refresh=False)
 
             before = await selected()
@@ -605,6 +648,9 @@ def create_panel(
         web.post(f"{_PRODUCTS_PATH}/search/refresh", partial(products_search, refresh=True)),
         web.get(f"{_PRODUCTS_PATH}/history", product_detail_data),
         web.post(f"{_PRODUCTS_PATH}/compare", product_detail_data),
+        web.get(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
+        web.post(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
+        web.delete(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.get(f"{_PRODUCTS_PATH}/photo/{{token}}", product_photo, allow_head=False),
         web.post(f"{_PRODUCTS_PATH}/photo/{{token}}", product_photo),
         web.get(_RECIPES_PATH, recipes),

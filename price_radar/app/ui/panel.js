@@ -1173,10 +1173,13 @@ window.addEventListener("pagehide", () => {
 });
 const panelMain = document.getElementById("panel-main");
 const showProducts = document.getElementById("show-products");
+const showSaved = document.getElementById("show-saved");
+const productRoutes = new Set(["products", "saved"]);
 const showMore = document.getElementById("show-more");
 const moreOptions = document.getElementById("more-options");
 const sections = new Map([
   ["products", document.getElementById("product-section")],
+  ["saved", document.getElementById("saved-section")],
   ["recipes", recipeSection],
   ["accounts", accountSection],
   ["plans", document.getElementById("plan-section")],
@@ -1192,8 +1195,8 @@ const products = createProductView({
   openDetail: detail => navigate("products", { detail }),
   closeDetail: () => backTo("products"),
   setEnabled: enabled => {
-    showProducts.hidden = !enabled;
-    if (!enabled && currentEntry.route === "products") navigate("recipes", { replace: true });
+    showProducts.hidden = showSaved.hidden = !enabled;
+    if (!enabled && productRoutes.has(currentEntry.route)) navigate("recipes", { replace: true });
   },
 });
 
@@ -1209,6 +1212,7 @@ function remember(entry, trigger = document.activeElement) {
 
 function leave(route) {
   if (route === "products" || showProducts.hidden) products.leave();
+  if (route === "saved") products.bookmarks.leave();
   if (route === "plans") planView.leave();
   if (route === "packages") packageHistory.leave();
   if (route === "targets") priceTargets.leave();
@@ -1240,7 +1244,7 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
   if (previous && previous.route !== entry.route) leave(previous.route);
   setMore(false);
   for (const [route, section] of sections) section.hidden = route !== entry.route;
-  for (const button of [showProducts, showRecipes]) {
+  for (const button of [showProducts, showSaved, showRecipes]) {
     if (entry.route === button.dataset.route || (button === showRecipes && entry.route === "recipe-settings")) {
       button.setAttribute("aria-current", "page");
     } else {
@@ -1261,6 +1265,14 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
       }
     }
     if (restore && entry.detail == null && entry.detailOrigin != null) target = products.focusTarget(entry.detailOrigin);
+  } else if (entry.route === "saved") {
+    const loading = products.bookmarks.load();
+    if (restore) {
+      await loading;
+      if (currentEntry !== entry) return;
+      const key = entry.trigger?.closest(".bookmark-row")?.dataset.productKey;
+      if (key != null) target = section.querySelector(`[data-product-key="${CSS.escape(key)}"] .bookmark-remove`) ?? heading;
+    }
   } else if (entry.route === "accounts") {
     void refresh();
   } else if (entry.route === "recipes") {
@@ -1287,7 +1299,7 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
 }
 
 function navigate(route, { detail, trigger, replace = false, initial = false, focus } = {}) {
-  if (route === "products" && showProducts.hidden) route = "recipes";
+  if (productRoutes.has(route) && showProducts.hidden) route = "recipes";
   if (!replace && currentEntry?.route === route && currentEntry.detail === detail) return;
   if (currentEntry && !replace) {
     remember(currentEntry, trigger);
@@ -1323,10 +1335,11 @@ window.addEventListener("popstate", event => {
     return;
   }
   remember(currentEntry);
-  if (entry.route === "products" && showProducts.hidden) navigate("recipes", { replace: true });
+  if (productRoutes.has(entry.route) && showProducts.hidden) navigate("recipes", { replace: true });
   else void renderRoute(entry, { restore: true });
 });
 showProducts.addEventListener("click", () => navigate("products"));
+showSaved.addEventListener("click", () => navigate("saved"));
 showRecipes.addEventListener("click", () => navigate("recipes"));
 showAccounts.addEventListener("click", () => navigate("accounts", { trigger: showMore }));
 document.getElementById("show-plans").addEventListener("click", () => navigate("plans", { trigger: showMore }));
@@ -1348,6 +1361,7 @@ document.getElementById("skip-panel").addEventListener("click", event => {
 });
 window.addEventListener("focus", () => {
   if (currentEntry.route === "products" || showProducts.hidden) void products.load();
+  else if (currentEntry.route === "saved") void products.bookmarks.load();
 });
 navigate(routeFromHash(), { replace: true, initial: !location.hash });
 if (window.parent !== window) {
