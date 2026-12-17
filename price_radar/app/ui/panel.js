@@ -1434,12 +1434,17 @@ function selectedRecipeSources() {
   return [...recipeSources.querySelectorAll("input:checked")].map(input => input.value);
 }
 
-async function loadRecipeSources() {
-  if (sourcesRequest) return;
-  const request = new AbortController();
+function loadRecipeSources() {
+  if (sourcesRequest) return sourcesRequest.promise;
+  const request = {controller: new AbortController()};
   sourcesRequest = request;
+  request.promise = fetchRecipeSources(request);
+  return request.promise;
+}
+
+async function fetchRecipeSources(request) {
   try {
-    const response = await fetch("recipes/sources", {cache: "no-store", signal: request.signal});
+    const response = await fetch("recipes/sources", {cache: "no-store", signal: request.controller.signal});
     if (!response.ok) throw new Error();
     const {enabled, sources} = await response.json();
     if (request !== sourcesRequest) return;
@@ -1786,7 +1791,7 @@ function readRecipeSetting(key, control) {
 }
 
 function refreshRecipePane() {
-  sourcesRequest?.abort();
+  sourcesRequest?.controller.abort();
   sourcesRequest = null;
   hideRecipeLibrary();
   clearSearch();
@@ -1972,7 +1977,7 @@ function leave({ route, savedView }) {
     socket?.close();
   }
   if (route === "recipes") {
-    sourcesRequest?.abort();
+    sourcesRequest?.controller.abort();
     sourcesRequest = null;
     libraryRequest?.abort();
     libraryRequest = null;

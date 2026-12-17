@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient
 
 from price_radar.app.browser import AbHost
@@ -33,13 +34,25 @@ class RecipeIngress(Ingress):
         super().__init__()
         self.calculations = []
         self.hold = None
+        self.failed_confirm = None
+        self.held_sources = None
 
     async def forward(self, request):
+        path = request.match_info["path"]
+        if path == CONFIRM.lstrip("/") and self.failed_confirm:
+            arrived, release = self.failed_confirm
+            arrived.set()
+            await release.wait()
+            return web.json_response({"error": "Не вдалося зберегти рецепт."}, status=503)
         payload = None
         if request.method == "POST" and request.path == self.url.path.rstrip("/") + CALCULATE:
             payload = await request.json()
             self.calculations.append(payload)
         response = await super().forward(request)
+        if path == "recipes/sources" and self.held_sources:
+            arrived, release = self.held_sources
+            arrived.set()
+            await release.wait()
         if payload is not None and self.hold and self.hold[0](payload):
             _, arrived, release = self.hold
             arrived.set()
@@ -92,6 +105,10 @@ async def open_recipes(open_client, postgres_dsn, clock, abkit_host, tmp_path):
                 finally:
                     if ingress.hold:
                         ingress.hold[2].set()
+                    if ingress.failed_confirm:
+                        ingress.failed_confirm[1].set()
+                    if ingress.held_sources:
+                        ingress.held_sources[1].set()
                     await host.close()
 
     return open_
@@ -256,6 +273,34 @@ async def test_cart_opens_shared_calculation_and_never_reprices_a_changed_draft(
         assert "version" not in ingress.calculations[-1]
         assert await cart(panel) == newer
         assert await body(panel, "GET", PANTRY) == stocked
+
+
+async def test_cart_waits_for_recipe_sources_refreshed_after_failed_save(open_recipes, clock):
+    async with open_recipes() as (page, ingress, _, _, _):
+        await open_cart(page)
+        await add_cart_grams(page, "борошно", "350")
+        await cart_count(page, 1)
+        await page.call("nav", go="back")
+        await page.shown("#recipe-paste")
+        await page.js(f"""() => {{
+            document.querySelector('#recipe-url').value = {URL!r};
+            document.querySelector('#recipe-paste').requestSubmit();
+        }}""")
+        await drive(clock, page.shown("#recipe-preview"))
+        ingress.failed_confirm = confirm_arrived, release_confirm = asyncio.Event(), asyncio.Event()
+        await page.click("#recipe-preview button", "Зберегти цю страву")
+        await drive(clock, confirm_arrived.wait())
+        await open_cart(page)
+
+        ingress.held_sources = sources_arrived, release_sources = asyncio.Event(), asyncio.Event()
+        release_confirm.set()
+        await drive(clock, sources_arrived.wait())
+        await page.click("#cart-calculate")
+        await page.focused("#recipe-title")
+        assert not ingress.calculations
+        release_sources.set()
+        await drive(clock, page.until("document.querySelector('#recipe-shared-result').innerText.includes('Борошно 500 г')"))
+        assert ingress.calculations == [{"recipes": [], "include_cart": True}]
 
 
 async def test_cart_revision_beats_in_flight_calculation_response(open_recipes, clock):
