@@ -40,6 +40,12 @@ const STYLE = `
   .good ha-icon { color: var(--info-color); }
   .fake ha-icon { color: var(--error-color); }
   .reasons { margin: 0; padding: 0 16px 12px 36px; overflow-wrap: anywhere; }
+  .evidence { margin: 0 16px 12px; overflow-wrap: anywhere; }
+  .evidence summary { list-style: revert; padding: 4px; }
+  .evidence ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+    gap: 8px; padding-inline-start: 24px; }
+  .evidence li { padding: 6px; border: 1px solid var(--divider-color); border-radius: 6px; }
+  .evidence p { margin: 4px 0; }
   .details { display: grid; gap: 8px; padding: 0 16px 12px; overflow-wrap: anywhere; }
   .chart { min-width: 0; }
   .chart img { display: block; width: 100%; height: auto; }
@@ -174,6 +180,55 @@ function lazyChart(details, path, callWS) {
   return chart;
 }
 
+function periodRange(start, end) {
+  const format = (date) => date.split("-").reverse().join(".");
+  return start === end ? format(start) : `${format(start)}–${format(end)}`;
+}
+
+function appendPeriod(body, title, period, value) {
+  body.append(node("strong", title), node("p", value || "Немає спостережень"),
+    node("p", `${periodRange(period.start, period.end)} · ${period.observed} з ${period.days} днів`));
+  if (period.gaps.length) {
+    body.append(node("p", `Пропуски: ${period.gaps.map(([start, end]) => periodRange(start, end)).join(", ")}`, "meta"));
+  }
+}
+
+function renderEvidence(evidence, rowId, expanded) {
+  const details = node("details", null, "evidence");
+  details.dataset.row = `evidence:${rowId}`;
+  details.open = expanded.has(details.dataset.row);
+  details.append(node("summary", "Шкала доказів"));
+  const periods = node("ol");
+  const earlier = node("li");
+  appendPeriod(earlier, "Раніше", evidence.earlier,
+    evidence.earlier.median === null ? null : `Типово ${money(evidence.earlier.median)}`);
+  const before = node("li");
+  appendPeriod(before, "Перед акцією", evidence.before, evidence.before.maximum === null ? null :
+    `Максимум ${money(evidence.before.maximum)} · спостережених днів із цією ціною: ${evidence.before.maximum_days}`);
+  const promotion = node("li");
+  appendPeriod(promotion, "Спостережена акція", evidence.promotion,
+    `${money(evidence.promotion.price)} замість ${money(evidence.promotion.old_price)}`);
+  promotion.append(node("p", `Перший спостережений день: ${periodRange(evidence.promotion.start, evidence.promotion.start)}`));
+  periods.append(earlier, before, promotion);
+  details.append(periods);
+  if (evidence.reference) {
+    const reference = node("div");
+    appendPeriod(reference, "Історія для перевірки перекресленої ціни", evidence.reference,
+      `Спостережений максимум ${money(evidence.reference.maximum)}`);
+    details.append(reference);
+  }
+  if (evidence.frequency) {
+    const frequency = node("div");
+    appendPeriod(frequency, "Частота акцій", evidence.frequency,
+      `З перекресленою ціною: ${evidence.frequency.promo_days} із ${evidence.frequency.observed} спостережених днів`);
+    details.append(frequency);
+  }
+  if (evidence.discount) {
+    details.append(node("p", `Заявлено ${reduction(evidence.discount.claimed_pct)}, реально ${reduction(evidence.discount.real_pct)}`));
+  }
+  return details;
+}
+
 function renderRow(row, mode, expanded, callWS) {
   const article = node("article");
   const url = webUrl(row.product_url);
@@ -205,6 +260,9 @@ function renderRow(row, mode, expanded, callWS) {
     const list = node("ul", null, "reasons");
     for (const reason of row.reasons) list.append(node("li", reason));
     article.append(list);
+  }
+  if (mode === "fakes" && row.promotion_evidence) {
+    article.append(renderEvidence(row.promotion_evidence, row.id, expanded));
   }
   return article;
 }

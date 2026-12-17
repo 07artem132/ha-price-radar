@@ -315,7 +315,22 @@ async def test_dashboard_card_modes_in_browser(
         **deal, "id": "fake", "offer": {**deal["offer"], "title": "Оманлива ціна", "image": None},
         "evaluation": {**deal["evaluation"], "verdict": "fake", "reasons": ["Ціна не знижувалась"]},
     }
-    addon.deals = {"deals": [deal, {**deal, "id": "second"}], "fakes": [deal, fake]}
+    fake["evaluation"]["promotion_evidence"] = {
+        "earlier": {"start": "2025-04-01", "end": "2025-05-30", "observed": 60, "days": 60,
+                    "gaps": [], "median": 80},
+        "before": {"start": "2025-05-31", "end": "2025-06-29", "observed": 4, "days": 30,
+                   "gaps": [["2025-05-31", "2025-06-25"]], "maximum": 110, "maximum_days": 4},
+        "promotion": {"start": "2025-06-30", "end": "2025-07-02", "observed": 2, "days": 3,
+                      "gaps": [["2025-07-01", "2025-07-01"]], "price": 88, "old_price": 110},
+    }
+    single_peak = {**fake, "id": "single", "evaluation": {
+        **fake["evaluation"], "promotion_evidence": {
+            **fake["evaluation"]["promotion_evidence"],
+            "before": {"start": "2025-05-31", "end": "2025-06-29", "observed": 1, "days": 30,
+                       "gaps": [["2025-05-31", "2025-06-28"]], "maximum": 110, "maximum_days": 1},
+        },
+    }}
+    addon.deals = {"deals": [deal, {**deal, "id": "second"}], "fakes": [deal, fake, single_peak]}
     addon.stores["stores"].append({
         "chain": "metro", "store_id": store_id, "name": "METRO Київ",
         "address": "вул. Сержа Лифаря, 2А", "distance_km": 9.79, "manual": False, "pickup_mode": "shelf",
@@ -1340,6 +1355,25 @@ async def test_live_analysis_settings_show_bounds_and_inherit(hass, addon):
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert addon.policy_changes[-1] == {"min_real_discount_overrides": {"eva": 0}}
     assert "min_real_discount" not in entry.options
+
+
+async def test_promotion_evidence_switch_refreshes_without_reloading(hass, addon):
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["global"]["promotion_evidence_enabled"] = {"value": True, "source": "default"}
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    coordinator = entry.runtime_data
+    groups = await open_options(hass, "settings")
+    analysis = await select_step(hass, groups, next_step_id="discounts")
+    form = await select_step(hass, analysis, next_step_id="promotion_evidence")
+    polls = addon.polls
+
+    saved = await select_step(hass, form, promotion_evidence_enabled=False, inherit=False)
+
+    assert saved["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"promotion_evidence_enabled": False}
+    assert entry.runtime_data is coordinator
+    assert addon.polls > polls
 
 
 async def test_pickup_plan_and_candidate_policy_show_values_and_save(hass, addon):
