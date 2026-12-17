@@ -102,15 +102,25 @@ def _sale(
     return "unknown", None
 
 
+def unit_basis(
+    size_value: Decimal | None, size_unit: str | None, *, weighted: bool,
+) -> tuple[str, int, Decimal] | None:
+    if weighted:
+        return "kg", 1, Decimal(1)
+    if (size_value is None or not size_value.is_finite() or size_value <= 0
+            or (measure := _PRICE_UNITS.get(size_unit)) is None):
+        return None
+    unit, factor = measure
+    return unit, factor, size_value
+
+
 def _per_unit(
     price: Decimal, size_value: Decimal | None, size_unit: str | None, *, weighted: bool,
 ) -> tuple[Decimal | None, str | None]:
-    if weighted:
-        return price, "kg"
-    if size_value is None or size_unit is None:
+    if (basis := unit_basis(size_value, size_unit, weighted=weighted)) is None:
         return None, None
-    unit, factor = _PRICE_UNITS[size_unit]
-    return (price * factor / size_value).quantize(_CENT), unit
+    unit, factor, quantity = basis
+    return (price if weighted else (price * factor / quantity).quantize(_CENT)), unit
 
 
 def normalize(

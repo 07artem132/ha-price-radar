@@ -28,6 +28,7 @@ from .providers.base import Offer, PriceScope, Stock, Store
 from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
 from .receipts import AccountItem, AccountReceipt, Receipt, ReceiptItem, checkbox_receipt_id
 from .settings import DEAL_RETENTION, HISTORY_RETENTION, PLAN_RETENTION, PolicyField, PolicyRegistry
+from .target_evaluation import References, TargetResult, advance, candidate_payload, cell_specs, current_evaluation
 
 LOGGER = logging.getLogger(__name__)
 MIGRATIONS = Path(__file__).with_name("migrations")
@@ -319,15 +320,67 @@ class Database:
             """)
         return watches, {(row["chain"], row["store_id"]) for row in stores}
 
-    async def price_targets(self) -> dict:
+    @staticmethod
+    async def _price_target_matching(connection: asyncpg.Connection, definitions: Sequence[dict]) -> References:
+        cells = {(item["watch_id"], store["chain"], store["store_id"]): key
+                 for definition in definitions for item, store, key in cell_specs(definition)}
+        if not cells:
+            return {}
+        ids, chains, stores = zip(*cells, strict=True)
+        rows = await connection.fetch("""
+            SELECT w.id, scope.chain, scope.store_id, w.candidate_revision, w.candidate_unit,
+                ARRAY(
+                    SELECT wp.product_key FROM watch_products wp JOIN products p USING (product_key)
+                    WHERE wp.watch_id = w.id AND wp.role <> 'excluded' AND p.chain = scope.chain
+                    ORDER BY wp.product_key
+                ) AS keys,
+                CASE WHEN w.kind = 'need' THEN nc.value->'checks'->>scope.chain
+                     ELSE mc.checked_at::text END AS checked
+            FROM unnest($1::bigint[], $2::text[], $3::text[]) scope(id, chain, store_id)
+            JOIN watches w ON w.id = scope.id AND NOT w.dismissed
+            LEFT JOIN products source ON source.product_key = w.product_key
+            LEFT JOIN product_match_checks mc ON mc.product_key = source.product_key AND mc.chain = scope.chain
+                AND mc.store_id = scope.store_id AND mc.ean IS NOT DISTINCT FROM source.ean
+            LEFT JOIN settings nc ON nc.key = 'need_checks.' || w.id
+                AND nc.value->'revision' = to_jsonb(w.candidate_revision)
+            WHERE EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
+            """, ids, chains, stores)
+        return {cells[id_, chain, store]: [revision, unit, keys, checked if not keys else None]
+                for id_, chain, store, revision, unit, keys, checked in rows}
+
+    async def price_target_scan_rows(self) -> list[asyncpg.Record]:
+        async with self._connection() as connection:
+            return await connection.fetch("SELECT * FROM price_targets WHERE enabled AND definition->>'kind' = 'unit'")
+
+    async def price_target_matching(self, definitions: Sequence[dict]) -> References:
+        async with self._connection() as connection:
+            return await self._price_target_matching(connection, definitions)
+
+    async def price_targets(self, *, candidates: bool = False) -> dict:
+        field = "candidates" if candidates else "targets"
         async with self._connection() as connection, connection.transaction(isolation="repeatable_read", readonly=True):
             enabled = await connection.fetchval("SELECT value FROM settings WHERE key = $1",
                                                 f"policy.{PRICE_TARGETS_KEY}") is True
+            if candidates and not enabled:
+                return {"enabled": False, field: []}
             rows = await connection.fetch("SELECT * FROM price_targets ORDER BY lower(name), id")
             if not rows:
-                return {"enabled": enabled, "targets": []}
+                return {"enabled": enabled, field: []}
             watches, stores = await self._price_target_references(connection, [row["definition"] for row in rows])
-            return {"enabled": enabled, "targets": [target_payload(row, watches, stores) for row in rows]}
+            refs = await self._price_target_matching(connection, [
+                row["definition"] for row in rows if enabled and row["enabled"] and row["evaluation"] is not None
+            ])
+            now = self._clock.now()
+            payload = []
+            for row in rows:
+                current = current_evaluation(row, enabled, watches, stores, refs, now)
+                if candidates:
+                    if (candidate := candidate_payload(row, current, now)) is not None:
+                        payload.append(candidate)
+                else:
+                    payload.append({**target_payload(row, watches, stores), "evaluation": current,
+                                    "last_complete": row["last_complete"]})
+            return {"enabled": enabled, field: payload}
 
     async def mutate_price_target(self, target_id: UUID | None, revision: int | None, value: dict | None) -> dict | None:
         async with self._connection() as connection, connection.transaction():
@@ -954,6 +1007,7 @@ class Database:
                                       *, complete: bool) -> None:
         watch_id = need.watch_id
         async with self._connection() as connection, connection.transaction():
+            await self._lock_watch_lifecycle(connection)
             # Пошук, розпочатий до зміни магазинів чи джерел, не скасовує новий підбір.
             updated = await connection.fetchval("""
                 UPDATE watches SET candidates_checked_at = CASE WHEN $5 THEN $3 ELSE candidates_checked_at END,
@@ -1089,6 +1143,7 @@ class Database:
     async def link_products(self, source: ProductIdentity, store: Store, match: Offer | None, now: datetime,
                             *, score: Decimal | None = None) -> None:
         async with self._connection() as connection, connection.transaction():
+            await self._lock_watch_lifecycle(connection)
             if match is not None:
                 a, b = sorted((source.key, match.product_key))
                 await connection.execute("""
@@ -1117,6 +1172,7 @@ class Database:
 
     async def sync_watch_matches(self) -> None:
         async with self._connection() as connection, connection.transaction():
+            await self._lock_watch_lifecycle(connection)
             # Зникнення товару з магазину не спростовує збіг артикулів; зміна штрихкоду спростовує.
             await connection.execute("""
                 DELETE FROM product_links l USING products p, products q
@@ -1355,14 +1411,47 @@ class Database:
         async with self._connection() as connection:
             return await connection.fetchval(f"SELECT {_DEAL_DAYS_SQL}")
 
+    async def _finish_price_targets(self, connection: asyncpg.Connection, results: Sequence[TargetResult]) -> None:
+        if await connection.fetchval("SELECT value FROM settings WHERE key = $1", f"policy.{PRICE_TARGETS_KEY}") is not True:
+            return
+        latest = {row["id"]: row for row in await connection.fetch("""
+            SELECT * FROM price_targets WHERE enabled AND id = ANY($1::uuid[])
+            """, [result.id for result in results])}
+        valid = [(result, row) for result in results if (row := latest.get(result.id)) is not None
+                 and result.epoch == row["epoch"] and result.previous_at == row["observed_at"]
+                 and (row["observed_at"] is None or row["observed_at"] < result.observed_at)]
+        if not valid:
+            return
+        definitions = [row["definition"] for _, row in valid]
+        watches, stores = await self._price_target_references(connection, definitions)
+        refs = await self._price_target_matching(connection, definitions)
+        updates = []
+        for result, row in valid:
+            definition = row["definition"]
+            if (any(target_issues(definition, watches, stores)) or
+                    any(result.references.get(cell) != refs.get(cell) for _, _, cell in cell_specs(definition))):
+                continue
+            updates.append((result.id, result.coverage, result.evaluation, result.valid_until, result.observed_at,
+                            *advance(row, result.evaluation, result.observed_at)))
+        if updates:
+            await connection.executemany("""
+                UPDATE price_targets SET coverage = $2, evaluation = $3, valid_until = $4, observed_at = $5,
+                    last_complete_above = $6, crossing_seq = $7, crossed_at = $8, last_complete = $9
+                WHERE id = $1
+                """, updates)
+
     async def finish_scan(self, now: datetime, deals: Sequence[dict], best: Mapping[int, dict],
                           best_habitual: Mapping[int, dict], *, scanned: Collection[str],
-                          enabled: Collection[str]) -> None:
+                          enabled: Collection[str], target_results: Sequence[TargetResult] = ()) -> None:
         by_id: dict[str, list[dict]] = {}
         for deal in deals:
             by_id.setdefault(deal["id"], []).append(deal)
         async with self._connection() as connection, connection.transaction():
+            if target_results:
+                await self._lock_price_targets(connection)
             await self._lock_watch_lifecycle(connection)
+            if target_results:
+                await self._finish_price_targets(connection, target_results)
             await connection.execute("""
                 UPDATE watches SET best = $1::jsonb -> id::text, best_habitual = $2::jsonb -> id::text
                 WHERE NOT dismissed AND (best IS NOT NULL OR best_habitual IS NOT NULL

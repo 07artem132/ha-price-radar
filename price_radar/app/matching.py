@@ -212,7 +212,8 @@ class Matching:
         return await self._db.due_needs(dict.fromkeys(chains, cutoff))
 
     async def refresh_needs(self, stores: Sequence[Store], due: Sequence[DueNeed], *,
-                            enabled: set[str], limits: Mapping[str, int]) -> None:
+                            enabled: set[str], limits: Mapping[str, int],
+                            matching_failures: set[str] | None = None) -> None:
         started = perf_counter()
         _LOGGER.info("Початок підбору кандидатів: потреб %d, магазинів %d", len(due), len(stores))
         candidates = Counter()
@@ -228,6 +229,8 @@ class Matching:
             need = NeedQuery(check.title)
             errors = {}
             groups = await self._search_selected(requested, need.search_query, errors)
+            if matching_failures is not None:
+                matching_failures.update(errors)
             for chain, error in errors.items():
                 key = chain, error["kind"]
                 if key not in warned:
@@ -253,7 +256,7 @@ class Matching:
                      perf_counter() - started, candidates.total())
 
     async def refresh(self, stores: Sequence[Store], observed: list[tuple[Offer, Store]],
-                      failed: set[str]) -> None:
+                      failed: set[str], *, matching_failures: set[str] | None = None) -> None:
         now = self._clock.now()
         by_chain = {store.chain: store for store in stores}
         verified: dict[tuple[str, str], Offer | None] = {
@@ -288,6 +291,8 @@ class Matching:
                 await self._db.remember_products([match])
                 found[match.product_key] = match, store
             await self._db.link_products(source, store, match, self._clock.now(), score=score)
+        if matching_failures is not None:
+            matching_failures.update(errors)
         await self._db.sync_watch_matches()
         if found:
             active = {key for _, key, _, _ in await self._db.active_watch_products()}
