@@ -18,6 +18,7 @@ import asyncpg
 from .analysis import PricePoint
 from .clock import KYIV, Clock
 from .http import HostPause
+from .media import is_provider_cdn
 from .needs import NeedQuery
 from .personal_offers import PERSONAL_AGE, PersonalOffer, PersonalOffers
 from .price_targets import (
@@ -537,11 +538,11 @@ class Database:
     async def known_product_offers(
         self, locations: Sequence[tuple[str, str, PriceScope]], now: datetime,
         after: tuple[datetime, str, str, str] | None, limit: int,
-    ) -> list[asyncpg.Record]:
+    ) -> list[dict]:
         chains, store_ids, price_scopes = zip(*locations)
         async with self._connection() as connection:
-            return await connection.fetch("""
-                SELECT p.chain, o.store_id, p.product_key, p.title, o.price, p.size_value, p.size_unit,
+            rows = await connection.fetch("""
+                SELECT p.chain, o.store_id, p.product_key, p.title, o.price, p.size_value, p.size_unit, p.image,
                        o.unit_price, o.unit_price_unit, s.price_scope, o.stock, o.seen_at,
                        LEAST(o.seen_at + INTERVAL '24 hours', o.promotion_ends_at) AS valid_until
                 FROM unnest($1::text[], $2::text[], $3::text[]) AS s(chain, store_id, price_scope)
@@ -564,6 +565,18 @@ class Database:
                 ORDER BY o.seen_at DESC, p.chain, o.store_id, p.product_key
                 LIMIT $9
                 """, chains, store_ids, price_scopes, now, *(after or (None, None, None, None)), limit)
+        offers = []
+        for row in rows:
+            offer = dict(row)
+            offer["_has_photo"] = is_provider_cdn(offer.pop("image"))
+            offers.append(offer)
+        return offers
+
+    async def product_panel_image(self, chain: str, product_key: str) -> str | None:
+        async with self._connection() as connection:
+            return await connection.fetchval("""
+                SELECT image FROM products WHERE product_key = $1 AND chain = $2
+                """, product_key, chain)
 
     async def report_store_scan(self, store: Store, *, failed: bool) -> int:
         async with self._connection() as connection:
