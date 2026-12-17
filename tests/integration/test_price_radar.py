@@ -1475,6 +1475,21 @@ async def test_package_history_option_writes_live_policy_and_can_inherit(hass, a
     assert addon.policy_changes[-1] == {"package_history_enabled": None}
 
 
+async def test_price_target_switch_writes_live_addon_policy(hass, addon):
+    hass.config.language = "uk"
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["global"]["price_targets_enabled"] = {"value": False, "source": "default"}
+    await install(hass)
+    result = await open_options(hass, "settings")
+    form = await select_step(hass, result, next_step_id="price_targets_enabled")
+    assert form["description_placeholders"]["current"] == "Вимкнено"
+    result = await select_step(hass, form, price_targets_enabled=True, inherit=False)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"price_targets_enabled": True}
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    assert "price_targets_enabled" not in entry.options
+
+
 async def test_recipe_options_share_revision_and_keep_sensor_local(hass, addon):
     addon.policy = golden("settings-policy")["policy"]
     addon.policy["values"]["recipe_servings"] = 6

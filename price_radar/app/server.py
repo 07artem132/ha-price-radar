@@ -589,8 +589,10 @@ async def _create_plan(request: web.Request) -> web.Response:
     payload = plan(inputs, criteria)
     plan_id = uuid4()
     payload["plan_id"] = str(plan_id)
+    original = [{"label": item.query or item.product_key, "product_key": item.product_key,
+                 "unit": item.unit, "amount": format(item.amount, "f")} for item in items]
     now = clock.now()
-    await database.save_plan(plan_id, payload, now)
+    await database.save_plan(plan_id, {**payload, "_target_inputs": original}, now)
     apply_plan_visibility(payload, discovery.policy, state, now)
     await request.app[CART].add_plan_states(payload)
     return web.json_response(payload)

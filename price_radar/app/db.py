@@ -369,6 +369,23 @@ class Database:
         return {cells[id_, chain, store]: [revision, unit, keys, checked if not keys else None]
                 for id_, chain, store, revision, unit, keys, checked in rows}
 
+    async def price_target_choices(self) -> dict:
+        async with self._connection() as connection, connection.transaction(isolation="repeatable_read", readonly=True):
+            watches = await connection.fetch("""
+                SELECT id, title, candidate_unit AS unit FROM watches w
+                WHERE NOT dismissed AND EXISTS (SELECT FROM watch_sources WHERE watch_id = w.id)
+                ORDER BY lower(title), id
+                """)
+            stores = await connection.fetch("""
+                SELECT ss.chain, ss.store_id, s.name, s.address FROM store_selection ss JOIN stores s USING (chain, store_id)
+                LEFT JOIN settings d ON d.key = 'discovery'
+                WHERE s.gone_at IS NULL AND (
+                    COALESCE(jsonb_array_length(d.value->'chains'), 0) = 0 OR d.value->'chains' ? ss.chain
+                )
+                ORDER BY ss.chain, ss.store_id
+                """)
+        return {"watches": [dict(row) for row in watches], "stores": [dict(row) for row in stores]}
+
     async def price_target_scan_rows(self) -> list[asyncpg.Record]:
         async with self._connection() as connection:
             return await connection.fetch("SELECT * FROM price_targets WHERE enabled")
@@ -399,8 +416,11 @@ class Database:
                     if (candidate := candidate_payload(row, current, now)) is not None:
                         payload.append(candidate)
                 else:
-                    payload.append({**target_payload(row, watches, stores), "evaluation": current,
-                                    "last_complete": row["last_complete"]})
+                    item = {**target_payload(row, watches, stores), "evaluation": current,
+                            "last_complete": row["last_complete"]}
+                    if current["status"] == "at_or_below" and row["crossing_seq"] == 0:
+                        item["initial_below"] = True
+                    payload.append(item)
             return {"enabled": enabled, field: payload}
 
     async def mutate_price_target(self, target_id: UUID | None, revision: int | None, value: dict | None) -> dict | None:
@@ -1606,9 +1626,32 @@ class Database:
     async def saved_plan(self, plan_id: UUID, now: datetime) -> dict | None:
         async with self._connection() as connection:
             return await connection.fetchval(f"""
-                SELECT payload FROM plans
+                SELECT payload - '_target_inputs' FROM plans
                 WHERE plan_id = $1 AND created_at > $2::timestamptz - {_PLAN_DAYS_SQL} * interval '24 hours'
                 """, plan_id, now)
+
+    async def target_plan_draft(self, plan_id: UUID, now: datetime) -> list[dict] | None:
+        async with self._connection() as connection, connection.transaction(isolation="repeatable_read", readonly=True):
+            original = await connection.fetchrow(f"""
+                SELECT payload->'_target_inputs' AS items FROM plans
+                WHERE plan_id = $1 AND created_at > $2::timestamptz - {_PLAN_DAYS_SQL} * interval '24 hours'
+                """, plan_id, now)
+            if original is None:
+                return None
+            if (items := original["items"]) is None:
+                return []
+            product_keys = {item["product_key"] for item in items if item["product_key"] is not None}
+            linked = {} if not product_keys else dict(await connection.fetch("""
+                SELECT wp.product_key, CASE WHEN count(*) FILTER (WHERE wp.role = 'self') = 1
+                    THEN min(w.id) FILTER (WHERE wp.role = 'self')
+                    WHEN count(*) = 1 THEN min(w.id) END
+                FROM watch_products wp JOIN watches w ON w.id = wp.watch_id
+                WHERE wp.product_key = ANY($1::text[]) AND wp.role IN ('self', 'match') AND NOT w.dismissed
+                    AND EXISTS (SELECT FROM watch_sources WHERE watch_id = w.id)
+                GROUP BY wp.product_key
+                """, list(product_keys)))
+        return [{"label": item["label"], "unit": item["unit"], "amount": item["amount"],
+                 "watch_id": linked.get(item["product_key"])} for item in items]
 
     async def watched_image(self, product_key: str) -> str | None:
         # Поточні пропозиції теж належать до активних товарів стеження.
