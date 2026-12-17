@@ -664,10 +664,14 @@ async def test_more_keyboard_back_and_existing_account_recipe_settings_actions(o
         await page.shown("#recipe-search")
         source = '#recipe-search input[value="shuba.life"]'
         await page.shown(source)
-        if not await page.js("selector => document.querySelector(selector).checked", source):
-            await page.click(source)
-        await page.click("#recipe-query")
+        await page.js("""selector => {
+            const checkbox = document.querySelector(selector);
+            if (!checkbox.checked) checkbox.click();
+        }""", source)
+        await page.until(f"document.querySelector({source!r}).checked")
+        await page.js("() => document.querySelector('#recipe-query').focus()")
         await page.call("input", events=[{"type": "text", "text": QUERY}])
+        await page.until(f"document.querySelector('#recipe-query').value === {QUERY!r}")
         assert catalog.transport.requests[collected:] == [metadata, registration]
         await page.key("Enter")
         await drive(clock, page.until("document.querySelector('#recipe-results a')?.textContent === '<Test>'"))
@@ -981,7 +985,7 @@ async def test_late_product_search_cannot_replace_current_view(open_panel, postg
             if superseded_by == "section":
                 await page.click("#show-recipes")
                 await page.shown("#recipe-search")
-                await page.click("#recipe-query")
+                await page.js("() => document.querySelector('#recipe-query').focus()")
             else:
                 await page.type_query(current_suffix)
                 if superseded_by == "submit":
