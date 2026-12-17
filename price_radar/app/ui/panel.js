@@ -988,11 +988,10 @@ function createMenuPreview(mount, forms, hasMenu, getPayload, onStale, fallbackF
     }
   }
 
-  function fillOptions() {
+  function refreshOptions() {
+    if (!options.open || savedRecipes === null || fields.hasChildNodes()) return;
     const menu = new Set(forms().map(entry => entry.id));
-    fields.replaceChildren();
-    inputs.clear();
-    for (const [, , , recipe] of savedRecipes ?? []) {
+    for (const [, , , recipe] of savedRecipes) {
       if (menu.has(recipe.id)) continue;
       const controls = recipeElement("fieldset");
       controls.className = "recipe-tools";
@@ -1013,9 +1012,7 @@ function createMenuPreview(mount, forms, hasMenu, getPayload, onStale, fallbackF
     if (!inputs.size) fields.append(recipeElement("p", "Поза меню немає збережених страв."));
   }
 
-  options.addEventListener("toggle", () => {
-    if (options.open && !fields.hasChildNodes()) fillOptions();
-  });
+  options.addEventListener("toggle", refreshOptions);
   fields.addEventListener("input", event => {
     for (const {base, servings} of inputs.values()) {
       if (base && (event.target === base || event.target === servings)) {
@@ -1116,7 +1113,7 @@ function createMenuPreview(mount, forms, hasMenu, getPayload, onStale, fallbackF
     }
   }
 
-  return {clear, refresh, cartChanged};
+  return {clear, refresh, refreshOptions, cartChanged};
 }
 
 function createRecipeCalculation(mount, forms, buttonText) {
@@ -1326,6 +1323,7 @@ function createRecipeCalculation(mount, forms, buttonText) {
   return {
     run, edited, invalidate, cartChanged,
     refreshMenuPreview: () => menuPreview.refresh(true),
+    refreshMenuPreviewOptions: menuPreview.refreshOptions,
     clearMenuPreview: () => menuPreview.clear("", true),
     includesCart: () => includeCart.checked,
     runWithCart: () => { includeCart.checked = true; return run(); },
@@ -2259,6 +2257,7 @@ async function loadRecipes() {
       recipeList.append(item);
       return [item, `${row.title}\n${row.site_name}`.toLocaleLowerCase("uk"), badge, row];
     });
+    sharedCalculation.refreshMenuPreviewOptions();
     filterRecipes();
     void loadRecipeSuggestions();
   } catch {

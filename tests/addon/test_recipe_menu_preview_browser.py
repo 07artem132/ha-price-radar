@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 
 from test_local_cart import cart
-from test_recipe_calculation_browser import enter, open_recipes
+from test_recipe_calculation_browser import add_cart_grams, cart_count, enter, open_cart, open_recipes
 from test_recipe_pantry import PANTRY, configure, lot, lot_change
 from test_store_discovery import body, drive
 
@@ -75,11 +75,24 @@ async def test_menu_preview_reserves_base_and_compares_without_writes(open_recip
         assert await cart(panel) == draft
 
         arrived, release = ingress.held_menu_preview = asyncio.Event(), asyncio.Event()
+        after = (await page.call("events", after=0))["next"]
         await page.click(RUN)
         await drive(clock, arrived.wait())
         await enter(page, f"{PREVIEW} fieldset .recipe-servings-number", "2")
         await page.until(f"document.querySelector({PREVIEW!r}).innerText.includes('Порції змінено')")
         release.set()
+        async with asyncio.timeout(3):
+            request_id = None
+            finished = False
+            while not finished:
+                events = await page.call("events", after=after, wait=True)
+                after = events["next"]
+                for event in events["events"]:
+                    if event["type"] == "request" and event["url"].endswith(MENU):
+                        request_id = event["id"]
+                    if event["type"] in ("requestFinished", "requestFailed") and event["id"] == request_id:
+                        finished = True
+                        break
         assert not await page.js(f"() => document.querySelector({RESULT!r}).hasChildNodes()")
 
         await page.click("#recipe-settings-open")
@@ -100,3 +113,23 @@ async def test_menu_preview_reserves_base_and_compares_without_writes(open_recip
         await page.shown("#recipes-list > li:first-child .recipe-calculation")
         assert not await page.js(f"() => document.querySelector({PREVIEW!r}).checkVisibility()")
         assert ingress.requests.count(("POST", MENU)) == 2
+
+
+async def test_menu_preview_portions_appear_when_library_finishes_loading(open_recipes):
+    async with open_recipes() as (page, ingress, panel, _, _):
+        await configure(panel, recipe_menu_preview_enabled=True, recipe_pantry_lots_enabled=True)
+        await open_cart(page)
+        await add_cart_grams(page, "борошно", "350")
+        await cart_count(page, 1)
+
+        arrived, release = ingress.held_library = asyncio.Event(), asyncio.Event()
+        await page.call("goto", url=f"{ingress.url}?reload=1#cart")
+        await page.until("location.search === '?reload=1'")
+        await page.shown("#cart-calculate:not(:disabled)")
+        await page.js("() => document.querySelector('#cart-calculate').focus()")
+        await page.key("Enter")
+        await asyncio.wait_for(arrived.wait(), timeout=3)
+        await page.click("#recipe-shared .recipe-menu-preview summary")
+        await page.shown("#recipe-shared .recipe-menu-preview details[open]")
+        release.set()
+        await page.shown("#recipe-shared .recipe-menu-preview details[open] fieldset .recipe-servings-number")

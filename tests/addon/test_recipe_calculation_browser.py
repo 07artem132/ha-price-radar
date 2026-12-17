@@ -38,6 +38,7 @@ class RecipeIngress(Ingress):
         self.hold = None
         self.failed_confirm = None
         self.held_sources = None
+        self.held_library = None
         self.held_menu_preview = None
 
     async def forward(self, request):
@@ -54,6 +55,10 @@ class RecipeIngress(Ingress):
         response = await super().forward(request)
         if path == "recipes/menu-preview" and self.held_menu_preview:
             arrived, release = self.held_menu_preview
+            arrived.set()
+            await release.wait()
+        if path == "recipes" and request.method == "GET" and self.held_library:
+            arrived, release = self.held_library
             arrived.set()
             await release.wait()
         if path == "recipes/sources" and self.held_sources:
@@ -121,6 +126,8 @@ async def open_recipes(open_client, postgres_dsn, clock, abkit_host, tmp_path):
                         ingress.failed_confirm[1].set()
                     if ingress.held_sources:
                         ingress.held_sources[1].set()
+                    if ingress.held_library:
+                        ingress.held_library[1].set()
                     await host.close()
 
     return open_
