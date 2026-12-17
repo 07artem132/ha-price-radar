@@ -1,6 +1,7 @@
 """Пояснення оцінок і структурований текст вигідної пропозиції."""
 
 from collections.abc import Collection
+from datetime import date
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -28,7 +29,7 @@ def _percentage(value: Decimal) -> str:
 
 def evaluation_reasons(flags: Collection[str], days: int, usual: Decimal | None, lowest: Decimal | None,
                        before: Decimal | None, real: Decimal | None, claimed: Decimal | None,
-                       old: Decimal | None, maximum: Decimal | None) -> tuple[str, ...]:
+                       old: Decimal | None, maximum: Decimal | None, bounds: tuple[date, date]) -> tuple[str, ...]:
     reasons = []
     if "short_history" in flags:
         reasons.append(f"мало історії: {days} із 14 потрібних днів спостережень")
@@ -37,9 +38,11 @@ def evaluation_reasons(flags: Collection[str], days: int, usual: Decimal | None,
     if claimed is None and real is not None and real > 0:
         reasons.append("падіння ціни без акції")
     if "inflated_old_price" in flags:
-        reasons.append(f"стара ціна {_money(old)} не діяла (макс. за 90 днів {_money(maximum)})")
+        first, last = bounds
+        reasons.append(f"{_money(old)} не спостерігали (макс. {_money(maximum)}; {days} з {(last - first).days + 1} днів)"
+                       f" за {first:%d.%m.%Y}–{last:%d.%m.%Y}")
     if "price_hike_before_promo" in flags:
-        reasons.append("перед акцією підняли ціну відносно звичної за дні 31–90 до її початку")
+        reasons.append("перед акцією спостерігали ціну вищу за звичну в ранньому вікні")
     if "always_on_sale" in flags:
         reasons.append("вічна акція: перекреслена ціна щонайменше в 60% нещодавніх спостережень")
     if "overstated_discount" in flags:
