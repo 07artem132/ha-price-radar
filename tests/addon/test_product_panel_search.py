@@ -108,7 +108,7 @@ async def test_search_distinguishes_empty_unknown_stock_and_exhausted_retries(op
         offer, = data["offers"]
         assert offer.pop("photo_token")
         seen_at = datetime.fromisoformat(offer["seen_at"])
-        assert offer == {
+        assert {key: value for key, value in offer.items() if key not in {"group_key", "family_key"}} == {
             "chain": "silpo", "store_id": LOCAL,
             "store_name": next(s["name"] for s in data["stores"] if s["chain"] == "silpo"),
             "product_key": "silpo:123456", "title": milk["title"], "price": milk["price"], "price_scope": "store",
@@ -116,6 +116,9 @@ async def test_search_distinguishes_empty_unknown_stock_and_exhausted_retries(op
             "stock": "unknown", "sale_kind": "packaged",
             "seen_at": seen_at.isoformat(), "valid_until": (seen_at + timedelta(days=1)).isoformat(),
             "category": "grechka-4872", "discount": None,
+            "brand": milk["brandTitle"],
+            "family_title": "Тестове молоко · 900 г",
+            "review": None,
         }
         assert seen_at <= datetime.fromisoformat(data["observed_at"]) <= clock.now()
         assert (await products(panel))["offers"] == []

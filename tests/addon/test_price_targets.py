@@ -217,14 +217,33 @@ async def test_price_target_upgrade_preserves_watch_and_no_definitions(open_clie
     target_index = next(i for i, migration in enumerate(migrations) if migration.name.endswith("_price_targets.sql"))
     for migration in migrations[:target_index]:
         shutil.copyfile(migration, old / migration.name)
-    catalog, client, watch_id = await configured(open_client, postgres_dsn, clock, migrations=old)
+    catalog = Catalogue()
+    key = f"metro:{catalog.ean}"
+    with (old / migrations[target_index - 1].name).open("a", encoding="utf-8") as seed:
+        seed.write(f"""
+            INSERT INTO products (chain, product_id, title, title_norm, norm_version, size_value, size_unit, url, last_seen)
+            VALUES ('metro', '{catalog.ean}', 'Гречка', 'гречка', 1, 1000, 'g', 'https://example.invalid/', now());
+            WITH watch AS (
+                INSERT INTO watches (kind, title, product_key, created_at)
+                VALUES ('product', 'Гречка', '{key}', now()) RETURNING id
+            ), manual AS (
+                INSERT INTO watch_sources (watch_id, source, ref, added_at)
+                SELECT id, 'manual', '', now() FROM watch
+            )
+            INSERT INTO watch_products (watch_id, product_key, role, refreshed_at)
+            SELECT id, '{key}', 'self', now() FROM watch;
+        """)
+    client = await open_client(postgres_dsn, migrations=old, scan_times=("01:00",))
+    await expect_database(client, "ok", version=target_index)
     await client.close()
     client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",))
-    async with asyncio.timeout(12):
-        await client.app[DATABASE].wait_ready()
     await expect_database(client, "ok", version=len(migrations))
+    await catalog.settings(client)
+    await wait_for_scan(client, clock=clock)
+    watch, = await request(client, "GET", "/api/watchlist")
+    assert watch["product_key"] == key
     assert await request(client, "GET", PATH) == {"enabled": False, "targets": []}
-    assert (await create(client, unit_target(watch_id)))["watch_id"] == watch_id
+    assert (await create(client, unit_target(watch["id"])))["watch_id"] == watch["id"]
 
 
 async def test_price_targets_crud_and_concurrent_revision(open_client, postgres_dsn, clock):

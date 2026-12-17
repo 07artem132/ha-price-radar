@@ -1,6 +1,7 @@
 """Публічний каталог і ціни вибраного магазину Сільпо."""
 
 import logging
+import re
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -13,13 +14,14 @@ from ..clock import Clock
 from ..http import HostBlocked, HostPaused, HttpClient
 from ..normalize import gtin13, normalize
 from ..quantity_offers import PublicQuantityOffer, QuantityTerm
-from .base import Coordinates, Offer, ProviderError, Stock, Store
+from .base import Coordinates, Offer, ProviderError, ReviewAggregate, Stock, Store
 
 LOGGER = logging.getLogger(__name__)
 _BRANCHES = "https://sf-ecom-api.silpo.ua/v1/uk/branches"
 _DEFAULT_BRANCH = "00000000-0000-0000-0000-000000000000"
 _CONTROL = "молоко"
 _NOT_FOUND = object()
+_IMAGE_FILE = re.compile(r"[A-Za-z0-9_-]+\.(?:png|jpe?g|webp|gif)", re.IGNORECASE)
 
 
 def _items(data: object) -> list:
@@ -73,6 +75,22 @@ def _conditional_offer(row: dict, seen_at: datetime, *, pieces_available: bool) 
     return PublicQuantityOffer("; ".join(labels), tuple(terms)) if labels else None
 
 
+def _image(row: dict) -> str | None:
+    filename = row.get("icon")
+    if not isinstance(filename, str) or not _IMAGE_FILE.fullmatch(filename):
+        media = row.get("media")
+        filename = next((name for name in media if isinstance(name, str) and _IMAGE_FILE.fullmatch(name)),
+                        None) if isinstance(media, list) else None
+    return f"https://images.silpo.ua/products/300x300/{filename}" if filename else None
+
+
+def _review(row: dict) -> ReviewAggregate | None:
+    mean, count = row.get("guestProductRating"), row.get("guestProductRatingCount")
+    if type(mean) in (int, float) and 1 <= mean <= 5 and type(count) is int and count > 0:
+        return ReviewAggregate(Decimal(str(mean)), count)
+    return None
+
+
 def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     if row["branchId"] != store.store_id:
         raise ValueError
@@ -81,7 +99,6 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
         raise ValueError
     title = _text(row["title"])
     slug = quote(_text(row["slug"]), safe="")
-    icon = row.get("icon")
     price = _quantity(row["price"])
     old_price = _quantity(row["oldPrice"]) if row.get("oldPrice") is not None else None
     stock_qty = _quantity(stock) if (stock := row.get("stock")) is not None else None
@@ -105,8 +122,9 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
         regular_price="oldPrice" in row and row["oldPrice"] is None,
         unit_price_unit=item.unit_price_unit, category=row.get("sectionSlug"),
         conditional_offer=condition.text if condition else None, public_quantity=condition,
+        review=_review(row),
         url=f"https://silpo.ua/product/{slug}",
-        image=f"https://images.silpo.ua/products/300x300/{quote(icon, safe='')}" if icon else None,
+        image=_image(row),
     )
 
 

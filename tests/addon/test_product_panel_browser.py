@@ -16,6 +16,7 @@ from aiohttp.test_utils import TestServer
 
 from price_radar.app.browser import AbHost, BrowserCallError
 from price_radar.app.http import HttpResponse
+from price_radar.app.listex import Listex
 from price_radar.app.matching import SEARCH_LIMIT
 from price_radar.app.panel import create_panel
 from price_radar.app.planning import PlanCriteria, PlanInputs, plan
@@ -23,11 +24,13 @@ from price_radar.app.providers.base import Offer
 from price_radar.app.quantity_offers import PublicQuantityOffer, QuantityTerm
 from price_radar.app.recipe_search import SHUBA, RecipeSearchSettings
 from price_radar.app.server import (
-    ACCOUNTS, DATABASE, DISCOVERY, IMAGES, LOGIN_MANAGER, MATCHING, RECIPE_POLICIES, RECIPE_SEARCH, SCHEDULER,
+    ACCOUNTS, DATABASE, DISCOVERY, HTTP, IMAGES, LOGIN_MANAGER, MATCHING, RECIPE_POLICIES, RECIPE_SEARCH, SCHEDULER,
 )
 
 import test_silpo as silpo
+from test_listex import listex_responses
 from test_media import IMAGE, png
+from test_product_panel_photos import SOURCE as METRO_IMAGE
 from test_plan_api import set_quantity_explanations
 from test_planning import _offer, _position, _store
 from test_price_collection import METRO, Catalogue, request, wait_for_scan
@@ -271,7 +274,8 @@ async def open_panel(open_client, clock, abkit_host, tmp_path):
             await app[DATABASE].wait_ready()
         panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], app[DATABASE], allowed_peer="127.0.0.1",
                              recipe_search=app[RECIPE_SEARCH], recipe_policies=app[RECIPE_POLICIES],
-                             matching=app[MATCHING], discovery=app[DISCOVERY], clock=clock, images=app[IMAGES])
+                             matching=app[MATCHING], discovery=app[DISCOVERY], clock=clock, images=app[IMAGES],
+                             listex=Listex(app[HTTP], clock))
         ingress = Ingress()
         if hold_products:
             ingress.hold_products = asyncio.Event()
@@ -802,6 +806,7 @@ async def test_explicit_milk_search_distinguishes_store_outcomes_and_restores_vi
     catalog = milk_catalogue()
     milk = milk_rows()[0]
     milk["icon"] = IMAGE.rsplit("/", 1)[1]
+    milk.update(guestProductRating=4.8, guestProductRatingCount=176)
     items = [milk, *({**milk, "externalProductId": 990000 + i, "stock": 2, "icon": None,
                       "title": f"Молоко фасоване 900 г, зразок {i:02d}"} for i in range(1, 13))]
     titles = {item["title"] for item in items}
@@ -827,6 +832,10 @@ async def test_explicit_milk_search_distinguishes_store_outcomes_and_restores_vi
             (document.querySelector('#product-return-local').getClientRects().length ||
              /не вдалося виконати/i.test(document.querySelector('#product-status').innerText))""", timeout=8))
         assert set(await result_titles(page)) == titles, (await visible_search_state(page), ingress.responses)
+        assert await page.js("""() => {
+            const rating = document.querySelector('#product-list .product-rating')?.innerText;
+            return rating?.includes('4,8 / 5') && rating.includes('176') && rating.includes('Сільпо');
+        }""")
         assert await page.js("""title => [...document.querySelectorAll('#product-list li')].some(row =>
             row.innerText.includes(title) && /наявність не підтверджено/i.test(row.innerText) &&
             row.innerText.includes('₴') && row.querySelector('time[datetime]')?.innerText)""", milk["title"])
@@ -847,12 +856,11 @@ async def test_explicit_milk_search_distinguishes_store_outcomes_and_restores_vi
         assert Counter(catalog.transport.requests[baseline:]) == expected
         await page.capture("search", width, 720, slice_="pp2")
 
-        card_size = """title => {
-            const row = [...document.querySelectorAll('#product-list li')].find(e => e.querySelector('button').textContent === title);
-            const {width, height} = row.getBoundingClientRect();
-            return [width, height];
-        }"""
-        before = await page.js(card_size, milk["title"])
+        await page.until("document.querySelector('#product-list img')?.complete")
+        assert await page.js("""() => {
+            const image = document.querySelector('#product-list img');
+            return !image.naturalWidth && image.getBoundingClientRect().height <= 1;
+        }""")
         await page.click("#product-list li button", milk["title"])
         await page.focused("#product-detail-heading")
         assert await page.js("() => document.activeElement.textContent.trim()") == milk["title"]
@@ -889,7 +897,7 @@ async def test_explicit_milk_search_distinguishes_store_outcomes_and_restores_vi
         await page.click("#product-back")
         await page.until("document.activeElement.closest('#product-list') && "
                          f"document.activeElement.textContent.trim() === {milk['title']!r}")
-        assert await page.js(card_size, milk["title"]) == before
+        await page.until("document.querySelector('#product-list img')?.naturalWidth > 0")
 
         target = "#product-list li:last-child button"
         scroll = await page.js("""selector => {
@@ -1021,6 +1029,94 @@ def local_offer(store, sku, title, at, *, category=None, price=100, old_price=No
     return Offer(store["chain"], store["store_id"], "store", sku, title, Decimal(price),
                  "https://example.invalid/synthetic", "in_stock", at, category=category,
                  old_price=Decimal(old_price) if old_price is not None else None)
+
+
+@pytest.mark.parametrize("width", [320, 1280])
+async def test_brand_cards_keep_each_store_price_and_fetch_visible_photo_on_request(
+    open_panel, postgres_dsn, clock, width,
+):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=width) as (api, ingress, page):
+        stores = await select_search_stores(api, clock, catalog, ["metro", "megamarket"])
+        now = clock.now()
+        title = "Молоко ультрапастеризоване Левада 2,5%"
+        first = replace(local_offer(stores["metro"], "one", title, now, price=49),
+                        ean="4006381333931", brand="Левада", size_value=Decimal(900), size_unit="g",
+                        image=METRO_IMAGE)
+        second = replace(first, chain="megamarket", store_id=stores["megamarket"]["store_id"],
+                         product_id="two", price=Decimal(43), image=None)
+        other = replace(first, product_id="three", title=title.replace("Левада", "Долина"),
+                        brand="Долина", ean="5901234123457", image=None)
+        for offer in (first, second, other):
+            await api.app[DATABASE].record_observation(offer, now)
+        catalog.responses["GET", METRO_IMAGE] = png("green")
+        await open_products(page, ingress, 1)
+        await page.until("document.querySelectorAll('#product-list .product-variant').length === 2")
+        assert await page.js("""() => {
+            const variants = [...document.querySelectorAll('.product-variant')];
+            const a = variants.find(v => v.innerText.includes('Левада'));
+            const b = variants.find(v => v.innerText.includes('Долина'));
+            return a?.innerText.includes('49,00') && a.innerText.includes('43,00') &&
+                a.querySelectorAll('button').length === 2 && b?.querySelectorAll('button').length === 1 &&
+                !b.innerText.includes('43,00') && document.documentElement.scrollWidth === innerWidth;
+        }""")
+        assert ("GET", METRO_IMAGE) not in catalog.transport.requests
+        await page.click("#product-photos")
+        await drive(clock, page.until("document.querySelector('#product-list img.ready')?.naturalWidth > 0"))
+        assert catalog.transport.requests.count(("GET", METRO_IMAGE)) == 1
+        await page.js("() => document.querySelector('.product-family').scrollIntoView({block: 'center'})")
+        await page.capture("brands", width, 720, slice_="cards")
+        await page.click("#product-list .product-variant .product-offer:nth-of-type(2) button")
+        await page.focused("#product-detail-heading")
+        assert await page.js("""store => {
+            const details = document.querySelector('#product-details').innerText;
+            return details.includes(store) && details.includes('49,00') && !details.includes('43,00');
+        }""", stores["metro"]["name"])
+        await page.click("#product-back")
+        await page.focused("#product-list .product-offer:nth-of-type(2) button")
+        if width == 320:
+            await page.click("#product-filter-toggle")
+        await page.choose("#product-chain", "megamarket", "Мережа")
+        await page.until("document.querySelectorAll('#product-list button').length === 1")
+        assert await page.js("""() => {
+            const text = document.querySelector('#product-list').innerText;
+            return text.includes('43,00') && !text.includes('49,00') && !text.includes('Долина');
+        }""")
+
+
+async def test_listex_rating_only_after_click_and_only_for_that_pack(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    catalog.responses.update(listex_responses())
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        stores = await select_search_stores(api, clock, catalog, ["metro"])
+        now = clock.now()
+        title = "Молоко Ферма пастеризоване 2,5% 840 г"
+        milk = replace(local_offer(stores["metro"], "4820272180196", title, now, price=57),
+                       brand="Ферма", ean="4820272180196", size_value=Decimal(840), size_unit="g")
+        other = replace(milk, product_id="other", title=title.replace("840", "900"),
+                        size_value=Decimal(900), ean=None)
+        for offer in (milk, other):
+            await api.app[DATABASE].record_observation(offer, now)
+        await open_products(page, ingress, 2)
+        await page.click("#product-list button", title)
+        await page.shown("#product-listex")
+        assert not any("listex.info" in url for _, url in catalog.transport.requests)
+        await page.click("#product-listex")
+        await drive(clock, page.until("""document.querySelector('#product-details .product-rating')
+            ?.innerText.includes('5,0 / 5 · Голосів: 1 · Listex')""", timeout=10))
+        await page.click("#product-back")
+        await page.focused("#product-list button")
+        assert await page.js("""title => {
+            const cards = [...document.querySelectorAll('.product-variant')];
+            return cards.length === 2 && cards.every(card =>
+                card.innerText.includes('Listex') === card.innerText.includes(title));
+        }""", title)
+        await page.js("() => document.querySelector('#product-list').scrollIntoView({block: 'center'})")
+        await page.capture("listex", 320, 720, slice_="cards")
+        await page.click("#product-list button", other.title)
+        await page.focused("#product-detail-heading")
+        assert not await page.js("() => document.querySelector('#product-details').innerText.includes('Listex')")
+        assert ingress.requests.count(("POST", "/products/reviews")) == 1
 
 
 async def test_local_filters_find_later_rows_and_restore_selected_view(open_panel, postgres_dsn, clock):
