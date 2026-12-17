@@ -314,7 +314,8 @@ async function recipeResponse(path, payload, signal) {
   const response = await fetch(path, {...options, signal, cache: "no-store"});
   const data = response.status === 204 ? null : await response.json().catch(() => null);
   if (!response.ok) {
-    if (response.status === 403 && !path.startsWith("recipes/pantry") && path !== "recipes/menu-preview") {
+    if (response.status === 403 && !path.startsWith("recipes/pantry") &&
+        path !== "recipes/menu-preview" && path !== "recipes/extra-servings") {
       disableRecipes();
       void loadRecipeSources();
     }
@@ -1139,18 +1140,75 @@ function createRecipeCalculation(mount, forms, buttonText) {
   });
   const cartLabel = recipeLabel("Врахувати локальний кошик", includeCart);
   resultControls.append(recipeLabel("Мережа", chains), recipeLabel("За порцію (замість «Разом»)", perServing), pantry);
-  result.append(resultControls, body, planControls);
+  const extra = recipeElement("section");
+  extra.className = "recipe-extra-servings";
+  extra.hidden = true;
+  const dish = recipeElement("select");
+  const dishLabel = recipeLabel("Страва для додаткових порцій", dish);
+  const extraButton = recipeButton("Оцінити додаткові порції", () => void project());
+  const extraStatus = recipeElement("p");
+  extraStatus.setAttribute("role", "status");
+  const limits = recipeElement("ul");
+  extra.append(dishLabel, extraButton, extraStatus, limits, recipeElement("p",
+    "Оцінка лише для залишку вибраних покупок. Це не новий підбір і не гарантія чека, якщо змінити меню."));
+  result.append(resultControls, body, planControls, extra);
   controls.append(cartLabel, calculate);
   mount.append(controls, notice, result);
 
   let version, request, data, timer, dirty, chain = "";
   let failed = false;
+  let extraRequest, extraTimer;
   let stalePlanView;
   const menuPreview = createMenuPreview(mount, forms, () => includeCart.checked || forms().length > 0,
     calculationPayload, (message, stale) => {
       if (stale) invalidate(message);
       else notice.textContent = message;
     }, () => (calculate.disabled ? includeCart : calculate).focus({preventScroll: true}));
+
+  function clearProjection(message = "") {
+    clearTimeout(extraTimer);
+    extraRequest?.abort();
+    extraRequest = undefined;
+    extraButton.removeAttribute("aria-busy");
+    extraStatus.textContent = message;
+    limits.replaceChildren();
+  }
+
+  async function project() {
+    clearProjection("Перевіряємо залишки покупок…");
+    const controller = new AbortController();
+    extraRequest = controller;
+    extraButton.setAttribute("aria-busy", "true");
+    const started = performance.now();
+    try {
+      const projection = await recipeResponse("recipes/extra-servings", {
+        version, dish_id: dish.value, ...(chain ? {chain} : {}),
+      }, controller.signal);
+      if (extraRequest !== controller || !mount.isConnected) return;
+      if (projection.servings === null) {
+        extraStatus.textContent = projection.message;
+        return;
+      }
+      const expired = "Дані калькуляції змінилися. Оновіть ціни.";
+      const remaining = projection.valid_for_ms - (performance.now() - started);
+      if (remaining <= 0) {
+        clearProjection(expired);
+        return;
+      }
+      extraStatus.textContent = `Додаткові порції: ${projection.approximate ? "≈ " : ""}${projection.servings}.`
+        + (projection.approximate ? " За довідковими мірами або вагою." : "");
+      limits.replaceChildren(...projection.limits.map(limit =>
+        recipeElement("li", `${limit.product}: бракує ${recipeAmount(limit.shortage, limit.unit)} на наступну порцію.`)));
+      extraTimer = setTimeout(() => clearProjection(expired), remaining);
+    } catch (error) {
+      if (extraRequest === controller) extraStatus.textContent = error.message;
+    } finally {
+      if (extraRequest === controller) {
+        extraRequest = undefined;
+        extraButton.removeAttribute("aria-busy");
+      }
+    }
+  }
 
   function currentView() {
     return chain ? data.by_chain[chain] : data.combined;
@@ -1183,6 +1241,7 @@ function createRecipeCalculation(mount, forms, buttonText) {
   }
 
   function invalidate(message, discardVersion = true) {
+    clearProjection();
     clearTimeout(timer);
     request?.abort();
     request = undefined;
@@ -1211,6 +1270,7 @@ function createRecipeCalculation(mount, forms, buttonText) {
   function edited(delay = 0) {
     menuPreview.clear("Параметри меню змінено. Запустіть перегляд знову.");
     if (failed) return;
+    clearProjection();
     if (request && !version) {
       dirty = true;
     } else if (version) {
@@ -1251,6 +1311,7 @@ function createRecipeCalculation(mount, forms, buttonText) {
   }
 
   async function run(fresh = true, explicit = true) {
+    clearProjection();
     clearTimeout(timer);
     planControls.replaceChildren();
     menuPreview.clear();
@@ -1293,7 +1354,15 @@ function createRecipeCalculation(mount, forms, buttonText) {
       updateChoices();
       paint();
       paintPlan();
-      pantry.hidden = !forms().some(entry => entry.pantryEnabled);
+      const entries = forms();
+      pantry.hidden = !entries.some(entry => entry.pantryEnabled);
+      extra.hidden = !next.extra_servings_enabled || !entries.length;
+      if (!extra.hidden) {
+        const selected = dish.value;
+        dish.replaceChildren(...entries.map(entry => new Option(entry.title, entry.id)));
+        if (entries.some(entry => entry.id === selected)) dish.value = selected;
+        dishLabel.hidden = entries.length === 1;
+      }
       result.hidden = false;
       const view = currentView();
       notice.textContent = `Пораховано ${view.covered} із ${view.ingredient_count}.`;
@@ -1314,7 +1383,8 @@ function createRecipeCalculation(mount, forms, buttonText) {
     }
   }
 
-  chains.addEventListener("change", () => { chain = chains.value; paint(); paintPlan(); });
+  chains.addEventListener("change", () => { chain = chains.value; clearProjection(); paint(); paintPlan(); });
+  dish.addEventListener("change", () => clearProjection());
   perServing.addEventListener("change", paint);
   includeCart.addEventListener("change", () => {
     invalidate(version || request || failed ? "Склад калькуляції змінено. Оновіть ціни." : "");

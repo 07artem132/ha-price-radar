@@ -245,6 +245,7 @@ def recipe_policy_fields(chains: Collection[str]) -> tuple[PolicyField, ...]:
                      ("recipe_pantry_lots_enabled", _flag("recipe_pantry_lots_enabled"), False, True, None),
                      ("recipe_pantry_reminders_enabled", _flag("recipe_pantry_reminders_enabled"), False, True, None),
                      ("recipe_pantry_reminder_days", _number("recipe_pantry_reminder_days", 30, minimum=0), 3, True, None),
+                     ("recipe_extra_servings_enabled", _flag("recipe_extra_servings_enabled"), False, True, None),
                      ("recipe_have_by_default", _pantry, (), False, len),
                      ("recipe_measure_overrides", _measures, MappingProxyType({}), False,
                       lambda groups: sum(map(len, groups.values()))),
@@ -275,6 +276,7 @@ class RecipePolicy:
     produce_weight_overrides: Mapping
     pantry_lots_enabled: bool = False
     pantry_reminder_days: int | None = None
+    extra_servings_enabled: bool = False
 
     def chains_for(self, active: Collection[str]) -> tuple[str, ...]:
         return tuple(active) if self.chains is None else tuple(chain for chain in self.chains if chain in active)
@@ -311,6 +313,7 @@ class RecipePolicies:
             frozenset(v["recipe_have_by_default"] if v["recipe_pantry_enabled"] else ()),
             _freeze(v["recipe_measure_overrides"]), _freeze(v["recipe_produce_weight_overrides"]),
             lots, v["recipe_pantry_reminder_days"] if lots and v["recipe_pantry_reminders_enabled"] else None,
+            extra_servings_enabled=v["recipe_extra_servings_enabled"],
         )
 
     def publish(self, discovery: dict, policy: dict) -> bool:

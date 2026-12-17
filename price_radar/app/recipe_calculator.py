@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from fractions import Fraction
+from itertools import chain as flat_chain
 from threading import Event
 from time import monotonic
 from uuid import UUID, uuid4
@@ -14,6 +15,7 @@ from uuid import UUID, uuid4
 from .clock import KYIV, Clock
 from .db import Database
 from .discovery import Discovery
+from .fixed_basket_servings import fixed_basket_servings
 from .local_cart import CartNeed, CartSku, CartSnapshot
 from .matching import Matching
 from .plan_inputs import prepare_plan_inputs
@@ -293,6 +295,7 @@ class RecipeCalculator:
         payload = {"version": new_version, "cart_revision": context.cart_revision,
                    "observed_at": source.now.isoformat(), "valid_until": expires_at.isoformat(),
                    "status": source.status, "criterion": policy.criterion if policy.pantry_enabled else "checkout",
+                   "extra_servings_enabled": policy.extra_servings_enabled,
                    "optimal": combined["optimal"], "combined": combined,
                    "by_chain": {chain: view(result, chain) for chain, result in comparisons.by_chain.items()}}
         result = RecipeCalculation(new_version, source, comparisons, payload, expires_at, context)
@@ -451,16 +454,24 @@ class RecipeCalculator:
     async def require_shopping(self, version: object, chain: str | None) -> RecipeCalculation:
         return await self._require_view(version, chain, "can_list")
 
-    async def _require_view(self, version: object, chain: str | None, action: str) -> RecipeCalculation:
-        generation = self._search.require_enabled()
+    def _cached_result(self, version: object, generation: int, chain: str | None) -> RecipeCalculation:
         result = self._versions.get(_id(version))
         if result is None or result._context.generation != generation:
             raise _expired()
         if chain is not None and chain not in result.comparisons.by_chain:
             raise _invalid()
+        return result
+
+    async def _require_view(self, version: object, chain: str | None, action: str) -> RecipeCalculation:
+        generation = self._search.require_enabled()
+        result = self._cached_result(version, generation, chain)
         view = result.payload["combined"] if chain is None else result.payload["by_chain"][chain]
         if not view[action]:
             raise RecipeLibraryError(409, view["message"] or "Для дії потрібна актуальна калькуляція")
+        await self._require_current(result, generation)
+        return result
+
+    async def _require_current(self, result: RecipeCalculation, generation: int) -> None:
         try:
             current = await self._current(result.snapshot, result._context)
         except RecipeLibraryError as error:
@@ -470,5 +481,30 @@ class RecipeCalculator:
         self._search.require_enabled(generation)
         if not current:
             raise _expired()
-        return result
 
+    async def extra_servings(self, data: dict, generation: int) -> dict:
+        if not self._policies.current.extra_servings_enabled:
+            raise RecipeLibraryError(403, "Додаткові порції вимкнено")
+        chain = data.get("chain")
+        if data.keys() - {"version", "dish_id", "chain"} or ("chain" in data and not isinstance(chain, str)):
+            raise _invalid()
+        dish_id = _id(data.get("dish_id"))
+        result = self._cached_result(data.get("version"), generation, chain)
+        view = result.payload["combined"] if chain is None else result.payload["by_chain"][chain]
+        dish = next((dish for dish in view["dishes"] if dish["id"] == dish_id), None)
+        if dish is None:
+            raise _invalid()
+        if not result.snapshot.coherent:
+            return {"servings": None, "message": "Збір даних неповний. Оновіть ціни перед оцінкою порцій."}
+        await self._require_current(result, generation)
+        if not view["checkout_complete"]:
+            return {"servings": None, "message": "Кошик не покриває всі базові потреби або не повністю перевірений."}
+        baseline = flat_chain((part for row in view["dishes"] if row is not dish for part in row["ingredients"]),
+                              view["basket"]["items"] if view["basket"] else ())
+        projection = fixed_basket_servings(dish, view["groups"], baseline=baseline)
+        if projection is None:
+            return {"servings": None, "message": "Для цієї страви бракує вимірюваних кількостей або сумісних мір."}
+        validity = (result.expires_at - self._clock.now()).total_seconds()
+        if validity <= 0:
+            raise _expired()
+        return {**projection, "valid_for_ms": int(validity * 1000)}

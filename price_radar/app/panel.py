@@ -456,6 +456,20 @@ def create_panel(
         except RecipeLibraryError as exc:
             return library_error(exc)
 
+    async def recipe_extra_servings(request: web.Request) -> web.Response:
+        calculator = request.app.get(RECIPE_CALCULATOR)
+        if recipe_search is None or calculator is None:
+            return library_error(RecipeLibraryError(403, "Калькуляція рецептів недоступна"))
+        try:
+            generation = recipe_search.require_enabled()
+            data = await recipe_json(request)
+            result = await recipe_search.while_enabled(lambda: calculator.extra_servings(data, generation), generation)
+            return web.json_response(result)
+        except RecipeSearchDisabled:
+            return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
     async def save_recipe_plan(request: web.Request) -> web.Response:
         calculator = request.app.get(RECIPE_CALCULATOR)
         if calculator is None or recipe_plans is None or cart_api is None:
@@ -904,6 +918,7 @@ def create_panel(
         web.post(f"{_RECIPES_PATH}/sitemap/cancel", cancel_sitemap),
         web.post(f"{_RECIPES_PATH}/compare", compare_recipe_sku),
         web.post(f"{_RECIPES_PATH}/calculate", calculate_recipes),
+        web.post(f"{_RECIPES_PATH}/extra-servings", recipe_extra_servings),
         web.post(f"{_RECIPES_PATH}/menu-preview", calculate_recipes, name="recipe-menu-preview"),
         web.post(f"{_RECIPES_PATH}/plan", save_recipe_plan),
         web.post(f"{_RECIPES_PATH}/cart/prepare", prepare_recipe_cart),
