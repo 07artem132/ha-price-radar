@@ -770,7 +770,8 @@ async def test_local_failure_retries_to_distinct_empty_coverage(open_panel, post
             assert not catalog.transport.requests
             await drive(clock, catalog.settings(api, store_overrides={"metro": METRO}))
             await page.call("nav", go="reload")
-            await page.until("document.querySelector('#product-section')?.innerText.includes('Не повний каталог') && /немає.*актуаль|свіж|відомих/i.test(document.querySelector('#product-section [role=status]')?.innerText)")
+            await page.until("document.querySelector('#product-section')?.innerText.includes('Не повний каталог') && "
+                             "/немає.*актуаль|свіж|відомих/i.test(document.querySelector('#product-status[role=status]')?.innerText)")
             assert not await page.js(f"() => document.querySelector('#product-section a[href=\"{SETTINGS}\"]')?.getClientRects().length")
 
 
