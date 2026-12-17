@@ -47,12 +47,15 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
   let retryQuery;
   let releasePhoto;
   let releaseDetails;
+  let releaseBookmark;
   let firstPage;
   let cursor = null;
   let activeDetail = null;
   let clockOffset = 0;
   let expirationTimer;
   let paged = false;
+
+  const bookmarkWrites = new Set();
 
   function key(offer) {
     return JSON.stringify([offer.chain, offer.store_id, offer.product_key]);
@@ -89,6 +92,252 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
     const label = dealLabels[offer.discount?.verdict];
     if (label) contents.push(paragraph(label, "product-deal-label"));
     return contents;
+  }
+
+  async function bookmarkRequest(method, productKey, signal) {
+    const url = new URL("products/bookmarks", document.baseURI);
+    const options = { method, signal, cache: "no-store" };
+    if (method === "GET") {
+      if (bookmarkWrites.size) await Promise.allSettled(bookmarkWrites);
+      if (productKey != null) url.searchParams.set("product_key", productKey);
+    } else {
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify({ product_key: productKey });
+    }
+    const response = await fetch(url, options);
+    if (!response.ok) throw new Error("bookmarks", { cause: response.status });
+    return await response.json();
+  }
+
+  async function writeBookmark(productKey, saved) {
+    const write = bookmarkRequest(saved ? "POST" : "DELETE", productKey);
+    bookmarkWrites.add(write);
+    try {
+      return await write;
+    } finally {
+      bookmarkWrites.delete(write);
+    }
+  }
+
+  function bookmarkControl(productKey) {
+    const group = document.createElement("div");
+    const button = document.createElement("button");
+    const star = document.createElement("span");
+    const message = paragraph("Перевіряємо обране…");
+    const retry = document.createElement("button");
+    const controller = new AbortController();
+    let saved;
+    let busy;
+    button.id = "bookmark-button";
+    button.type = retry.type = "button";
+    star.setAttribute("aria-hidden", "true");
+    star.textContent = "☆";
+    button.append(star, " Обране");
+    message.id = "bookmark-status";
+    message.setAttribute("role", "status");
+    retry.hidden = true;
+    retry.textContent = "Повторити читання обраного";
+    button.setAttribute("aria-describedby", message.id);
+    group.append(button, message, retry);
+
+    function setBusy(value) {
+      busy = value;
+      if (value || saved == null) button.setAttribute("aria-disabled", "true");
+      else button.removeAttribute("aria-disabled");
+    }
+
+    async function update(next) {
+      setBusy(true);
+      message.textContent = next == null ? "Перевіряємо обране…"
+        : next ? "Додаємо товар в обране…" : "Вилучаємо товар з обраного…";
+      try {
+        const data = next == null
+          ? await bookmarkRequest("GET", productKey, controller.signal)
+          : await writeBookmark(productKey, next);
+        if (controller.signal.aborted) return;
+        saved = data.saved;
+        star.textContent = saved ? "★" : "☆";
+        button.setAttribute("aria-pressed", String(saved));
+        button.title = saved ? "Вилучити з обраного" : "Додати в обране";
+        message.textContent = saved ? "В обраному." : next == null ? "Не додано в обране." : "Вилучено з обраного.";
+        setBusy(false);
+        if (document.activeElement === retry) button.focus();
+        retry.hidden = true;
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error.cause === 403) {
+          disable();
+          return;
+        }
+        message.textContent = next == null ? "Не вдалося перевірити обране."
+          : error.cause === 404 ? "Товар більше не відомий панелі."
+            : next ? "Не вдалося додати товар в обране." : "Не вдалося вилучити товар з обраного.";
+        retry.hidden = next != null;
+        setBusy(false);
+      }
+    }
+
+    button.addEventListener("click", () => {
+      if (!busy && saved != null) void update(!saved);
+    });
+    retry.addEventListener("click", () => {
+      if (!busy) void update();
+    });
+    void update();
+    return { group, release: () => controller.abort() };
+  }
+
+  function createBookmarksView() {
+    const heading = byId("saved-heading");
+    const status = byId("bookmarks-status");
+    const list = byId("bookmarks-list");
+    const retry = byId("bookmarks-retry");
+    const empty = "В обраному ще немає товарів.";
+    let controller;
+    let expires;
+
+    function render(bookmarks, observedAt) {
+      let nextExpiry = Infinity;
+      const offset = Date.parse(observedAt) - Date.now();
+      const priced = [];
+      const now = Date.now() + offset;
+      const previous = document.activeElement?.closest(".bookmark-row")?.dataset.productKey;
+      let target;
+      const items = document.createDocumentFragment();
+      for (const bookmark of bookmarks) {
+        const item = document.createElement("li");
+        const title = document.createElement("h3");
+        const offers = document.createElement("ul");
+        const unavailable = paragraph("Немає актуальної пропозиції у вибраних магазинах.");
+        const remove = document.createElement("button");
+        item.className = "bookmark-row";
+        item.dataset.productKey = bookmark.product_key;
+        title.textContent = bookmark.title;
+        offers.className = "bookmark-offers";
+        offers.setAttribute("role", "list");
+        offers.setAttribute("aria-label", "Актуальні пропозиції у вибраних магазинах");
+        remove.className = "bookmark-remove";
+        remove.type = "button";
+        remove.textContent = "Вилучити з обраного";
+        remove.setAttribute("aria-label", `Вилучити з обраного: ${bookmark.title}`);
+        if (previous === bookmark.product_key) target = remove;
+        for (const offer of bookmark.offers) {
+          const expiresAt = liveUntil(offer);
+          if (expiresAt <= now) continue;
+          const price = document.createElement("li");
+          price.append(...summary(offer));
+          offers.append(price);
+          priced.push({ price, expiresAt, offers, unavailable });
+          nextExpiry = Math.min(nextExpiry, expiresAt);
+        }
+        unavailable.hidden = offers.childElementCount !== 0;
+        offers.hidden = !unavailable.hidden;
+        remove.addEventListener("click", async () => {
+          if (remove.hasAttribute("aria-disabled")) return;
+          cancelLoad();
+          remove.setAttribute("aria-disabled", "true");
+          status.textContent = "Вилучаємо товар з обраного…";
+          try {
+            await writeBookmark(bookmark.product_key, false);
+            if (!item.isConnected) return;
+            const focused = document.activeElement === remove;
+            const neighbor = item.nextElementSibling ?? item.previousElementSibling;
+            item.remove();
+            status.textContent = list.childElementCount ? "Товар вилучено з обраного." : empty;
+            if (focused) (neighbor?.querySelector(".bookmark-remove") ?? heading).focus();
+          } catch (error) {
+            if (!item.isConnected) return;
+            if (error.cause === 403) disable();
+            else {
+              status.textContent = "Не вдалося вилучити товар з обраного. Спробуйте ще раз.";
+              remove.removeAttribute("aria-disabled");
+            }
+          }
+        });
+        item.append(title, offers, unavailable, remove);
+        items.append(item);
+      }
+      list.replaceChildren(items);
+      if (previous != null) (target ?? heading).focus({ preventScroll: true });
+      status.textContent = bookmarks.length ? `Товарів в обраному: ${bookmarks.length}.` : empty;
+
+      function expireOffers() {
+        const now = Date.now() + offset;
+        nextExpiry = Infinity;
+        let remaining = 0;
+        for (const entry of priced) {
+          const { price, expiresAt, offers, unavailable } = entry;
+          if (!price.isConnected || expiresAt <= now) {
+            price.remove();
+            if (!offers.childElementCount) {
+              offers.hidden = true;
+              unavailable.hidden = false;
+            }
+          } else {
+            priced[remaining++] = entry;
+            nextExpiry = Math.min(nextExpiry, expiresAt);
+          }
+        }
+        priced.length = remaining;
+        schedule();
+      }
+
+      function schedule() {
+        if (Number.isFinite(nextExpiry)) expires = setTimeout(expireOffers, Math.max(1, nextExpiry - Date.now() - offset));
+      }
+
+      clearTimeout(expires);
+      schedule();
+    }
+
+    function cancelLoad() {
+      controller?.abort();
+      controller = undefined;
+      list.removeAttribute("aria-busy");
+    }
+
+    async function load() {
+      if (controller || (bookmarkWrites.size && list.childElementCount)) return;
+      const loading = new AbortController();
+      controller = loading;
+      status.textContent = "Завантажуємо обране…";
+      list.setAttribute("aria-busy", "true");
+      try {
+        const data = await bookmarkRequest("GET", null, loading.signal);
+        if (loading.signal.aborted) return;
+        setEnabled(true);
+        if (document.activeElement === retry) heading.focus();
+        retry.hidden = true;
+        render(data.bookmarks, data.observed_at);
+      } catch (error) {
+        if (loading.signal.aborted) return;
+        if (error.cause === 403) disable();
+        else {
+          if (list.contains(document.activeElement)) heading.focus();
+          list.replaceChildren();
+          clearTimeout(expires);
+          status.textContent = "Не вдалося завантажити обране.";
+          retry.hidden = false;
+        }
+      } finally {
+        if (controller === loading) {
+          controller = undefined;
+          list.removeAttribute("aria-busy");
+        }
+      }
+    }
+
+    retry.addEventListener("click", () => void load());
+    return {
+      load,
+      leave() {
+        cancelLoad();
+        clearTimeout(expires);
+        list.replaceChildren();
+        retry.hidden = true;
+        status.textContent = "";
+      },
+    };
   }
 
   function proof(offer) {
@@ -424,6 +673,8 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
     releasePhoto = undefined;
     releaseDetails?.();
     releaseDetails = undefined;
+    releaseBookmark?.();
+    releaseBookmark = undefined;
     activeDetail = id;
     displayedDetail = row;
     detail.hidden = id == null;
@@ -437,6 +688,9 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
     if (returnDetailFocus) detailHeading.focus({ preventScroll: true });
     if (row) {
       if (row.offer.photo_token) detailContent.prepend(photoControl(row.offer, row));
+      const bookmark = bookmarkControl(row.offer.product_key);
+      detailContent.append(bookmark.group);
+      releaseBookmark = bookmark.release;
       const evidence = proof(row.offer);
       if (evidence) detailContent.append(evidence);
       detailContent.append(detailActions(row.offer));
@@ -888,7 +1142,7 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
   byId("product-back").addEventListener("click", closeDetail);
 
   return {
-    select, focusTarget, load,
+    select, focusTarget, load, bookmarks: createBookmarksView(),
     leave() {
       cancelSearch();
       request?.abort();

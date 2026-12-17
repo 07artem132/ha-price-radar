@@ -45,6 +45,26 @@ def _encode_cursor(selection: str, row) -> str:
     return urlsafe_b64encode(json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode()).decode().rstrip("=")
 
 
+async def saved_products(database: Database, discovery: Discovery, clock: Clock) -> dict:
+    selected = await discovery.selected_stores(refresh=False)
+    now = clock.now().astimezone(UTC)
+    rows = await database.product_bookmarks(store_locations(discovery, selected), now)
+    names = {(store.chain, store.store_id): store.name for store in selected}
+    bookmarks = []
+    for row in rows:
+        offers = []
+        if row["store_id"] is not None:
+            offer = local_offer(row)
+            public = offer_row(offer, names[offer.chain, offer.store_id], None)
+            public.pop("_has_photo")
+            offers.append(public)
+        bookmarks.append({
+            "product_key": row["bookmark_key"], "title": row["bookmark_title"],
+            "saved_at": row["saved_at"].isoformat(), "offers": offers,
+        })
+    return {"observed_at": now.isoformat(), "bookmarks": bookmarks}
+
+
 async def known_products(
     database: Database, discovery: Discovery, clock: Clock, cursor: str | None,
     *, chain: str | None = None, category: str | None = None, deal: str = "all",

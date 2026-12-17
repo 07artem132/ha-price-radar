@@ -50,7 +50,7 @@
       grid-auto-columns: 1fr; gap: .4rem; padding: .4rem .75rem calc(.4rem + env(safe-area-inset-bottom));
       border-top: 1px solid var(--line); background: var(--surface);
     }
-    #panel-nav button { border-color: transparent; font-weight: 650; }
+    #panel-nav button { min-width: 0; border-color: transparent; font-weight: 650; }
     main { min-width: 0; padding: 1.25rem clamp(.75rem, 3vw, 2rem) calc(5rem + env(safe-area-inset-bottom)); }
     main > section > h2 { margin: 0 0 .4rem; font-size: clamp(1.55rem, 4vw, 2.2rem); }
     li { margin: .75rem 0; }
@@ -134,6 +134,21 @@
     .product-thumbnail { width: 6rem; max-width: 100%; background: var(--selection); }
     .product-photo { width: min(100%, 20rem); background: var(--selection); }
     #product-settings { width: fit-content; }
+    #bookmark-button[aria-pressed="true"] {
+      background: var(--selection); border-color: var(--green); color: var(--green);
+    }
+    #bookmark-button[aria-disabled="true"], .bookmark-remove[aria-disabled="true"] { cursor: default; }
+    #bookmarks-list {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+      gap: .75rem; list-style: none; padding: 0;
+    }
+    .bookmark-row {
+      min-width: 0; margin: 0; padding: .9rem; overflow-wrap: anywhere;
+      background: var(--surface); border: 1px solid var(--line); border-radius: .9rem;
+    }
+    .bookmark-row h3 { margin: 0; font-size: 1rem; }
+    .bookmark-offers { list-style: none; padding: 0; }
+    .bookmark-remove { margin-block-start: .5rem; }
     @media (max-width: 900px) {
       html { scroll-padding-bottom: calc(4.5rem + env(safe-area-inset-bottom)); }
       .product-layout:has(#product-details:not([hidden])) #product-results { display: none; }
@@ -207,6 +222,7 @@
   <div class="panel-shell">
     <nav id="panel-nav" aria-label="Розділи панелі">
       <button id="show-products" data-route="products" type="button" aria-controls="product-section" aria-current="page">Товари</button>
+      <button id="show-saved" data-route="saved" type="button" aria-controls="saved-section">Збережене</button>
       <button id="show-recipes" data-route="recipes" type="button" aria-controls="recipe-section recipe-settings">Рецепти</button>
     </nav>
     <main id="panel-main" tabindex="-1">
@@ -258,6 +274,13 @@
           <div id="product-detail-content"></div>
         </aside>
       </div>
+    </section>
+    <section id="saved-section" aria-labelledby="saved-heading" hidden>
+      <h2 id="saved-heading" tabindex="-1">Обране</h2>
+      <p class="product-coverage">Ручні закладки товарів. Не вмикають стеження.</p>
+      <p id="bookmarks-status" role="status"></p>
+      <button id="bookmarks-retry" type="button" hidden>Спробувати ще раз</button>
+      <ul id="bookmarks-list" role="list" aria-label="Товари в обраному"></ul>
     </section>
     <section id="target-section" aria-labelledby="target-title" hidden>
       <h2 id="target-title" tabindex="-1">Цілі ціни</h2>

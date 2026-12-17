@@ -56,6 +56,11 @@ _PACKAGE_HISTORY_SQL = (
 
 _PANEL_STORES = "unnest($1::text[], $2::text[], $3::text[]) AS s(chain, store_id, price_scope)"
 _PANEL_CATEGORY = "NULLIF(btrim(p.category), '')"
+_PANEL_OFFER_COLUMNS = f"""
+    p.chain, o.store_id, p.product_key, p.product_id, p.ean, p.title, o.price, o.old_price,
+    p.size_value, p.size_unit, p.image, {_PANEL_CATEGORY} AS category,
+    o.unit_price, o.unit_price_unit, s.price_scope, o.stock, o.seen_at, o.promotion_ends_at
+"""
 _PANEL_AVAILABLE = """
     o.stock IN ('in_stock', 'running_out') AND o.not_found_since IS NULL
     AND o.seen_at <= $4::timestamptz AND o.seen_at > $4 - INTERVAL '24 hours'
@@ -647,9 +652,7 @@ class Database:
     ) -> list[asyncpg.Record]:
         async with self._connection() as connection:
             return await connection.fetch(f"""
-                SELECT p.chain, o.store_id, p.product_key, p.product_id, p.ean, p.title, o.price, o.old_price,
-                       p.size_value, p.size_unit, p.image, {_PANEL_CATEGORY} AS category,
-                       o.unit_price, o.unit_price_unit, s.price_scope, o.stock, o.seen_at, o.promotion_ends_at
+                SELECT {_PANEL_OFFER_COLUMNS}
                 FROM {_PANEL_STORES}
                 JOIN products p ON p.chain = s.chain
                 JOIN offers o ON o.product_key = p.product_key AND o.store_id = s.store_id
@@ -660,6 +663,44 @@ class Database:
                 ORDER BY o.seen_at DESC, p.chain, o.store_id, p.product_key
                 LIMIT $9
                 """, *zip(*locations), now, *(after or (None, None, None, None)), limit, category)
+
+    async def product_bookmark_saved(self, key: str) -> bool:
+        async with self._connection() as connection:
+            return await connection.fetchval("SELECT EXISTS (SELECT FROM product_bookmarks WHERE product_key = $1)", key)
+
+    async def save_product_bookmark(self, key: str, now: datetime) -> bool:
+        async with self._connection() as connection:
+            return await connection.fetchval("""
+                WITH product AS (
+                    SELECT product_key, title FROM products WHERE product_key = $1
+                ), saved AS (
+                    INSERT INTO product_bookmarks (product_key, saved_at, title_snapshot)
+                    SELECT product_key, $2, title FROM product
+                    ON CONFLICT (product_key) DO NOTHING
+                )
+                -- Конкурентна вставка може бути ще невидимою для знімка цього запиту.
+                SELECT EXISTS (SELECT FROM product)
+                    OR EXISTS (SELECT FROM product_bookmarks WHERE product_key = $1)
+                """, key, now)
+
+    async def delete_product_bookmark(self, key: str) -> None:
+        async with self._connection() as connection:
+            await connection.execute("DELETE FROM product_bookmarks WHERE product_key = $1", key)
+
+    async def product_bookmarks(
+        self, locations: Sequence[tuple[str, str, PriceScope]], now: datetime,
+    ) -> list[asyncpg.Record]:
+        chains, store_ids, scopes = zip(*locations) if locations else ((), (), ())
+        async with self._connection() as connection:
+            return await connection.fetch(f"""
+                SELECT b.product_key AS bookmark_key, b.saved_at, COALESCE(p.title, b.title_snapshot) AS bookmark_title,
+                       {_PANEL_OFFER_COLUMNS}
+                FROM product_bookmarks b
+                LEFT JOIN products p ON p.product_key = b.product_key
+                LEFT JOIN {_PANEL_STORES} ON s.chain = p.chain
+                LEFT JOIN offers o ON o.product_key = b.product_key AND o.store_id = s.store_id AND {_PANEL_AVAILABLE}
+                ORDER BY b.saved_at DESC, b.product_key
+                """, chains, store_ids, scopes, now)
 
     async def panel_price_history(
         self, scopes: Collection[tuple[str, str]], now: datetime, today: date,
