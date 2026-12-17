@@ -49,9 +49,10 @@ const planView = (() => {
       content.append(section);
       return slots;
     });
-    if (payload.unavailable.length) {
+    const unavailable = payload.recipe?.shortages ?? payload.unavailable;
+    if (unavailable.length) {
       const missing = document.createElement("ul");
-      for (const row of payload.unavailable) {
+      for (const row of unavailable) {
         missing.append(element("li", `${row.query ?? row.product_key}: ${row.reason}`));
       }
       content.append(element("h4", "Не підібрано"), missing);

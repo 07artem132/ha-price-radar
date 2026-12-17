@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 from functools import partial
 
 from aiohttp import ClientError
@@ -106,7 +106,8 @@ class SilpoMcp:
         self._last_id = 0
         self._lock = asyncio.Lock()
 
-    async def _send(self, method: str, token: str, params: dict | None = None, *, notification: bool = False):
+    async def _send(self, method: str, token: str, params: dict | None = None, *, notification: bool = False,
+                    single_attempt: bool = False, before_send: Callable[[], Awaitable[None]] | None = None):
         message = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             message["params"] = params
@@ -123,14 +124,15 @@ class SilpoMcp:
         async def send():
             try:
                 return await self._http.request("POST", self._oauth.resource, headers=headers, data=data,
-                                                browser_fallback=False, read_body=read_body)
+                                                browser_fallback=False, read_body=read_body, single_attempt=single_attempt,
+                                                before_send=before_send)
             except (HostBlocked, HostPaused):
                 raise AccountFailure("blocked") from None
             except (ClientError, OSError):
                 raise AccountFailure("network") from None
 
         response = await send()
-        if response.status == 401 and _INVALID_TOKEN.search(_header(response.headers, "www-authenticate")):
+        if not single_attempt and response.status == 401 and _INVALID_TOKEN.search(_header(response.headers, "www-authenticate")):
             if self._login_token is not None:
                 raise AccountFailure("network")
             token = await self._oauth.refresh_on_401(token)
@@ -184,7 +186,7 @@ class SilpoMcp:
                 raise AccountFailure("format_changed")
             seen.add(cursor)
 
-    async def _execute(self, operation):
+    async def _execute(self, operation, *, retry_session: bool = True):
         async with self._lock:
             for attempt in range(2):
                 token = self._login_token or await self._oauth.access_token()
@@ -194,7 +196,7 @@ class SilpoMcp:
                     return await operation()
                 except _SessionEnded:
                     self._reset()
-                    if attempt:
+                    if attempt or not retry_session:
                         raise AccountFailure("network") from None
                 except BaseException:
                     # Не лишаємо напівініціалізовану сесію після помилки handshake.
@@ -243,7 +245,8 @@ class SilpoMcp:
             return self._accepts(CART_BONUSES, fields, fields)
         return await self._execute(check)
 
-    async def call_tool(self, name: str, arguments: dict, *, required: frozenset[str] = frozenset()) -> object:
+    async def call_tool(self, name: str, arguments: dict, *, required: frozenset[str] = frozenset(),
+                        retry_session: bool = True, before_call: Callable[[], Awaitable[None]] | None = None) -> object:
         if name not in ALLOWED_TOOLS:
             raise ValueError("Інструмент MCP не дозволено")
 
@@ -252,7 +255,8 @@ class SilpoMcp:
                 await self._load_tools()
             if not self._accepts(name, arguments.keys(), required):
                 await self._tools_changed()
-            result, _ = await self._send("tools/call", self._session_token, {"name": name, "arguments": arguments})
+            result, _ = await self._send("tools/call", self._session_token, {"name": name, "arguments": arguments},
+                                         single_attempt=not retry_session, before_send=before_call)
             if result.get("isError"):
                 raise AccountFailure("format_changed")
             if "structuredContent" in result:
@@ -267,4 +271,4 @@ class SilpoMcp:
                             continue
             raise AccountFailure("format_changed")
 
-        return await self._execute(call)
+        return await self._execute(call, retry_session=retry_session)

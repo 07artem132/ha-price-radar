@@ -118,14 +118,17 @@ class SilpoCart:
             raise CartRejected(409, "no_pickup_slots")
         return {"start": nearest[0].isoformat(), "end": nearest[1].isoformat()}
 
-    async def cart_prepare(self, store: str, items: Sequence[dict], mode: CartMode | None) -> dict:
-        requested: dict[str, float] = {}
+    async def cart_prepare(
+        self, store: str, items: Sequence[dict], mode: CartMode | None, *,
+        before_write: Callable[[], Awaitable[None]] | None = None, retry_session: bool = True,
+    ) -> dict:
+        requested: dict[str, Decimal] = {}
         for item in items:
             sku = item["product_key"].partition(":")[2]
-            requested[sku] = requested.get(sku, 0) + item["packs"]
+            requested[sku] = requested.get(sku, 0) + Decimal(str(item["packs"]))
         cart = await self._cart()
         view = _view(cart)
-        existing = {item["product_id"]: item["quantity"] for item in view["items"]}
+        existing = {item["product_id"]: Decimal(str(item["quantity"])) for item in view["items"]}
         if existing and mode is None:
             raise CartRejected(409, "cart_not_empty", items=view["items"])
 
@@ -145,22 +148,29 @@ class SilpoCart:
         if not same_pickup:
             pickup = {"branchId": store, "deliveryType": _PICKUP}
             timeslot = await self._nearest_slot(pickup)
-            cart = _object(await self._mcp.call_tool(CART_CREATE, {**pickup, "timeslot": timeslot},
-                                                     required=_CREATE_FIELDS))
+            cart = _object(await self._mcp.call_tool(
+                CART_CREATE, {**pickup, "timeslot": timeslot}, required=_CREATE_FIELDS,
+                before_call=before_write, retry_session=retry_session,
+            ))
             view = _view(cart)
             if view["store_id"] != store or view["delivery_type"] != _PICKUP:
                 raise AccountFailure("format_changed")
         cart_id = _id(cart.get("id"))
-        current = {item["product_id"]: item["quantity"] for item in view["items"]}
+        current = {item["product_id"]: Decimal(str(item["quantity"])) for item in view["items"]}
         if current and mode == "replace":
-            await self._mcp.call_tool(CART_REMOVE, {"cartId": cart_id, "productIds": list(current)},
-                                      required=_REMOVE_FIELDS)
+            await self._mcp.call_tool(
+                CART_REMOVE, {"cartId": cart_id, "productIds": list(current)}, required=_REMOVE_FIELDS,
+                before_call=before_write, retry_session=retry_session,
+            )
             current.clear()
 
         # Якщо мережа створила новий кошик для іншого магазину, переносимо й старі позиції.
         desired = {sku: quantity for sku, quantity in baseline.items() if current.get(sku) != quantity}
         desired.update((sku, quantity + baseline.get(sku, 0)) for sku, quantity in requested.items())
-        changes = [{"productId": sku, "quantity": quantity} for sku, quantity in desired.items()]
+        changes = [
+            {"productId": sku, "quantity": int(quantity) if quantity == quantity.to_integral_value() else float(quantity)}
+            for sku, quantity in desired.items()
+        ]
         batches = ((tools[0], changes),) if len(tools) == 1 else (
             (tools[0], [item for item in changes if item["productId"] not in current]),
             (tools[1], [item for item in changes if item["productId"] in current]),
@@ -169,8 +179,10 @@ class SilpoCart:
         for tool, products in batches:
             if not products:
                 continue
-            cart = _object(await self._mcp.call_tool(tool, {"cartId": cart_id, "products": products},
-                                                     required=_PRODUCT_FIELDS))
+            cart = _object(await self._mcp.call_tool(
+                tool, {"cartId": cart_id, "products": products}, required=_PRODUCT_FIELDS,
+                before_call=before_write, retry_session=retry_session,
+            ))
             validations = cart.get("validations", [])
             if not isinstance(validations, list):
                 raise AccountFailure("format_changed")
@@ -181,11 +193,12 @@ class SilpoCart:
         view = _view(cart)
         final = {item["product_id"]: item for item in view["items"]}
         added, unavailable = [], []
-        for sku, quantity in desired.items():
+        for change in changes:
+            sku, quantity = change["productId"], Decimal(str(change["quantity"]))
             row = final.get(sku)
-            actual = row["quantity"] if row else 0
+            actual = Decimal(str(row["quantity"])) if row else 0
             if sku in requested and (delta := actual - baseline.get(sku, 0)) > 0:
-                added.append({**row, "quantity": min(delta, requested[sku])})
+                added.append({**row, "quantity": float(min(delta, requested[sku]))})
             if actual < quantity:
                 unavailable.append({"product_id": sku, "reason": reasons.get(sku, "Недоступна потрібна кількість")})
         return {**view, "added": added, "unavailable": unavailable}

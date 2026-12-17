@@ -14,6 +14,7 @@ from uuid import uuid4
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
 
 from .accounts import CHAINS
+from .accounts.adapters import CartMode
 from .accounts.browser_login import LoginBusy, LoginManager
 from .accounts.cart import CartApi
 from .accounts.silpo import SilpoAdapter
@@ -46,6 +47,7 @@ from .providers.base import ProviderError, Stock, Store
 from .purchases import Habit, purchase_stats
 from .receipts import checkbox_receipt_url, parse_receipt
 from .recipe_network import RecipeNetwork
+from .recipe_plans import RecipePlans
 from .recipe_search import RecipeSearch, RecipeSearchSettings
 from .recipe_settings import RecipePolicies, recipe_policy_fields
 from .recipe_sitemap_jobs import SitemapJobs
@@ -77,6 +79,7 @@ HTTP = web.AppKey("http", HttpClient)
 RECIPE_NETWORK = web.AppKey("recipe_network", RecipeNetwork)
 RECIPE_SEARCH = web.AppKey("recipe_search", RecipeSearch)
 RECIPE_POLICIES = web.AppKey("recipe_policies", RecipePolicies)
+RECIPE_PLANS = web.AppKey("recipe_plans", RecipePlans)
 SITEMAP_JOBS = web.AppKey("sitemap_jobs", SitemapJobs)
 RENDERS = web.AppKey("renders", RenderCache)
 
@@ -696,7 +699,11 @@ def create_app(
     clock = app[CLOCK] = clock or Clock()
     database = app[DATABASE] = Database(database_url, clock, schema=schema, migrations=migrations)
     accounts = app[ACCOUNTS] = AccountStore(database, Vault(data_dir / "accounts.key"), clock, data_dir)
-    cart = app[CART] = CartApi(database, accounts, clock)
+
+    async def validate_recipe_cart(plan: dict, chain: str, mode: CartMode | None) -> None:
+        await app[RECIPE_PLANS].validate_cart(plan, chain, mode)
+
+    cart = app[CART] = CartApi(database, accounts, clock, recipe_validator=validate_recipe_cart)
     price_targets = PriceTargetsApi(database)
     app[RENDERS] = RenderCache(data_dir / "cards", database, clock)
 
@@ -728,6 +735,7 @@ def create_app(
                                               PRODUCTS_ENABLED, *policy_fields))
         recipes = app[RECIPE_POLICIES] = RecipePolicies(policy)
         discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
+        app[RECIPE_PLANS] = RecipePlans(database, discovery, clock, recipe_search)
         matching = app[MATCHING] = Matching(database, discovery, clock)
         app[WATCHLIST] = Watchlist(database, discovery, clock)
         scheduler = app[SCHEDULER] = Scheduler(database, discovery, matching, clock,
@@ -790,7 +798,8 @@ def create_app(
             panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH],
                                  matching=app[MATCHING], recipe_settings=live_recipe_settings,
                                  recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock,
-                                 images=app[IMAGES], listex=Listex(app[HTTP], clock))
+                                 images=app[IMAGES], listex=Listex(app[HTTP], clock), cart_api=app[CART],
+                                 recipe_plans=app[RECIPE_PLANS])
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:

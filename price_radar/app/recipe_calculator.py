@@ -103,7 +103,7 @@ def _criteria(raw: object, discovery: Discovery, settings: dict, values: dict,
                         store_penalty_uah=_decimal(penalty)), selected
 
 
-def _recipe_revision(rows: list[dict]) -> tuple:
+def recipe_revision(rows: list[dict]) -> tuple:
     return tuple((row["id"], row["revision"], tuple(r["correspondence"]["memory_revision"] for r in row["ingredients"]))
                  for row in rows)
 
@@ -129,6 +129,10 @@ class RecipeCalculation:
     payload: dict
     _context: _Context
 
+    def plan_revision(self) -> dict:
+        return {"source": self.snapshot.source_revision(), "recipes": self._context.recipe_revision,
+                "pantry_revision": self._context.pantry_revision, "cart_revision": self._context.cart_revision}
+
 
 class RecipeCalculator:
     def __init__(self, *, database: Database, discovery: Discovery, matching: Matching, clock: Clock,
@@ -150,7 +154,7 @@ class RecipeCalculator:
 
     async def _current(self, snapshot: RecipeInputs, context: _Context) -> bool:
         rows = await self._search.library.get_many(tuple(row[0] for row in context.recipe_revision))
-        return (context.policy is self._policies.current and _recipe_revision(rows) == context.recipe_revision
+        return (context.policy is self._policies.current and recipe_revision(rows) == context.recipe_revision
                 and await self._database.recipe_input_revision((), (), ()) == context.settings_revision
                 and (context.pantry_revision is None or await self._pantry.revision() == context.pantry_revision)
                 and await snapshot.matches_source(self._database, self._clock, revision=context)
@@ -181,7 +185,7 @@ class RecipeCalculator:
         # Запити не залежать від порцій, вибору «вже є» чи того, чи відома міра.
         queries = tuple(sorted({q for recipe in recipes for row in recipe["ingredients"]
                                 if (q := row["correspondence"]["query"])} | {row.query for row in basket}))
-        context = _Context(generation, policy, settings_revision, criteria, chains, _recipe_revision(recipes),
+        context = _Context(generation, policy, settings_revision, criteria, chains, recipe_revision(recipes),
                            pantry.revision if pantry else None, cart.cart_revision if cart is not None else None, queries)
         if version is not None:
             previous = self._versions.get(version)
