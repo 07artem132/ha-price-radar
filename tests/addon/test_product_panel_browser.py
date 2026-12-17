@@ -1152,7 +1152,10 @@ async def test_product_priorities_rank_known_variants_and_restore_local_choices(
         await weight("composition", 1)
         await order("Левада", "Долина", "Ферма")
         await page.until("document.querySelector('.product-variant').innerText.includes('Моя оцінка складу з етикетки: 5/5')")
-        await page.capture("priorities", 320, 720, slice_="priorities")
+        if os.environ.get("PRICE_RADAR_PANEL_SCREENSHOTS"):
+            await page.capture("controls", 320, 720, slice_="priorities")
+            await page.js("() => document.querySelector('.product-family').scrollIntoView()")
+            await page.capture("ranking", 320, 720, slice_="priorities")
         assert await page.js("() => document.documentElement.scrollWidth === innerWidth")
         assert all(method == "GET" for method, _ in ingress.requests)
         await page.choose("#product-order", "default", "Порядок товарів")
