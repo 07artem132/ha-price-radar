@@ -1,7 +1,9 @@
 import asyncio
+from datetime import timedelta
 from uuid import uuid4
 
 from price_radar.app.http import ReplayTransport
+from price_radar.app.recipe_pantry import RecipePantry
 
 from test_recipe_search import recipe_panel
 from test_recipe_settings import PREFERENCES, ingress, patch
@@ -74,6 +76,23 @@ async def test_pantry_receipt_calculation_consumption_and_replay(recipe_panel):
     assert not transport.requests
     assert (await api.get(PANTRY)).status == 404
     assert (await api.post(CONFIRM, json=receipt)).status == 404
+
+
+async def test_calculation_rejects_snapshot_that_expires_during_pantry_revision(recipe_panel, clock, monkeypatch):
+    _, panel, _ = await recipe_panel(ReplayTransport({}))
+    await configure(panel, recipe_pantry_enabled=True)
+    before = await call(panel, "GET", PANTRY)
+    await call(panel, "POST", CONFIRM, json=change(before["revision"], line(acquired="3", cost=30)))
+
+    read_revision = RecipePantry.revision
+
+    async def revision(pantry):
+        clock.advance(timedelta(hours=24))
+        return await read_revision(pantry)
+
+    monkeypatch.setattr(RecipePantry, "revision", revision)
+    need = {"basket": [{"id": "garlic", "product": "часник", "query": "часник", "unit": "clove", "quantity": "3"}]}
+    await call(panel, "POST", CALCULATE, status=409, json=need)
 
 
 async def test_pantry_concurrent_edits_rollback_and_preserve_unknown_cost(recipe_panel):

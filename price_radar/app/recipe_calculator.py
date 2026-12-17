@@ -173,8 +173,8 @@ class RecipeCalculator:
         rows = await self._search.library.get_many(tuple(row[0] for row in context.recipe_revision))
         return (context.policy is self._policies.current and _recipe_revision(rows) == context.recipe_revision
                 and await self._database.recipe_input_revision((), (), ()) == context.settings_revision
-                and await snapshot.matches_source(self._database, self._clock, revision=context)
                 and (context.pantry_revision is None or await self._pantry.revision() == context.pantry_revision)
+                and await snapshot.matches_source(self._database, self._clock, revision=context)
                 and context.policy is self._policies.current)
 
     async def calculate(self, data: dict, generation: int) -> RecipeCalculation:
