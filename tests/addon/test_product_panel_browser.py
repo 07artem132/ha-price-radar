@@ -722,7 +722,8 @@ async def test_late_product_read_cannot_replace_recipes(open_panel, postgres_dsn
                 await asyncio.sleep(0.01)
         await page.click("#show-recipes")
         await page.shown("#recipe-search")
-        await page.click("#recipe-query")
+        # Set the focus to preserve without racing the layout of the saved recipes above it.
+        await page.js("() => document.getElementById('recipe-query').focus()")
         await page.focused("#recipe-query")
         ingress.hold_products.set()
         async with asyncio.timeout(3):
