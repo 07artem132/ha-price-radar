@@ -90,6 +90,7 @@ ADDON_FIELDS = {
     "chains": AddonField("scan_networks", lambda value: isinstance(value, list)
                         and all(isinstance(item, str) and item in CHAINS for item in value)),
     "min_real_discount": AddonField("discount_global", _number(0, 100), True),
+    "products_enabled": AddonField("products_enabled", _boolean),
     "promotion_evidence_enabled": AddonField("promotion_evidence", _boolean),
     "need_match_interval_days": AddonField("need_interval", _number(7, 30, integral=True)),
     "need_candidate_limit": AddonField("candidate_global", _number(1, 5, integral=True), True),

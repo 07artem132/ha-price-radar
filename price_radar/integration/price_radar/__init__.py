@@ -39,7 +39,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> boo
     integration = await async_get_integration(hass, DOMAIN)
     repairs = RadarRepairs(
         hass, entry.entry_id, integration.file_path / "manifest.json", integration.manifest["version"],
-        account_panel_url(entry),
+        f"{account_panel_url(entry)}/accounts",
     )
     await repairs.async_load()
     client = async_get_client(hass, entry.data[CONF_URL])

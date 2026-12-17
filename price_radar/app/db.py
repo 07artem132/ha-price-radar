@@ -587,6 +587,37 @@ class Database:
             )
         return [Store(*row.values()) for row in rows]
 
+    async def known_product_offers(
+        self, locations: Sequence[tuple[str, str, PriceScope]], now: datetime,
+        after: tuple[datetime, str, str, str] | None, limit: int,
+    ) -> list[asyncpg.Record]:
+        chains, store_ids, price_scopes = zip(*locations)
+        async with self._connection() as connection:
+            return await connection.fetch("""
+                SELECT p.chain, o.store_id, p.product_key, p.title, o.price, p.size_value, p.size_unit,
+                       o.unit_price, o.unit_price_unit, s.price_scope, o.stock, o.seen_at,
+                       LEAST(o.seen_at + INTERVAL '24 hours', o.promotion_ends_at) AS valid_until
+                FROM unnest($1::text[], $2::text[], $3::text[]) AS s(chain, store_id, price_scope)
+                JOIN products p ON p.chain = s.chain
+                JOIN offers o ON o.product_key = p.product_key AND o.store_id = s.store_id
+                WHERE o.stock IN ('in_stock', 'running_out') AND o.not_found_since IS NULL
+                  AND o.seen_at <= $4::timestamptz AND o.seen_at > $4 - INTERVAL '24 hours'
+                  AND (o.promotion_ends_at IS NULL OR o.promotion_ends_at > $4)
+                  -- Тільки Сільпо має акаунтний fallback. Денна ціна може бути публічною,
+                  -- навіть якщо останній запис offers для того самого SKU прийшов з акаунта.
+                  AND (p.chain <> 'silpo' OR EXISTS (
+                      SELECT FROM prices h
+                      WHERE h.product_key = o.product_key AND NOT h.from_mcp
+                        AND h.scope_id = CASE s.price_scope WHEN 'store' THEN o.store_id ELSE '*' END
+                        AND h.day = (o.seen_at AT TIME ZONE 'Europe/Kyiv')::date
+                        AND h.seen_at = o.seen_at AND h.price = o.price
+                  ))
+                  AND ($5::timestamptz IS NULL OR o.seen_at < $5
+                       OR (o.seen_at = $5 AND (p.chain, o.store_id, p.product_key) > ($6::text, $7::text, $8::text)))
+                ORDER BY o.seen_at DESC, p.chain, o.store_id, p.product_key
+                LIMIT $9
+                """, chains, store_ids, price_scopes, now, *(after or (None, None, None, None)), limit)
+
     async def report_store_scan(self, store: Store, *, failed: bool) -> int:
         async with self._connection() as connection:
             return await connection.fetchval("""
