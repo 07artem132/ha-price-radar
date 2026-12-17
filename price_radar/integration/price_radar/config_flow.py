@@ -331,7 +331,7 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         def display(value, *, key):
             if key == CONF_QUIET_HOURS:
                 return f"{value['start']}–{value['end']}"
-            if key in (CONF_RECIPE_SENSOR, "products_enabled") or key in RECIPE_POLICY_FIELDS:
+            if type(value) is bool or key in RECIPE_POLICY_FIELDS:
                 return _feature_display(key, value, selectors)
             if key == "plan_mode" or (key == "plan_max_distance_km" and value is None):
                 return selectors[f"{source_prefix}pickup_plan_value.options.{value or 'unlimited'}"]
@@ -779,11 +779,9 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             source = strings[f"{prefix}.settings_source.options.{effective['source']}"]
             current = effective["value"]
             if boolean:
-                current = _recipe_display(key, current, strings)
+                current = _feature_display(key, current, strings)
             elif key == "plan_mode" or (distance and current is None):
                 current = strings[f"{prefix}.pickup_plan_value.options.{current or 'unlimited'}"]
-            elif boolean:
-                current = _feature_display(key, current, strings)
         suggested = user_input.get(key) if user_input is not None else (effective or {}).get("value")
         if key in _POLICY_NUMBERS:
             lower, upper, step_size, unit = _POLICY_NUMBERS[key]
