@@ -3,10 +3,13 @@ from datetime import timedelta
 from decimal import Decimal
 from fractions import Fraction
 
+from price_radar.app.local_cart import CartSku
 from price_radar.app.personal_offers import PersonalOffer
 from price_radar.app.planning import PlanStore
 from price_radar.app.providers.base import Offer, Store
-from price_radar.app.recipe_costing import BasketNeed, DishPortions, PantryStock, costing_payload, group_demands, optimizer_inputs
+from price_radar.app.recipe_costing import (
+    BasketNeed, DishPortions, PantryStock, costing_payload, group_demands, optimizer_inputs, shared_inputs,
+)
 from price_radar.app.recipe_inputs import RecipeCandidate, RecipeInputs, RecipeStoreInput
 from price_radar.app.recipe_optimizer import RecipeBudget, optimize_recipes
 from price_radar.app.recipe_settings import RecipePolicies, recipe_policy_fields
@@ -47,6 +50,46 @@ def solve(groups, needs, inputs, *, round_packages=True, **kwargs):
     by_chain = {chain: costing_payload(groups, needs, inputs, choice, chain=chain, round_packages=round_packages)
                 for chain, choice in compared.by_chain.items()}
     return all_stores, by_chain
+
+
+def test_exact_cart_sku_covers_recipe_before_pantry_and_respects_store_scope(clock):
+    now = clock.now()
+    portions = (DishPortions("r", 4), DishPortions("s", 4))
+    recipes = (dish("r", ingredient("flour-r", "борошно", "200")),
+               dish("s", ingredient("flour-s", "борошно", "100")))
+    fixed = CartSku("fixed", A.chain, A.store_id, "atb:fixed", "Борошно 250 г", Decimal(1), "pack")
+    reserved = offer(now, A, "fixed", fixed.title, 25, 250, stock_qty=Decimal(1))
+    other = offer(now, B, "alternate", "Борошно 250 г", 10, 250)
+    a = PlanStore(A, 1, "https://example.org", Decimal(2), Decimal(25))
+    b = PlanStore(B, 1, "https://example.org")
+    pantry = (PantryStock("борошно", "борошно", Fraction(100), "g", 100),)
+    policy = replace(POLICY, pantry_enabled=True)
+
+    def calculate(locked):
+        source = snapshot(now, (a, b), (row(now, "basket:fixed", A, (locked,)),
+                                       row(now, "борошно", A, (locked,)), row(now, "борошно", B, (other,))))
+        groups, chains, grouped, args, chain_demands = shared_inputs(
+            recipes, portions, (), (fixed,), policy, pantry, source, 2)
+        comparison = optimize_recipes(*args, chain_demands=chain_demands)
+        return (costing_payload(groups, portions, grouped, comparison.combined, chain=None, round_packages=True),
+                costing_payload(chains[B.chain], portions, grouped, comparison.by_chain[B.chain],
+                                chain=B.chain, round_packages=True))
+
+    combined, other_chain = calculate(reserved)
+    assert (combined["checkout_cents"], combined["used_cents"]) == (2500, 2550)
+    first, second = combined["dishes"]
+    assert (first["ingredients"][0]["cart_covered"], first["ingredients"][0]["pantry"]) == ("200", "0")
+    assert (second["ingredients"][0]["cart_covered"], second["ingredients"][0]["pantry"]) == ("50", "50")
+    assert [first["checkout_cents"], second["checkout_cents"], combined["basket"]["checkout_cents"]] == [2000, 500, 0]
+    chosen, = [p for group in combined["groups"] for p in group["purchases"]]
+    assert (chosen["product_key"], chosen["store_id"], chosen["quantity"]) == (fixed.product_key, A.store_id, "1")
+    assert other_chain["checkout_cents"] == 1000
+    assert "fixed_unavailable" in other_chain["reasons"] and not other_chain["checkout_complete"]
+
+    changed_unit, _ = calculate(replace(reserved, sale_kind="weighted"))
+    assert "fixed_unavailable" in changed_unit["reasons"]
+    assert changed_unit["dishes"][0]["ingredients"][0]["cart_covered"] == "0"
+    assert all(not group["purchases"] for group in changed_unit["groups"] if "fixed" in group)
 
 
 def test_personal_price_and_store_penalty_do_not_change_actual_checkout(clock):

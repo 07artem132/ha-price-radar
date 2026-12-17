@@ -5,6 +5,7 @@ from uuid import uuid4
 from price_radar.app.http import ReplayTransport
 from price_radar.app.recipe_pantry import RecipePantry
 
+from test_local_cart import cart, mutation
 from test_recipe_search import recipe_panel
 from test_recipe_settings import PREFERENCES, ingress, patch
 
@@ -56,7 +57,8 @@ async def test_pantry_receipt_calculation_consumption_and_replay(recipe_panel):
     garlic, = stocked["entries"]
     assert garlic["quantity"] == "9" and garlic["cost_cents"] == 90
 
-    need = {"basket": [{"id": "garlic", "product": "часник", "query": "часник", "unit": "clove", "quantity": "3"}]}
+    await cart(panel, mutation(0, "add", kind="need", query="часник", quantity="3", unit="clove"))
+    need = {"include_cart": True}
     calculated = await call(panel, "POST", CALCULATE, json=need)
     result = calculated["combined"]
     assert result["checkout_cents"] == 0 and result["used_cents"] == 30
@@ -91,7 +93,8 @@ async def test_calculation_rejects_snapshot_that_expires_during_pantry_revision(
         return await read_revision(pantry)
 
     monkeypatch.setattr(RecipePantry, "revision", revision)
-    need = {"basket": [{"id": "garlic", "product": "часник", "query": "часник", "unit": "clove", "quantity": "3"}]}
+    await cart(panel, mutation(0, "add", kind="need", query="часник", quantity="3", unit="clove"))
+    need = {"include_cart": True}
     await call(panel, "POST", CALCULATE, status=409, json=need)
 
 

@@ -179,6 +179,8 @@ class _RecipeRow:
     stock_until: dict[str, datetime] = field(default_factory=dict)
 
     def accepts(self, offer: Offer) -> bool:
+        if self.need.fixed_store is not None:
+            return offer.product_key in self.known
         ean = gtin13(self.query.title) if self.query.title.isdecimal() else None
         return (offer.product_key not in self.excluded
                 and (offer.ean == ean if ean else self.query.matches_offer(offer)))
@@ -188,20 +190,25 @@ async def _recipe_shop(shop: _Shop, rows: list[_RecipeRow], provider: Provider, 
     checked: dict[str, tuple[Offer | None, bool, datetime | None]] = {}
     cached_availability = isinstance(provider, (AtbProvider, AvroraProvider))
     searched: dict[str, tuple[dict[str, Offer], CollectionStatus]] = {}
+    fixed_keys = set()
     for row in rows:
-        if row.query.normalized not in searched:
-            found: dict[str, Offer] = {}
-            try:
-                complete = await _search(provider, shop.store, row.query, found)
-            except _PROVIDER_FAILURES:
-                status: CollectionStatus = "error"
-            else:
-                status = "complete" if complete else "incomplete"
-            searched[row.query.normalized] = found, status
-        found, status = searched[row.query.normalized]
-        for offer in found.values():
-            if row.accepts(offer):
-                row.offers[offer.product_key] = offer
+        status: CollectionStatus = "complete"
+        if row.need.fixed_store is not None:
+            fixed_keys.update(row.known)
+        else:
+            if row.query.normalized not in searched:
+                found: dict[str, Offer] = {}
+                try:
+                    complete = await _search(provider, shop.store, row.query, found)
+                except _PROVIDER_FAILURES:
+                    status = "error"
+                else:
+                    status = "complete" if complete else "incomplete"
+                searched[row.query.normalized] = found, status
+            found, status = searched[row.query.normalized]
+            for offer in found.values():
+                if row.accepts(offer):
+                    row.offers[offer.product_key] = offer
         for key in dict.fromkeys(chain(row.offers, row.known)):
             if key in checked and (offer := row.offers.get(key)) is not None:
                 previous, _, _ = checked[key]
@@ -228,7 +235,7 @@ async def _recipe_shop(shop: _Shop, rows: list[_RecipeRow], provider: Provider, 
                         except _PROVIDER_FAILURES:
                             failed = True
                             stock = "unknown"
-                        offer = replace(offer, stock=stock, stock_qty=None)
+                        offer = replace(offer, stock=stock, stock_qty=offer.stock_qty if stock == offer.stock else None)
                         if stock != "unknown" and cached_availability:
                             until = provider.availability_until(shop.store, offer.product_id)
                     if offer.stock in ("in_stock", "running_out"):
@@ -245,6 +252,16 @@ async def _recipe_shop(shop: _Shop, rows: list[_RecipeRow], provider: Provider, 
             if failed:
                 status = "error"
         row.status = status
+    # Точний SKU іноді відсутній у видачі пошуку, але є чинним відповідником потреби.
+    for row in rows:
+        if row.need.fixed_store is not None:
+            continue
+        for key in fixed_keys:
+            offer, _, until = checked[key]
+            if offer is not None and row.accepts(offer):
+                row.offers[key] = offer
+                if until is not None:
+                    row.stock_until[key] = until
 
 
 async def _prepare_recipe_inputs(
@@ -252,7 +269,8 @@ async def _prepare_recipe_inputs(
     clock: Clock, budget: float, selected_chains: Collection[str] | None, revision: object,
 ) -> RecipeInputs:
     queries = tuple(NeedQuery(need.query) for need in needs)
-    normalized = tuple(dict.fromkeys(query.normalized for query in queries))
+    normalized = tuple(dict.fromkeys(query.normalized for need, query in zip(needs, queries, strict=True)
+                                    if need.fixed_store is None))
     by_shop: list[tuple[_Shop, list[_RecipeRow]]] = []
     known_keys: tuple[str, ...] = ()
     chains: tuple[str, ...] = ()
@@ -284,6 +302,12 @@ async def _prepare_recipe_inputs(
         watch = await database.recipe_watch_products(normalized)
         known = set()
         for need, query in zip(needs, queries, strict=True):
+            if need.fixed_store is not None:
+                for shop, rows in by_shop:
+                    if need.fixed_store == (shop.store.chain, shop.store.store_id):
+                        known.update(need.known_keys)
+                        rows.append(_RecipeRow(need, query, shop, need.known_keys, frozenset()))
+                continue
             roles = watch.get(query.normalized, {})
             excluded = need.excluded.union(key for key, role in roles.items() if role == "excluded")
             keys = tuple(dict.fromkeys(chain(need.known_keys, roles)))

@@ -670,6 +670,10 @@ class Database:
             rows = await connection.fetch(f"{_CART_SNAPSHOT} ORDER BY line.added_revision")
         return self._cart_snapshot(rows)
 
+    async def local_cart_revision(self) -> int:
+        async with self._connection() as connection:
+            return await connection.fetchval("SELECT revision FROM local_cart")
+
     async def local_cart_view(
         self, policy: PolicyRegistry, scopes: Mapping[str, PriceScope], mutation: CartMutation | None,
         search: Callable[[CartSkuRequest, Sequence[tuple[str, str, PriceScope]], datetime],

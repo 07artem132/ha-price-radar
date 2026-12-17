@@ -196,6 +196,23 @@
     .recipe-card { border: 1px solid currentColor; border-radius: .6rem; padding: .8rem; overflow-wrap: anywhere; }
     .recipe-card > h4 { margin: 0 0 .4rem; }
     .recipe-art { display: block; width: min(100%, 12rem); height: auto; margin: .6rem 0; }
+    .recipe-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; margin-block: .75rem; }
+    .recipe-tools label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .35rem; min-height: 44px; }
+    :is(.recipe-tools, .recipe-calculation, #recipe-pantry, .recipe-calculated-row) :is(input, select) {
+      max-width: 100%; font: inherit;
+    }
+    .recipe-servings-range { width: min(10rem, 100%); }
+    .recipe-servings-number, .recipe-base-servings { width: 5rem; }
+    .recipe-calculation, #recipe-pantry, .recipe-calculated-row { min-width: 0; overflow-wrap: anywhere; }
+    .recipe-prices { display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
+    .recipe-prices div { min-width: 0; }
+    .recipe-prices dd { margin-inline-start: 0; font-weight: 700; }
+    .recipe-calculated-row { border-inline-start: .2rem solid var(--line); padding-inline-start: .6rem; }
+    .recipe-calculated-row p { margin-block: .3rem; }
+    .recipe-calculation-status:empty, #recipe-pantry-status:empty { margin: 0; }
+    .recipe-have-label { display: block; min-height: 44px; padding-block: .5rem; }
+    #recipe-pantry fieldset { min-inline-size: 0; margin-block: .5rem; }
+    #recipe-pantry summary { cursor: pointer; }
     #recipe-settings-form fieldset { margin-block: .75rem; min-inline-size: 0; }
     #recipe-settings-form input, #recipe-settings-form select, #recipe-settings-form textarea { font: inherit; }
     #recipe-settings-form textarea { box-sizing: border-box; display: block; width: min(100%, 42rem); font-family: monospace; }
@@ -445,6 +462,34 @@
         <p id="recipes-status" role="status"></p>
         <ul id="recipes-list"></ul>
         <button id="recipes-retry" type="button" hidden>Спробувати ще раз</button>
+        <div id="recipe-library-tools" class="recipe-tools" role="group" aria-label="Спільна калькуляція рецептів">
+          <span id="recipe-selection-count" role="status">Вибрано рецептів: 0</span>
+          <button id="recipe-combine" type="button" aria-controls="recipe-shared" disabled>Об’єднати</button>
+          <button id="recipe-pantry-open" type="button" aria-controls="recipe-pantry" aria-expanded="false">Комора</button>
+        </div>
+        <section id="recipe-shared" aria-labelledby="recipe-shared-title" hidden>
+          <h4 id="recipe-shared-title" tabindex="-1">Спільна калькуляція</h4>
+          <p id="recipe-shared-selection"></p>
+          <div id="recipe-shared-result"></div>
+        </section>
+        <section id="recipe-pantry" aria-labelledby="recipe-pantry-title" hidden>
+          <h4 id="recipe-pantry-title" tabindex="-1">Комора</h4>
+          <p>Записуйте лише фактичне надходження та використання, не заплановану покупку.</p>
+          <p id="recipe-pantry-status" role="status"></p>
+          <div id="recipe-pantry-stock"></div>
+          <form id="recipe-pantry-form" autocomplete="off" hidden>
+            <div id="recipe-pantry-lines"></div>
+            <div class="recipe-tools">
+              <button id="recipe-pantry-add" type="button">Додати рядок руху</button>
+              <button id="recipe-pantry-preview" type="submit">Переглянути рух</button>
+            </div>
+          </form>
+          <div id="recipe-pantry-movements" aria-live="polite"></div>
+          <div class="recipe-tools">
+            <button id="recipe-pantry-confirm" type="button" hidden>Підтвердити рух</button>
+            <button id="recipe-pantry-close" type="button">Закрити комору</button>
+          </div>
+        </section>
       </section>
       <form id="recipe-paste" aria-labelledby="recipe-paste-title" autocomplete="off" hidden>
         <h3 id="recipe-paste-title">Імпортувати рецепт</h3>
