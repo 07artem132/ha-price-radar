@@ -22,10 +22,14 @@
     #recipe-settings-form textarea { box-sizing: border-box; display: block; width: min(100%, 42rem); font-family: monospace; }
     #recipe-settings-form pre { white-space: pre-wrap; overflow-wrap: anywhere; }
     #recipe-setting-builtins li { margin-block: .35rem; }
+    #package-content section { overflow-x: auto; margin-block: 1rem; }
+    #package-content th, #package-content td { text-align: start; padding: .25rem .6rem; }
+    #package-choices select { font: inherit; max-width: 100%; }
     canvas { display: block; max-width: 100%; height: auto; background: white; touch-action: none; }
     #browser { position: relative; }
     #keyboard { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
   </style>
+  <script src="packages.js" defer></script>
   <script src="panel.js" defer></script>
 </head>
 <body>
@@ -34,6 +38,10 @@
     <nav aria-label="Розділи панелі">
       <button id="show-accounts" type="button" aria-controls="account-section" aria-pressed="true">Акаунти мереж</button>
       <button id="show-recipes" type="button" aria-controls="recipe-section recipe-settings" aria-pressed="false">Рецепти</button>
+      <details>
+        <summary>Ще</summary>
+        <button id="show-packages" type="button" aria-controls="package-section" aria-pressed="false">Історія фасування</button>
+      </details>
     </nav>
     <section id="account-section" aria-labelledby="account-title">
       <h2 id="account-title">Акаунти мереж</h2>
@@ -46,6 +54,18 @@
         <textarea id="keyboard" tabindex="-1" aria-label="Введення у вбудований браузер"
                   autocomplete="off" spellcheck="false" autocapitalize="off"></textarea>
       </section>
+    </section>
+    <section id="package-section" aria-labelledby="package-title" hidden>
+      <h2 id="package-title" tabindex="-1">Історія фасування</h2>
+      <p>Підтвердження пари не переносить стеження і не змінює вердиктів чи сповіщень.</p>
+      <p id="package-status" role="status" tabindex="-1"></p>
+      <div id="package-choices" hidden>
+        <label for="package-watch">Товар під стеженням</label>
+        <select id="package-watch"></select>
+        <label for="package-scope">Цінова область</label>
+        <select id="package-scope"></select>
+      </div>
+      <div id="package-content"></div>
     </section>
     <section id="recipe-section" aria-labelledby="recipe-title" hidden>
       <h2 id="recipe-title">Рецепти</h2>

@@ -1,14 +1,20 @@
 import asyncio
 import json
 import logging
-from datetime import timedelta
+import shutil
+from dataclasses import replace
+from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal
 from io import BytesIO
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 from PIL import Image
 
+from price_radar.app.db import MIGRATIONS
 from price_radar.app.http import HttpResponse, ReplayTransport
+from price_radar.app.providers.base import Offer
+from price_radar.app.server import DATABASE
 
 from test_providers import FIXTURES, ROOT, replay_json
 from test_storage import DatabaseProxy, expect_database, expect_unavailable, health
@@ -209,6 +215,109 @@ async def test_chart_follows_selected_price_history_and_refreshes_after_scan(ope
     await read_png(client, path, (800, 400), params={"days": 365})
     for days in ("13", "366", "невідомо"):
         assert await request(client, "GET", path, params={"days": days}, status=400) == {"error": "invalid_days"}
+
+
+async def test_package_history_preserves_the_winning_observation(open_client, postgres_dsn, clock, tmp_path):
+    catalog = Catalogue()
+    migrations = sorted(MIGRATIONS.glob("*.sql"))
+    for migration in migrations:
+        shutil.copy(migration, tmp_path)
+    previous_migration = migrations[next(i for i, path in enumerate(migrations) if path.stem.endswith("_package_history")) - 1]
+    with (tmp_path / previous_migration.name).open("a", encoding="utf-8") as seed:
+        seed.write(f"""
+            INSERT INTO products (chain, product_id, title, title_norm, norm_version,
+                                  size_value, size_unit, url, last_seen)
+            VALUES ('metro', '{catalog.ean}', 'Гречка', 'гречка', 1, 1000, 'g', 'https://example.org/', now());
+            INSERT INTO prices (product_key, scope_id, day, price, seen_at)
+            VALUES ('metro:{catalog.ean}', '{METRO}', '{clock.today() - timedelta(days=1)}', 49, now());
+        """)
+    client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",), migrations=tmp_path)
+    await expect_database(client, "ok")
+    await catalog.settings(client)
+    last = await wait_for_scan(client)
+    key = (await catalog.watch(client, clock))["product_key"]
+
+    async def points(store=METRO):
+        return (await request(client, "GET", "/api/history", params={"product_key": key, "store_id": store}))["points"]
+
+    async def enable(enabled, status=200):
+        policy = (await request(client, "GET", "/api/settings"))["policy"]
+        return await request(client, "POST", "/api/settings", status=status, json={"policy": {
+            "schema_version": 1, "revision": policy["revision"], "values": {"package_history_enabled": enabled},
+        }})
+
+    last = await scan(client, clock, last)
+    assert "package" not in (await points())[0]
+    assert (await enable(1, 400))["field"] == "package_history_enabled"
+    await enable(True)
+    catalog.offer(METRO, price=5000, weight=500, discount={"status": False})
+    clock.advance(timedelta(days=1))
+    last = await wait_for_scan(client, last, clock=clock)
+    catalog.offer(METRO, price=4600, weight=450, discount={"status": True, "old_price": 5000})
+    clock.advance(timedelta(days=1))
+    last = await wait_for_scan(client, last, clock=clock)
+
+    legacy, original, larger, smaller = await points()
+    assert legacy["price"] == 49 and legacy["package"] is None
+    assert original["package"] is None
+    assert (larger["price"], larger["package"]["size_value"], larger["package"]["size_unit"],
+            larger["package"]["promotion"]) == (50, 500, "g", "no")
+    assert (smaller["price"], smaller["package"]["size_value"], smaller["package"]["promotion"],
+            smaller["package"]["store_id"], smaller["package"]["source"]) == (46, 450, "yes", METRO, "public")
+    assert await points(OTHER) == []
+
+    await enable(False)
+    catalog.offer(METRO, price=4500, weight=450, discount={"status": False})
+    clock.advance(timedelta(days=1))
+    await wait_for_scan(client, last, clock=clock)
+    assert all("package" not in point for point in await points())
+    await enable(True)
+    assert await points() == [legacy, original, larger, smaller,
+                              {"day": clock.today().isoformat(), "price": 45, "old_price": None, "package": None}]
+
+
+async def test_package_and_price_follow_public_precedence_at_kyiv_midnight(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn, transport=ReplayTransport({}))
+    await expect_database(api, "ok")
+    current = (await request(api, "GET", "/api/settings"))["policy"]
+    await request(api, "POST", "/api/settings", json={"policy": {
+        "schema_version": 1, "revision": current["revision"], "values": {"package_history_enabled": True},
+    }})
+    day = clock.today() - timedelta(days=1)
+    midnight = datetime.combine(clock.today(), time(), ZoneInfo("Europe/Kyiv")).astimezone(UTC)
+    when = midnight - timedelta(minutes=2)
+    offer = Offer(chain="metro", store_id=METRO, price_scope="store", product_id="shelf", title="Чай, 500 г",
+                  ean="4820000000017", price=Decimal(50), url="https://example.org/", stock="in_stock",
+                  seen_at=when, size_value=Decimal(500), size_unit="g", sale_kind="packaged", explicit_package=True,
+                  regular_price=True)
+    mcp = replace(offer, price=Decimal(42), size_value=Decimal(450), old_price=Decimal(48))
+    db = api.app[DATABASE]
+    await db.remember_products([offer])
+
+    async def record(item, instant, *, from_mcp=False):
+        await db.record_observation(replace(item, seen_at=instant), instant, from_mcp=from_mcp)
+
+    await record(mcp, when + timedelta(minutes=1), from_mcp=True)
+    await record(offer, when)
+    await record(offer, midnight)
+    await record(mcp, midnight + timedelta(minutes=1), from_mcp=True)
+
+    async def points():
+        result = await request(api, "GET", "/api/history", params={"product_key": offer.product_key, "store_id": METRO})
+        return result["points"]
+
+    points_before = await points()
+    assert [row["day"] for row in points_before] == [day.isoformat(), clock.today().isoformat()]
+    assert [(row["price"], row["old_price"], row["package"]["size_value"], row["package"]["source"],
+             row["package"]["promotion"]) for row in points_before] == [(50, None, 500, "public", "no")] * 2
+
+    await record(replace(offer, price=Decimal(47), title="Чай", size_value=None, explicit_package=False, ean=None),
+                 midnight + timedelta(minutes=2))
+    first, winner = await points()
+    assert first == points_before[0]
+    assert winner["price"] == 47
+    assert winner["package"]["size_value"] is winner["package"]["gtin"] is None
+    assert "unit_price" not in winner["package"]
 
 
 async def test_discount_threshold_is_live_per_chain_in_compare_scan_and_plan(open_client, postgres_dsn, clock):

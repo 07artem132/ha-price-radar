@@ -157,7 +157,7 @@ _PLAN_STEPS = ("plan_mode", "plan_max_stores", "plan_max_distance_km", "plan_sto
 SETTINGS_GROUPS = {
     "scanning": ("scan_global", "scan_chain", "poll_interval", "need_interval", "candidate_global", "candidate_chain",
                  "scan_networks", "stores", "local_lists"),
-    "discounts": ("discount_global", "discount_chain"),
+    "discounts": ("discount_global", "discount_chain", "package_history"),
     "pickup_plan": _PLAN_STEPS,
     "notifications": (),
     "retention": (),
@@ -646,6 +646,9 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
     async def async_step_discount_global(self, user_input=None):
         return await self._policy_form("discount_global", "min_real_discount", user_input, legacy=True)
 
+    async def async_step_package_history(self, user_input=None):
+        return await self._policy_form("package_history", "package_history_enabled", user_input)
+
     async def async_step_discount_chain(self, user_input=None):
         return await self._choose_policy_chain("discount_chain", "discount_chain_value", user_input)
 
@@ -712,6 +715,7 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             if legacy and policy is None and not errors and user_input is None:
                 return await self.async_step_legacy_discount()
             errors.setdefault("base", "unsupported_settings")
+        boolean = key == "package_history_enabled"
         distance = key == "plan_max_distance_km"
         unlimited = distance and user_input is not None and user_input.get("unlimited", False)
         value = user_input.get(key) if user_input is not None else None
@@ -728,7 +732,7 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
                     errors[key] = "invalid_policy_value"
                 elif step_size == 1:
                     value = int(value)
-            elif value not in ("cheapest", "deals_first"):
+            elif (type(value) is not bool if boolean else value not in ("cheapest", "deals_first")):
                 errors[key] = "invalid_policy_value"
             if not errors:
                 if chain:
@@ -750,6 +754,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
                     owner = (policy["chains"].get(chain, {}) if chain else policy["global"]) if policy is not None else {}
                     effective = owner.get(key)
                 else:
+                    if boolean:
+                        await self._refresh_data()
                     return self.async_create_entry(data=None)
         self._field_policy = policy
         explicit = (policy["values"].get(f"{key}_overrides", {}).get(chain) if chain
@@ -761,7 +767,9 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         if effective is not None:
             source = strings[f"{prefix}.settings_source.options.{effective['source']}"]
             current = effective["value"]
-            if key == "plan_mode" or (distance and current is None):
+            if boolean:
+                current = _recipe_display(key, current, strings)
+            elif key == "plan_mode" or (distance and current is None):
                 current = strings[f"{prefix}.pickup_plan_value.options.{current or 'unlimited'}"]
         suggested = user_input.get(key) if user_input is not None else (effective or {}).get("value")
         if key in _POLICY_NUMBERS:
@@ -769,6 +777,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             control = selector.NumberSelector(selector.NumberSelectorConfig(
                 min=lower, max=upper, step=step_size, unit_of_measurement=unit, mode=selector.NumberSelectorMode.BOX,
             ))
+        elif boolean:
+            control = selector.BooleanSelector()
         else:
             control = selector.SelectSelector(selector.SelectSelectorConfig(
                 options=["cheapest", "deals_first"], translation_key="pickup_plan_value",

@@ -108,6 +108,15 @@ SCAN_TIMES = PolicyField("scan_times", "scanning", scan_times, DEFAULT_SCAN_TIME
 MIN_REAL_DISCOUNT = PolicyField("min_real_discount", "discounts", _discount, DEFAULT_MIN_REAL_DISCOUNT,
                                 "next_evaluation", public=True, resettable=True, per_chain=True)
 
+def _package_history_enabled(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("invalid_package_history_enabled")
+    return value
+
+
+PACKAGE_HISTORY = PolicyField("package_history_enabled", "discounts", _package_history_enabled,
+                              False, "next_evaluation", public=True, resettable=True)
+
 MAX_HISTORY_DAYS = 365
 
 
@@ -161,7 +170,7 @@ class PolicyRegistry:
     def __init__(self, chains: Collection[str], addon_values: Mapping[str, Any],
                  fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, NEED_MATCH_INTERVAL_DAYS,
                                                   NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, *DISCOVERY_FIELDS,
-                                                  *RETENTION_FIELDS), *,
+                                                  *RETENTION_FIELDS, PACKAGE_HISTORY), *,
                  extra_fields: Sequence[PolicyField] = ()) -> None:
         self.chains = chains
         self.addon_values = addon_values

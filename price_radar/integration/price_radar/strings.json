@@ -3,6 +3,15 @@
   "options": {"step": {
     "init": {"menu_options": {"accounts": "Акаунти мереж"}},
     "settings": {"menu_options": {"retention": "Зберігання", "recipes": "Рецепти", "reset_settings": "Скинути до типових"}},
+    "discounts": {
+      "title": "Аналіз знижок",
+      "menu_options": {"package_history": "Історія фасування"}
+    },
+    "package_history": {
+      "title": "Історія фасування",
+      "description": "Діє зараз: {current} ({source}). Налаштування змінюється без перезапуску.",
+      "data": {"package_history_enabled": "Записувати й показувати фасування", "inherit": "Використовувати типове"}
+    },
     "recipes": {
       "title": "Рецепти",
       "menu_options": {

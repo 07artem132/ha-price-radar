@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 from statistics import median
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from .messages import comparison_reasons, evaluation_reasons
 from .providers.base import Offer
@@ -19,6 +19,7 @@ class PricePoint(TypedDict):
     day: date
     price: Decimal
     old_price: Decimal | None
+    package: NotRequired[dict | None]
 
 
 @dataclass(frozen=True, slots=True)

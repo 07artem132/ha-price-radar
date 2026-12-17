@@ -266,7 +266,13 @@
       },
       "discounts": {
         "title": "Discount analysis",
-        "menu_options": {"discount_global": "Global threshold", "discount_chain": "Chain threshold", "settings": "Back to settings groups"}
+        "menu_options": {"discount_global": "Global threshold", "discount_chain": "Chain threshold",
+                         "package_history": "Package history", "settings": "Back to settings groups"}
+      },
+      "package_history": {
+        "title": "Package history",
+        "description": "Currently: {current} ({source}). Changes take effect without a restart.",
+        "data": {"package_history_enabled": "Record and show package history", "inherit": "Use default"}
       },
       "discount_global": {
         "title": "Global discount threshold",

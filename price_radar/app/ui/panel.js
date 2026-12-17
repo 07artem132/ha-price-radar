@@ -1109,7 +1109,30 @@ async function saveRecipeSettings(values, reset, trigger) {
   }
 }
 
+const packageSection = document.getElementById("package-section");
+const showPackages = document.getElementById("show-packages");
+
+function closePackages() {
+  if (packageSection.hidden) return;
+  packageSection.hidden = true;
+  showPackages.setAttribute("aria-pressed", "false");
+  packageHistory.leave();
+  if (location.hash === "#packages") history.replaceState(null, "", location.pathname + location.search);
+}
+
+function openPackages() {
+  selectRecipes(false);
+  accountSection.hidden = true;
+  showAccounts.setAttribute("aria-pressed", "false");
+  packageSection.hidden = false;
+  showPackages.setAttribute("aria-pressed", "true");
+  if (location.hash !== "#packages") history.replaceState(null, "", "#packages");
+  document.getElementById("package-title").focus();
+  packageHistory.enter();
+}
+
 function openRecipeSettings(event) {
+  closePackages();
   recipeSettingsTrigger = event?.currentTarget ?? recipeSettingsOpen;
   clearSearch();
   accountSection.hidden = true;
@@ -1123,6 +1146,7 @@ function openRecipeSettings(event) {
 }
 
 function selectRecipes(selected) {
+  closePackages();
   if (location.hash === "#recipe-settings") history.replaceState(null, "", location.pathname + location.search);
   if (!recipeSettingsSection.hidden) {
     recipeSettingsSection.hidden = true;
@@ -1139,6 +1163,8 @@ function selectRecipes(selected) {
 
 showAccounts.addEventListener("click", () => selectRecipes(false));
 showRecipes.addEventListener("click", () => selectRecipes(true));
+showPackages.addEventListener("click", openPackages);
+if (location.hash === "#packages") openPackages();
 recipeSettingsOpen.addEventListener("click", openRecipeSettings);
 recipeSettingsAction.addEventListener("click", openRecipeSettings);
 recipeSettingsBack.addEventListener("click", () => {
