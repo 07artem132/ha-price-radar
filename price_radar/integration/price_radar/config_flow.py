@@ -723,9 +723,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             if legacy and policy is None and not errors and user_input is None:
                 return await self.async_step_legacy_discount()
             errors.setdefault("base", "unsupported_settings")
-        boolean = key in ("promotion_evidence_enabled", "package_history_enabled")
+        boolean = key in ("products_enabled", "promotion_evidence_enabled", "package_history_enabled")
         distance = key == "plan_max_distance_km"
-        boolean = key in ("products_enabled", "promotion_evidence_enabled")
         unlimited = distance and user_input is not None and user_input.get("unlimited", False)
         value = user_input.get(key) if user_input is not None else None
         inherit = user_input is not None and user_input.get("inherit", False)
