@@ -21,6 +21,7 @@ from .discovery import Discovery
 from .matching import Matching
 from .media import ImageCache
 from .needs import NeedQuery
+from .package_panel import add_package_routes
 from .payloads import offer_payload, personalize_payload
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria
@@ -92,6 +93,9 @@ def create_panel(
 
     async def javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "panel.js")
+
+    async def package_javascript(_: web.Request) -> web.FileResponse:
+        return web.FileResponse(_UI / "packages.js")
 
     async def products_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "products.js")
@@ -519,6 +523,7 @@ def create_panel(
     app.add_routes([
         web.get("/", index),
         web.get("/panel.js", javascript),
+        web.get("/packages.js", package_javascript),
         web.get("/products.js", products_javascript),
         web.get(_PRODUCTS_PATH, products),
         web.post(f"{_PRODUCTS_PATH}/search", products_search),
@@ -547,4 +552,5 @@ def create_panel(
         web.delete("/api/accounts/{chain}", logout),
         web.get("/api/accounts/{chain}/login", login, allow_head=False),
     ])
+    add_package_routes(app, database)
     return app

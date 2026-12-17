@@ -20,6 +20,7 @@ from .clock import KYIV, Clock
 from .http import HostPause
 from .media import is_provider_cdn
 from .needs import NeedQuery
+from .package_history import observation_package, package_view
 from .personal_offers import PERSONAL_AGE, PersonalOffer, PersonalOffers
 from .price_targets import (
     MAX_TARGETS, PRICE_TARGETS_KEY, InvalidPriceTarget, comparable, target_issues, target_items, target_payload,
@@ -28,7 +29,7 @@ from .product_identity import ProductIdentity
 from .providers.base import Offer, PriceScope, Stock, Store
 from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
 from .receipts import AccountItem, AccountReceipt, Receipt, ReceiptItem, checkbox_receipt_id
-from .settings import DEAL_RETENTION, HISTORY_RETENTION, PLAN_RETENTION, PolicyField, PolicyRegistry
+from .settings import DEAL_RETENTION, HISTORY_RETENTION, PACKAGE_HISTORY, PLAN_RETENTION, PolicyField, PolicyRegistry
 
 LOGGER = logging.getLogger(__name__)
 MIGRATIONS = Path(__file__).with_name("migrations")
@@ -48,6 +49,9 @@ def _retention_days_sql(field: PolicyField) -> str:
 _HISTORY_DAYS_SQL = _retention_days_sql(HISTORY_RETENTION)
 _DEAL_DAYS_SQL = _retention_days_sql(DEAL_RETENTION)
 _PLAN_DAYS_SQL = _retention_days_sql(PLAN_RETENTION)
+_PACKAGE_HISTORY_SQL = (
+    f"COALESCE((SELECT value::boolean FROM settings WHERE key = 'policy.{PACKAGE_HISTORY.key}'), false)"
+)
 
 _PERSONAL_UPSERT = """
     INSERT INTO personal_offers (chain, product_key, kind, price, auto_applied, conditions, valid_until, fetched_at, store_id)
@@ -606,9 +610,11 @@ class Database:
                 await connection.executemany(_PRODUCT_UPSERT, (_product_values(o, o.seen_at, complete=False) for o in offers))
 
     async def record_observation(self, offer: Offer, now: datetime, *, from_mcp: bool = False) -> Offer:
-        scope_id = offer.store_id if offer.price_scope == "store" else "*"
+        scope_id = offer.scope_id
         day = now.astimezone(KYIV).date()
         async with self._connection() as connection, connection.transaction():
+            package = (observation_package(offer, from_mcp)
+                       if await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}") else None)
             if from_mcp:
                 public = await connection.fetchrow("""
                     SELECT p.price, p.old_price, o.unit_price, o.unit_price_unit, o.weighted, o.sale_kind, o.pack_count,
@@ -646,15 +652,15 @@ class Database:
                 offer.unit_price_unit, offer.stock, offer.stock_qty, offer.conditional_offer, now, offer.weighted,
                 offer.promotion_ends_at, offer.card_price, offer.sale_kind, offer.pack_count,
             )
-            await connection.execute("""
-                INSERT INTO prices (product_key, scope_id, day, price, old_price, seen_at, from_mcp)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
+            await connection.execute(f"""
+                INSERT INTO prices (product_key, scope_id, day, price, old_price, seen_at, from_mcp, package)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN {_PACKAGE_HISTORY_SQL} THEN $8::jsonb END)
                 ON CONFLICT (product_key, scope_id, day) DO UPDATE SET
                     price = EXCLUDED.price, old_price = EXCLUDED.old_price, seen_at = EXCLUDED.seen_at,
-                    from_mcp = EXCLUDED.from_mcp
+                    from_mcp = EXCLUDED.from_mcp, package = EXCLUDED.package
                 WHERE (prices.from_mcp AND NOT EXCLUDED.from_mcp)
                    OR (prices.from_mcp = EXCLUDED.from_mcp AND prices.seen_at <= EXCLUDED.seen_at)
-                """, offer.product_key, scope_id, day, offer.price, offer.old_price, now, from_mcp,
+                """, offer.product_key, scope_id, day, offer.price, offer.old_price, now, from_mcp, package,
             )
         return offer
 
@@ -728,17 +734,102 @@ class Database:
                 """, product_key, store_id, now,
             )
 
-    async def history(self, product_key: str, scope_id: str, today: date,
-                      days: int = HISTORY_RETENTION.default) -> list[PricePoint]:
+    async def history(self, product_key: str, scope_id: str, today: date, days: int = HISTORY_RETENTION.default, *,
+                      include_package: bool = False) -> list[PricePoint]:
+        package = f", CASE WHEN {_PACKAGE_HISTORY_SQL} THEN package END AS package" if include_package else ""
         async with self._connection() as connection:
             rows = await connection.fetch(f"""
-                SELECT day, price, old_price FROM prices
+                SELECT day, price, old_price{package} FROM prices
                 WHERE product_key = $1 AND scope_id = $2
                   AND day > GREATEST($3::date, $4::date - {_HISTORY_DAYS_SQL}) AND day <= $5
                 ORDER BY day
                 """, product_key, scope_id, today - timedelta(days=days), self._clock.today(), today,
             )
         return [dict(row) for row in rows]
+
+    async def package_history_enabled(self) -> bool:
+        async with self._connection() as connection:
+            return await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
+
+    async def package_watches(self, product_key: str | None = None) -> list[dict]:
+        async with self._connection() as connection:
+            rows = await connection.fetch(f"""
+                SELECT p.product_key, p.title,
+                    ARRAY(
+                        SELECT jsonb_build_object('id', scope_id, 'label',
+                            CASE WHEN scope_id = '*' THEN 'Мережа в цілому' ELSE COALESCE(s.name, scope_id) END)
+                        FROM (
+                            SELECT DISTINCT scope_id FROM prices
+                            WHERE product_key = p.product_key AND day > $1::date - {_HISTORY_DAYS_SQL} AND day <= $1
+                        ) scopes
+                        LEFT JOIN stores s ON s.chain = p.chain AND s.store_id = scope_id
+                        ORDER BY scope_id
+                    ) AS scopes
+                FROM products p WHERE ($2::text IS NULL OR p.product_key = $2) AND EXISTS (
+                    SELECT FROM watch_products wp JOIN watches w ON w.id = wp.watch_id
+                    WHERE wp.product_key = p.product_key AND wp.role <> 'excluded' AND NOT w.dismissed
+                      AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
+                )
+                ORDER BY p.title, p.product_key
+                """, self._clock.today(), product_key,
+            )
+        return [dict(row) for row in rows]
+
+    async def _package_rows(
+        self, connection: asyncpg.Connection, key: str, scope: str, today: date,
+    ) -> list[asyncpg.Record]:
+        return await connection.fetch(f"""
+            WITH history AS (
+                SELECT product_key, day, price, package FROM prices
+                WHERE product_key = $1 AND scope_id = $2 AND day > $3::date - {_HISTORY_DAYS_SQL} AND day <= $3
+            ), families AS (
+                SELECT DISTINCT package->>'family' AS family FROM history WHERE package->>'family' IS NOT NULL
+            ), matching_gtins AS (
+                SELECT DISTINCT prices.package->>'gtin' AS gtin
+                FROM families JOIN prices ON prices.package->>'family' = families.family
+                JOIN products p ON p.product_key = prices.product_key
+                WHERE scope_id = $2 AND p.chain = split_part($1, ':', 1)
+                  AND day > $3::date - {_HISTORY_DAYS_SQL} AND day <= $3
+            )
+            SELECT * FROM history
+            UNION ALL
+            SELECT prices.product_key, day, price, package
+            FROM matching_gtins JOIN prices ON prices.package->>'gtin' = matching_gtins.gtin
+            JOIN products p ON p.product_key = prices.product_key
+            WHERE scope_id = $2 AND prices.product_key <> $1 AND p.chain = split_part($1, ':', 1)
+              AND day > $3::date - {_HISTORY_DAYS_SQL} AND day <= $3
+            ORDER BY day, product_key
+            """, key, scope, today,
+        )
+
+    async def package_details(self, key: str, scope: str) -> dict | None:
+        chain = key.partition(":")[0]
+        async with self._connection() as connection, connection.transaction(isolation="repeatable_read", readonly=True):
+            if not await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}"):
+                return None
+            rows = await self._package_rows(connection, key, scope, self._clock.today())
+            decisions = {(row["before_gtin"], row["after_gtin"], row["evidence"]): row["decision"]
+                         for row in await connection.fetch("""
+                SELECT before_gtin, after_gtin, evidence, decision FROM package_decisions
+                WHERE chain = $1 AND scope_id = $2
+                """, chain, scope)}
+        return package_view(key, rows, decisions)
+
+    async def decide_package_pair(self, key: str, scope: str, before: str, after: str, evidence: str,
+                                  decision: str) -> bool:
+        chain = key.partition(":")[0]
+        async with self._connection() as connection, connection.transaction():
+            rows = await self._package_rows(connection, key, scope, self._clock.today())
+            if not any((pair["before_gtin"], pair["after_gtin"], pair["evidence"]) == (before, after, evidence)
+                       for pair in package_view(key, rows, {})["candidates"]):
+                return False
+            return bool(await connection.fetchval(f"""
+                INSERT INTO package_decisions (chain, scope_id, before_gtin, after_gtin, evidence, decision)
+                SELECT $1, $2, $3, $4, $5, $6 WHERE {_PACKAGE_HISTORY_SQL}
+                ON CONFLICT (chain, scope_id, before_gtin, after_gtin, evidence) DO UPDATE SET decision = EXCLUDED.decision
+                RETURNING true
+                """, chain, scope, before, after, evidence, decision,
+            ))
 
     async def _manual_watch_source(self, connection: asyncpg.Connection, watch: asyncpg.Record,
                                    now: datetime) -> dict:
