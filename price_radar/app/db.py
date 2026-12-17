@@ -702,6 +702,20 @@ class Database:
                 ORDER BY b.saved_at DESC, b.product_key
                 """, chains, store_ids, scopes, now)
 
+    async def panel_watch_offers(
+        self, locations: Sequence[tuple[str, str, PriceScope]], now: datetime, keys: Collection[str],
+    ) -> list[asyncpg.Record]:
+        async with self._connection() as connection:
+            return await connection.fetch(f"""
+                SELECT {_PANEL_OFFER_COLUMNS}, ref.name AS store_name
+                FROM {_PANEL_STORES}
+                JOIN store_selection sel USING (chain, store_id)
+                JOIN stores ref USING (chain, store_id)
+                JOIN products p ON p.chain = s.chain
+                JOIN offers o ON o.product_key = p.product_key AND o.store_id = s.store_id
+                WHERE p.product_key = ANY($5::text[]) AND ref.gone_at IS NULL AND {_PANEL_AVAILABLE}
+                """, *zip(*locations), now, keys)
+
     async def panel_price_history(
         self, scopes: Collection[tuple[str, str]], now: datetime, today: date,
     ) -> dict[tuple[str, str], list[PricePoint]]:

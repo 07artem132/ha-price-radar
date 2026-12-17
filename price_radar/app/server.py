@@ -54,6 +54,7 @@ from .settings import (
     MAX_HISTORY_DAYS, PLAN_FIELDS, PRODUCTS_ENABLED, PROMOTION_EVIDENCE, SCAN_TIMES,
     InvalidSettings, PolicyField, PolicyRegistry, account_sync_field,
 )
+from .watchlist import Watchlist
 
 API_VERSION = 1
 PORT = 8097
@@ -66,6 +67,7 @@ SILPO_OAUTH = web.AppKey("silpo_oauth", SilpoOAuth)
 SILPO_MCP = web.AppKey("silpo_mcp", SilpoMcp)
 DISCOVERY = web.AppKey("discovery", Discovery)
 MATCHING = web.AppKey("matching", Matching)
+WATCHLIST = web.AppKey("watchlist", Watchlist)
 SCHEDULER = web.AppKey("scheduler", Scheduler)
 CLOCK = web.AppKey("clock", Clock)
 BROWSER = web.AppKey("browser", BrowserTransport)
@@ -320,7 +322,7 @@ async def _availability(request: web.Request) -> web.Response:
 async def _watchlist(request: web.Request) -> web.Response:
     discovery = request.app[DISCOVERY]
     database, today = request.app[DATABASE], request.app[CLOCK].today()
-    rows = await database.watchlist(await discovery.enabled_chains())
+    rows = await request.app[WATCHLIST].read()
     purchases = await database.purchases_for([row["id"] for row in rows], today)
     offers = []
     for watch in rows:
@@ -395,19 +397,10 @@ async def _add_watch(request: web.Request) -> web.Response:
         return web.json_response({"error": "invalid_json"}, status=400)
     if not isinstance(data, dict):
         return web.json_response({"error": "invalid_watch"}, status=400)
-    kind = data.get("kind", "product")
-    database, now = request.app[DATABASE], request.app[CLOCK].now()
-    if kind == "need" and isinstance(query := data.get("query"), str):
-        need = NeedQuery(query)
-        if not need.normalized:
-            return web.json_response({"error": "invalid_watch"}, status=400)
-        watch = await database.add_need_watch(need.title, need.normalized, now)
-    elif kind == "product" and isinstance(key := data.get("product_key"), str) and key:
-        watch = await database.add_product_watch(key, now)
-        if watch is None:
-            return web.json_response({"error": "product_not_found"}, status=404)
-    else:
-        return web.json_response({"error": "invalid_watch"}, status=400)
+    try:
+        watch = await request.app[WATCHLIST].add(data)
+    except InvalidSettings as exc:
+        return web.json_response({"error": str(exc)}, status=exc.status)
     if request.query.get("scan") == "true":
         await request.app[SCHEDULER].start(follow_up=True)
         watch["scan_pending"] = True
@@ -431,16 +424,20 @@ async def _reject_watch_match(request: web.Request) -> web.Response:
         return web.json_response({"error": "invalid_json"}, status=400)
     if not isinstance(data, dict) or not isinstance(key := data.get("product_key"), str) or not key:
         return web.json_response({"error": "invalid_product_key"}, status=400)
-    if not await request.app[DATABASE].reject_watch_match(watch_id, key, request.app[CLOCK].now()):
-        return web.json_response({"error": "candidate_not_found"}, status=404)
+    try:
+        await request.app[WATCHLIST].reject(watch_id, key)
+    except InvalidSettings as exc:
+        return web.json_response({"error": str(exc)}, status=exc.status)
     return web.Response(status=204)
 
 
 async def _delete_watch(request: web.Request) -> web.Response:
     if (watch_id := _watch_id(request)) is None:
         return web.json_response({"error": "invalid_watch_id"}, status=400)
-    if not await request.app[DATABASE].dismiss_watch(watch_id):
-        return web.json_response({"error": "watch_not_found"}, status=404)
+    try:
+        await request.app[WATCHLIST].dismiss(watch_id)
+    except InvalidSettings as exc:
+        return web.json_response({"error": str(exc)}, status=exc.status)
     return web.Response(status=204)
 
 
@@ -731,6 +728,7 @@ def create_app(
         recipes = app[RECIPE_POLICIES] = RecipePolicies(policy)
         discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
         matching = app[MATCHING] = Matching(database, discovery, clock)
+        app[WATCHLIST] = Watchlist(database, discovery, clock)
         scheduler = app[SCHEDULER] = Scheduler(database, discovery, matching, clock,
                                                accounts, sync, SilpoMcp(http, oauth, accounts), app[RENDERS])
 

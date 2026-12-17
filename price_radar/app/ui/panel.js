@@ -1174,6 +1174,10 @@ window.addEventListener("pagehide", () => {
 const panelMain = document.getElementById("panel-main");
 const showProducts = document.getElementById("show-products");
 const showSaved = document.getElementById("show-saved");
+const savedViews = {
+  bookmarks: { button: document.getElementById("show-bookmarks"), view: document.getElementById("bookmarks-view") },
+  watches: { button: document.getElementById("show-watches"), view: document.getElementById("watches-view") },
+};
 const productRoutes = new Set(["products", "saved"]);
 const showMore = document.getElementById("show-more");
 const moreOptions = document.getElementById("more-options");
@@ -1210,9 +1214,9 @@ function remember(entry, trigger = document.activeElement) {
   entry.trigger = trigger;
 }
 
-function leave(route) {
+function leave({ route, savedView }) {
   if (route === "products" || showProducts.hidden) products.leave();
-  if (route === "saved") products.bookmarks.leave();
+  if (route === "saved") products[savedView].leave();
   if (route === "plans") planView.leave();
   if (route === "packages") packageHistory.leave();
   if (route === "targets") priceTargets.leave();
@@ -1241,7 +1245,7 @@ function leave(route) {
 async function renderRoute(entry, { restore = false, initial = false, focus } = {}) {
   const previous = currentEntry;
   currentEntry = entry;
-  if (previous && previous.route !== entry.route) leave(previous.route);
+  if (previous && (previous.route !== entry.route || previous.savedView !== entry.savedView)) leave(previous);
   setMore(false);
   for (const [route, section] of sections) section.hidden = route !== entry.route;
   for (const button of [showProducts, showSaved, showRecipes]) {
@@ -1266,12 +1270,21 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
     }
     if (restore && entry.detail == null && entry.detailOrigin != null) target = products.focusTarget(entry.detailOrigin);
   } else if (entry.route === "saved") {
-    const loading = products.bookmarks.load();
+    for (const [name, { button, view }] of Object.entries(savedViews)) {
+      view.hidden = name !== entry.savedView;
+      if (view.hidden) button.removeAttribute("aria-current");
+      else button.setAttribute("aria-current", "page");
+    }
+    const { view } = savedViews[entry.savedView];
+    target = view.querySelector("h2");
+    const loading = products[entry.savedView].load();
     if (restore) {
       await loading;
       if (currentEntry !== entry) return;
       const key = entry.trigger?.closest(".bookmark-row")?.dataset.productKey;
-      if (key != null) target = section.querySelector(`[data-product-key="${CSS.escape(key)}"] .bookmark-remove`) ?? heading;
+      const watchId = entry.trigger?.closest(".watch-row")?.dataset.watchId;
+      if (key != null) target = view.querySelector(`[data-product-key="${CSS.escape(key)}"] .bookmark-remove`) ?? target;
+      else if (watchId != null) target = view.querySelector(`[data-watch-id="${CSS.escape(watchId)}"] .watch-remove`) ?? target;
     }
   } else if (entry.route === "accounts") {
     void refresh();
@@ -1298,19 +1311,20 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
   }
 }
 
-function navigate(route, { detail, trigger, replace = false, initial = false, focus } = {}) {
+function navigate(route, { detail, savedView, trigger, replace = false, initial = false, focus } = {}) {
   if (productRoutes.has(route) && showProducts.hidden) route = "recipes";
-  if (!replace && currentEntry?.route === route && currentEntry.detail === detail) return;
+  savedView = route === "saved" ? (savedView ?? "bookmarks") : undefined;
+  if (!replace && currentEntry?.route === route && currentEntry.detail === detail && currentEntry.savedView === savedView) return;
   if (currentEntry && !replace) {
     remember(currentEntry, trigger);
     currentEntry.detailOrigin = detail;
   }
   const previous = replace ? currentEntry?.parent : currentEntry?.id;
-  const entry = { id: ++nextEntry, route, detail, parent: previous, top: 0 };
+  const entry = { id: ++nextEntry, route, detail, savedView, parent: previous, top: 0 };
   if (replace && currentEntry) entries.delete(currentEntry.id);
   entries.set(entry.id, entry);
   history[replace ? "replaceState" : "pushState"](
-    { panelEntry: entry.id }, "", `${location.pathname}${location.search}#${route}`,
+    { panelEntry: entry.id }, "", `${location.pathname}${location.search}#${savedView === "watches" ? "watches" : route}`,
   );
   void renderRoute(entry, { initial, focus });
 }
@@ -1321,17 +1335,20 @@ function backTo(route, focus) {
   else navigate(route, { replace: true, focus });
 }
 
-function routeFromHash() {
+function navigateFromHash(initial = false) {
   const route = location.hash.slice(1);
-  if (sections.has(route)) return route;
-  return new URLSearchParams(location.search).get("tab") === "targets" ? "targets" : "products";
+  if (route === "watches") navigate("saved", { savedView: "watches", replace: true });
+  else {
+    const fallback = new URLSearchParams(location.search).get("tab") === "targets" ? "targets" : "products";
+    navigate(sections.has(route) ? route : fallback, { replace: true, initial });
+  }
 }
 
 history.scrollRestoration = "manual";
 window.addEventListener("popstate", event => {
   const entry = entries.get(event.state?.panelEntry);
   if (!entry) {
-    navigate(routeFromHash(), { replace: true });
+    navigateFromHash();
     return;
   }
   remember(currentEntry);
@@ -1340,6 +1357,9 @@ window.addEventListener("popstate", event => {
 });
 showProducts.addEventListener("click", () => navigate("products"));
 showSaved.addEventListener("click", () => navigate("saved"));
+for (const [savedView, { button }] of Object.entries(savedViews)) {
+  button.addEventListener("click", () => navigate("saved", { savedView }));
+}
 showRecipes.addEventListener("click", () => navigate("recipes"));
 showAccounts.addEventListener("click", () => navigate("accounts", { trigger: showMore }));
 document.getElementById("show-plans").addEventListener("click", () => navigate("plans", { trigger: showMore }));
@@ -1361,9 +1381,9 @@ document.getElementById("skip-panel").addEventListener("click", event => {
 });
 window.addEventListener("focus", () => {
   if (currentEntry.route === "products" || showProducts.hidden) void products.load();
-  else if (currentEntry.route === "saved") void products.bookmarks.load();
+  else if (currentEntry.route === "saved") void products[currentEntry.savedView].load();
 });
-navigate(routeFromHash(), { replace: true, initial: !location.hash });
+navigateFromHash(!location.hash);
 if (window.parent !== window) {
   let parentRoute;
   window.addEventListener("message", event => {

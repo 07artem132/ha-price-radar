@@ -1238,6 +1238,97 @@ async def test_manual_bookmark_empty_unavailable_and_live_policy_at_320px(open_p
         assert catalog.transport.requests == collected
 
 
+async def test_explicit_watches_share_ha_state_and_confirm_dismissal_at_320px(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    watchlist = "/api/watchlist"
+    query = "молоко"
+    dismiss = "Припинити стеження"
+    confirm = "Підтвердити видалення"
+    cancel = "Скасувати"
+    dialog = "dialog, [role=dialog], [role=alertdialog]"
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        _, offer = await seed_bookmark_product(api, clock, catalog)
+        collected = catalog.transport.requests.copy()
+        await open_products(page, ingress, 1)
+        await page.click("#show-saved", "Збережене")
+        await page.shown("#bookmarks-view")
+        await expect_empty_bookmarks(page)
+        assert not await page.js("() => document.querySelector('#watches-view')?.getClientRects().length")
+
+        await assert_bookmark_fits(page, "#show-watches")
+        await page.click("#show-watches", "Стеження")
+        await page.shown("#watches-view")
+        await page.shown("#watch-status")
+        assert not await page.js("() => document.querySelector('#bookmarks-view')?.getClientRects().length")
+        await page.click("#watch-query")
+        await page.call("input", events=[{"type": "text", "text": query}])
+        assert await request(api, "GET", watchlist) == []
+        await page.click("#watch-add-need")
+
+        await page.until(f"document.querySelector('.watch-row')?.innerText.includes({query!r})")
+        row = await page.js("() => document.querySelector('.watch-row').innerText")
+        assert "Немає актуальної ціни у вибраних магазинах." in row and "₴" not in row
+        need, = await request(api, "GET", watchlist)
+        assert (need["kind"], need["title"]) == ("need", query)
+
+        async def open_confirmation():
+            await page.click(".watch-row button", dismiss)
+            await page.shown(dialog)
+            assert await page.js("""([dialog, confirm, cancel]) => {
+                const prompt = [...document.querySelectorAll(dialog)].find(node => node.getClientRects().length);
+                const name = node => {
+                    const ids = node.getAttribute('aria-labelledby');
+                    return (ids ? ids.split(/\\s+/).map(id => document.getElementById(id)?.textContent).join(' ')
+                        : node.getAttribute('aria-label') ?? node.innerText).trim();
+                };
+                const title = prompt?.getAttribute('aria-labelledby') ? name(prompt)
+                    : prompt?.getAttribute('aria-label') ?? prompt?.querySelector('h2, h3, h4')?.innerText;
+                const actions = [...(prompt?.querySelectorAll('button') ?? [])]
+                    .filter(node => node.getClientRects().length && !node.disabled).map(name);
+                return !!title?.trim() && actions.includes(confirm) && actions.includes(cancel);
+            }""", [dialog, confirm, cancel])
+
+        await open_confirmation()
+        assert [item["id"] for item in await request(api, "GET", watchlist)] == [need["id"]]
+        await page.click(":is(dialog, [role=dialog], [role=alertdialog]) button", cancel)
+        await page.until(f"![...document.querySelectorAll({dialog!r})].some(node => node.getClientRects().length)")
+        await page.shown(".watch-row")
+        assert [item["id"] for item in await request(api, "GET", watchlist)] == [need["id"]]
+
+        await open_confirmation()
+        await page.click(":is(dialog, [role=dialog], [role=alertdialog]) button", confirm)
+        await page.until("!document.querySelector('.watch-row')")
+        assert await request(api, "GET", watchlist) == []
+
+        await page.click("#show-products", "Товари")
+        await page.shown("#product-list li button")
+        await page.click("#product-list li button", offer.title)
+        await page.shown("#watch-product-button")
+        await page.click("#bookmark-button")
+        await bookmark_state(page, "true")
+        assert await request(api, "GET", watchlist) == []
+
+        await page.click("#watch-product-button", "Стежити за товаром")
+        async with asyncio.timeout(3):
+            while not (watches := await request(api, "GET", watchlist)):
+                await asyncio.sleep(0.01)
+        product, = watches
+        assert (product["kind"], product["product_key"]) == ("product", offer.product_key)
+        await page.click("#show-saved", "Збережене")
+        await page.click("#show-watches", "Стеження")
+        await page.until(f"document.querySelector('.watch-row')?.innerText.includes({offer.title!r})")
+
+        await request(api, "DELETE", f"{watchlist}/{product['id']}", status=204)
+        ha_query = "чай"
+        await request(api, "POST", watchlist, json={"kind": "need", "query": ha_query})
+        await page.click("#show-bookmarks", "Обране")
+        await page.until(f"document.querySelector('.bookmark-row')?.innerText.includes({offer.title!r})")
+        await page.click("#show-watches", "Стеження")
+        await page.until(f"""document.querySelectorAll('.watch-row').length === 1 &&
+            document.querySelector('.watch-row').innerText.includes({ha_query!r})""")
+        assert catalog.transport.requests == collected
+
+
 async def test_failed_bookmark_write_does_not_show_success(open_panel, postgres_dsn, clock):
     catalog = Catalogue()
     async with DatabaseProxy(postgres_dsn) as proxy:
