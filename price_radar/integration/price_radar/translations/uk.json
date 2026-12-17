@@ -271,12 +271,18 @@
       "discounts": {
         "title": "Аналіз знижок",
         "menu_options": {"discount_global": "Загальний поріг", "discount_chain": "Поріг мережі",
-                         "package_history": "Історія фасування", "settings": "До груп налаштувань"}
+                         "promotion_evidence": "Шкала доказів акції", "package_history": "Історія фасування",
+                         "settings": "До груп налаштувань"}
       },
       "package_history": {
         "title": "Історія фасування",
         "description": "Діє зараз: {current} ({source}). Налаштування змінюється без перезапуску.",
         "data": {"package_history_enabled": "Записувати й показувати фасування", "inherit": "Використовувати типове"}
+      },
+      "promotion_evidence": {
+        "title": "Шкала доказів акції",
+        "description": "Показує спостережені ціни, покриття й прогалини поруч із підозрілими акціями. Не змінює вердиктів.",
+        "data": {"promotion_evidence_enabled": "Показувати шкалу", "inherit": "Успадковувати значення add-on’а"}
       },
       "discount_global": {
         "title": "Загальний поріг знижки",

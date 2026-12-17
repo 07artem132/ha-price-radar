@@ -157,7 +157,7 @@ _PLAN_STEPS = ("plan_mode", "plan_max_stores", "plan_max_distance_km", "plan_sto
 SETTINGS_GROUPS = {
     "scanning": ("scan_global", "scan_chain", "poll_interval", "need_interval", "candidate_global", "candidate_chain",
                  "scan_networks", "stores", "local_lists"),
-    "discounts": ("discount_global", "discount_chain", "package_history"),
+    "discounts": ("discount_global", "discount_chain", "promotion_evidence", "package_history"),
     "pickup_plan": _PLAN_STEPS,
     "notifications": (),
     "retention": (),
@@ -643,6 +643,9 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             },
         )
 
+    async def async_step_promotion_evidence(self, user_input=None):
+        return await self._policy_form("promotion_evidence", "promotion_evidence_enabled", user_input)
+
     async def async_step_discount_global(self, user_input=None):
         return await self._policy_form("discount_global", "min_real_discount", user_input, legacy=True)
 
@@ -715,7 +718,7 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             if legacy and policy is None and not errors and user_input is None:
                 return await self.async_step_legacy_discount()
             errors.setdefault("base", "unsupported_settings")
-        boolean = key == "package_history_enabled"
+        boolean = key in ("promotion_evidence_enabled", "package_history_enabled")
         distance = key == "plan_max_distance_km"
         unlimited = distance and user_input is not None and user_input.get("unlimited", False)
         value = user_input.get(key) if user_input is not None else None

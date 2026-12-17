@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 
@@ -24,9 +24,10 @@ from .package_panel import add_package_routes
 from .payloads import offer_payload, personalize_payload
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria
-from .recipe_calculator import PantrySnapshot, RecipeCalculator
+from .recipe_calculator import RecipeCalculator
 from .recipe_inputs import RecipeNeed
 from .recipe_library import RecipeLibraryError
+from .recipe_pantry import RecipePantry
 from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError, RecipeSearchSettings
 from .recipe_settings import RecipePolicies
 from .settings import InvalidSettings
@@ -51,9 +52,9 @@ def create_panel(
     recipe_search: RecipeSearch | None = None, matching: Matching | None = None,
     recipe_settings: Callable[[], RecipeSearchSettings] = RecipeSearchSettings,
     recipe_policies: RecipePolicies | None = None, discovery: Discovery | None = None, clock: Clock | None = None,
-    recipe_pantry: Callable[[], Awaitable[PantrySnapshot]] | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
+    pantry = RecipePantry(database)
 
     @web.middleware
     async def ingress_only(request: web.Request, handler):
@@ -127,6 +128,34 @@ def create_panel(
 
             result = await recipe_search.while_enabled(calculate, generation)
             return web.json_response(result.payload)
+        except RecipeSearchDisabled:
+            return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+
+    async def recipe_pantry(request: web.Request) -> web.Response:
+        if recipe_search is None or recipe_policies is None:
+            return library_error(RecipeLibraryError(403, "Комора недоступна"))
+        try:
+            generation = recipe_search.require_enabled()
+            policy = recipe_policies.current
+
+            def check_enabled() -> None:
+                recipe_search.require_enabled(generation)
+                if not recipe_policies.current.pantry_enabled:
+                    raise RecipeLibraryError(403, "Комору вимкнено")
+                if recipe_policies.current is not policy:
+                    raise RecipeLibraryError(409, "Налаштування рецептів змінилися. Перевірте запас ще раз")
+
+            check_enabled()
+            if request.method in {"GET", "HEAD"}:
+                result = await pantry.view()
+                check_enabled()
+            else:
+                data = await recipe_json(request)
+                check_enabled()
+                result = await pantry.adjust(data, check_enabled, confirm=request.path.endswith("/confirm"))
+            return web.json_response(result)
         except RecipeSearchDisabled:
             return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))
         except RecipeLibraryError as exc:
@@ -419,9 +448,8 @@ def create_panel(
 
     app = web.Application(middlewares=[ingress_only])
     if all(dep is not None for dep in (recipe_search, recipe_policies, discovery, matching, clock)):
-        extra = {} if recipe_pantry is None else {"pantry": recipe_pantry}
         app[RECIPE_CALCULATOR] = RecipeCalculator(database=database, discovery=discovery, matching=matching,
-                                                 clock=clock, search=recipe_search, policies=recipe_policies, **extra)
+                                                 clock=clock, search=recipe_search, policies=recipe_policies, pantry=pantry)
     app.on_response_prepare.append(prevent_recipe_caching)
     app.on_shutdown.append(shutdown)
     app.add_routes([
@@ -436,6 +464,9 @@ def create_panel(
         web.post(f"{_RECIPES_PATH}/sitemap/cancel", cancel_sitemap),
         web.post(f"{_RECIPES_PATH}/compare", compare_recipe_sku),
         web.post(f"{_RECIPES_PATH}/calculate", calculate_recipes),
+        web.get(f"{_RECIPES_PATH}/pantry", recipe_pantry),
+        web.post(f"{_RECIPES_PATH}/pantry/preview", recipe_pantry),
+        web.post(f"{_RECIPES_PATH}/pantry/confirm", recipe_pantry),
         web.post(f"{_RECIPES_PATH}/import", preview_recipe),
         web.post(f"{_RECIPES_PATH}/import/confirm", confirm_recipe),
         web.get(f"{_RECIPES_PATH}/import/{{preview_id}}/{{dish_key}}/photo", recipe_photo, allow_head=False),

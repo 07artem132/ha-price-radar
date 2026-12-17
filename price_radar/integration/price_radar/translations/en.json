@@ -267,12 +267,18 @@
       "discounts": {
         "title": "Discount analysis",
         "menu_options": {"discount_global": "Global threshold", "discount_chain": "Chain threshold",
-                         "package_history": "Package history", "settings": "Back to settings groups"}
+                         "promotion_evidence": "Promotion evidence", "package_history": "Package history",
+                         "settings": "Back to settings groups"}
       },
       "package_history": {
         "title": "Package history",
         "description": "Currently: {current} ({source}). Changes take effect without a restart.",
         "data": {"package_history_enabled": "Record and show package history", "inherit": "Use default"}
+      },
+      "promotion_evidence": {
+        "title": "Promotion evidence",
+        "description": "Show observed prices, coverage, and gaps next to suspicious promotions. This does not change verdicts.",
+        "data": {"promotion_evidence_enabled": "Show evidence", "inherit": "Use the add-on default"}
       },
       "discount_global": {
         "title": "Global discount threshold",

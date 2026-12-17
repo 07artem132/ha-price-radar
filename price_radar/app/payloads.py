@@ -46,5 +46,6 @@ def personalize_payload(payload: dict, personal: PersonalOffers) -> tuple[Person
     return rows
 
 
-def evaluation_payload(evaluation: Evaluation) -> dict:
-    return {field.name: json_value(getattr(evaluation, field.name)) for field in fields(evaluation)}
+def evaluation_payload(evaluation: Evaluation, *, include_evidence: bool = True) -> dict:
+    return {field.name: json_value(getattr(evaluation, field.name)) for field in fields(evaluation)
+            if field.name != "promotion_evidence" or include_evidence and evaluation.promotion_evidence is not None}

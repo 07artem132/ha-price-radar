@@ -320,6 +320,62 @@ async def test_package_and_price_follow_public_precedence_at_kyiv_midnight(open_
     assert "unit_price" not in winner["package"]
 
 
+async def test_promotion_evidence_is_scoped_and_switches_on_existing_deals(open_client, postgres_dsn, clock):
+    catalog = Catalogue()
+    client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",))
+    await expect_database(client, "ok")
+    await catalog.settings(client)
+    last = await wait_for_scan(client)
+    key = (await catalog.watch(client, clock))["product_key"]
+    database = client.server.app[DATABASE]
+    now = clock.now()
+    for store, scope, offsets, amount in (
+        (METRO, "store", range(32, 46), 80), (METRO, "store", (1, 2, 3, 4), 110),
+        (OTHER, "store", range(1, 60), 300), (METRO, "chain", range(1, 60), 900),
+    ):
+        for offset in offsets:
+            seen = now - timedelta(days=offset)
+            await database.record_observation(
+                Offer("metro", store, scope, catalog.ean, catalog.product["title"], Decimal(amount),
+                      catalog.product["web_url"], "in_stock", seen), seen,
+            )
+
+    async def toggle(enabled):
+        policy = (await request(client, "GET", "/api/settings"))["policy"]
+        await request(client, "POST", "/api/settings", json={"policy": {
+            "schema_version": 1, "revision": policy["revision"], "values": {"promotion_evidence_enabled": enabled},
+        }})
+
+    async def fake():
+        deal, = (await request(client, "GET", "/api/deals"))["fakes"]
+        return deal
+
+    catalog.offer(METRO, price=8800, discount={"status": True, "old_price": 11000})
+    last = await scan(client, clock, last)
+    plain = await fake()
+    assert "promotion_evidence" not in plain["evaluation"]
+    await toggle(True)
+    assert await fake() == plain  # A stored evaluation without evidence cannot be reconstructed from a later series.
+    await scan(client, clock, last)
+    detailed = await fake()
+    evidence = detailed["evaluation"]["promotion_evidence"]
+    assert evidence["scope_id"] == METRO
+    assert evidence["earlier"]["median"] == 80
+    assert (evidence["before"]["maximum"], evidence["before"]["maximum_days"],
+            evidence["before"]["observed"]) == (110, 4, 4)
+    await toggle(False)
+    del detailed["evaluation"]["promotion_evidence"]
+    assert await fake() == detailed
+
+    await toggle(True)
+    catalog.offer(METRO, price=6400, discount={"status": True, "old_price": 19900})
+    compared = await drive(clock, request(client, "GET", "/api/compare", params={"product_key": key}))
+    offer, = compared["offers"]
+    assert offer["evaluation"]["verdict"] == "great"
+    assert "inflated_old_price" in offer["evaluation"]["flags"]
+    assert offer["evaluation"]["promotion_evidence"]["reference"]["maximum"] == 110
+
+
 async def test_discount_threshold_is_live_per_chain_in_compare_scan_and_plan(open_client, postgres_dsn, clock):
     catalog = Catalogue()
     chains = {"metro": METRO, "megamarket": MEGAMARKET}
