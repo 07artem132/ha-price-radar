@@ -70,7 +70,7 @@ def _sum_cost(*values: Fraction | None) -> Fraction | None:
 @dataclass(frozen=True, slots=True)
 class _Label:
     opened: str = "unknown"
-    date: date | None = None
+    label_date: date | None = None
     kind: str | None = None
 
     @classmethod
@@ -88,7 +88,7 @@ class _Label:
             raise _invalid() from None
 
     def payload(self) -> dict:
-        return {"opened": self.opened, "label_date": self.date.isoformat() if self.date else None,
+        return {"opened": self.opened, "label_date": self.label_date.isoformat() if self.label_date else None,
                 "date_kind": self.kind}
 
 
@@ -185,7 +185,7 @@ class _Lot:
                    _Label(row["opened"], row["label_date"], row["date_kind"]))
 
     def metadata(self) -> PantryLot:
-        return PantryLot(str(self.id), self.label.opened, self.label.date, self.label.kind)
+        return PantryLot(str(self.id), self.label.opened, self.label.label_date, self.label.kind)
 
     def stock(self, lots: bool) -> PantryStock:
         product, query, unit = self.key
@@ -199,7 +199,7 @@ class _Lot:
     def values(self) -> tuple:
         return (self.id, *self.key, self.quantity.numerator, self.quantity.denominator,
                 None if self.cost is None else self.cost.numerator, None if self.cost is None else self.cost.denominator,
-                self.label.opened, self.label.date, self.label.kind)
+                self.label.opened, self.label.label_date, self.label.kind)
 
 
 def _by_key(lots: Iterable[_Lot]) -> dict[_Key, list[_Lot]]:
@@ -299,7 +299,8 @@ def _state(rows, today: date | None, reminder_days: int | None) -> dict:
     lots.sort(key=lambda lot: lot.metadata().order(today))
     entries = []
     for lot in lots:
-        remaining = None if lot.label.date is None else (lot.label.date - today).days
+        day = lot.label.label_date
+        remaining = None if day is None else (day - today).days
         entries.append({**lot.payload(), **lot.label.payload(),
                         "date_status": "unknown" if remaining is None else "past" if remaining < 0 else "upcoming",
                         "days_to_label": remaining,
