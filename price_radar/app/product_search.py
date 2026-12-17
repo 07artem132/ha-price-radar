@@ -15,6 +15,7 @@ from .product_discounts import (
     normalized_category,
     offer_row,
     panel_discounts,
+    panel_reviews,
     store_locations,
     store_row,
 )
@@ -116,6 +117,7 @@ class ProductSearch:
         discount_policy = DiscountPolicy.read(self._discovery, settings, values, snapshot.selection)
         discounts = await panel_discounts(self._db, self._discovery, snapshot.selection, snapshot.offers,
                                           now, discount_policy, from_search=True)
+        reviews = await panel_reviews(self._db, self._discovery, snapshot.offers, now)
         current = await self._discovery.selected_stores(refresh=False)
         settings, policy = await self._db.settings_state()
         if not self._enabled(settings, policy["values"]):
@@ -127,6 +129,7 @@ class ProductSearch:
         names = {(row["chain"], row["store_id"]): row["name"] for row in snapshot.stores}
         categories = {category for offer in snapshot.offers if (category := normalized_category(offer.category))}
         return {"enabled": True, "offers": [offer_row(offer, names[offer.chain, offer.store_id],
-                                                   discounts.get(offer.product_key)) for offer in snapshot.offers],
+                                                   discounts.get(offer.product_key), grouped=True, review=reviews.get(index))
+                                          for index, offer in enumerate(snapshot.offers)],
                 "stores": snapshot.stores, "categories": sorted(categories), "observed_at": now.isoformat(),
                 "refresh_token": token}

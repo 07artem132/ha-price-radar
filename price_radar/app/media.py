@@ -21,20 +21,28 @@ PHOTO_AGE = timedelta(days=30).total_seconds()
 _PRODUCT_BYTES = 5 * 1024**2
 _PRODUCT_PIXELS = 16 * 1024**2
 _PRODUCT_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
-_PRODUCT_TYPES = frozenset(("image/jpeg", "image/png", "image/webp", "image/gif", "application/octet-stream"))
+# Деякі вузли Zakaz віддають JPEG з нестандартним MIME image/jpg.
+_PRODUCT_TYPES = frozenset(("image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif", "application/octet-stream"))
+_VARUS_IMAGE_PATH = re.compile(r"/img/product/294/294/[1-9][0-9]*")
 CDN_HOSTS = {
-    "images.silpo.ua", "src.zakaz.atbmarket.com", "images.avrora.ua", "varus.ua",
+    "images.silpo.ua", "src.zakaz.atbmarket.com", "images.avrora.ua",
     "pwa-api.eva.ua", "cdn-prod.eva.ua",
 }
 
 
-def is_provider_cdn(source: str | None) -> bool:
-    if not source:
+def is_provider_cdn(source: object) -> bool:
+    if not isinstance(source, str) or not source:
         return False
     try:
         url = URL(source)
-        return (url.scheme == "https" and url.port == 443 and url.user is None and url.password is None
-                and (url.host in CDN_HOSTS or re.fullmatch(r"img[0-9]+\.zakaz\.ua", url.host or "") is not None))
+        if url.scheme != "https" or url.port != 443 or url.user is not None or url.password is not None:
+            return False
+        host = url.host
+        if host == "varus.ua":
+            # Цей хост обслуговує і звичайний сайт та API магазину.
+            return (_VARUS_IMAGE_PATH.fullmatch(url.raw_path) is not None
+                    and (not url.raw_query_string or re.fullmatch(r"t=[1-9][0-9]*", url.raw_query_string) is not None))
+        return host in CDN_HOSTS or re.fullmatch(r"img[0-9]+\.zakaz\.ua", host or "") is not None
     except ValueError:
         return False
 

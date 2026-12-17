@@ -93,19 +93,39 @@
       display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
       gap: .75rem; list-style: none; padding: 0; margin: .75rem 0;
     }
-    #product-list > li {
-      position: relative; margin: 0; padding: .9rem; overflow-wrap: anywhere;
-      background: var(--surface); border: 1px solid var(--line); border-radius: .9rem;
+    #product-list > li { margin: 0; overflow-wrap: anywhere; }
+    .product-family {
+      grid-column: 1 / -1; display: grid; gap: .75rem;
+      grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
     }
-    #product-list > li:has(button[aria-current]) { border-color: var(--green); background: var(--selection); }
-    #product-list h3 { margin: 0; padding-inline-end: 1rem; font-size: 1rem; }
+    .product-family > h3 { grid-column: 1 / -1; margin: .5rem 0 0; font-size: 1.1rem; }
+    .product-variant {
+      min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: .9rem;
+    }
+    .product-variant h3 { margin: 0; font-size: 1rem; }
+    .product-offer { position: relative; padding: .7rem .85rem; display: flow-root; }
+    .product-offer + .product-offer { border-top: 1px solid var(--line); }
+    .product-offer:has(button[aria-current]), .product-offer:hover { background: var(--selection); border-radius: .85rem; }
+    .product-store-price { clear: both; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .6rem; }
+    .product-store-price :is(button, .product-store) { font-size: .9rem; min-width: 0; }
+    .product-store-price .product-price { margin-block: .3rem; font-size: 1.15rem; }
+    .product-store { font-weight: 650; margin: .3rem 0; }
+    .product-offer .product-meta, .product-pack, .product-rating { font-size: .85rem; margin: .2rem 0; color: var(--muted); }
+    .product-rating { font-weight: 600; }
+    .product-photo-option { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; cursor: pointer; }
+    #product-photos { accent-color: var(--green); width: 1.15rem; height: 1.15rem; }
+    @media (max-width: 40rem) {
+      .product-photo-option { float: right; font-size: .9rem; }
+      #product-status { clear: both; margin-block: .5rem; }
+      #product-stores { margin-block: .5rem; font-size: .85rem; }
+      #product-filters { margin-block: .5rem; }
+      #product-search { margin-bottom: .5rem; }
+      .product-coverage { margin-bottom: .65rem; }
+    }
     #product-list button {
       border: 0; padding: 0; text-align: start; background: transparent; font-weight: 700;
     }
-    #product-list button::before {
-      position: absolute; inset: 1.5rem 1rem auto auto; content: ""; width: .45rem; height: .45rem;
-      border-right: 2px solid var(--green); border-top: 2px solid var(--green); transform: rotate(45deg);
-    }
+    #product-list button:focus-visible::after { outline: 3px solid var(--focus); }
     #product-list button::after { position: absolute; inset: 0; border-radius: inherit; content: ""; }
     .product-price { margin-block: .55rem; color: var(--green); font-size: 1.27rem; font-weight: 750; }
     .product-meta { margin: .3rem 0; color: var(--muted); }
@@ -131,7 +151,11 @@
     .product-thumbnail, .product-photo {
       display: block; object-fit: contain; aspect-ratio: 4/3; margin-block: 0 .65rem; border-radius: .5rem;
     }
-    .product-thumbnail { width: 6rem; max-width: 100%; background: var(--selection); }
+    .product-thumbnail { position: absolute; width: 1px; height: 1px; opacity: 0; margin: 0; }
+    .product-thumbnail.ready {
+      position: static; opacity: 1; float: inline-end; width: min(30%, 5rem); height: auto; aspect-ratio: 1; margin: 0 0 .25rem .5rem;
+      background: #fff; padding: .2rem;
+    }
     .product-photo { width: min(100%, 20rem); background: var(--selection); }
     #product-settings { width: fit-content; }
     #bookmark-button[aria-pressed="true"] {
@@ -252,6 +276,9 @@
           </form>
           <button id="product-return-local" type="button" hidden>До відомих пропозицій</button>
           <div id="product-filters" class="product-filters" hidden>
+            <label class="product-photo-option" hidden title="Під час прокручування завантажуються лише видимі фото">
+              <input id="product-photos" type="checkbox" autocomplete="off"> Завантажувати фото
+            </label>
             <button id="product-filter-toggle" type="button" aria-expanded="false" aria-controls="product-filter-fields">Фільтри</button>
             <div id="product-filter-fields" class="product-filter-fields">
               <div class="product-facets">

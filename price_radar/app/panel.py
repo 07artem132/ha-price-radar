@@ -146,15 +146,12 @@ def create_panel(
                                      status=404, headers={"Cache-Control": "no-store"})
         return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
-    def prepare_product_offers(payload: dict) -> None:
+    async def product_response(payload: dict, *, from_search: bool = False) -> web.Response:
         if photos is not None:
-            photos.decorate(payload)
+            await photos.decorate(payload, from_search=from_search)
         else:
             for offer in payload.get("offers", ()):
                 offer.pop("_has_photo", None)
-
-    def product_response(payload: dict) -> web.Response:
-        prepare_product_offers(payload)
         return web.json_response(payload)
 
     def check_product_ingress(request: web.Request) -> None:
@@ -169,9 +166,9 @@ def create_panel(
             raise web.HTTPServiceUnavailable()
         try:
             query = request.query
-            return product_response(await known_products(database, discovery, clock, query.get("cursor"),
-                                                         chain=query.get("chain"), category=query.get("category"),
-                                                         deal=query.get("deal", "all")))
+            return await product_response(await known_products(database, discovery, clock, query.get("cursor"),
+                                                               chain=query.get("chain"), category=query.get("category"),
+                                                               deal=query.get("deal", "all")))
         except InvalidSettings as exc:
             if exc.status == 409:
                 raise web.HTTPConflict(text="Вибрані магазини або фільтри змінилися. Оновіть список товарів.") from None
@@ -198,7 +195,7 @@ def create_panel(
         try:
             payload = await json_object(request, "Некоректний пошук товарів")
             operation = product_search.refresh if refresh else product_search.search
-            return product_response(await operation(payload))
+            return await product_response(await operation(payload), from_search=True)
         except web.HTTPBadRequest:
             return web.json_response({"error": "invalid_search"}, status=400)
         except InvalidSettings as exc:

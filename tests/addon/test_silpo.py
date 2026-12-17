@@ -149,6 +149,49 @@ async def test_empty_catalog_is_not_a_missing_product(silpo, clock):
         await run_with_clock(provider.fetch_offer(store, "961183"), clock)
 
 
+async def test_search_binds_guest_rating_to_the_returned_product(silpo, clock):
+    provider, store, responses = silpo
+    rated, unrated, *other = fixture("search-milk")["items"]
+    rated.update(guestProductRating=4.8, guestProductRatingCount=176)
+    responses[search_route(LOCAL, "молоко", 3)] = replay_json(200, {"items": [rated, unrated, *other]})
+
+    first, second, third = await run_with_clock(provider.search(store, "молоко", 3), clock)
+
+    assert first.product_key == "silpo:837449"
+    assert first.review is not None
+    assert (first.review.mean, first.review.count) == (Decimal("4.8"), 176)
+    assert second.review is None
+    assert third.review is None
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"guestProductRating": 1, "guestProductRatingCount": 1}, (Decimal("1"), 1)),
+    ({"guestProductRating": 5, "guestProductRatingCount": 2}, (Decimal("5"), 2)),
+    ({"guestProductRating": 4.8, "reviewCount": 176}, None),
+    ({"guestProductRating": None, "guestProductRatingCount": 176}, None),
+    ({"guestProductRating": 5, "guestProductRatingCount": 0}, None),
+    ({"guestProductRating": 5, "guestProductRatingCount": -1}, None),
+    ({"guestProductRating": 5, "guestProductRatingCount": 2.5}, None),
+    ({"guestProductRating": 5, "guestProductRatingCount": "176"}, None),
+    ({"guestProductRating": 5, "guestProductRatingCount": True}, None),
+    ({"guestProductRating": True, "guestProductRatingCount": 1}, None),
+    ({"guestProductRating": float("nan"), "guestProductRatingCount": 1}, None),
+    ({"guestProductRating": float("inf"), "guestProductRatingCount": 1}, None),
+    ({"guestProductRating": 0.9, "guestProductRatingCount": 1}, None),
+    ({"guestProductRating": 5.1, "guestProductRatingCount": 1}, None),
+])
+async def test_details_require_a_valid_guest_rating_and_vote_count(silpo, clock, fields, expected):
+    provider, store, responses = silpo
+    row = {**fixture("product-milk"), **fields}
+    responses[detail_route(LOCAL, 951611)] = replay_json(200, row)
+
+    offer = await run_with_clock(provider.fetch_offer(store, "951611"), clock)
+
+    assert offer.product_key == "silpo:951611"
+    assert offer.price == Decimal("77.99")
+    assert (None if offer.review is None else (offer.review.mean, offer.review.count)) == expected
+
+
 async def test_selection_skips_empty_silpo_catalog(open_client, postgres_dsn, clock):
     responses = {**catalog(), control(LOCAL): replay_json(200, {"items": []}), control(OTHER): catalog_ready(OTHER)}
     client = await open_ready(open_client, postgres_dsn, ReplayTransport(responses))

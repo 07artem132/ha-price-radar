@@ -8,7 +8,7 @@ from price_radar.app.server import DATABASE, DISCOVERY
 
 from test_price_collection import Catalogue, MEGAMARKET, METRO, OTHER, request
 from test_product_panel import PATH, PREFIX
-from test_product_panel_search import configure, ingress, search
+from test_product_panel_search import configure, ingress, search, zakaz_search
 from test_providers import replay_json
 from test_store_discovery import drive
 
@@ -80,6 +80,91 @@ async def test_filters_continue_past_empty_bounded_batch_and_keep_full_coverage(
         assert (await catalog_get(panel, chain="metro", deal="good"))["filter_context"] != first["filter_context"]
         await catalog_get(panel, status=409, chain="metro", deal="good", cursor=first["next_cursor"])
     assert catalog.transport.requests == baseline
+
+
+async def test_product_groups_are_stable_across_pages_and_filters(open_client, postgres_dsn, clock, tmp_path):
+    catalog = Catalogue()
+    api = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",), data_dir=tmp_path)
+    await configure(api, clock, catalog, chains=["metro", "megamarket"],
+                    store_overrides={"metro": METRO, "megamarket": MEGAMARKET})
+    db = api.app[DATABASE]
+    now = clock.now()
+    milk = replace(metro_offer(now, "milk", 50, brand="Світанок", category="Молоко",
+                               size_value=Decimal(900), size_unit="g"),
+                   title="Молоко ультрапастеризоване «Світанок» 2,5 % 900 г")
+    earlier = now - timedelta(seconds=2)
+    peer = replace(milk, chain="megamarket", store_id=MEGAMARKET, product_id="other-milk",
+                   title='молоко ультрапастеризоване "Світанок" 2.5% 0,900 кг', price=Decimal(45),
+                   seen_at=earlier)
+    different_brand = replace(milk, product_id="brand", brand="Діброва",
+                              title="Молоко «Діброва» 2,5% ультрапастеризоване")
+    different_fat = replace(milk, product_id="fat", title=milk.title.replace("2,5", "3,2"))
+    different_type = replace(milk, product_id="type", title=milk.title.replace("ультрапастеризоване", "пастеризоване"))
+    gtin = "4006381333931"
+    coded = replace(milk, product_id="code", ean=gtin)
+    coded_peer = replace(peer, product_id="same-code", ean=f"0{gtin}", title="UHT Світанок 900 г")
+    other_gtin = replace(milk, product_id="different-code", ean="5901234123457")
+    invalid_gtin = replace(milk, product_id="invalid-code", ean="4006381333930")
+    different_size = replace(coded, product_id="size", title=milk.title.replace("900", "950"), size_value=Decimal(950))
+    different_unit = replace(coded, product_id="unit", title=milk.title.replace("900 г", "900 мл"), size_unit="ml")
+    multipack = replace(coded, product_id="multipack", title=milk.title.replace("900 г", "2×450 г"), pack_count=2)
+    unknown_brand = replace(milk, product_id="unknown-brand", brand=None)
+    for offer in (milk, peer, different_brand, different_fat, different_type, coded, coded_peer, other_gtin,
+                  invalid_gtin, different_size, different_unit, multipack, unknown_brand):
+        await db.record_observation(offer, offer.seen_at)
+    for idx in range(24):
+        await db.record_observation(metro_offer(earlier + timedelta(seconds=1), f"filler{idx:02d}", 30),
+                                    earlier + timedelta(seconds=1))
+
+    async with ingress(api, clock, tmp_path) as panel:
+        first = await catalog_get(panel)
+        second = await catalog_get(panel, cursor=first["next_cursor"])
+        assert len(first["offers"]) == 24 and second["next_cursor"] is None
+        rows = {row["product_key"]: row for row in first["offers"] + second["offers"]}
+        left, right = rows[milk.product_key], rows[peer.product_key]
+        assert (left["price"], left["store_id"], right["price"], right["store_id"]) == (50, METRO, 45, MEGAMARKET)
+        assert left["group_key"] == right["group_key"] == rows[invalid_gtin.product_key]["group_key"]
+        assert left["brand"] == right["brand"] == "Світанок"
+        assert rows[coded.product_key]["group_key"] == rows[coded_peer.product_key]["group_key"]
+        separate = (milk, different_brand, different_fat, different_type, coded, other_gtin, different_size,
+                    different_unit, multipack, unknown_brand)
+        assert len({rows[offer.product_key]["group_key"] for offer in separate}) == len(separate)
+        assert left["family_key"] == right["family_key"] == rows[different_brand.product_key]["family_key"]
+        assert left["family_title"] == "Молоко ультрапастеризоване 2,5% · 900 г"
+        assert rows[unknown_brand.product_key]["brand"] is None
+        assert "Світанок" in rows[unknown_brand.product_key]["family_title"]
+        for variant in (different_fat, different_type, different_size, different_unit, multipack, unknown_brand):
+            assert rows[variant.product_key]["family_key"] != left["family_key"]
+        filtered = await catalog_get(panel, chain="megamarket", category="Молоко")
+        assert {row["product_key"]: row["group_key"] for row in filtered["offers"]} == {
+            peer.product_key: right["group_key"],
+            coded_peer.product_key: rows[coded.product_key]["group_key"],
+        }
+
+
+async def test_product_search_groups_survive_chain_filter_and_refresh(open_client, postgres_dsn, clock, tmp_path):
+    catalog = Catalogue()
+    shared = {**catalog.product, "ean": "4006381333931", "brand": "Діброва", "weight": 900,
+              "title": "Молоко ультрапастеризоване Діброва 2,5% 900 г"}
+    catalog.responses[zakaz_search(METRO)] = replay_json(200, {"results": [{**shared, "price": 5000}]})
+    catalog.responses[zakaz_search(MEGAMARKET)] = replay_json(200, {"results": [{**shared, "price": 4500}]})
+    api = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",), data_dir=tmp_path)
+    await configure(api, clock, catalog, chains=["metro", "megamarket"],
+                    store_overrides={"metro": METRO, "megamarket": MEGAMARKET})
+    async with ingress(api, clock, tmp_path) as panel:
+        result = await drive(clock, search(panel, {"query": "молоко"}))
+        metro, mega = sorted(result["offers"], key=lambda row: row["price"], reverse=True)
+        assert (metro["price"], metro["store_id"], mega["price"], mega["store_id"]) == (50, METRO, 45, MEGAMARKET)
+        assert metro["group_key"] == mega["group_key"]
+        assert metro["brand"] == mega["brand"] == "Діброва"
+        assert metro["family_key"] == mega["family_key"]
+        filtered = await drive(clock, search(panel, {"query": "молоко", "chains": ["metro"]}))
+        assert [row["group_key"] for row in filtered["offers"]] == [metro["group_key"]]
+        refreshed = await request(panel, "POST", "/products/search/refresh", headers=PREFIX,
+                                  json={"token": result["refresh_token"]})
+        assert {row["store_id"]: row["group_key"] for row in refreshed["offers"]} == {
+            METRO: metro["group_key"], MEGAMARKET: mega["group_key"],
+        }
 
 
 async def test_discount_evidence_uses_exact_public_history_and_live_policy(open_client, postgres_dsn, clock, tmp_path):

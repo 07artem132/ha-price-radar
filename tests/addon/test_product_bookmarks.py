@@ -67,9 +67,12 @@ async def test_bookmarks_concurrent_save_store_change_and_restart(open_client, p
         assert await bookmarks(panel, params=payload) == {"saved": True}
         data = await bookmarks(panel)
         offer, = (await products(panel))["offers"]
+        listed = {field: value for field, value in offer.items()
+                  if field not in {"group_key", "brand", "family_key", "family_title", "review"}}
         assert data == {"bookmarks": [{"product_key": KEY, "saved_at": now.isoformat(), "title": sku.title,
-                                       "offers": [{**offer, "discount": None}]}], "observed_at": now.isoformat()}
+                                       "offers": [{**listed, "discount": None}]}], "observed_at": now.isoformat()}
         assert (offer["store_id"], offer["price"]) == (METRO, 22.50)
+        original_group = offer["group_key"]
         assert await unrelated_data(database) == before
         assert catalog.transport.requests == baseline
 
@@ -83,6 +86,8 @@ async def test_bookmarks_concurrent_save_store_change_and_restart(open_client, p
         assert (row["saved_at"], row["title"]) == (now.isoformat(), renamed.title)
         offer, = row["offers"]
         assert (offer["store_id"], offer["price"]) == (OTHER, 30.75)
+        current, = (await products(panel))["offers"]
+        assert current["group_key"] == original_group
         await database.mark_not_found(KEY, OTHER, clock.now())
         row, = (await bookmarks(panel))["bookmarks"]
         assert (row["title"], row["offers"]) == (renamed.title, [])

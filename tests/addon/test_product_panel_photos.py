@@ -9,20 +9,30 @@ from PIL import Image
 
 from price_radar.app.accounts.browser_login import LoginManager
 from price_radar.app.browser import BrowserEngine
-from price_radar.app.http import HostPaused, HttpResponse, ReplayResponse
+from price_radar.app.http import HostPaused, HttpResponse, ReplayResponse, ReplayTransport
 from price_radar.app.panel import create_panel
 from price_radar.app.providers.base import Offer
 from price_radar.app.server import ACCOUNTS, DATABASE, DISCOVERY, HTTP, IMAGES, MATCHING
+import test_silpo as silpo
+import test_varus as varus
 from test_media import png
 from test_price_collection import Catalogue, METRO, OTHER, request, wait_for_scan
 from test_product_panel import PREFIX, products, ready
 from test_providers import replay_json
-from test_store_discovery import drive
+from test_store_discovery import CENTER, drive
 
 CDN = "https://img1.zakaz.ua"
 SOURCE = CDN + "/test-product.png"
 ROUTE = "GET", SOURCE
 PHOTO = "/products/photo/"
+
+
+def ingress(api, clock, tmp_path):
+    accounts = api.app[ACCOUNTS]
+    app = create_panel(LoginManager(BrowserEngine(tmp_path, api.session), accounts, clock, tmp_path),
+                       accounts, api.app[DATABASE], allowed_peer="127.0.0.1", discovery=api.app[DISCOVERY],
+                       matching=api.app[MATCHING], clock=clock, images=api.app[IMAGES])
+    return TestClient(TestServer(app))
 
 
 @pytest.fixture
@@ -38,13 +48,10 @@ async def photo_panel(open_client, postgres_dsn, clock, tmp_path):
                  "https://example.invalid/synthetic", "in_stock", clock.now(), image=SOURCE)
     for offer in (base, replace(base, product_id="no-photo", image=None),
                   replace(base, product_id="untrusted", image="https://img1.zakaz.ua.example.invalid/photo.jpg"),
+                  replace(base, product_id="varus-api", image="https://varus.ua/api/catalog/2519459"),
                   replace(base, product_id="other-store", store_id=OTHER)):
         await database.record_observation(offer, clock.now())
-    accounts = api.app[ACCOUNTS]
-    app = create_panel(LoginManager(BrowserEngine(tmp_path, api.session), accounts, clock, tmp_path),
-                       accounts, database, allowed_peer="127.0.0.1", discovery=api.app[DISCOVERY],
-                       matching=api.app[MATCHING], clock=clock, images=api.app[IMAGES])
-    async with TestClient(TestServer(app)) as panel:
+    async with ingress(api, clock, tmp_path) as panel:
         yield api, panel, catalog
 
 
@@ -70,9 +77,9 @@ async def test_product_thumbnails_are_cache_only_and_grants_follow_live_scope(ph
     baseline = list(catalog.transport.requests)
     data = await products(panel)
     rows = {row["product_key"]: row for row in data["offers"]}
-    assert set(rows) == {"metro:local", "metro:no-photo", "metro:untrusted"}
+    assert set(rows) == {"metro:local", "metro:no-photo", "metro:untrusted", "metro:varus-api"}
     assert all("_has_photo" not in row and "image" not in row for row in rows.values())
-    assert all("photo_token" not in rows[key] for key in ("metro:no-photo", "metro:untrusted"))
+    assert all("photo_token" not in row for key, row in rows.items() if key != "metro:local")
     path = PHOTO + rows["metro:local"]["photo_token"]
     await photo(panel, path)
     await photo(panel, PHOTO + "metro:other-store", method="POST")
@@ -115,6 +122,9 @@ async def test_product_thumbnails_are_cache_only_and_grants_follow_live_scope(ph
 
 async def test_public_search_only_sku_photo_and_expiry(photo_panel, clock):
     _, panel, catalog = photo_panel
+    with Image.new("RGB", (2, 2), "red") as image, BytesIO() as output:
+        image.save(output, "JPEG")
+        catalog.responses[ROUTE] = HttpResponse(200, output.getvalue(), {"Content-Type": "image/jpg"})
     key = "metro:" + catalog.ean
     catalog.responses[catalog.search_route(METRO)] = replay_json(200, {"results": [
         {**catalog.product, "price": 1234, "img": {"s350x350": SOURCE}, "in_stock": False},
@@ -133,6 +143,93 @@ async def test_public_search_only_sku_photo_and_expiry(photo_panel, clock):
     await photo(panel, path)
     await photo(panel, path, method="POST")
     assert catalog.transport.requests.count(ROUTE) == 1
+
+
+@pytest.mark.parametrize("chain", ("silpo", "varus"))
+async def test_provider_photo_from_explicit_search_survives_missing_local_metadata(
+    open_client, postgres_dsn, clock, tmp_path, chain,
+):
+    if chain == "silpo":
+        store_id, product_id = silpo.LOCAL, "961183"
+        item = {**silpo.fixture("product-other"), "branchId": store_id}
+        filename = item.pop("icon")
+        item.update(icon={"invalid": True}, media=["https://example.invalid/photo.png", filename])
+        search_route = silpo.search_route(store_id, "гречка", 20)
+
+        def search_response():
+            return replay_json(200, {"items": [item]})
+
+        routes = {**silpo.catalog(), silpo.control(store_id): silpo.catalog_ready(store_id)}
+        source, format_name = f"https://images.silpo.ua/products/300x300/{filename}", "PNG"
+        photo_fields = ("icon", "media")
+    else:
+        store_id, product_id = varus.STORE.store_id, "69607"
+        data = varus.document("products")
+        hit = data["hits"]["hits"][1]
+        data["hits"]["hits"] = [hit]
+        item = hit["_source"]
+        item.pop("fv_image_timestamp")
+        search_route = varus.product_route("70349", "69607", "27900")
+
+        def search_response():
+            return replay_json(200, data)
+
+        routes = {
+            varus.catalog_route("tms_city", size=100, _source_include="id,name,lat,long"):
+                replay_json(200, varus.document("cities")),
+            varus.catalog_route("tms_shop", q="city_id:8", size=100,
+                                _source_include="id,city_id,lat,long,delivery_methods.key,is_darkhub,short_name,address"):
+                replay_json(200, varus.document("shops")),
+            varus.route(varus.SITE): varus.config(),
+            varus.search_route(): replay_json(200, varus.document("search")),
+        }
+        source, format_name = "https://varus.ua/img/product/294/294/2519459", "WEBP"
+        photo_fields = ("sku",)
+
+    route = "GET", source
+    with Image.new("RGB", (7, 3), "blue") as image, BytesIO() as output:
+        image.save(output, format_name)
+        routes[route] = HttpResponse(200, output.getvalue(), {"Content-Type": f"image/{format_name.lower()}"})
+    routes[search_route] = search_response()
+    transport = ReplayTransport(routes)
+    api = await open_client(postgres_dsn, transport=transport, scan_times=("01:00",), data_dir=tmp_path)
+    await ready(api)
+    await drive(clock, request(api, "POST", "/api/settings", json={**CENTER, "chains": [chain]}))
+    await wait_for_scan(api, timeout=15)
+
+    async with ingress(api, clock, tmp_path) as panel:
+        async def search():
+            async with await drive(clock, panel.post("/products/search", headers=PREFIX, json={"query": "гречка"})) as response:
+                assert response.status == 200, await response.text()
+                row, = (await response.json())["offers"]
+                assert row["product_key"] == f"{chain}:{product_id}"
+                assert source not in str(row)
+                return row
+
+        found = await search()
+        path = PHOTO + found["photo_token"]
+        assert (await products(panel))["offers"] == []
+        await photo(panel, path)
+        assert route not in transport.requests
+
+        # Наступна локальна пропозиція та пошук не містять фото цього SKU.
+        await api.app[DATABASE].record_observation(
+            Offer(chain, store_id, "store", product_id, found["title"], Decimal("12.34"),
+                  "https://example.invalid/synthetic", "in_stock", clock.now()), clock.now(),
+        )
+        for field in photo_fields:
+            item.pop(field)
+        routes[search_route] = search_response()
+        search_path = PHOTO + (await search())["photo_token"]
+        local, = (await products(panel))["offers"]
+        local_path = PHOTO + local["photo_token"]
+        await photo(panel, local_path)
+        assert route not in transport.requests
+        jpeg = await drive(clock, photo(panel, search_path, method="POST", status=200))
+        with Image.open(BytesIO(jpeg)) as image:
+            assert (image.format, image.size) == ("JPEG", (7, 3))
+        assert await photo(panel, local_path, status=200) == jpeg
+        assert transport.requests.count(route) == 1
 
 
 def huge_image():
@@ -173,7 +270,7 @@ async def test_product_photo_bounds_network_bytes_and_decoded_pixels(photo_panel
     assert catalog.transport.requests.count(ROUTE) == 2
 
 
-async def test_grant_cannot_fetch_untrusted_replacement_metadata(photo_panel, clock):
+async def test_untrusted_replacement_does_not_erase_a_trusted_photo(photo_panel, clock):
     api, panel, catalog = photo_panel
     path = await photo_path(panel)
     await api.app[DATABASE].remember_products([
@@ -182,8 +279,8 @@ async def test_grant_cannot_fetch_untrusted_replacement_metadata(photo_panel, cl
               image="https://example.invalid/new-photo.png"),
     ])
     baseline = list(catalog.transport.requests)
-    await photo(panel, path, method="POST")
-    assert catalog.transport.requests == baseline
+    await photo(panel, path, method="POST", status=200)
+    assert catalog.transport.requests == [*baseline, ROUTE]
 
 
 async def test_product_photo_uses_shared_host_pause(photo_panel):

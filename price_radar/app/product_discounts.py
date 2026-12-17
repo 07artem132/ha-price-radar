@@ -12,6 +12,7 @@ from .discovery import Discovery
 from .media import is_provider_cdn
 from .package_history import checked_gtin
 from .payloads import json_fields
+from .product_groups import product_group_fields
 from .providers.base import Offer, PriceScope, Store
 from .settings import MIN_REAL_DISCOUNT, PROMOTION_EVIDENCE
 
@@ -60,12 +61,15 @@ def local_offer(row) -> Offer:
         row["stock"], row["seen_at"], ean=row["ean"], unit_price=row["unit_price"],
         unit_price_unit=row["unit_price_unit"], promotion_ends_at=row["promotion_ends_at"],
         old_price=row.get("old_price"), size_value=row.get("size_value"), size_unit=row.get("size_unit"),
-        category=row.get("category"), image=row.get("image"),
+        category=row.get("category"), image=row.get("image"), brand=row.get("brand"),
+        weighted=row.get("weighted", False), pack_count=row.get("pack_count"),
     )
 
 
-def offer_row(offer: Offer, store_name: str, discount: dict | None) -> dict:
-    return json_fields({
+def offer_row(
+    offer: Offer, store_name: str, discount: dict | None, *, grouped: bool = False, review: dict | None = None,
+) -> dict:
+    row = json_fields({
         "chain": offer.chain, "store_id": offer.store_id, "store_name": store_name, "product_key": offer.product_key,
         "title": offer.title, "price": offer.price, "price_scope": offer.price_scope, "stock": offer.stock,
         "size_value": offer.size_value, "size_unit": offer.size_unit,
@@ -73,6 +77,24 @@ def offer_row(offer: Offer, store_name: str, discount: dict | None) -> dict:
         "seen_at": offer.seen_at, "valid_until": price_valid_until(offer),
         "category": normalized_category(offer.category), "discount": discount, "_has_photo": is_provider_cdn(offer.image),
     })
+    if grouped:
+        row.update(product_group_fields(offer), review=review)
+    return row
+
+
+async def panel_reviews(
+    database: Database, discovery: Discovery, offers: Sequence[Offer], now: datetime,
+) -> dict[int, dict]:
+    result = {}
+    for index, row in (await database.panel_reviews(offers, now)).items():
+        chain = discovery.registry[offers[index].chain]
+        publisher = discovery.registry.get(chain.catalog)
+        result[index] = json_fields({
+            "mean": row["review_mean"], "count": int(row["review_count"]),
+            "source": publisher.name if publisher is not None else chain.catalog,
+            "observed_at": row["review_observed_at"],
+        })
+    return result
 
 
 async def panel_discounts(

@@ -75,6 +75,13 @@ def package_size(
     return None, None
 
 
+def package_multiplicity(title: str) -> int | None:
+    match = _MULTIPACK.search(title)
+    if match and (count := int(match["count"])) > 1:
+        return count
+    return None
+
+
 def _package_count(label: str) -> int | None:
     multipack = _MULTIPACK.search(label)
     if multipack:
