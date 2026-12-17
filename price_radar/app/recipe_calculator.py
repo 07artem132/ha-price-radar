@@ -281,6 +281,7 @@ class RecipeCalculator:
                 item["reasons"] = sorted(set(item["reasons"]) | {reason})
             item["can_confirm"] = (fresh and result.selection is not None and bool(item["stores"])
                                    and set(item["reasons"]) <= _CAN_CONFIRM)
+            item["can_list"] = fresh and result.selection is not None and not item["stale"]
             item["optimal"] = item["checkout_complete"] and item["used_complete"]
             return item
 
@@ -443,6 +444,14 @@ class RecipeCalculator:
 
     async def require_result(self, version: object, *, chain: str | None = None) -> tuple[RecipeCalculation, RecipeSelection]:
         """Повернути серверний підбір, не змінюючи комору, план або кошик."""
+        result = await self._require_view(version, chain, "can_confirm")
+        optimization = result.comparisons.combined if chain is None else result.comparisons.by_chain[chain]
+        return result, optimization.require_selection()
+
+    async def require_shopping(self, version: object, chain: str | None) -> RecipeCalculation:
+        return await self._require_view(version, chain, "can_list")
+
+    async def _require_view(self, version: object, chain: str | None, action: str) -> RecipeCalculation:
         generation = self._search.require_enabled()
         result = self._versions.get(_id(version))
         if result is None or result._context.generation != generation:
@@ -450,8 +459,8 @@ class RecipeCalculator:
         if chain is not None and chain not in result.comparisons.by_chain:
             raise _invalid()
         view = result.payload["combined"] if chain is None else result.payload["by_chain"][chain]
-        if not view["can_confirm"]:
-            raise RecipeLibraryError(409, view["message"] or "Для дії потрібні перевірені покупки")
+        if not view[action]:
+            raise RecipeLibraryError(409, view["message"] or "Для дії потрібна актуальна калькуляція")
         try:
             current = await self._current(result.snapshot, result._context)
         except RecipeLibraryError as error:
@@ -461,5 +470,5 @@ class RecipeCalculator:
         self._search.require_enabled(generation)
         if not current:
             raise _expired()
-        optimization = result.comparisons.combined if chain is None else result.comparisons.by_chain[chain]
-        return result, optimization.require_selection()
+        return result
+

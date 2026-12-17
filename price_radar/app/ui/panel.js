@@ -510,6 +510,144 @@ function recipePlanChanges(before, after) {
   return changes;
 }
 
+const todoTargetStatus = {
+  ready: "Сумісний Local to-do",
+  unconfigured: "Список не вибрано",
+  unavailable: "Інтеграція або список недоступні",
+  unsupported_platform: "Це не список Local to-do",
+  unsupported_features: "Список не підтримує читання пунктів або запис з описом",
+};
+const todoCommandStatus = {
+  waiting: "Очікує Home Assistant…",
+  claimed: "Home Assistant записує рядки…",
+  success: "Список підтверджено.",
+  partial: "Підтверджено лише частину рядків. Перед повтором звірте список.",
+  error: "Не вдалося записати список. Звірте його перед новим підтвердженням.",
+  cancelled: "Запис зупинено. Перевірте стан рядків.",
+  expired: "Строк підтвердження минув. Звірте список перед новим підтвердженням.",
+  uncertain: "Результат невідомий. Звірте список; запис не повторюється автоматично.",
+};
+const todoRowStatus = {
+  pending: "Очікує", added: "Додано", present: "Уже є", error: "Помилка",
+  cancelled: "Зупинено", expired: "Строк минув", uncertain: "Результат невідомий",
+};
+
+function describeTodoTarget(target) {
+  const reason = todoTargetStatus[target?.status] ?? todoTargetStatus.unavailable;
+  return `${target?.name ? `${target.name}: ` : ""}${reason}.` +
+    (target?.status === "ready" ? "" : " Виберіть Local to-do в налаштуваннях інтеграції Home Assistant.");
+}
+
+function createRecipeTodo(kind, source) {
+  const section = recipeElement("section");
+  const status = recipeElement("p");
+  status.setAttribute("role", "status");
+  const detail = recipeElement("div");
+  const start = recipeButton(kind === "shopping" ? "Переглянути список покупок HA" :
+    "Переглянути список самовивозу HA", () => void preview(start));
+  let mustCheck = false;
+  section.append(start, status, detail);
+
+  function failed(error) {
+    status.textContent = error.data?.destination ? describeTodoTarget(error.data.destination) : error.message;
+    if (error.data?.error === "target_changed") status.textContent += " Перегляньте список знову.";
+  }
+
+  async function preview(control) {
+    control.disabled = true;
+    detail.replaceChildren();
+    status.textContent = "Перевіряємо призначення…";
+    try {
+      const draft = await recipeResponse("recipes/commands/preview", {kind, ...source});
+      if (!section.isConnected) return;
+      status.textContent = describeTodoTarget(draft.destination);
+      const choices = new Map();
+      const list = recipeElement("ul");
+      const optional = new Set(draft.optional);
+      for (const row of draft.rows) {
+        const line = recipeElement("li");
+        const choice = recipeInput("checkbox", `recipe-todo-${kind}-${row.id}`);
+        choice.checked = !optional.has(row.id);
+        choice.disabled = kind === "pickup";
+        const label = optional.has(row.id) ? `${row.summary} (без підтвердженої покупки)` : row.summary;
+        line.append(kind === "shopping" ? recipeLabel(label, choice) : recipeElement("span", label));
+        if (kind === "shopping") {
+          const note = row.description.split("\n").slice(0, -1).join(" · ");
+          if (note) line.append(recipeElement("p", note));
+        }
+        choices.set(row.id, choice);
+        list.append(line);
+      }
+      const needsCheck = draft.reconciliation_required || mustCheck;
+      const checked = recipeInput("checkbox", `recipe-todo-${kind}-reconcile`);
+      const confirm = recipeButton("Підтвердити додавання до HA", () => void submit());
+      const update = () => { confirm.disabled = (needsCheck && !checked.checked) ||
+        ![...choices.values()].some(choice => choice.checked); };
+      for (const choice of choices.values()) choice.addEventListener("change", update);
+      checked.addEventListener("change", update);
+      detail.append(list);
+      if (needsCheck) detail.append(recipeLabel("Я звірив пункти в цьому списку Home Assistant", checked));
+      detail.append(confirm);
+      update();
+      (list.querySelector("input:not([disabled])") ?? (needsCheck ? checked : confirm)).focus();
+
+      async function submit() {
+        if (confirm.disabled) return;
+        const selected = [...choices].filter(([, choice]) => choice.checked).map(([id]) => id);
+        confirm.disabled = start.disabled = checked.disabled = true;
+        for (const choice of choices.values()) choice.disabled = true;
+        try {
+          const command = await recipeResponse("recipes/commands/confirm", {
+            preview_id: draft.preview_id, selected, ...(needsCheck ? {reconcile: true} : {}),
+          });
+          if (section.isConnected) show(command, draft);
+        } catch (error) {
+          mustCheck ||= !error.status || error.status >= 500 || error.data?.error === "reconciliation_required";
+          if (mustCheck && (!error.status || error.status >= 500)) {
+            status.textContent = "Підтвердження не отримано. Спершу звірте список у Home Assistant.";
+          } else {
+            failed(error);
+          }
+          detail.replaceChildren();
+          start.disabled = false;
+        }
+      }
+    } catch (error) {
+      failed(error);
+    } finally {
+      control.disabled = false;
+    }
+  }
+
+  function show(command, draft) {
+    const running = command.status === "waiting" || command.status === "claimed";
+    const reason = command.reason === "target_changed" ? " Призначення змінилося; потрібен новий перегляд." :
+      command.reason === "recipient_unavailable" ? " Отримувач Home Assistant недоступний." :
+      command.reason === "recipes_disabled" ? " Рецепти вимкнено." : "";
+    status.textContent = `${todoCommandStatus[command.status] ?? todoCommandStatus.uncertain}${reason}`;
+    const titles = new Map(draft.rows.map(row => [row.id, row.summary]));
+    detail.replaceChildren(recipePlanList(command.rows.map(row =>
+      `${titles.get(row.id)} — ${todoRowStatus[row.status] ?? todoRowStatus.uncertain}`)));
+    if (!running) {
+      mustCheck = command.status !== "success";
+      start.disabled = false;
+      return;
+    }
+    setTimeout(async () => {
+      if (!section.isConnected) return;
+      try {
+        show(await recipeResponse(`recipes/commands/${command.id}`), draft);
+      } catch {
+        status.textContent = "Не вдалося прочитати результат. Звірте список у Home Assistant.";
+        mustCheck = true;
+        start.disabled = false;
+      }
+    }, 1000);
+  }
+
+  return section;
+}
+
 function createRecipePlan(view, version, chain, onStale) {
   const section = recipeElement("section");
   section.className = "recipe-plan";
@@ -569,6 +707,7 @@ function createRecipePlan(view, version, chain, onStale) {
     if (shortages.length) receipt.append(recipeElement("p", "Дефіцит залишився поза покупками:"),
       recipePlanList(shortages));
     section.insertBefore(receipt, actions);
+    section.append(createRecipeTodo("pickup", {plan_id: plan.plan_id}));
     if (!silpo.length) {
       actions.append(recipeElement("p", "У плані немає товарів Сільпо. Для цих магазинів підготовка кошика акаунта недоступна."));
     } else if (silpo.length > 1) {
@@ -1033,7 +1172,9 @@ function createRecipeCalculation(mount, forms, buttonText) {
         "Зміни після оновлення цін:" : "Позиції й суми після оновлення цін не змінилися."));
       if (changes.length) planControls.append(recipePlanList(changes));
     }
-    if (!view.can_confirm || view.stale || view.limit) return;
+    if (view.stale || view.limit) return;
+    if (view.can_list) planControls.append(createRecipeTodo("shopping", {version, ...(chain ? {chain} : {})}));
+    if (!view.can_confirm) return;
     const controls = createRecipePlan(view, version, chain, error => {
       if (!planControls.contains(controls)) return;
       const previous = {chain, view};
@@ -2357,6 +2498,8 @@ const recipeSettingsForm = document.querySelector("#recipe-settings-form");
 const recipeSettingsOpen = document.querySelector("#recipe-settings-open");
 const recipeSettingsBack = document.querySelector("#recipe-settings-back");
 const recipeSettingsStatus = document.querySelector("#recipe-settings-status");
+const recipeTodoSettings = recipeElement("div");
+recipeSettingsStatus.after(recipeTodoSettings);
 const recipeSettingsError = document.querySelector("#recipe-settings-error");
 const recipeSettingsReload = document.querySelector("#recipe-settings-reload");
 const recipeSettingsSave = document.querySelector("#recipe-settings-save");
@@ -2475,6 +2618,7 @@ async function loadRecipeSettings(notice = "", restoreFocus = null) {
   lockRecipeSettings(false);
   recipeSettingsForm.hidden = true;
   recipeSettingsReload.hidden = true;
+  recipeTodoSettings.replaceChildren();
   recipeSettingsError.textContent = "";
   recipeSettingsStatus.textContent = notice ? `${notice} Оновлення…` : "Завантаження налаштувань…";
   recipeSettingsSection.setAttribute("aria-busy", "true");
@@ -2485,6 +2629,7 @@ async function loadRecipeSettings(notice = "", restoreFocus = null) {
     if (request !== recipeSettingsRequest) return;
     renderRecipeSettings(snapshot);
     recipeSettingsForm.hidden = false;
+    void loadTodoSettings(request.signal);
     if (restoreFocus && document.activeElement === document.body) restoreFocus.focus();
   } catch (error) {
     if (request !== recipeSettingsRequest) return;
@@ -2500,6 +2645,20 @@ async function loadRecipeSettings(notice = "", restoreFocus = null) {
       recipeSettingsStatus.textContent = notice;
     }
   }
+}
+
+async function loadTodoSettings(signal) {
+  let targets;
+  try {
+    targets = await recipeResponse("recipes/commands", undefined, signal);
+  } catch {
+    if (signal.aborted) return;
+  }
+  if (signal.aborted) return;
+  recipeTodoSettings.replaceChildren(recipePlanList([
+    `Список покупок HA: ${describeTodoTarget(targets?.shopping)}`,
+    `Список самовивозу HA: ${describeTodoTarget(targets?.pickup)}`,
+  ]));
 }
 
 function readSettingJson(control, kind, nullable = false) {

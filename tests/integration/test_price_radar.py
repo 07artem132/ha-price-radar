@@ -9,7 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from urllib.parse import quote, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 import voluptuous as vol
@@ -22,7 +22,8 @@ from homeassistant.components.http.auth import async_sign_path
 from homeassistant.components.mcp_server.server import create_server
 from homeassistant.components.notify import BaseNotificationService
 from homeassistant.components.notify.legacy import NOTIFY_SERVICES
-from homeassistant.const import CONF_URL, STATE_UNAVAILABLE
+from homeassistant.components.todo.const import TodoListEntityFeature
+from homeassistant.const import ATTR_SUPPORTED_FEATURES, CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import Context, callback
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from homeassistant.exceptions import HomeAssistantError, ServiceNotFound, ServiceValidationError, Unauthorized
@@ -84,6 +85,11 @@ class FakeAddonClient:
         self.polls = 0
         self.offers = []
         self.plans = {}
+        self.plan_reads = []
+        self.recipe_claims = []
+        self.recipe_commands = []
+        self.recipe_reports = []
+        self.recipe_report_handler = None
         self.carts = {}
         self.store_queries = []
         self.running = False
@@ -190,8 +196,20 @@ class FakeAddonClient:
             found["offers"] = [offer for offer in found["offers"] if offer["chain"] in chains]
         return found
 
-    async def async_saved_plan(self, plan_id):
+    async def async_saved_plan(self, plan_id, *, for_pickup=False):
+        self.plan_reads.append((plan_id, for_pickup))
+        if plan_id not in self.plans:
+            raise self.response_error(404)
         return self.plans[plan_id]
+
+    async def async_claim_recipe_command(self, session, targets, *, close=False):
+        self.recipe_claims.append((session, targets, close))
+        return self.recipe_commands.pop(0) if self.recipe_commands and not close else None
+
+    async def async_report_recipe_command(self, command_id, session, row, status):
+        self.recipe_reports.append((command_id, session, row, status))
+        if self.recipe_report_handler:
+            await self.recipe_report_handler(row, status)
 
     async def async_plan(self, items, criteria):
         return next(iter(self.plans.values()))
@@ -1820,7 +1838,7 @@ async def test_options_choose_city_store_and_nearest(hass, addon):
     assert addon.settings[-1]["city_override"] is None
 
 
-async def test_options_choose_a_todo_source_and_default_pickup_list(hass, addon):
+async def test_options_choose_independent_todo_lists(hass, addon, frozen):
     source = await create_todo(hass, "Покупки")
     pickup = await create_todo(hass, "Самовивіз")
     await install(hass)
@@ -1830,20 +1848,25 @@ async def test_options_choose_a_todo_source_and_default_pickup_list(hass, addon)
     await select_step(hass, result, todo_entity=source)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert entry.options["todo_entity"] == source
-    assert entry.runtime_data.pickup_todo_entity == source
+    await tick(hass, frozen, 0)
+    _, targets, _ = addon.recipe_claims[-1]
+    assert targets["shopping"]["status"] == "ready"
+    assert targets["pickup"]["status"] == "unconfigured"
     assert addon.settings[-1] == {**SETTINGS, "latitude": 50.4501, "longitude": 30.5234}
 
     result = await scanning_option(hass, "local_lists")
+    assert result["description_placeholders"] == {"shopping": "supports writing items", "pickup": "not configured"}
     await select_step(hass, result, todo_entity=source, pickup_todo_entity=pickup)
-    await hass.async_block_till_done(wait_background_tasks=True)
-    assert entry.runtime_data.pickup_todo_entity == pickup
+    await tick(hass, frozen, 0)
+    assert addon.recipe_claims[-1][1]["pickup"]["name"] == "Самовивіз"
 
     result = await scanning_option(hass, "local_lists")
     await select_step(hass, result)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert "todo_entity" not in entry.options
     assert "pickup_todo_entity" not in entry.options
-    assert entry.runtime_data.pickup_todo_entity is None
+    await tick(hass, frozen, 0)
+    assert all(target["status"] == "unconfigured" for target in addon.recipe_claims[-1][1].values())
 
 
 async def test_cannot_connect(hass, addon):
@@ -3004,3 +3027,198 @@ async def test_assistant_creates_pickup_list_once(hass, addon, hass_admin_user):
         "Горошок × 2 — Сільпо, 49.20 ₴", "Картопля × 2 — Сільпо, 49.20 ₴",
     }
     assert {item["description"] for item in items} == {f"price_radar:plan:{plan_id}"}
+
+    other = await create_todo(hass, "Інший список")
+    override = await call_tool(api, "create_pickup_list", plan_id=plan_id, todo_entity=other)
+    assert override.error
+    assert await read_todo(hass, other) == []
+
+
+async def read_todo(hass, entity):
+    response = await hass.services.async_call(
+        "todo", "get_items", {}, target={"entity_id": entity}, blocking=True, return_response=True,
+    )
+    return [(item["summary"], item.get("description")) for item in response[entity]["items"]]
+
+
+def queue_recipe_command(addon, kind, *rows, expires_at=None):
+    _, targets, _ = addon.recipe_claims[-1]
+    command = {
+        "id": str(uuid4()), "kind": kind, "revision": targets[kind]["revision"],
+        "expires_at": (expires_at or dt_util.utcnow() + timedelta(seconds=120)).isoformat(),
+        "rows": [{"id": str(index), "summary": summary, "description": description}
+                 for index, (summary, description) in enumerate(rows)],
+    }
+    addon.recipe_commands.append(command)
+    return command
+
+
+async def test_recipe_shopping_reconciles_exact_rows_and_retries_only_report(hass, addon, frozen):
+    shopping = await create_todo(hass, "Покупки")
+    pickup = await create_todo(hass, "Самовивіз")
+    await todo_action(hass, shopping, "add_item", item="Борошно 18 г", description="Чужий пункт")
+    await install(hass, todo_entity=shopping, pickup_todo_entity=pickup)
+    session, targets, _ = addon.recipe_claims[-1]
+    assert targets["shopping"] == {"revision": targets["shopping"]["revision"], "name": "Покупки", "status": "ready"}
+    flour = ("Борошно 18 г", "2 ст. л.\nprice_radar:shopping:flour")
+    pepper = ("Перець", "price_radar:shopping:pepper")
+    first = queue_recipe_command(addon, "shopping", flour, pepper)
+    lost = False
+
+    async def lose_added_reply(row, status):
+        nonlocal lost
+        if row == "0" and status == "added" and not lost:
+            lost = True
+            raise addon.error("cannot_connect")
+
+    addon.recipe_report_handler = lose_added_reply
+    await tick(hass, frozen, 0)
+    assert addon.recipe_reports == [(first["id"], session, row, status) for row, status in (
+        ("0", "ready"), ("0", "added"), ("0", "added"), ("1", "ready"), ("1", "added"),
+    )]
+    queue_recipe_command(addon, "shopping", flour, pepper)
+    await tick(hass, frozen, 0)
+    assert [(row, status) for _, _, row, status in addon.recipe_reports[-2:]] == [("0", "present"), ("1", "present")]
+    assert await read_todo(hass, shopping) == [("Борошно 18 г", "Чужий пункт"), flour, pepper]
+    assert await read_todo(hass, pickup) == []
+    await tick(hass, frozen, 0.1)
+    assert {"summary": flour[0], "description": flour[1]} in addon.shopping[-1]
+    assert {"summary": pepper[0], "description": pepper[1]} in addon.shopping[-1]
+
+
+@pytest.mark.parametrize("interruption", ["lost_ready", "expired", "features", "changed_target", "unavailable"])
+async def test_recipe_command_does_not_start_next_write_after_interruption(hass, addon, frozen, interruption):
+    pickup = await create_todo(hass, "Самовивіз")
+    replacement = await create_todo(hass, "Інший список")
+    await install(hass, pickup_todo_entity=pickup)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    marker = "price_radar:plan:01918897-9e64-7eef-a5cb-07922855ddc4"
+    rows = [("Яйця × 8 шт. — АТБ, 64.00 ₴", marker), ("Морква × 0.24 кг — АТБ, 9.60 ₴", marker)]
+    queue_recipe_command(addon, "pickup", *rows)
+
+    async def interrupt_after_first(row, status):
+        if row == "1" and status == "ready":
+            if interruption == "lost_ready":
+                raise addon.error("cannot_connect")
+            if interruption == "unavailable":
+                state = hass.states.get(pickup)
+                hass.states.async_set(pickup, STATE_UNAVAILABLE, state.attributes)
+        if row == "0" and status == "added":
+            if interruption == "expired":
+                frozen.tick(timedelta(seconds=120))
+            elif interruption == "features":
+                state = hass.states.get(pickup)
+                hass.states.async_set(pickup, state.state, {
+                    **state.attributes, ATTR_SUPPORTED_FEATURES: TodoListEntityFeature.CREATE_TODO_ITEM,
+                })
+            elif interruption == "changed_target":
+                hass.config_entries.async_update_entry(entry, options={**entry.options, "pickup_todo_entity": replacement})
+
+    addon.recipe_report_handler = interrupt_after_first
+    await tick(hass, frozen, 0)
+    expected = [("0", "ready"), ("0", "added")]
+    if interruption in {"lost_ready", "unavailable"}:
+        expected.append(("1", "ready"))
+    assert [(row, status) for _, _, row, status in addon.recipe_reports] == [*expected, ("1", "cancelled")]
+    assert await read_todo(hass, pickup) == rows[:1]
+    assert await read_todo(hass, replacement) == []
+    if interruption in {"features", "unavailable"}:
+        await tick(hass, frozen, 0)
+        assert addon.recipe_claims[-1][1]["pickup"]["status"] == {
+            "features": "unsupported_features", "unavailable": "unavailable",
+        }[interruption]
+    if interruption == "expired":
+        await tick(hass, frozen, 0)
+        queue_recipe_command(addon, "pickup", *rows)
+        await tick(hass, frozen, 0)
+        assert [(row, status) for _, _, row, status in addon.recipe_reports[-3:]] == [
+            ("0", "present"), ("1", "ready"), ("1", "added"),
+        ]
+        assert await read_todo(hass, pickup) == rows
+
+
+@pytest.mark.parametrize("platform", ["shopping_list", "mealie", "picnic", "unknown", None])
+async def test_recipe_todo_rejects_non_local_platform_even_with_features(hass, addon, frozen, platform):
+    local = await create_todo(hass, "Справжній Local to-do")
+    entity_id = "todo.other_list"
+    if platform is not None:
+        entry = entity_registry.async_get(hass).async_get_or_create("todo", platform, "other-list")
+        entity_id = entry.entity_id
+    hass.states.async_set(entity_id, "0", {
+        ATTR_SUPPORTED_FEATURES: TodoListEntityFeature.CREATE_TODO_ITEM | TodoListEntityFeature.SET_DESCRIPTION_ON_ITEM,
+        "friendly_name": "Список",
+    })
+    await install(hass, todo_entity=local, pickup_todo_entity=entity_id)
+    assert addon.recipe_claims[-1][1]["pickup"]["status"] == "unsupported_platform"
+    queue_recipe_command(addon, "pickup", ("Рядок", "price_radar:plan: test"))
+    await tick(hass, frozen, 0)
+    assert [status for _, _, _, status in addon.recipe_reports] == ["cancelled"]
+    assert await read_todo(hass, local) == []
+
+
+async def test_recipe_consumer_closes_active_session_without_finishing_write(hass, addon, frozen):
+    entity = await create_todo(hass, "Список")
+    await install(hass, pickup_todo_entity=entity)
+    session, _, _ = addon.recipe_claims[-1]
+    queue_recipe_command(addon, "pickup", ("Рядок", "price_radar:plan:test"))
+    waiting = asyncio.Event()
+
+    async def block_ready(_row, status):
+        assert status == "ready"
+        waiting.set()
+        await asyncio.Future()
+
+    addon.recipe_report_handler = block_ready
+    frozen.tick(timedelta(seconds=2))
+    await asyncio.wait_for(waiting.wait(), timeout=5)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert addon.recipe_claims[-1][0] == session and addon.recipe_claims[-1][2]
+    assert await read_todo(hass, entity) == []
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert addon.recipe_claims[-1][0] != session
+    assert [status for _, _, _, status in addon.recipe_reports] == ["ready"]
+    assert await read_todo(hass, entity) == []
+
+
+async def test_assistant_and_recipe_consumer_serialize_and_keep_exact_pickup_quantity(
+    hass, addon, frozen, hass_admin_user,
+):
+    entity = await create_todo(hass, "Самовивіз")
+    await install(hass, todo_entity=entity, pickup_todo_entity=entity)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    api = await llm.async_get_api(hass, f"{DOMAIN}-{entry.entry_id}", assistant_context(hass_admin_user))
+    plan_id = "01918897-9e64-7eef-a5cb-07922855ddc4"
+    marker = f"price_radar:plan:{plan_id}"
+    eggs = ("Яйця × 8 шт. — АТБ, 64.00 ₴", marker)
+    carrots = ("Морква × 0.24 кг — АТБ, 9.60 ₴", marker)
+    addon.plans[plan_id] = {
+        "recipe": {"valid_until": (dt_util.utcnow() + timedelta(minutes=10)).isoformat()},
+        "stores": [{"store": {"name": "АТБ"}, "items": [
+            {"title": "Яйця", "confirmed_quantity": "8", "sale_unit": "piece", "sum_cents": 6400},
+            {"title": "Морква", "confirmed_quantity": "6/25", "sale_unit": "kg", "sum_cents": 960},
+        ]}],
+    }
+    queue_recipe_command(addon, "pickup", eggs)
+    awaiting_ack = asyncio.Event()
+    release_ack = asyncio.Event()
+
+    async def pause_ready(_row, status):
+        if status == "ready":
+            awaiting_ack.set()
+            await release_ack.wait()
+
+    addon.recipe_report_handler = pause_ready
+    frozen.tick(timedelta(seconds=2))
+    await asyncio.wait_for(awaiting_ack.wait(), timeout=5)
+    assistant = asyncio.create_task(call_tool(api, "create_pickup_list", plan_id=plan_id))
+    await asyncio.sleep(0)
+    assert await read_todo(hass, entity) == []
+    release_ack.set()
+    result = await assistant
+    assert result.data["changes"] == [{"summary": carrots[0], "description": marker}]
+    assert addon.plan_reads == [(plan_id, True), (plan_id, True)]
+    assert await read_todo(hass, entity) == [eggs, carrots]
+    await tick(hass, frozen, 0.1)
+    assert addon.shopping == [[]]

@@ -12,7 +12,8 @@ from price_radar.app.http import ReplayTransport
 from price_radar.app.matching import SEARCH_LIMIT
 from price_radar.app.panel import create_panel
 from price_radar.app.server import (
-    ACCOUNTS, CART, DATABASE, DISCOVERY, LOGIN_MANAGER, MATCHING, RECIPE_PLANS, RECIPE_POLICIES, RECIPE_SEARCH,
+    ACCOUNTS, CART, DATABASE, DISCOVERY, LOGIN_MANAGER, MATCHING, RECIPE_COMMANDS,
+    RECIPE_PLANS, RECIPE_POLICIES, RECIPE_SEARCH,
 )
 
 import test_atb as atb
@@ -25,6 +26,7 @@ from test_recipe_import import CONFIRM, PAGE, ROBOTS, page as recipe_page, previ
 from test_recipe_inputs import card, listing
 from test_recipe_pantry import configure
 from test_recipe_search import NOT_FOUND
+from test_recipe_todo import COMMANDS, advertise
 from test_silpo_account import CHECKOUT_URL, REMOVE, UPSERT, VIEW
 from test_store_discovery import CENTER, body, drive
 
@@ -42,7 +44,7 @@ PREPARE_BUTTON = "Підтвердити підготовку кошика Сі�
 class PlanIngress(Ingress):
     def __init__(self):
         super().__init__()
-        self.posted = {path: [] for path in (CALCULATE, PLAN, PREPARE)}
+        self.posted = {path: [] for path in (CALCULATE, PLAN, PREPARE, COMMANDS + "/confirm")}
         self.returned = {path: [] for path in self.posted}
 
     async def forward(self, request):
@@ -58,7 +60,7 @@ class PlanIngress(Ingress):
 @pytest.fixture
 async def open_plan(open_client, postgres_dsn, clock, abkit_host, tmp_path):
     @asynccontextmanager
-    async def open_(*, connected=False, outcome=None, open_details=True):
+    async def open_(*, connected=False, outcome=None, open_details=True, todo_status=None):
         _, _, routes, stock = atb.replay(clock)
         flour = card("97606", "Борошно 500 г", 50)
         egg = {**silpo.fixture("product"), "externalProductId": 101, "title": "Яйце куряче 1 шт",
@@ -134,7 +136,7 @@ async def open_plan(open_client, postgres_dsn, clock, abkit_host, tmp_path):
         panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], app[DATABASE], allowed_peer="127.0.0.1",
                              recipe_search=app[RECIPE_SEARCH], recipe_policies=app[RECIPE_POLICIES],
                              matching=app[MATCHING], discovery=app[DISCOVERY], clock=clock,
-                             cart_api=app[CART], recipe_plans=app[RECIPE_PLANS])
+                             cart_api=app[CART], recipe_plans=app[RECIPE_PLANS], recipe_commands=app[RECIPE_COMMANDS])
         ingress = PlanIngress()
         async with ingress.serve(panel), TestClient(ingress.upstream) as panel_client:
             await configure(panel_client, recipe_servings=4)
@@ -150,6 +152,8 @@ async def open_plan(open_client, postgres_dsn, clock, abkit_host, tmp_path):
                     if open_details:
                         await page.click("#recipes-list > li button", "Деталі")
                         await page.shown(".recipe-calculation")
+                    if todo_status is not None:
+                        await advertise(api, clock, status=todo_status)
                     yield page, ingress, panel_client, cart_calls
                 finally:
                     await host.close()
@@ -167,6 +171,36 @@ async def save_plan(page):
         .find(button => button.textContent === 'Підтвердити й зберегти план').disabled""")
     await page.click(".recipe-plan-shortage")
     await page.click(".recipe-plan button", SAVE)
+
+
+async def test_incompatible_todo_shows_local_todo_hint_but_still_saves_plan(open_plan, clock):
+    async with open_plan(todo_status="unsupported_platform") as (page, ingress, _, cart_calls):
+        await calculate(page, clock)
+        await page.click(".recipe-calculation-result button", "Переглянути список покупок HA")
+        await page.until("document.querySelector('.recipe-calculation-result').textContent.includes('Це не список Local to-do')")
+        await save_plan(page)
+        await page.until(f"{STATUS}?.includes('План самовивозу збережено')")
+        await page.click(".recipe-plan button", "Переглянути список самовивозу HA")
+        await page.until("""[...document.querySelectorAll('.recipe-plan [role=status]')].some(
+            row => row.textContent.includes('Виберіть Local to-do'))""")
+        assert not ingress.posted[COMMANDS + "/confirm"] and not cart_calls
+
+
+async def test_pickup_preview_requires_explicit_confirmation_in_ingress(open_plan, clock):
+    async with open_plan(todo_status="ready") as (page, ingress, _, cart_calls):
+        await calculate(page, clock)
+        await save_plan(page)
+        await page.until(f"{STATUS}?.includes('План самовивозу збережено')")
+        await page.click(".recipe-plan button", "Переглянути список самовивозу HA")
+        await page.until("""[...document.querySelectorAll('.recipe-plan [role=status]')].some(
+            row => row.textContent.includes('Мій список: Сумісний Local to-do'))""")
+        assert not ingress.posted[COMMANDS + "/confirm"] and not cart_calls
+        await page.click(".recipe-plan button", "Підтвердити додавання до HA")
+        await page.until("""[...document.querySelectorAll('.recipe-plan [role=status]')].some(
+            row => row.textContent.includes('Очікує Home Assistant'))""")
+        request, = ingress.posted[COMMANDS + "/confirm"]
+        assert set(request) == {"preview_id", "selected"} and request["selected"]
+        assert not cart_calls
 
 
 async def test_recipe_plan_latest_scope_explicit_shortage_and_stale_recovery(open_plan, clock):
@@ -275,7 +309,8 @@ async def test_recipe_cart_requires_explicit_conflict_resolution(open_plan, cloc
             assert cart_calls[-1][1]["products"] == [{"productId": "101", "quantity": 8}]
             if outcome == "uncertain":
                 await page.shown(".recipe-plan a[href='https://silpo.ua/']")
-                assert not await page.js("() => document.querySelector('.recipe-plan button') !== null")
+                assert not await page.js("() => document.querySelector('.recipe-plan .recipe-tools button') !== null")
+                await page.shown(".recipe-plan section button")
             else:
                 await page.shown(f".recipe-plan a[href='{CHECKOUT_URL}']")
                 for text in ("Яйце куряче — 7", "Недоступна потрібна кількість", "35,00" if mode == "replace" else "60,00"):

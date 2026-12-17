@@ -1,23 +1,21 @@
 """Інструменти Цінового радара для вбудованого MCP-сервера HA."""
 
 import json
-from asyncio import Lock
-from collections import Counter
 from collections.abc import Awaitable, Callable
 from uuid import UUID
 
 import probatio as p
-from homeassistant.components.todo.const import DOMAIN as TODO_DOMAIN, TodoListEntityFeature, TodoServices
-from homeassistant.const import ATTR_SUPPORTED_FEATURES, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Context, HomeAssistant
-from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers import llm
 from homeassistant.helpers.network import NoURLAvailableError
+from homeassistant.util import dt as dt_util
 
 from .client import AddonError, AddonResponseError
-from .const import DOMAIN, LEGACY_HISTORY_DAYS, MAX_HISTORY_DAYS, NAME, PLAN_MARKER
+from .const import DOMAIN, LEGACY_HISTORY_DAYS, MAX_HISTORY_DAYS, NAME
 from .coordinator import RadarCoordinator
 from .media import async_assistant_media_url, chart_path
+from .todo_writer import TodoOutcome, TodoRow, pickup_rows
 
 _PROMPT = """Шукай товар за назвою або штрихкодом і порівнюй за ціною за одиницю.
 Це онлайн-ціни для конкретних магазинів; перед поїздкою звір наявність.
@@ -168,7 +166,6 @@ class RadarAPI(llm.API):
         super().__init__(hass=hass, id=f"{DOMAIN}-{entry_id}", name=NAME)
         self._coordinator = coordinator
         self._client = coordinator.client
-        self._todo_lock = Lock()
         destructive = llm.ToolAnnotations()
         self._tools = [
             _Tool("search_products", "Знайти товари в магазинах поруч; chains — необовʼязкові коди мереж.",
@@ -206,7 +203,7 @@ class RadarAPI(llm.API):
                   {p.Required("watch_id"): _WATCH_ID, p.Required("product_key"): _PRODUCT_KEY},
                   self._reject_match, destructive),
             _Tool("create_pickup_list", "Додати позиції збереженого плану в список HA; потрібне підтвердження.",
-                  {p.Required("plan_id"): _TEXT, p.Optional("todo_entity"): p.All(_TEXT, p.Match(r"^todo\.\w+$"))},
+                  {p.Required("plan_id"): _TEXT},
                   self._pickup_list, llm.ToolAnnotations(destructive=False, idempotent=True, open_world=False),
                   pass_context=True),
         ]
@@ -353,50 +350,52 @@ class RadarAPI(llm.API):
         return {"changes": [{**match, "watch_id": watch_id}],
                 "message": f"Виключено «{match['title']}» зі стеження «{watch['title']}»."}
 
-    async def _pickup_list(self, plan_id: str, todo_entity: str | None = None, *, context: Context) -> dict:
+    async def _pickup_list(self, plan_id: str, *, context: Context) -> dict:
+        writer = self._coordinator.todo_writer
+        target, revision = writer.target("pickup")
+        if target.status != "ready":
+            raise _ToolError("У налаштуваннях самовивозу виберіть доступний Local to-do, що підтримує пункти з описом.")
         try:
             plan_id = str(UUID(plan_id))
-            plan = await self._client.async_saved_plan(plan_id)
+            plan = await self._client.async_saved_plan(plan_id, for_pickup=True)
         except ValueError as error:
             raise _ToolError("План не знайдено або він застарів") from error
         except AddonResponseError as error:
-            if error.status == 404:
+            if error.status in (403, 404, 409):
                 raise _ToolError("План не знайдено або він застарів") from error
             raise
-        entity = todo_entity or self._coordinator.pickup_todo_entity
-        state = self.hass.states.get(entity) if entity else None
-        features = TodoListEntityFeature.CREATE_TODO_ITEM | TodoListEntityFeature.SET_DESCRIPTION_ON_ITEM
-        if (state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
-                or state.attributes.get(ATTR_SUPPORTED_FEATURES, 0) & features != features):
-            raise _ToolError("Виберіть доступний список todo, який дозволяє створювати пункти з описом.")
 
-        target = {"entity_id": entity}
-        marker = f"{PLAN_MARKER}{plan_id}"
-        added = []
-        async with self._todo_lock:
+        expires = dt_util.parse_datetime(plan["recipe"]["valid_until"]) if "recipe" in plan else None
+
+        async def authorize(_row: TodoRow) -> bool:
             try:
-                response = await self.hass.services.async_call(
-                    TODO_DOMAIN, TodoServices.GET_ITEMS, {}, target=target, context=context,
-                    blocking=True, return_response=True,
-                )
-                if entity not in response:
-                    raise _ToolError("Не вдалося прочитати список todo.")
-                existing = Counter(item["summary"] for item in response[entity]["items"]
-                                   if item.get("description") == marker)
-                for group in plan["stores"]:
-                    name = group["store"]["name"]
-                    for item in group["items"]:
-                        text = f"{item['title']} × {item['quantity']:g} — {name}, {item['sum']:.2f} ₴"
-                        if existing[text]:
-                            existing[text] -= 1
-                            continue
-                        await self.hass.services.async_call(
-                            TODO_DOMAIN, TodoServices.ADD_ITEM, {"item": text, "description": marker},
-                            target=target, context=context, blocking=True,
-                        )
-                        added.append({"summary": text, "description": marker})
-            except HomeAssistantError:
-                return {"changes": added, "todo_entity": entity,
-                        "message": "Не вдалося завершити запис у список todo.", "incomplete": True}
+                await self._client.async_saved_plan(plan_id, for_pickup=True)
+            except AddonError:
+                return False
+            return True
+
+        added = []
+        failure: TodoOutcome = "cancelled"
+
+        async def report(row: TodoRow, status: TodoOutcome) -> bool:
+            nonlocal failure
+            if status == "added":
+                added.append({"summary": row.summary, "description": row.description})
+            elif status != "present":
+                failure = status
+            return True
+
+        completed = await writer.async_write(
+            "pickup", revision, pickup_rows(plan_id, plan), report=report, context=context,
+            authorize=authorize if "recipe" in plan else None,
+            current=(lambda: dt_util.utcnow() < expires) if expires is not None else None,
+        )
+        if not completed:
+            message = {
+                "uncertain": "Результат невідомий. Звірте пункти у списку, перш ніж повторити дію.",
+                "cancelled": "Дію зупинено: змінився план або призначення. Перевірте їх перед повтором.",
+                "error": "Не вдалося завершити запис у список Home Assistant.",
+            }[failure]
+            return {"changes": added, "todo_entity": target.entity_id, "message": message, "incomplete": True}
         message = f"Додано позицій: {len(added)}." if added else "Усі позиції вже є в списку."
-        return {"changes": added, "todo_entity": entity, "message": message}
+        return {"changes": added, "todo_entity": target.entity_id, "message": message}
