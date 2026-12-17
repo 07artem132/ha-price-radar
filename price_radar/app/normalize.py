@@ -31,6 +31,8 @@ class Normalized:
     unit_price_unit: str | None
     sale_kind: SaleKind
     pack_count: int | None
+    explicit_package: bool
+    explicit_pack_count: int | None
 
 
 def gtin13(value: str) -> str | None:
@@ -42,6 +44,18 @@ def gtin13(value: str) -> str | None:
 
 def without_package(title: str) -> str:
     return _SINGLE.sub(" ", _MULTIPACK.sub(" ", title))
+
+
+def package_family_title(title: str, size: Decimal, unit: str) -> str:
+    """Remove a single matching net-size annotation, not other quantities in the product name."""
+    multipacks = list(_MULTIPACK.finditer(title))
+    singles = (match for match in _SINGLE.finditer(title)
+               if not any(pack.start() <= match.start() < pack.end() for pack in multipacks))
+    matches = [match for match in (*multipacks, *singles) if package_size(match[0]) == (size, unit)]
+    if len(matches) == 1:
+        match = matches[0]
+        return title[:match.start()] + " " + title[match.end():]
+    return title
 
 
 def package_size(
@@ -82,10 +96,10 @@ def _package_count(label: str) -> int | None:
 
 def _sale(
     title: str, size: Decimal | None, unit: str | None, *, weighted: bool, pack_label: str,
+    count: int | None,
 ) -> tuple[SaleKind, int | None]:
     if weighted:
         return "weighted", None
-    count = _package_count(pack_label) if pack_label else None
     if count is None:
         if unit == "pcs" and size is not None and 0 < size <= 2_147_483_647 and size == size.to_integral_value():
             count = int(size)
@@ -121,11 +135,16 @@ def normalize(
 ) -> Normalized:
     size, unit = package_size(pack_label) if pack_label else (None, None)
     if size is None:
-        size, unit = package_size(title, size_value, size_unit)
+        size, unit = package_size("", size_value, size_unit)
+    explicit_package = size is not None
+    if not explicit_package:
+        size, unit = package_size(title)
     if weighted and price_weight_g != 1000:
         price = (price * 1000 / price_weight_g).quantize(_CENT)
         if old_price is not None:
             old_price = (old_price * 1000 / price_weight_g).quantize(_CENT)
     unit_price, unit_price_unit = _per_unit(price, size, unit, weighted=weighted)
-    sale_kind, count = _sale(title, size, unit, weighted=weighted, pack_label=pack_label)
-    return Normalized(price, old_price, size, unit, unit_price, unit_price_unit, sale_kind, count)
+    label_count = _package_count(pack_label) if pack_label else None
+    sale_kind, count = _sale(title, size, unit, weighted=weighted, pack_label=pack_label, count=label_count)
+    return Normalized(price, old_price, size, unit, unit_price, unit_price_unit, sale_kind, count, explicit_package,
+                      count if explicit_package and unit == "pcs" else label_count)

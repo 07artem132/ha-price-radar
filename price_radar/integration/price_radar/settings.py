@@ -105,6 +105,7 @@ ADDON_FIELDS = {
     "plan_max_overbuy_ratio": AddonField("plan_max_overbuy_ratio", _number(1, 5)),
     "conditional_explanations_enabled": AddonField("conditional_explanations_enabled", _boolean),
     **{key: AddonField("retention", _number(lo, hi, integral=True)) for key, (lo, hi) in RETENTION_LIMITS.items()},
+    "package_history_enabled": AddonField("package_history", _boolean),
     **RECIPE_POLICY_FIELDS,
 }
 LOCAL_FIELDS = {

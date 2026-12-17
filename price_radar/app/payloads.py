@@ -28,7 +28,8 @@ def personal_payload(offer: PersonalOffer) -> dict:
 
 def offer_payload(offer: Offer) -> dict:
     payload = {field.name: json_value(getattr(offer, field.name)) for field in fields(offer)
-               if field.name not in {"personal", "card_price", "promotion_ends_at", "public_quantity"}}
+               if field.name not in {"personal", "card_price", "promotion_ends_at", "explicit_package",
+                                     "explicit_pack_count", "regular_price", "public_quantity"}}
     if offer.promotion_ends_at is not None:
         payload["promotion_ends_at"] = json_value(offer.promotion_ends_at)
     if offer.card_price is not None:

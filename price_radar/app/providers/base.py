@@ -71,6 +71,9 @@ class Offer:
     personal: tuple[PersonalOffer, ...] = ()
     sale_kind: SaleKind = "unknown"
     pack_count: int | None = None  # Кількість штук в одиниці продажу, незалежно від маси/об'єму.
+    explicit_package: bool = False
+    explicit_pack_count: int | None = None
+    regular_price: bool = False
     public_quantity: PublicQuantityOffer | None = None
 
     @property
