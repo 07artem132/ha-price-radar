@@ -100,6 +100,7 @@ def create_panel(
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
+    pantry_clock = clock if clock is not None else Clock()
     if recipe_suggestions is None and all(dep is not None for dep in (discovery, clock, recipe_search, recipe_policies)):
         recipe_suggestions = RecipeSuggestions(database, discovery, clock, recipe_search, recipe_policies)
     photos = ProductPhotos(database, discovery, clock, images) if (
@@ -485,13 +486,15 @@ def create_panel(
                     raise RecipeLibraryError(409, "Налаштування рецептів змінилися. Перевірте запас ще раз")
 
             check_enabled()
+            today = pantry_clock.today() if policy.pantry_lots_enabled else None
             if request.method in {"GET", "HEAD"}:
-                result = await pantry.view()
+                result = await pantry.view(today=today, reminder_days=policy.pantry_reminder_days)
                 check_enabled()
             else:
                 data = await recipe_json(request)
                 check_enabled()
-                result = await pantry.adjust(data, check_enabled, confirm=request.path.endswith("/confirm"))
+                result = await pantry.adjust(data, check_enabled, confirm=request.path.endswith("/confirm"),
+                                             today=today, reminder_days=policy.pantry_reminder_days)
             return web.json_response(result)
         except RecipeSearchDisabled:
             return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))

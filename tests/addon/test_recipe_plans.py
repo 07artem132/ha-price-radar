@@ -1,10 +1,11 @@
 import json
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
 
+from price_radar.app.clock import KYIV
 from price_radar.app.http import HttpResponse, ReplayTransport
 from price_radar.app.plan_inputs import SEARCH_LIMIT
 from price_radar.app.providers.base import Offer
@@ -18,6 +19,7 @@ from test_providers import replay_json
 from test_recipe_calculation import CALCULATE
 from test_recipe_import import CONFIRM, IMPORT, PAGE, ROBOTS, URL, page, selection, settings
 from test_recipe_inputs import card, listing
+from test_recipe_pantry import configure, lot, lot_change
 from test_recipe_search import NOT_FOUND, finish, recipe_panel
 from test_silpo_account import BONUSES, CHECKOUT, CREATE, REMOVE, UPSERT, VIEW, Shop
 from test_store_discovery import CENTER, body, drive
@@ -83,7 +85,7 @@ def silpo_routes(eggs=(), carrots=()):
 
 
 async def import_recipe(panel, clock):
-    preview = await finish(clock, panel.post(IMPORT, json={"url": URL}))
+    preview = await finish(clock, panel.post(IMPORT, json={"url": URL}), timeout=8)
     return await body(panel, "POST", CONFIRM, status=201, json=selection(await preview.json()))
 
 
@@ -155,6 +157,34 @@ async def test_recipe_and_local_need_shortage_only_buys_eight(recipe_panel, cloc
     assert any(change["field"] == "cart_revision" for change in stale["changes"])
     result = await drive(clock, body(panel, "POST", CALCULATE, json=args))
     assert result["cart_revision"] == 2 and result["combined"]["groups"][0]["shortage"] == "5"
+
+
+async def test_saved_plan_using_pantry_lot_expires_at_local_midnight(recipe_panel, clock):
+    api, panel, replay, draft, args, _ = await basket_setup(recipe_panel, clock)
+    midnight = datetime.combine(clock.today() + timedelta(days=1), time(), KYIV)
+    clock.advance(midnight - clock.now() - timedelta(minutes=10))
+    await configure(panel, recipe_pantry_enabled=True, recipe_pantry_lots_enabled=True)
+    stock = await body(panel, "GET", "/recipes/pantry")
+    await body(panel, "POST", "/recipes/pantry/confirm", json=lot_change(
+        stock, lot(product="яйце", query="яйце", unit="pcs", acquired="1", cost=700,
+                   label_date=clock.today().isoformat(), date_kind="use_by")))
+    stocked = await body(panel, "GET", "/recipes/pantry")
+    result = await drive(clock, body(panel, "POST", CALCULATE, json=args))
+    group, = result["combined"]["groups"]
+    assert group["pantry_lots"][0]["used"] == "1"
+    saved = await save(panel, {"version": result["version"]})
+    assert datetime.fromisoformat(saved["recipe"]["valid_until"]) == midnight
+
+    clock.advance(midnight - clock.now())
+    stale = await prepare(panel, clock, saved, 409)
+    assert stale["error"] == "recipe_changed"
+    assert any(change["field"] == "valid_until" for change in stale["changes"])
+    assert not replay.calls
+    await configure(panel, recipe_pantry_lots_enabled=False)
+    read = await body(api, "GET", f"/api/plan/{saved['plan_id']}")
+    assert read["stores"] == saved["stores"] and read["recipe"] == saved["recipe"]
+    assert (await body(panel, "GET", "/recipes/pantry"))["revision"] == stocked["revision"]
+    assert await cart(panel) == draft
 
 
 async def test_changed_packaging_requires_new_confirmation_before_save(recipe_panel, clock):

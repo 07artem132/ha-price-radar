@@ -135,7 +135,7 @@ class RecipePlans:
         now = self._clock.now()
         plan_id = uuid4()
         payload["plan_id"] = str(plan_id)
-        payload["recipe"]["valid_until"] = min(calculation.snapshot.expires_at, now + timedelta(days=days)).isoformat()
+        payload["recipe"]["valid_until"] = min(calculation.expires_at, now + timedelta(days=days)).isoformat()
         guard = {**calculation.plan_revision(), "catalogs": _CATALOGS, "offers": evidence}
         await self._database.save_plan(plan_id, {**payload, "_recipe_inputs": guard}, now)
         return payload

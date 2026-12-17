@@ -554,6 +554,15 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
     async def async_step_recipe_pantry_enabled(self, user_input=None):
         return await self._recipe_policy_form("recipe_pantry_enabled", user_input)
 
+    async def async_step_recipe_pantry_lots_enabled(self, user_input=None):
+        return await self._recipe_policy_form("recipe_pantry_lots_enabled", user_input)
+
+    async def async_step_recipe_pantry_reminders_enabled(self, user_input=None):
+        return await self._recipe_policy_form("recipe_pantry_reminders_enabled", user_input)
+
+    async def async_step_recipe_pantry_reminder_days(self, user_input=None):
+        return await self._recipe_policy_form("recipe_pantry_reminder_days", user_input)
+
     _recipe_policy = None
 
     async def _recipe_policy_form(self, key, user_input):
