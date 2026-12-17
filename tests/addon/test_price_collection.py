@@ -109,8 +109,10 @@ async def test_search_watch_scans_and_scoped_history(open_client, postgres_dsn, 
     assert watch["sources"] == ["manual"]
     key = watch["product_key"]
 
-    async def history(store=METRO):
-        return await request(client, "GET", "/api/history", params={"product_key": key, "store_id": store})
+    async def history(store=METRO, **params):
+        return await request(client, "GET", "/api/history", params={
+            "product_key": key, "store_id": store, **params,
+        })
 
     assert (await history())["points"] == []  # Пошук не записує спостереження.
     last = await scan(client, clock, last)
@@ -152,9 +154,10 @@ async def test_search_watch_scans_and_scoped_history(open_client, postgres_dsn, 
     await request(client, "DELETE", watch_path, status=204)
     assert await request(client, "GET", "/api/watchlist") == []
     count = catalog.transport.requests.count(catalog.detail_route(OTHER))
-    clock.advance(timedelta(days=179))  # 20 січня поза вікном, 21 січня ще у вікні.
+    clock.advance(timedelta(days=179))  # 20 січня поза запитаним 180-денним вікном.
     await wait_for_scan(client, last)
-    assert [row["price"] for row in (await history())["points"]] == [95]
+    assert [row["price"] for row in (await history())["points"]] == [90, 95]
+    assert [row["price"] for row in (await history(days=180))["points"]] == [95]
     assert catalog.transport.requests.count(catalog.detail_route(OTHER)) == count
     restored = await request(client, "POST", "/api/watchlist", json={"product_key": key})
     assert restored["id"] == watch["id"]
