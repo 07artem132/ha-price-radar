@@ -1092,13 +1092,12 @@ async def test_brand_cards_keep_each_store_price_and_fetch_visible_photo_on_requ
 async def test_product_priorities_rank_known_variants_and_restore_local_choices(open_panel, postgres_dsn, clock):
     catalog = Catalogue()
     async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
-        settings = await drive(clock, catalog.settings(api, store_overrides={"metro": METRO}))
-        store, = settings["stores"]
+        stores = await select_search_stores(api, clock, catalog, ["metro"])
         for i, (brand, price, mean, count) in enumerate((
             ("Долина", 60, "5", 1), ("Левада", 70, "4.7", 300), ("Ферма", 50, None, None),
         )):
             now = clock.now() - timedelta(seconds=i)
-            offer = local_offer(store, brand.lower(), f"Молоко пастеризоване {brand} 2,5%", now, price=price)
+            offer = local_offer(stores["metro"], brand.lower(), f"Молоко пастеризоване {brand} 2,5%", now, price=price)
             await api.app[DATABASE].record_observation(replace(
                 offer, brand=brand, size_value=Decimal(900), size_unit="g",
                 unit_price=Decimal(price) / Decimal("0.9"), unit_price_unit="kg",
