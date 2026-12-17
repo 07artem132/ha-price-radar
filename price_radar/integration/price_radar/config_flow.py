@@ -157,7 +157,7 @@ _PLAN_STEPS = ("plan_mode", "plan_max_stores", "plan_max_distance_km", "plan_sto
 SETTINGS_GROUPS = {
     "scanning": ("scan_global", "scan_chain", "poll_interval", "need_interval", "candidate_global", "candidate_chain",
                  "scan_networks", "stores", "local_lists"),
-    "discounts": ("discount_global", "discount_chain"),
+    "discounts": ("discount_global", "discount_chain", "promotion_evidence"),
     "pickup_plan": _PLAN_STEPS,
     "notifications": (),
     "retention": (),
@@ -648,6 +648,9 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             },
         )
 
+    async def async_step_promotion_evidence(self, user_input=None):
+        return await self._policy_form("promotion_evidence", "promotion_evidence_enabled", user_input)
+
     async def async_step_discount_global(self, user_input=None):
         return await self._policy_form("discount_global", "min_real_discount", user_input, legacy=True)
 
@@ -718,7 +721,7 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
                 return await self.async_step_legacy_discount()
             errors.setdefault("base", "unsupported_settings")
         distance = key == "plan_max_distance_km"
-        boolean = key == "products_enabled"
+        boolean = key in ("products_enabled", "promotion_evidence_enabled")
         unlimited = distance and user_input is not None and user_input.get("unlimited", False)
         value = user_input.get(key) if user_input is not None else None
         inherit = user_input is not None and user_input.get("inherit", False)
@@ -759,6 +762,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
                     owner = (policy["chains"].get(chain, {}) if chain else policy["global"]) if policy is not None else {}
                     effective = owner.get(key)
                 else:
+                    if key == "promotion_evidence_enabled":
+                        await self._refresh_data()
                     return self.async_create_entry(data=None)
         self._field_policy = policy
         explicit = (policy["values"].get(f"{key}_overrides", {}).get(chain) if chain

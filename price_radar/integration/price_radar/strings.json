@@ -8,6 +8,12 @@
       "description": "Чинне значення: {current} ({source}). Вимкнення не видаляє даних і не вимикає рецепти або акаунти мереж.",
       "data": {"products_enabled": "Показувати товари", "inherit": "Успадковувати значення add-on’а"}
     },
+    "discounts": {"menu_options": {"promotion_evidence": "Шкала доказів акції"}},
+    "promotion_evidence": {
+      "title": "Шкала доказів акції",
+      "description": "Показує спостережені ціни, покриття й прогалини поруч із підозрілими акціями. Не змінює вердиктів.",
+      "data": {"promotion_evidence_enabled": "Показувати шкалу", "inherit": "Успадковувати значення add-on’а"}
+    },
     "recipes": {
       "title": "Рецепти",
       "menu_options": {

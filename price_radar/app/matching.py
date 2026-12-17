@@ -301,7 +301,8 @@ class Matching:
                 for chain in self._discovery.registry}
 
     async def evaluate_groups(self, groups: dict[int, list[Offer]], thresholds: Mapping[str, int | float],
-                              purchases: dict[int, PurchaseStats] | None = None
+                              purchases: dict[int, PurchaseStats] | None = None, *,
+                              show_promotion_evidence: bool = False
                               ) -> dict[int, list[tuple[Offer, Evaluation]]]:
         today = self._clock.today()
         histories = {}
@@ -314,7 +315,8 @@ class Matching:
                 if scope not in histories:
                     histories[scope] = await self._db.history(*scope, today)
                 result = evaluate(offer, histories[scope], today=today, min_real_discount=thresholds[offer.chain],
-                                  peers=offers, chain_names=self._names, purchase=purchase)
+                                  peers=offers, chain_names=self._names, purchase=purchase,
+                                  show_promotion_evidence=show_promotion_evidence)
                 evaluated.append((offer, result))
             results[group] = evaluated
         return results

@@ -93,9 +93,27 @@ async (states) => {
   expect(retryRow.querySelector("a")?.target === "_blank", "Збій графіка забрав посилання на товар");
 
   card.setConfig({ mode: "fakes" });
-  expect(root.querySelectorAll("article").length === 1 && text().includes("Оманлива ціна") &&
+  expect(root.querySelectorAll("article").length === 2 && text().includes("Оманлива ціна") &&
     text().includes("Ціна не знижувалась"), "Режим фейків не відбирає або не пояснює вердикт");
   expect(root.querySelector('ha-icon[icon="mdi:cart-outline"]'), "Без фото не показано значок кошика");
+  const [evidence, single] = root.querySelectorAll("details.evidence");
+  const summary = evidence?.querySelector("summary");
+  summary?.focus();
+  expect(root.activeElement === summary && !evidence.open, "Пояснення не має доступного з клавіатури перемикача");
+  summary?.click();
+  expect(evidence?.open && evidence.querySelectorAll("ol > li").length === 3, "Не видно трьох періодів доказів");
+  expect(["Типово 80,00", "днів із цією ціною: 4", "88,00", "Пропуски: 01.07.2025"].every(
+    (fragment) => evidence?.textContent.includes(fragment)), "Шкала не розрізняє рівні цін і прогалини");
+  expect(single?.textContent.includes("днів із цією ціною: 1") && single.textContent.includes("1 з 30 днів"),
+    "Одиночний максимум не відокремлено від тривалості вікна");
+  const fakeState = Object.values(states).find((state) => state.attributes.price_radar_kind === "fakes");
+  const hiddenFakes = fakeState.attributes.fakes.map(({evaluation: { promotion_evidence, ...evaluation }, ...deal}) =>
+    ({ ...deal, evaluation }));
+  card.hass = { callWS, states: {
+    ...states, [fakeState.entity_id]: { ...fakeState, attributes: { ...fakeState.attributes, fakes: hiddenFakes } },
+  } };
+  expect(!root.querySelector(".evidence") && text().includes("Ціна не знижувалась"),
+    "Вимкнення шкали без перезапуску сховало причину або залишило шкалу");
 
   card.setConfig({ mode: "watch" });
   expect(root.querySelectorAll("article").length === 1 && text().includes("90,00"), "Втрачено товар зі списку стеження");
