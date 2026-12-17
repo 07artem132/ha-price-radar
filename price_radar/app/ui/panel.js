@@ -1174,16 +1174,18 @@ window.addEventListener("pagehide", () => {
 const panelMain = document.getElementById("panel-main");
 const showProducts = document.getElementById("show-products");
 const showSaved = document.getElementById("show-saved");
+const showCart = document.getElementById("show-cart");
 const savedViews = {
   bookmarks: { button: document.getElementById("show-bookmarks"), view: document.getElementById("bookmarks-view") },
   watches: { button: document.getElementById("show-watches"), view: document.getElementById("watches-view") },
 };
-const productRoutes = new Set(["products", "saved"]);
+const productRoutes = new Set(["products", "saved", "cart"]);
 const showMore = document.getElementById("show-more");
 const moreOptions = document.getElementById("more-options");
 const sections = new Map([
   ["products", document.getElementById("product-section")],
   ["saved", document.getElementById("saved-section")],
+  ["cart", document.getElementById("cart-section")],
   ["recipes", recipeSection],
   ["accounts", accountSection],
   ["plans", document.getElementById("plan-section")],
@@ -1195,13 +1197,18 @@ const priceTargets = createPriceTargetView(sections.get("targets"));
 const entries = new Map();
 let nextEntry = 0;
 let currentEntry;
+function setProductsEnabled(enabled) {
+  const changed = showCart.hidden === enabled;
+  showProducts.hidden = showSaved.hidden = showCart.hidden = !enabled;
+  if (!enabled && productRoutes.has(currentEntry.route)) navigate("recipes", { replace: true });
+  else if (enabled && changed) void cart.load();
+}
+const cart = createCartView({ disable: () => setProductsEnabled(false) });
 const products = createProductView({
   openDetail: detail => navigate("products", { detail }),
   closeDetail: () => backTo("products"),
-  setEnabled: enabled => {
-    showProducts.hidden = showSaved.hidden = !enabled;
-    if (!enabled && productRoutes.has(currentEntry.route)) navigate("recipes", { replace: true });
-  },
+  setEnabled: setProductsEnabled,
+  cart,
 });
 
 function setMore(open) {
@@ -1248,7 +1255,7 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
   if (previous && (previous.route !== entry.route || previous.savedView !== entry.savedView)) leave(previous);
   setMore(false);
   for (const [route, section] of sections) section.hidden = route !== entry.route;
-  for (const button of [showProducts, showSaved, showRecipes]) {
+  for (const button of [showProducts, showSaved, showRecipes, showCart]) {
     if (entry.route === button.dataset.route || (button === showRecipes && entry.route === "recipe-settings")) {
       button.setAttribute("aria-current", "page");
     } else {
@@ -1285,6 +1292,12 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
       const watchId = entry.trigger?.closest(".watch-row")?.dataset.watchId;
       if (key != null) target = view.querySelector(`[data-product-key="${CSS.escape(key)}"] .bookmark-remove`) ?? target;
       else if (watchId != null) target = view.querySelector(`[data-watch-id="${CSS.escape(watchId)}"] .watch-remove`) ?? target;
+    }
+  } else if (entry.route === "cart") {
+    const loading = cart.load();
+    if (restore) {
+      await loading;
+      if (currentEntry !== entry) return;
     }
   } else if (entry.route === "accounts") {
     void refresh();
@@ -1357,6 +1370,7 @@ window.addEventListener("popstate", event => {
 });
 showProducts.addEventListener("click", () => navigate("products"));
 showSaved.addEventListener("click", () => navigate("saved"));
+showCart.addEventListener("click", () => navigate("cart"));
 for (const [savedView, { button }] of Object.entries(savedViews)) {
   button.addEventListener("click", () => navigate("saved", { savedView }));
 }
@@ -1382,8 +1396,10 @@ document.getElementById("skip-panel").addEventListener("click", event => {
 window.addEventListener("focus", () => {
   if (currentEntry.route === "products" || showProducts.hidden) void products.load();
   else if (currentEntry.route === "saved") void products[currentEntry.savedView].load();
+  if (!showCart.hidden) void cart.load();
 });
 navigateFromHash(!location.hash);
+void cart.load();
 if (window.parent !== window) {
   let parentRoute;
   window.addEventListener("message", event => {

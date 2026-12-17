@@ -19,6 +19,7 @@ from .accounts.store import AccountStore
 from .clock import Clock
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
+from .local_cart import LocalCart
 from .matching import Matching
 from .media import ImageCache
 from .needs import NeedQuery
@@ -70,7 +71,7 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
     return fields
 
 
-_load_watch_json = partial(json.loads, object_pairs_hook=_unique_fields)
+_load_unique_json = partial(json.loads, object_pairs_hook=_unique_fields)
 
 
 def _watch_product_key(value: object, discovery: Discovery) -> str:
@@ -97,6 +98,7 @@ def create_panel(
         discovery is not None and matching is not None and clock is not None
     ) else None
     watchlist = Watchlist(database, discovery, clock) if discovery is not None and clock is not None else None
+    cart = LocalCart(database, discovery, product_search) if discovery is not None else None
 
     @web.middleware
     async def ingress_only(request: web.Request, handler):
@@ -128,6 +130,9 @@ def create_panel(
 
     async def products_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "products.js")
+
+    async def cart_javascript(_: web.Request) -> web.FileResponse:
+        return web.FileResponse(_UI / "cart.js")
 
     async def targets_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "targets.js")
@@ -208,6 +213,20 @@ def create_panel(
             raise InvalidSettings("products_disabled", status=403)
         return settings, values
 
+    async def product_cart(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        if cart is None:
+            raise web.HTTPServiceUnavailable()
+        try:
+            if request.query:
+                raise InvalidSettings("invalid_cart_mutation")
+            body = (await json_object(request, "Некоректний запит кошика", loads=_load_unique_json)
+                    if request.method == "POST" else None)
+            payload, status = await cart.respond(body)
+            return web.json_response(payload, status=status)
+        except InvalidSettings as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+
     async def product_bookmarks(request: web.Request) -> web.Response:
         check_product_ingress(request)
         if discovery is None or clock is None:
@@ -254,7 +273,7 @@ def create_panel(
                 raise InvalidSettings("invalid_watch")
             if request.method in ("GET", "HEAD"):
                 return web.json_response(await watchlist.read_panel())
-            data = await json_object(request, "Некоректний запит стеження", loads=_load_watch_json)
+            data = await json_object(request, "Некоректний запит стеження", loads=_load_unique_json)
             if (raw_id := request.match_info.get("id")) is None:
                 kind = data.get("kind")
                 if kind == "product" and data.keys() == {"kind", "product_key"}:
@@ -697,6 +716,7 @@ def create_panel(
         web.get("/panel.js", javascript),
         web.get("/packages.js", package_javascript),
         web.get("/products.js", products_javascript),
+        web.get("/cart.js", cart_javascript),
         web.get("/targets.js", targets_javascript),
         web.get("/plans.js", plans_javascript),
         web.get("/api/plans/{plan_id}", saved_plan),
@@ -708,6 +728,8 @@ def create_panel(
         web.get(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.post(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.delete(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
+        web.get(f"{_PRODUCTS_PATH}/cart", product_cart),
+        web.post(f"{_PRODUCTS_PATH}/cart", product_cart),
         web.get(_WATCHES_PATH, product_watches),
         web.post(_WATCHES_PATH, product_watches),
         web.delete(f"{_WATCHES_PATH}/{{id}}", product_watches),
