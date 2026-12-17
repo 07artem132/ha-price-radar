@@ -48,15 +48,16 @@ async def policy(client, *, status=200, **values):
 async def test_price_target_upgrade_preserves_watch_and_no_definitions(open_client, postgres_dsn, clock, tmp_path):
     old = tmp_path / "migrations"
     old.mkdir()
-    for migration in MIGRATIONS.glob("*.sql"):
-        if not migration.name.endswith("_price_targets.sql"):
-            shutil.copyfile(migration, old / migration.name)
+    migrations = sorted(MIGRATIONS.glob("*.sql"))
+    target_index = next(i for i, migration in enumerate(migrations) if migration.name.endswith("_price_targets.sql"))
+    for migration in migrations[:target_index]:
+        shutil.copyfile(migration, old / migration.name)
     catalog, client, watch_id = await configured(open_client, postgres_dsn, clock, migrations=old)
     await client.close()
     client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",))
     async with asyncio.timeout(12):
         await client.app[DATABASE].wait_ready()
-    await expect_database(client, "ok", version=len(list(old.iterdir())) + 1)
+    await expect_database(client, "ok", version=len(migrations))
     assert await request(client, "GET", PATH) == {"enabled": False, "targets": []}
     assert (await create(client, unit_target(watch_id)))["watch_id"] == watch_id
 
