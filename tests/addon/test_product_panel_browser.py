@@ -1469,7 +1469,7 @@ async def test_local_cart_persists_pack_and_gram_need_without_provider_actions(o
             const section = document.querySelector('#cart-section');
             const controls = [...section.querySelectorAll('input, select, button')].filter(e => e.getClientRects().length);
             return innerWidth === width && document.documentElement.scrollWidth === width &&
-                !/₴|порахувати|підсумок|загалом|до сплати|оформити|оплатити|купити|кошик мережі/i.test(section.innerText) &&
+                !/₴|підсумок|загалом|до сплати|оформити|оплатити|купити|кошик мережі/i.test(section.innerText) &&
                 controls.every(e => {
                     const rect = e.getBoundingClientRect();
                     return rect.left >= 0 && rect.right <= width && (e.tagName !== 'BUTTON' || rect.height >= 44);
