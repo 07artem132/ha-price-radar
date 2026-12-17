@@ -7,7 +7,7 @@ import pytest
 import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
 
-from price_radar.app.browser import AbHost
+from price_radar.app.browser import AbHost, BrowserCallError
 from price_radar.app.package_history import observation_package, package_view
 from price_radar.app.panel import create_panel
 from price_radar.app.providers.base import Offer
@@ -155,11 +155,17 @@ async def test_package_panel_keyboard_review_and_live_disable(history_panel, abk
             async def evaluate(js):
                 return (await host.call("eval", block=block, function=f"() => {js}", world="page")).get("value")
 
-            async def until(condition):
-                while not await evaluate(condition):
+            async def until(condition, *, opening=False):
+                while True:
+                    try:
+                        if await evaluate(condition):
+                            return
+                    except BrowserCallError as exc:
+                        if not opening or "the page navigated away" not in str(exc):
+                            raise
                     await asyncio.sleep(0.03)
 
-            await until(f"!!document.querySelector('#package-scope option[value=\"{METRO}\"]')")
+            await until(f"!!document.querySelector('#package-scope option[value=\"{METRO}\"]')", opening=True)
             await evaluate(f"""(() => {{
                 const select = document.querySelector('#package-scope');
                 select.value = '{METRO}';
