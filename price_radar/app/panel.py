@@ -40,6 +40,7 @@ from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInput
 from .recipe_settings import RecipePolicies
 from .settings import PRODUCTS_ENABLED, InvalidSettings
 from .target_panel import add_target_routes
+from .watchlist import Watchlist
 
 PANEL_PORT = 8099
 INGRESS_PEER = "172.30.32.2"
@@ -49,6 +50,7 @@ _INPUT_TYPES = {"mouse", "wheel", "key", "text"}
 _LOGGER = logging.getLogger(__name__)
 _RECIPES_PATH = "/recipes"
 _PRODUCTS_PATH = "/products"
+_WATCHES_PATH = f"{_PRODUCTS_PATH}/watches"
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
 RECIPE_CALCULATOR = web.AppKey("recipe_calculator", RecipeCalculator)
 
@@ -59,6 +61,24 @@ def _is_recipe_path(path: str) -> bool:
 
 def _is_product_path(path: str) -> bool:
     return path == _PRODUCTS_PATH or path.startswith(_PRODUCTS_PATH + "/")
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
+_load_watch_json = partial(json.loads, object_pairs_hook=_unique_fields)
+
+
+def _watch_product_key(value: object, discovery: Discovery) -> str:
+    if isinstance(value, str) and 1 <= len(value) <= 256 and value.isprintable():
+        chain, _, sku = value.partition(":")
+        if chain in discovery.registry and sku:
+            return value
+    raise InvalidSettings("invalid_product_key")
 
 
 def create_panel(
@@ -76,6 +96,7 @@ def create_panel(
     product_search = ProductSearch(database, discovery, matching, clock) if (
         discovery is not None and matching is not None and clock is not None
     ) else None
+    watchlist = Watchlist(database, discovery, clock) if discovery is not None and clock is not None else None
 
     @web.middleware
     async def ingress_only(request: web.Request, handler):
@@ -222,6 +243,45 @@ def create_panel(
             else:
                 saved = await database.product_bookmark_saved(key)
             return web.json_response({"saved": saved})
+        except InvalidSettings as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+
+    async def product_watches(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        if discovery is None or watchlist is None:
+            raise web.HTTPServiceUnavailable()
+
+        try:
+            await require_products_enabled(discovery)
+            if request.query:
+                raise InvalidSettings("invalid_watch")
+            if request.method in ("GET", "HEAD"):
+                return web.json_response(await watchlist.read_panel())
+            data = await json_object(request, "Некоректний запит стеження", loads=_load_watch_json)
+            if (raw_id := request.match_info.get("id")) is None:
+                kind = data.get("kind")
+                if kind == "product" and data.keys() == {"kind", "product_key"}:
+                    _watch_product_key(data["product_key"], discovery)
+                elif kind == "need" and data.keys() == {"kind", "query"}:
+                    query = data["query"]
+                    if not isinstance(query, str) or not 1 <= len(query) <= 150 or not query.isprintable():
+                        raise InvalidSettings("invalid_watch")
+                else:
+                    raise InvalidSettings("invalid_watch")
+                watch = await watchlist.add(data)
+                return web.json_response({"id": watch["id"]})
+
+            if not re.fullmatch(r"[0-9]{1,19}", raw_id) or not 0 < (watch_id := int(raw_id)) < 2**63:
+                raise InvalidSettings("invalid_watch_id")
+            if request.method == "DELETE":
+                if data:
+                    raise InvalidSettings("invalid_watch")
+                await watchlist.dismiss(watch_id)
+            else:
+                if data.keys() != {"product_key"}:
+                    raise InvalidSettings("invalid_product_key")
+                await watchlist.reject(watch_id, _watch_product_key(data["product_key"], discovery))
+            return web.Response(status=204)
         except InvalidSettings as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
 
@@ -651,6 +711,10 @@ def create_panel(
         web.get(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.post(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.delete(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
+        web.get(_WATCHES_PATH, product_watches),
+        web.post(_WATCHES_PATH, product_watches),
+        web.delete(f"{_WATCHES_PATH}/{{id}}", product_watches),
+        web.post(f"{_WATCHES_PATH}/{{id}}/reject", product_watches),
         web.get(f"{_PRODUCTS_PATH}/photo/{{token}}", product_photo, allow_head=False),
         web.post(f"{_PRODUCTS_PATH}/photo/{{token}}", product_photo),
         web.get(_RECIPES_PATH, recipes),

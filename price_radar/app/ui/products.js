@@ -48,6 +48,7 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
   let releasePhoto;
   let releaseDetails;
   let releaseBookmark;
+  let releaseWatch;
   let firstPage;
   let cursor = null;
   let activeDetail = null;
@@ -56,6 +57,7 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
   let paged = false;
 
   const bookmarkWrites = new Set();
+  const productWatchWrites = new Set();
 
   function key(offer) {
     return JSON.stringify([offer.chain, offer.store_id, offer.product_key]);
@@ -333,6 +335,247 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
       leave() {
         cancelLoad();
         clearTimeout(expires);
+        list.replaceChildren();
+        retry.hidden = true;
+        status.textContent = "";
+      },
+    };
+  }
+
+  async function watchRequest(method, path = "", payload, signal) {
+    const options = { method, signal, cache: "no-store" };
+    if (payload != null) {
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify(payload);
+    }
+    const response = await fetch(`products/watches${path}`, options);
+    if (!response.ok) throw new Error("watch", { cause: response.status });
+    if (response.status !== 204) return await response.json();
+  }
+
+  function watchProductControl(productKey) {
+    const group = document.createElement("div");
+    const action = document.createElement("button");
+    const status = paragraph("");
+    let released = false;
+    action.id = "watch-product-button";
+    action.type = "button";
+    action.textContent = "Стежити за товаром";
+    status.setAttribute("role", "status");
+    group.append(action, status);
+    action.addEventListener("click", async () => {
+      if (action.hasAttribute("aria-disabled")) return;
+      action.setAttribute("aria-disabled", "true");
+      status.textContent = "Додаємо стеження…";
+      try {
+        const write = watchRequest("POST", "", { kind: "product", product_key: productKey });
+        productWatchWrites.add(write);
+        try {
+          await write;
+        } finally {
+          productWatchWrites.delete(write);
+        }
+        if (!released) status.textContent = "Стеження активне. Ціни не оновлювалися.";
+      } catch (error) {
+        if (released) return;
+        if (error.cause === 403) disable();
+        else {
+          status.textContent = error.cause === 404 ? "Товар більше не відомий панелі." : "Не вдалося додати стеження.";
+          action.removeAttribute("aria-disabled");
+        }
+      }
+    });
+    return { group, release: () => { released = true; } };
+  }
+
+  function createWatchesView() {
+    const heading = byId("watches-heading");
+    const form = byId("watch-need-form");
+    const query = byId("watch-query");
+    const add = byId("watch-add-need");
+    const status = byId("watch-status");
+    const list = byId("watches-list");
+    const retry = byId("watches-retry");
+    const dialog = byId("watch-confirm");
+    const dialogTitle = byId("watch-confirm-title");
+    const dialogStatus = byId("watch-confirm-status");
+    const cancel = byId("watch-confirm-cancel");
+    const confirm = byId("watch-confirm-remove");
+    const sources = { manual: "Ручне", todo: "Зі списку HA", receipt: "З чека" };
+    let dismissal;
+    let reading;
+    let pending;
+    let active = false;
+    let priceTimer;
+
+    function cancelRead() {
+      reading?.abort();
+      reading = undefined;
+      list.removeAttribute("aria-busy");
+    }
+
+    function button(text) {
+      const control = document.createElement("button");
+      control.type = "button";
+      control.textContent = text;
+      return control;
+    }
+
+    function render(watches, observedAt) {
+      clearTimeout(priceTimer);
+      const rows = document.createDocumentFragment();
+      const prices = [];
+      const localTime = Date.now();
+      const serverTime = Date.parse(observedAt);
+      const focusKey = document.activeElement?.closest(".watch-row")?.dataset.watchId;
+      let focus;
+      for (const watch of watches) {
+        const row = document.createElement("li");
+        const title = document.createElement("h3");
+        row.className = "watch-row";
+        row.dataset.watchId = watch.id;
+        title.textContent = watch.title;
+        row.append(title, paragraph([watch.kind === "need" ? "Потреба" : "Товар",
+          ...watch.sources.map(source => sources[source])].filter(Boolean).join(" · ")));
+        const unavailable = paragraph("Немає актуальної ціни у вибраних магазинах.");
+        const expiry = watch.offer == null ? 0 : localTime + liveUntil(watch.offer) - serverTime;
+        if (expiry > Date.now()) {
+          const price = document.createElement("div");
+          if (watch.kind === "need") price.append(paragraph(`Відповідник: ${watch.offer.title}`));
+          price.append(...summary(watch.offer));
+          row.append(price);
+          unavailable.hidden = true;
+          prices.push({ price, expiry, unavailable });
+        }
+        row.append(unavailable);
+
+        if (watch.alternatives.length) {
+          const alternatives = document.createElement("ul");
+          alternatives.className = "watch-alternatives";
+          alternatives.setAttribute("aria-label", "Відповідники");
+          for (const alternative of watch.alternatives) {
+            const item = document.createElement("li");
+            const reject = button("Відхилити відповідник");
+            reject.setAttribute("aria-label", `Відхилити відповідник: ${alternative.title}`);
+            reject.addEventListener("click", () => void mutate(reject, "POST", `/${watch.id}/reject`,
+              { product_key: alternative.product_key }, "Відповідник відхилено."));
+            item.append(paragraph(alternative.title), reject);
+            alternatives.append(item);
+          }
+          row.append(alternatives);
+        }
+
+        const remove = button("Припинити стеження");
+        remove.className = "watch-remove";
+        remove.addEventListener("click", () => {
+          if (pending) return;
+          cancelRead();
+          dismissal = watch.id;
+          dialogTitle.textContent = `Припинити стеження: ${watch.title}?`;
+          dialogStatus.textContent = "";
+          dialog.showModal();
+        });
+        row.append(remove);
+        if (focusKey === String(watch.id)) focus = remove;
+        rows.append(row);
+      }
+      list.replaceChildren(rows);
+      if (focusKey != null) (focus ?? heading).focus({ preventScroll: true });
+
+      prices.sort((left, right) => right.expiry - left.expiry);
+      function expire() {
+        const now = Date.now();
+        while (prices.length && prices.at(-1).expiry <= now) {
+          const { price, unavailable } = prices.pop();
+          price.remove();
+          unavailable.hidden = false;
+        }
+        if (prices.length) priceTimer = setTimeout(expire, Math.max(0, prices.at(-1).expiry - now));
+      }
+      expire();
+    }
+
+    async function load(message = "") {
+      active = true;
+      if (reading || pending || dialog.open) return;
+      const request = new AbortController();
+      reading = request;
+      list.setAttribute("aria-busy", "true");
+      status.textContent = message || "Завантажуємо стеження…";
+      try {
+        if (productWatchWrites.size) await Promise.allSettled(productWatchWrites);
+        if (request.signal.aborted) return;
+        const result = await watchRequest("GET", "", undefined, request.signal);
+        if (request.signal.aborted) return;
+        setEnabled(true);
+        if (document.activeElement === retry) heading.focus();
+        retry.hidden = true;
+        render(result.watches, result.observed_at);
+        status.textContent = [message,
+          result.watches.length ? "" : "Активного стеження ще немає."].filter(Boolean).join(" ");
+      } catch (error) {
+        if (request.signal.aborted) return;
+        if (error.cause === 403) disable();
+        else {
+          status.textContent = [message, "Не вдалося завантажити стеження."].filter(Boolean).join(" ");
+          retry.hidden = false;
+        }
+      } finally {
+        if (reading === request) cancelRead();
+      }
+    }
+
+    async function mutate(control, method, path, payload, message) {
+      if (pending) return;
+      cancelRead();
+      const messageTarget = dialog.open ? dialogStatus : status;
+      messageTarget.textContent = "Зберігаємо зміну стеження…";
+      control.setAttribute("aria-disabled", "true");
+      pending = watchRequest(method, path, payload);
+      let failure;
+      try {
+        await pending;
+        if (control === add && query.value.trim() === payload.query) query.value = "";
+      } catch (error) {
+        failure = error;
+      } finally {
+        pending = undefined;
+        control.removeAttribute("aria-disabled");
+      }
+      if (!active) return;
+      if (failure?.cause === 403) disable();
+      else if (failure) {
+        messageTarget.textContent = failure.cause === 400 ? "Перевірте введені дані."
+          : failure.cause === 404 ? "Цього стеження або відповідника вже немає."
+            : "Не вдалося зберегти зміну стеження. Спробуйте ще раз.";
+        if (!list.childElementCount || failure.cause === 404) retry.hidden = false;
+      } else {
+        if (dialog.open) dialog.close();
+        await load(message);
+      }
+    }
+
+    cancel.addEventListener("click", () => {
+      if (!pending) dialog.close();
+    });
+    dialog.addEventListener("cancel", event => {
+      if (pending) event.preventDefault();
+    });
+    confirm.addEventListener("click", () => void mutate(confirm, "DELETE", `/${dismissal}`, {}, "Стеження припинено."));
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const text = query.value.trim();
+      if (text) void mutate(add, "POST", "", { kind: "need", query: text }, "Стеження за потребою додано.");
+      else status.textContent = "Введіть назву потреби.";
+    });
+    retry.addEventListener("click", () => void load("Оновлюємо список."));
+    return {
+      load,
+      leave() {
+        active = false;
+        if (dialog.open) dialog.close();
+        cancelRead();
+        clearTimeout(priceTimer);
         list.replaceChildren();
         retry.hidden = true;
         status.textContent = "";
@@ -675,6 +918,8 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
     releaseDetails = undefined;
     releaseBookmark?.();
     releaseBookmark = undefined;
+    releaseWatch?.();
+    releaseWatch = undefined;
     activeDetail = id;
     displayedDetail = row;
     detail.hidden = id == null;
@@ -691,6 +936,9 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
       const bookmark = bookmarkControl(row.offer.product_key);
       detailContent.append(bookmark.group);
       releaseBookmark = bookmark.release;
+      const watch = watchProductControl(row.offer.product_key);
+      detailContent.append(watch.group);
+      releaseWatch = watch.release;
       const evidence = proof(row.offer);
       if (evidence) detailContent.append(evidence);
       detailContent.append(detailActions(row.offer));
@@ -1142,7 +1390,7 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
   byId("product-back").addEventListener("click", closeDetail);
 
   return {
-    select, focusTarget, load, bookmarks: createBookmarksView(),
+    select, focusTarget, load, bookmarks: createBookmarksView(), watches: createWatchesView(),
     leave() {
       cancelSearch();
       request?.abort();

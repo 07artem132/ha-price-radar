@@ -52,7 +52,7 @@
     }
     #panel-nav button { min-width: 0; border-color: transparent; font-weight: 650; }
     main { min-width: 0; padding: 1.25rem clamp(.75rem, 3vw, 2rem) calc(5rem + env(safe-area-inset-bottom)); }
-    main > section > h2 { margin: 0 0 .4rem; font-size: clamp(1.55rem, 4vw, 2.2rem); }
+    main > section > h2, #saved-section h2 { margin: 0 0 .4rem; font-size: clamp(1.55rem, 4vw, 2.2rem); }
     li { margin: .75rem 0; }
     .product-coverage { margin: 0 0 1.25rem; color: var(--muted); }
     #product-search { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; margin-block: 0 .85rem; }
@@ -138,15 +138,28 @@
       background: var(--selection); border-color: var(--green); color: var(--green);
     }
     #bookmark-button[aria-disabled="true"], .bookmark-remove[aria-disabled="true"] { cursor: default; }
-    #bookmarks-list {
+    #saved-nav, #watch-need-form, .watch-actions {
+      display: flex; flex-wrap: wrap; align-items: center; gap: .5rem;
+    }
+    #saved-nav { margin-block-end: .75rem; }
+    #saved-nav [aria-current="page"] { background: var(--selection); border-color: var(--green); }
+    #watch-query { min-width: 0; min-height: 44px; max-width: 100%; font: inherit; }
+    #watch-confirm {
+      max-width: min(28rem, calc(100% - 1.5rem)); padding: 1rem; overflow-wrap: anywhere;
+      border: 1px solid var(--line); border-radius: .9rem; color: var(--ink); background: var(--surface);
+    }
+    #watch-confirm h3 { margin: 0; }
+    #bookmarks-list, #watches-list {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
       gap: .75rem; list-style: none; padding: 0;
     }
-    .bookmark-row {
+    .bookmark-row, .watch-row {
       min-width: 0; margin: 0; padding: .9rem; overflow-wrap: anywhere;
       background: var(--surface); border: 1px solid var(--line); border-radius: .9rem;
     }
-    .bookmark-row h3 { margin: 0; font-size: 1rem; }
+    .bookmark-row h3, .watch-row h3 { margin: 0; font-size: 1rem; }
+    .watch-alternatives { padding-inline-start: 1.25rem; }
+    .watch-alternatives li { margin-block-end: .5rem; }
     .bookmark-offers { list-style: none; padding: 0; }
     .bookmark-remove { margin-block-start: .5rem; }
     @media (max-width: 900px) {
@@ -275,12 +288,39 @@
         </aside>
       </div>
     </section>
-    <section id="saved-section" aria-labelledby="saved-heading" hidden>
-      <h2 id="saved-heading" tabindex="-1">Обране</h2>
-      <p class="product-coverage">Ручні закладки товарів. Не вмикають стеження.</p>
-      <p id="bookmarks-status" role="status"></p>
-      <button id="bookmarks-retry" type="button" hidden>Спробувати ще раз</button>
-      <ul id="bookmarks-list" role="list" aria-label="Товари в обраному"></ul>
+    <section id="saved-section" aria-label="Збережене" hidden>
+      <nav id="saved-nav" aria-label="Перегляди збереженого">
+        <button id="show-bookmarks" type="button" aria-controls="bookmarks-view" aria-current="page">Обране</button>
+        <button id="show-watches" type="button" aria-controls="watches-view">Стеження</button>
+      </nav>
+      <div id="bookmarks-view">
+        <h2 id="saved-heading" tabindex="-1">Обране</h2>
+        <p class="product-coverage">Ручні закладки товарів. Не вмикають стеження.</p>
+        <p id="bookmarks-status" role="status"></p>
+        <button id="bookmarks-retry" type="button" hidden>Спробувати ще раз</button>
+        <ul id="bookmarks-list" role="list" aria-label="Товари в обраному"></ul>
+      </div>
+      <div id="watches-view" hidden>
+        <h2 id="watches-heading" tabindex="-1">Стеження</h2>
+        <p class="product-coverage">Спільне з Home Assistant. Додавання не запускає пошук і не оновлює ціни одразу.</p>
+        <form id="watch-need-form" autocomplete="off">
+          <label for="watch-query">Потреба для стеження</label>
+          <input id="watch-query" type="text" maxlength="150" required>
+          <button id="watch-add-need" type="submit">Стежити за потребою</button>
+        </form>
+        <p id="watch-status" role="status"></p>
+        <button id="watches-retry" type="button" hidden>Спробувати ще раз</button>
+        <ul id="watches-list" role="list" aria-label="Активне стеження"></ul>
+        <dialog id="watch-confirm" aria-labelledby="watch-confirm-title">
+          <h3 id="watch-confirm-title"></h3>
+          <p>Стеження зникне з панелі й Home Assistant. Закладки, чеки та список HA не зміняться.</p>
+          <p id="watch-confirm-status" role="status"></p>
+          <div class="watch-actions">
+            <button id="watch-confirm-cancel" type="button" autofocus>Скасувати</button>
+            <button id="watch-confirm-remove" type="button">Підтвердити видалення</button>
+          </div>
+        </dialog>
+      </div>
     </section>
     <section id="target-section" aria-labelledby="target-title" hidden>
       <h2 id="target-title" tabindex="-1">Цілі ціни</h2>
