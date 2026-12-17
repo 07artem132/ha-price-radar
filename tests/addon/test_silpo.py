@@ -63,6 +63,10 @@ async def test_branch_search_normalizes_weights_and_conditional_prices(silpo, cl
     assert (packed.product_key, packed.store_id, packed.price_scope) == ("silpo:834189", LOCAL, "store")
     assert (packed.price, packed.old_price) == (Decimal("214.00"), None)
     assert packed.conditional_offer == "від 2 шт — 139.00 ₴"
+    term, = packed.public_quantity.terms
+    assert (term.kind, term.unit, term.threshold) == ("threshold", "piece", 2)
+    assert (term.until - packed.seen_at).total_seconds() == 86400
+    assert bulk.public_quantity is None
     assert (packed.size_value, packed.size_unit, packed.unit_price) == (100, "g", Decimal("2140.00"))
     assert (packed.sale_kind, packed.pack_count) == ("packaged", None)
     assert (bulk.sale_kind, bulk.pack_count) == ("weighted", None)

@@ -8,6 +8,7 @@ from typing import Literal, Protocol
 
 from ..normalize import SaleKind
 from ..personal_offers import PersonalOffer
+from ..quantity_offers import PublicQuantityOffer
 
 Coordinates = tuple[float, float]
 Stock = Literal["in_stock", "running_out", "out_of_stock", "unknown"]
@@ -73,6 +74,7 @@ class Offer:
     explicit_package: bool = False
     explicit_pack_count: int | None = None
     regular_price: bool = False
+    public_quantity: PublicQuantityOffer | None = None
 
     @property
     def product_key(self) -> str:

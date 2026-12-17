@@ -1,10 +1,15 @@
 """Єдиний HTTP-клієнт інтеграції для add-on'а."""
 
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.util import dt as dt_util
 from yarl import URL
 
 from .settings import RECIPE_POLICY_FIELDS
@@ -20,6 +25,49 @@ class AddonResponseError(AddonError):
     def __init__(self, status: int) -> None:
         super().__init__(f"HTTP {status}")
         self.status = status
+
+
+PRICE_TARGET_LIFETIME = timedelta(hours=24)
+_TARGET_MONEY = re.compile(r"[0-9]+\.[0-9]{2}")
+
+
+@dataclass(frozen=True, slots=True)
+class PriceTargetCandidate:
+    key: str
+    name: str
+    kind: str
+    amount_uah: str
+    threshold_uah: str
+    unit: str
+    crossed_at: datetime
+    valid_until: datetime
+    link: str
+
+    @classmethod
+    def from_payload(cls, row: Any) -> "PriceTargetCandidate":
+        if not isinstance(row, dict):
+            raise AddonError("invalid_price_targets")
+        fields = ("key", "target_id", "name", "kind", "amount_uah", "threshold_uah", "unit",
+                  "crossed_at", "valid_until", "link")
+        if any(not isinstance(row.get(field), str) for field in fields):
+            raise AddonError("invalid_price_targets")
+        key, target_id, name, kind, amount, threshold, unit, crossed, until, link = (row[f] for f in fields)
+        try:
+            canonical_id = str(UUID(target_id))
+            crossed_at = dt_util.parse_datetime(crossed)
+            valid_until = dt_util.parse_datetime(until)
+        except ValueError as error:
+            raise AddonError("invalid_price_targets") from error
+        if (canonical_id != target_id or not re.fullmatch(re.escape(target_id) + r":\d+:\d+", key)
+                or not name.strip() or len(name) > 100 or not _TARGET_MONEY.fullmatch(amount)
+                or not _TARGET_MONEY.fullmatch(threshold)
+                or not (kind == "unit" and unit in {"kg", "l", "pcs"} or kind == "list" and unit == "list")
+                or crossed_at is None or crossed_at.tzinfo is None
+                or valid_until is None or valid_until.tzinfo is None
+                or not timedelta(0) < valid_until - crossed_at <= PRICE_TARGET_LIFETIME
+                or link != f"?tab=targets&target={target_id}"):
+            raise AddonError("invalid_price_targets")
+        return cls(key, name, kind, amount, threshold, unit, crossed_at, valid_until, link)
 
 
 class AddonClient:
@@ -62,6 +110,13 @@ class AddonClient:
                 or not isinstance(health.get("database"), str)):
             raise AddonError("invalid_health")
         return health
+
+    async def async_price_target_candidates(self) -> list[PriceTargetCandidate]:
+        data = await self._request("GET", "/api/price-targets", params={"projection": "candidates"})
+        if (not isinstance(data, dict) or type(data.get("enabled")) is not bool
+                or not isinstance(data.get("candidates"), list)):
+            raise AddonError("invalid_price_targets")
+        return [PriceTargetCandidate.from_payload(row) for row in data["candidates"]] if data["enabled"] else []
 
     async def async_chains(self) -> list[dict]:
         return await self._request("GET", "/api/chains")

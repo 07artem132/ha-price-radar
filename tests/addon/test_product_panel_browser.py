@@ -3,9 +3,11 @@ import os
 from base64 import b64decode
 from collections import Counter
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
+from uuid import uuid4
 
 import pytest
 from aiohttp import ClientSession, WSMsgType, web
@@ -15,6 +17,8 @@ from price_radar.app.browser import AbHost, BrowserCallError
 from price_radar.app.http import HttpResponse
 from price_radar.app.matching import SEARCH_LIMIT
 from price_radar.app.panel import create_panel
+from price_radar.app.planning import PlanCriteria, PlanInputs, plan
+from price_radar.app.quantity_offers import PublicQuantityOffer, QuantityTerm
 from price_radar.app.recipe_search import SHUBA, RecipeSearchSettings
 from price_radar.app.server import (
     ACCOUNTS, DATABASE, DISCOVERY, IMAGES, LOGIN_MANAGER, MATCHING, RECIPE_POLICIES, RECIPE_SEARCH, SCHEDULER,
@@ -22,6 +26,8 @@ from price_radar.app.server import (
 
 import test_silpo as silpo
 from test_media import IMAGE, png
+from test_plan_api import set_quantity_explanations
+from test_planning import _offer, _position, _store
 from test_price_collection import METRO, Catalogue, request, wait_for_scan
 from test_providers import ROOT, replay_json
 from test_recipe_search import NOT_FOUND, QUERY, RESULTS, ROBOTS, SEARCH
@@ -343,6 +349,64 @@ async def open_products(page, ingress, count):
     await page.call("goto", url=str(ingress.url))
     await page.shown("#product-section")
     await page.until(f"document.querySelectorAll('#product-list li').length === {count}")
+
+
+async def test_saved_plan_keyboard_explanation_and_live_switch(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        now = clock.now()
+        store = _store("silpo")
+        offer = _offer(store, "20", qty=10, public_quantity=PublicQuantityOffer(
+            "Купуєте дві одиниці, третя така сама безплатно",
+            (QuantityTerm("two_plus_one", "piece", now + timedelta(hours=1)),),
+        ))
+        offer = replace(offer, offer=replace(offer.offer, seen_at=now))
+        payload = plan(PlanInputs(now, (_position(offer, amount="5"),), (store,)), PlanCriteria())
+        pid = uuid4()
+        await api.app[DATABASE].save_plan(pid, {**payload, "plan_id": str(pid)}, now)
+        await set_quantity_explanations(api, True)
+        calls = list(catalog.transport.requests)
+
+        await open_products(page, ingress, 0)
+        await page.until("document.querySelector('#product-status').textContent.length > 0")
+        await page.click("#show-more")
+        await page.shown("#show-plans")
+        await page.click("#show-plans")
+        await page.shown("#plan-id")
+        assert await page.js("() => document.documentElement.scrollWidth === innerWidth")
+        await page.click("#plan-id")
+        await page.call("input", events=[{"type": "text", "text": str(pid)}])
+        await page.key("Enter")
+        await page.focused("#plan-result h3")
+        await page.key("Tab")
+        await page.focused(".plan-conditions summary")
+        await page.key("Enter")
+        await page.until("document.querySelector('.plan-conditions[open]')?.innerText.includes('Повних комплектів: 1; поза ними: 2')")
+        total = await page.js("() => document.querySelector('#plan-result h3').textContent")
+        path = f"/api/plans/{pid}"
+        assert (path, 200, "no-store") in ingress.responses
+        async with ClientSession() as session:
+            response = await session.get(ingress.upstream.make_url(path), headers={
+                "X-Ingress-Path": PREFIX, "Sec-Fetch-Site": "cross-site",
+            })
+            assert response.status == 403
+
+        before = ingress.responses.count((path, 200, "no-store"))
+        await set_quantity_explanations(api, False)
+        async with asyncio.timeout(8):
+            while ingress.responses.count((path, 200, "no-store")) == before:
+                await asyncio.sleep(0.02)
+        await page.until("!document.querySelector('.plan-conditions')")
+        assert await page.js("() => document.querySelector('#plan-result h3').textContent") == total
+
+        await page.click("#plan-id")
+        unknown = uuid4()
+        await page.js("() => document.querySelector('#plan-id').select()")
+        await page.call("input", events=[{"type": "text", "text": str(unknown)}])
+        await page.key("Enter")
+        await page.until("document.querySelector('#plan-status').textContent.includes('План не знайдено')")
+        assert (f"/api/plans/{unknown}", 404, "no-store") in ingress.responses
+        assert catalog.transport.requests == calls
 
 
 @pytest.mark.parametrize("width", [320, 1280])

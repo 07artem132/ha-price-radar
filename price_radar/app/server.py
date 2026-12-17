@@ -9,7 +9,7 @@ from contextlib import AsyncExitStack, suppress
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
 
@@ -37,6 +37,7 @@ from .panel import PANEL_PORT, create_panel
 from .payloads import evaluation_payload, json_fields, offer_payload, personalize_payload
 from .package_history import public_package
 from .plan_inputs import prepare_plan_inputs
+from .plan_view import apply_plan_visibility, read_plan
 from .planning import PlanCriteria, PlanItem, plan
 from .price_targets import PriceTargetsApi
 from .providers import create_registry
@@ -590,18 +591,16 @@ async def _create_plan(request: web.Request) -> web.Response:
     payload["plan_id"] = str(plan_id)
     original = [{"label": item.query or item.product_key, "product_key": item.product_key,
                  "unit": item.unit, "amount": format(item.amount, "f")} for item in items]
-    await database.save_plan(plan_id, {**payload, "_target_inputs": original}, clock.now())
+    now = clock.now()
+    await database.save_plan(plan_id, {**payload, "_target_inputs": original}, now)
+    apply_plan_visibility(payload, discovery.policy, state, now)
     await request.app[CART].add_plan_states(payload)
     return web.json_response(payload)
 
 
 async def _saved_plan(request: web.Request) -> web.Response:
-    try:
-        plan_id = UUID(request.match_info["plan_id"])
-    except ValueError:
-        payload = None
-    else:
-        payload = await request.app[DATABASE].saved_plan(plan_id, request.app[CLOCK].now())
+    payload = await read_plan(request.app[DATABASE], request.app[DISCOVERY].policy,
+                              request.match_info["plan_id"], request.app[CLOCK].now())
     if payload is None:
         return web.json_response({"error": "План не знайдено або він застарів"}, status=404)
     await request.app[CART].add_plan_states(payload)
