@@ -157,7 +157,11 @@ class PriceTargetsApi:
         self._database = database
 
     async def get(self, request: web.Request) -> web.Response:
-        return _reply(await self._database.price_targets())
+        if not request.query:
+            return _reply(await self._database.price_targets())
+        if list(request.query.items()) != [("projection", "candidates")]:
+            return _reply({"error": "invalid_projection"}, 400)
+        return _reply(await self._database.price_targets(candidates=True))
 
     async def mutate(self, request: web.Request) -> web.Response:
         method = request.method
