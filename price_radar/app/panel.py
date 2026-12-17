@@ -147,6 +147,9 @@ def create_panel(
     async def products_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "products.js")
 
+    async def priorities_javascript(_: web.Request) -> web.FileResponse:
+        return web.FileResponse(_UI / "product-priorities.js")
+
     async def cart_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "cart.js")
 
@@ -891,6 +894,7 @@ def create_panel(
         web.get("/panel.js", javascript),
         web.get("/packages.js", package_javascript),
         web.get("/products.js", products_javascript),
+        web.get("/product-priorities.js", priorities_javascript),
         web.get("/cart.js", cart_javascript),
         web.get("/targets.js", targets_javascript),
         web.get("/plans.js", plans_javascript),

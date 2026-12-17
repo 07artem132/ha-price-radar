@@ -20,7 +20,7 @@ from price_radar.app.listex import Listex
 from price_radar.app.matching import SEARCH_LIMIT
 from price_radar.app.panel import create_panel
 from price_radar.app.planning import PlanCriteria, PlanInputs, plan
-from price_radar.app.providers.base import Offer
+from price_radar.app.providers.base import Offer, ReviewAggregate
 from price_radar.app.quantity_offers import PublicQuantityOffer, QuantityTerm
 from price_radar.app.recipe_search import SHUBA, RecipeSearchSettings
 from price_radar.app.server import (
@@ -89,7 +89,7 @@ class Ingress:
         path = request.match_info["path"]
         self.requests.append((request.method, f"/{path}"))
         url = self.upstream.make_url(f"/{path}").with_query(request.query)
-        headers = {"X-Ingress-Path": PREFIX}
+        headers = {"X-Ingress-Path": f"/api/hassio_ingress/{request.match_info['panel']}"}
         for name in ("Content-Type", "Sec-Fetch-Site", "Origin"):
             if name in request.headers:
                 headers[name] = request.headers[name]
@@ -147,7 +147,7 @@ class Ingress:
     async def serve(self, panel):
         proxy = web.Application()
         proxy.router.add_get(SETTINGS, self.forward)
-        proxy.router.add_route("*", PREFIX + "/{path:.*}", self.forward)
+        proxy.router.add_route("*", r"/api/hassio_ingress/{panel:panel-test(?:-other)?}/{path:.*}", self.forward)
         async with TestServer(panel) as self.upstream, ClientSession() as self.session, TestServer(proxy) as server:
             self.url = server.make_url(PREFIX + "/")
             try:
@@ -783,7 +783,11 @@ async def test_local_failure_retries_to_distinct_empty_coverage(open_panel, post
             assert not catalog.transport.requests
             await drive(clock, catalog.settings(api, store_overrides={"metro": METRO}))
             await page.call("nav", go="reload")
-            await page.until("document.querySelector('#product-section')?.innerText.includes('Не повний каталог') && /немає.*актуаль|свіж|відомих/i.test(document.querySelector('#product-section [role=status]')?.innerText)")
+            await page.until(
+                "document.querySelector('#product-section')?.innerText.includes('Не повний каталог') && "
+                "/немає.*актуаль|свіж|відомих/i.test(document.querySelector('#product-status[role=status]')?.innerText)",
+                timeout=8,
+            )
             assert not await page.js(f"() => document.querySelector('#product-section a[href=\"{SETTINGS}\"]')?.getClientRects().length")
 
 
@@ -1100,6 +1104,105 @@ async def test_brand_cards_keep_each_store_price_and_fetch_visible_photo_on_requ
             const text = document.querySelector('#product-list').innerText;
             return text.includes('43,00') && !text.includes('49,00') && !text.includes('Долина');
         }""")
+
+
+async def test_product_priorities_rank_known_variants_and_restore_local_choices(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        stores = await select_search_stores(api, clock, catalog, ["metro"])
+        for i, (brand, price, mean, count) in enumerate((
+            ("Долина", 60, "5", 1), ("Левада", 70, "4.7", 300), ("Ферма", 50, None, None),
+        )):
+            now = clock.now() - timedelta(seconds=i)
+            offer = local_offer(stores["metro"], brand.lower(), f"Молоко пастеризоване {brand} 2,5%", now, price=price)
+            await api.app[DATABASE].record_observation(replace(
+                offer, brand=brand, size_value=Decimal(900), size_unit="g",
+                unit_price=Decimal(price) / Decimal("0.9"), unit_price_unit="kg",
+                review=ReviewAggregate(Decimal(mean), count) if mean is not None else None,
+            ), now)
+
+        titles = """[...document.querySelectorAll('.product-variant h3 button')].map(b => b.textContent)"""
+
+        async def order(*brands, timeout=3):
+            await page.until(f"JSON.stringify({titles}) === JSON.stringify({list(brands)!r})", timeout=timeout)
+
+        await page.call("goto", url=str(ingress.url))
+        await order("Долина", "Левада", "Ферма", timeout=8)
+
+        async def weight(criterion, value):
+            selector = f"#priority-{criterion}"
+            await page.shown(selector)
+            await page.js("""(selector, value) => {
+                const input = document.querySelector(selector);
+                input.valueAsNumber = value;
+                input.dispatchEvent(new Event('input', {bubbles: true}));
+            }""", selector, value)
+
+        await page.click("#product-priorities summary")
+        await page.choose("#product-order", "priorities", "Порядок товарів")
+        await order("Ферма", "Долина", "Левада")
+        await page.until("document.querySelector('.product-variant').innerText.includes('Ціна:')")
+        await page.until("document.querySelector('.product-family').innerText.includes('Поза спільним розрахунком')")
+        await weight("price", 0)
+        await order("Левада", "Долина", "Ферма")
+        await page.until("document.querySelector('.product-family').innerText.includes('Немає публічної оцінки')")
+        await page.until("document.querySelector('.product-variant').innerText.includes('300')")
+
+        async def record(brand, experience, composition, note):
+            await page.click(".product-variant h3 button", brand)
+            await page.click("#product-personal summary")
+            await page.choose("#product-experience", experience, "Власний досвід")
+            await page.choose("#product-composition", composition, "Оцінка складу з етикетки")
+            await page.click("#product-ingredients")
+            await page.call("input", events=[{"type": "text", "text": note}])
+            await page.click("#product-save-personal")
+            await page.until("document.getElementById('product-personal-status').textContent.includes('Збережено')")
+            await page.click("#product-back")
+
+        await record("Долина", "5", "1", "молоко, закваска")
+        await record("Левада", "1", "5", "молоко")
+        await weight("public", 0)
+        await weight("composition", 0)
+        await order("Долина", "Левада", "Ферма")
+        await page.until("document.querySelector('.product-variant').innerText.includes('Власний досвід: 5/5')")
+        await weight("experience", 0)
+        await weight("composition", 1)
+        await order("Левада", "Долина", "Ферма")
+        await page.until("document.querySelector('.product-variant').innerText.includes('Моя оцінка складу з етикетки: 5/5')")
+        if os.environ.get("PRICE_RADAR_PANEL_SCREENSHOTS"):
+            await page.capture("controls", 320, 720, slice_="priorities")
+            await page.js("() => document.querySelector('.product-family').scrollIntoView()")
+            await page.capture("ranking", 320, 720, slice_="priorities")
+        assert await page.js("() => document.documentElement.scrollWidth === innerWidth")
+        assert all(method == "GET" for method, _ in ingress.requests)
+        await page.choose("#product-order", "default", "Порядок товарів")
+        await order("Долина", "Левада", "Ферма")
+        await page.choose("#product-order", "priorities", "Порядок товарів")
+        await order("Левада", "Долина", "Ферма")
+
+        await page.call("goto", url=str(ingress.url))
+        await page.until("document.getElementById('product-priorities')?.open === false")
+        await order("Левада", "Долина", "Ферма")
+        await page.click(".product-variant h3 button", "Долина")
+        await page.click("#product-personal summary")
+        assert await page.js("() => document.getElementById('product-ingredients').value") == "молоко, закваска"
+        await page.choose("#product-composition", "", "Оцінка складу з етикетки")
+        await page.click("#product-save-personal")
+        await page.until("document.getElementById('product-personal-status').textContent.includes('Збережено')")
+        await page.click("#product-back")
+        await order("Долина", "Левада", "Ферма")
+        await page.click("#product-priorities summary")
+        await weight("composition", 0)
+        await page.until("document.querySelector('#product-priority-status').textContent.includes('Усі ваги')")
+
+        other = ingress.url.with_path(PREFIX + "-other/")
+        await page.call("goto", url=str(other))
+        await page.until("document.baseURI.includes('/panel-test-other/')")
+        await page.shown(".product-variant")
+        assert await page.js("() => document.getElementById('product-order').value") == "default"
+        await page.click(".product-variant h3 button", "Долина")
+        await page.click("#product-personal summary")
+        assert await page.js("() => document.getElementById('product-ingredients').value") == ""
 
 
 async def test_listex_rating_only_after_click_and_only_for_that_pack(open_panel, postgres_dsn, clock):
