@@ -37,6 +37,7 @@ from .panel import PANEL_PORT, create_panel
 from .payloads import evaluation_payload, json_fields, offer_payload, personalize_payload
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria, PlanItem, plan
+from .price_targets import PriceTargetsApi
 from .providers import create_registry
 from .providers.base import ProviderError, Stock, Store
 from .purchases import Habit, purchase_stats
@@ -689,6 +690,7 @@ def create_app(
     database = app[DATABASE] = Database(database_url, clock, schema=schema, migrations=migrations)
     accounts = app[ACCOUNTS] = AccountStore(database, Vault(data_dir / "accounts.key"), clock, data_dir)
     cart = app[CART] = CartApi(database, accounts, clock)
+    price_targets = PriceTargetsApi(database)
     app[RENDERS] = RenderCache(data_dir / "cards", database, clock)
 
     def live_recipe_settings() -> RecipeSearchSettings:
@@ -812,6 +814,10 @@ def create_app(
         web.get("/api/receipts", _list_receipts),
         web.post("/api/receipts", _import_receipt),
         web.delete("/api/watchlist/{id}", _delete_watch),
+        web.get("/api/price-targets", price_targets.get),
+        web.post("/api/price-targets", price_targets.mutate),
+        web.put("/api/price-targets/{id}", price_targets.mutate),
+        web.delete("/api/price-targets/{id}", price_targets.mutate),
         web.get("/api/history", _history),
         web.get("/api/image/{product_key}", _image),
         web.get("/api/chart/{product_key}.png", _chart),

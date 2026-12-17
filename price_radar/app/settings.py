@@ -175,6 +175,16 @@ DISCOVERY_FIELDS = (
 )
 
 
+def _price_targets_enabled(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("invalid_price_targets_enabled")
+    return value
+
+
+PRICE_TARGETS_ENABLED = PolicyField("price_targets_enabled", "price_targets", _price_targets_enabled, False,
+                                    "immediate", public=True, resettable=True)
+
+
 class PolicyRegistry:
     """Приймає поля від можливостей при створенні застосунку; власник — add-on."""
 
@@ -182,7 +192,7 @@ class PolicyRegistry:
                  fields: Sequence[PolicyField] = (SCAN_TIMES, MIN_REAL_DISCOUNT, PROMOTION_EVIDENCE,
                                                   NEED_MATCH_INTERVAL_DAYS,
                                                   NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, *DISCOVERY_FIELDS,
-                                                  *RETENTION_FIELDS), *,
+                                                  PRICE_TARGETS_ENABLED, *RETENTION_FIELDS), *,
                  extra_fields: Sequence[PolicyField] = ()) -> None:
         self.chains = chains
         self.addon_values = addon_values
