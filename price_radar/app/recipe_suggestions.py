@@ -22,7 +22,7 @@ from .normalize import gtin13
 from .planning import PlanStore, pickup_rate
 from .providers.base import Offer, Store
 from .providers.eva import EvaProvider
-from .recipe_calculator import _criteria, _recipe_revision
+from .recipe_calculator import _criteria, recipe_revision
 from .recipe_costing import DishPortions, cents, costing_payload, shared_inputs
 from .recipe_inputs import PRICE_AGE, RecipeCandidate, RecipeInputs, RecipeStoreInput
 from .recipe_library import RecipeLibraryError
@@ -143,7 +143,7 @@ def _solve(recipes: list[dict], servings: int, policy: RecipePolicy, pantry, cri
                             for store in stores
                             for fee, free_from in (pickup_rate(rates[store.store.chain, store.store.store_id]),))
         snapshot = RecipeInputs(now, rows, dish_stores, "complete", None, None, (), (), (), ())
-        groups, _, grouped, inputs, _ = shared_inputs(
+        groups, _, priced_snapshot, inputs, _ = shared_inputs(
             (recipe,), portions, (), (), policy, pantry, snapshot, criteria.max_stores)
         result = optimize_recipes(
             *inputs, criterion=policy.criterion, pantry_enabled=policy.pantry_enabled,
@@ -173,7 +173,7 @@ def _solve(recipes: list[dict], servings: int, policy: RecipePolicy, pantry, cri
                                     for verdict in sorted(verdicts))
         if not deal_groups:
             continue
-        view = costing_payload(groups, portions, grouped, result, chain=None, round_packages=policy.round_packages)
+        view = costing_payload(groups, portions, priced_snapshot, result, chain=None, round_packages=policy.round_packages)
         if not view["checkout_complete"] or not view["used_complete"]:
             continue
         checkout, used = view["checkout_cents"], view["used_cents"]
@@ -271,9 +271,9 @@ class RecipeSuggestions:
             if site:
                 stores.append(PlanStore(store, distances[store], site))
 
-        recipe_revision = _recipe_revision(recipes)
+        library_revision = recipe_revision(recipes)
         pantry_revision = pantry.revision if pantry is not None else None
-        stamp = (generation, servings, recipe_revision, tuple(distances.items()), criteria, revision, pantry_revision,
+        stamp = (generation, servings, library_revision, tuple(distances.items()), criteria, revision, pantry_revision,
                  deals, pickup, seasonal, tuple((key, row.price, row.valid_until) for key, row in candidates.items()))
         cache = self._cache
         if cache is not None and cache[0] is policy and cache[1] == stamp and now < cache[2].expires_at:
@@ -296,7 +296,7 @@ class RecipeSuggestions:
                 or ids != tuple(row["id"] for row in await library.list())):
             return _Ranked(reason=_CHANGED)
         try:
-            if recipe_revision != _recipe_revision(await library.get_many(ids)):
+            if library_revision != recipe_revision(await library.get_many(ids)):
                 return _Ranked(reason=_CHANGED)
         except RecipeLibraryError as error:
             if error.status == 404:
