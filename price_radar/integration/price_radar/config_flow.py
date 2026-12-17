@@ -27,6 +27,7 @@ from .settings import (
     ADDON_FIELDS, CHAINS, LOCAL_FIELDS, RECIPE_CRITERIA, RECIPE_INTEGER_LIMITS, RECIPE_POLICY_FIELDS,
     RETENTION_LIMITS as _RETENTION_LIMITS, chain_rows, effective_rows, local_settings, pending_days,
 )
+from .todo_writer import TODO_KINDS, todo_target
 
 
 def _todo_selection(key: str, value: str | None) -> vol.Optional:
@@ -834,7 +835,10 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         schema = vol.Schema({_todo_selection(key, options.get(key)): selector.EntitySelector(
             selector.EntitySelectorConfig(domain=TODO_DOMAIN),
         ) for key in fields})
-        return self.async_show_form(step_id="local_lists", data_schema=schema)
+        strings = await translation.async_get_translations(self.hass, self.hass.config.language, "options", [DOMAIN])
+        statuses = {kind: strings[f"component.{DOMAIN}.options.error.todo_{todo_target(self.hass, options, kind).status}"]
+                    for kind in TODO_KINDS}
+        return self.async_show_form(step_id="local_lists", data_schema=schema, description_placeholders=statuses)
 
     async def async_step_poll_interval(self, user_input=None):
         errors = {}

@@ -1,7 +1,17 @@
 {
   "title": "Ціновий радар",
+  "config": {"step": {"settings": {"data_description": {
+    "todo_entity": "Для запису з рецептів виберіть доступний Local to-do з підтримкою описів. Порожнє поле вимикає синхронізацію.",
+    "pickup_todo_entity": "Для самовивозу виберіть доступний Local to-do з підтримкою описів. Порожнє поле вимикає запис самовивозу."
+  }}}},
   "options": {"step": {
     "init": {"menu_options": {"accounts": "Акаунти мереж"}},
+    "local_lists": {
+      "title": "Списки Home Assistant",
+      "description": "Список покупок: {shopping}\n\nСписок самовивозу: {pickup}\n\nДля запису виберіть доступний Local to-do з підтримкою створення пунктів і описів. Радар не обирає інший список автоматично.",
+      "data": {"todo_entity": "Список покупок", "pickup_todo_entity": "Список самовивозу"},
+      "data_description": {"todo_entity": "Порожнє поле вимикає синхронізацію.", "pickup_todo_entity": "Порожнє поле вимикає запис самовивозу."}
+    },
     "settings": {"menu_options": {"retention": "Зберігання", "recipes": "Рецепти", "products_enabled": "Панель товарів", "price_targets_enabled": "Цілі ціни", "reset_settings": "Скинути до типових"}},
     "price_targets_enabled": {
       "title": "Цілі ціни",
@@ -143,6 +153,11 @@
       "data_description": {"chain_radius_km": "Залиште порожнім, щоб використовувати загальний радіус."}
     }
   }, "error": {
+    "todo_ready": "сумісний із записом",
+    "todo_unconfigured": "не налаштовано",
+    "todo_unavailable": "недоступний",
+    "todo_unsupported_platform": "потрібен Local to-do",
+    "todo_unsupported_features": "не підтримує створення пунктів з описом",
     "invalid_retention_days": "Введіть ціле число в межах, зазначених для цього поля.",
     "invalid_recipe_value": "Введіть значення зазначеного типу в межах поля.",
     "reset_local_stale": "Add-on підтвердив скидання, але налаштування Home Assistant змінилися. Перегляньте їх знову.",
