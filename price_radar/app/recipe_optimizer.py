@@ -1,6 +1,6 @@
 """Підбір покупок для вже зіставлених потреб і доступних товарів."""
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -129,6 +129,12 @@ class RecipeOptimization:
 class RecipeComparisons:
     combined: RecipeOptimization
     by_chain: Mapping[str, RecipeOptimization]
+
+
+@dataclass(frozen=True, slots=True)
+class RecipeBatch:
+    selections: tuple[RecipeSelection, ...]
+    limit: Limit | None = None
 
 
 class _Stopped(Exception):
@@ -521,6 +527,47 @@ class _Search:
         return self.best
 
 
+def _solve(rows: Sequence[RecipeDemand], stores: Mapping[StoreKey, RecipeStore],
+           sales: Mapping[SKUKey, RecipeSale], limit: _Budget, **criteria) -> RecipeSelection:
+    base = limit.bytes
+    search = _Search(rows, stores, sales, limit, **criteria)
+    selection = search.run()
+    limit.check()
+    limit.bytes = base + search.best_bytes
+    limit.states = 0
+    return selection
+
+
+def optimize_recipe_batch(
+    batches: Iterable[Sequence[RecipeDemand]], sales: Sequence[RecipeSale], stores: Sequence[RecipeStore], *,
+    criterion: Criterion = "checkout", pantry_enabled: bool = False, max_stores: int = 2,
+    store_penalty_cents: int = 0, measure_overrides: MeasureOverrides | None = None,
+    produce_weight_overrides: Mapping[str, Reference] | None = None, budget: RecipeBudget = RecipeBudget(),
+    monotonic: Callable[[], float] = monotonic_time, cancelled: Callable[[], bool] | None = None,
+) -> RecipeBatch:
+    """Один бюджет для базового й розширених кошиків без розкладів по мережах."""
+    limit = _Budget(budget, monotonic, cancelled)
+    selections = []
+    try:
+        limit.check()
+        limit.reserve(256 * (1 + len(sales) + len(stores)))
+        candidates = {sale.key: sale for sale in sales}
+        scope = {store.key: store for store in stores}
+        for rows in batches:
+            limit.check()
+            demand_bytes = 256 * len(rows)
+            limit.reserve(demand_bytes)
+            selections.append(_solve(rows, scope, candidates, limit, max_stores=max_stores,
+                                     penalty=store_penalty_cents, unit=pantry_enabled and criterion == "unit_with_pantry",
+                                     measure_overrides=measure_overrides,
+                                     produce_weight_overrides=produce_weight_overrides))
+            limit.bytes -= demand_bytes
+        limit.check()
+        return RecipeBatch(tuple(selections))
+    except _Stopped as stopped:
+        return RecipeBatch((), stopped.reason)
+
+
 def optimize_recipes(
     demands: Sequence[RecipeDemand], sales: Sequence[RecipeSale], stores: Sequence[RecipeStore], *,
     criterion: Criterion = "checkout", pantry_enabled: bool = False, max_stores: int = 2,
@@ -544,15 +591,11 @@ def optimize_recipes(
         candidates = {sale.key: sale for sale in sales}
 
         def solve(rows: Sequence[RecipeDemand], scope: Mapping[StoreKey, RecipeStore]) -> RecipeOptimization:
-            base = limit.bytes
-            search = _Search(rows, scope, candidates, limit, max_stores=max_stores,
-                             penalty=store_penalty_cents, unit=pantry_enabled and criterion == "unit_with_pantry",
-                             measure_overrides=measure_overrides, produce_weight_overrides=produce_weight_overrides)
-            selection = search.run()
-            limit.check()
-            limit.bytes = base + search.best_bytes
-            limit.states = 0
-            return RecipeOptimization(selection)
+            return RecipeOptimization(_solve(rows, scope, candidates, limit, max_stores=max_stores,
+                                            penalty=store_penalty_cents,
+                                            unit=pantry_enabled and criterion == "unit_with_pantry",
+                                            measure_overrides=measure_overrides,
+                                            produce_weight_overrides=produce_weight_overrides))
 
         for chain in chain_names:
             rows = demands if chain_demands is None else chain_demands[chain]

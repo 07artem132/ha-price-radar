@@ -1,5 +1,6 @@
 """Політика рецептів: перевірка даних та знімок для наступної дії."""
 
+import asyncio
 import json
 import re
 from collections.abc import Collection, Mapping
@@ -236,6 +237,7 @@ def recipe_policy_fields(chains: Collection[str]) -> tuple[PolicyField, ...]:
                      ("recipe_sitemap_refresh_days", _number("recipe_sitemap_refresh_days", 90), 7, True, None),
                      ("recipe_servings", _number("recipe_servings", 24), 4, True, None),
                      ("recipe_suggestion_count", _number("recipe_suggestion_count", 10), 3, True, None),
+                     ("recipe_menu_preview_enabled", _flag("recipe_menu_preview_enabled"), False, True, None),
                      ("recipe_round_packages", _flag("recipe_round_packages"), True, True, None),
                      ("recipe_criterion", _criterion, "checkout", True, None),
                      ("recipe_chains", chain_list, None, True, None),
@@ -263,6 +265,7 @@ class RecipePolicy:
     search: RecipeSearchSettings
     servings: int
     suggestion_count: int
+    _menu_preview_requested: bool
     round_packages: bool
     criterion: str
     chains: tuple[str, ...] | None
@@ -276,6 +279,10 @@ class RecipePolicy:
     def chains_for(self, active: Collection[str]) -> tuple[str, ...]:
         return tuple(active) if self.chains is None else tuple(chain for chain in self.chains if chain in active)
 
+    @property
+    def menu_preview_enabled(self) -> bool:
+        return self._menu_preview_requested and self.pantry_lots_enabled
+
 
 class RecipePolicies:
     """Публікує один незмінний знімок лише після успішного запису політики."""
@@ -285,6 +292,7 @@ class RecipePolicies:
         self._keys = frozenset(field.key for field in registry.fields.values() if field.group == "recipes")
         self._values: dict = {}
         self.current = self._snapshot({}, {})
+        self.changed = asyncio.Event()
 
     def _effective(self, values: dict, discovery: dict) -> dict:
         return {key: self._registry.resolve(key, values, discovery) for key in sorted(self._keys)}
@@ -296,7 +304,8 @@ class RecipePolicies:
         return RecipePolicy(
             RecipeSearchSettings(v["recipes_enabled"], tuple(map(_profile, v["recipe_sites"])),
                                  timedelta(hours=v["recipe_robots_ttl_hours"]), v["recipe_sitemap_refresh_days"]),
-            v["recipe_servings"], v["recipe_suggestion_count"], v["recipe_round_packages"],
+            v["recipe_servings"], v["recipe_suggestion_count"], v["recipe_menu_preview_enabled"],
+            v["recipe_round_packages"],
             v["recipe_criterion"] if v["recipe_pantry_enabled"] else "checkout",
             None if v["recipe_chains"] is None else tuple(v["recipe_chains"]), v["recipe_pantry_enabled"],
             frozenset(v["recipe_have_by_default"] if v["recipe_pantry_enabled"] else ()),
@@ -310,6 +319,9 @@ class RecipePolicies:
             return False
         self.current = self._snapshot(values, discovery)
         self._values = values
+        previous = self.changed
+        self.changed = asyncio.Event()
+        previous.set()
         return True
 
     def response(self, discovery: dict, policy: dict) -> dict:

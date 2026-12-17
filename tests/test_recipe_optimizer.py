@@ -12,6 +12,7 @@ from price_radar.app.recipe_optimizer import (
     RecipeDemand,
     RecipeSale,
     RecipeStore,
+    optimize_recipe_batch,
     optimize_recipes,
 )
 
@@ -268,3 +269,32 @@ def test_clock_and_cancellation_invalidate_entire_batch():
     assert result.combined.limit == "cancelled"
     with pytest.raises(ValueError, match="Підбір не завершено"):
         result.combined.require_selection()
+
+
+def test_menu_batch_discards_completed_baseline_when_deadline_passes_or_cancelled():
+    clock = ManualClock(datetime(2026, 1, 1, tzinfo=UTC))
+    cancelled = Event()
+    egg = sale("egg", 7, sale_kind="piece")
+    needs = (demand(1, "pcs", "яйце", egg),)
+
+    def scenarios(interrupt):
+        yield needs
+        interrupt()
+        yield needs
+
+    for interrupt, expected in ((lambda: clock.advance(timedelta(seconds=2)), "time"),
+                                (cancelled.set, "cancelled")):
+        result = optimize_recipe_batch(scenarios(interrupt), (egg,), (RecipeStore(A),),
+                                       monotonic=lambda: clock.now().timestamp(), cancelled=cancelled.is_set)
+        assert result.limit == expected and result.selections == ()
+
+
+def test_menu_batch_keeps_one_search_limit_and_accounts_for_retained_carts():
+    egg = sale("egg", 7, sale_kind="piece")
+    needs = (demand(1, "pcs", "яйце", egg),)
+    stores = (RecipeStore(A),)
+    budget = RecipeBudget(max_bytes=12_000)
+    baseline = optimize_recipe_batch((needs,), (egg,), stores, budget=budget)
+    assert baseline.selections[0].checkout_cents == 700
+    many = optimize_recipe_batch((needs,) * 11, (egg,), stores, budget=budget)
+    assert many.limit == "memory" and many.selections == ()

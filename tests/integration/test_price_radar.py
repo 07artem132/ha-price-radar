@@ -1513,6 +1513,39 @@ async def test_price_target_switch_writes_live_addon_policy(hass, addon):
     assert "price_targets_enabled" not in entry.options
 
 
+@pytest.mark.parametrize(("key", "default", "override"), [
+    ("recipe_menu_preview_enabled", False, True),
+    ("recipe_suggestion_count", 3, 6),
+])
+async def test_menu_preview_options_patch_and_inherit_live(hass, addon, key, default, override):
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["global"][key] = {"value": default, "source": "default"}
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    coordinator = entry.runtime_data
+
+    async def open_recipe_option():
+        menu = await open_options(hass, "settings")
+        menu = await select_step(hass, menu, next_step_id="recipes")
+        return await select_step(hass, menu, next_step_id=key)
+
+    form = await open_recipe_option()
+    result = await select_step(hass, form, inherit=False, **{key: override})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes == [{key: override}]
+
+    # Наступний GET відображає збережену політику add-on’а.
+    addon.policy["revision"] += 1
+    addon.policy["values"][key] = override
+    addon.policy["global"][key] = {"value": override, "source": "ha_global"}
+    form = await open_recipe_option()
+    result = await select_step(hass, form, inherit=True)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes == [{key: override}, {key: None}]
+    assert key not in entry.options
+    assert entry.runtime_data is coordinator
+
+
 async def test_recipe_options_share_revision_and_keep_sensor_local(hass, addon):
     addon.policy = golden("settings-policy")["policy"]
     addon.policy["values"]["recipe_servings"] = 6

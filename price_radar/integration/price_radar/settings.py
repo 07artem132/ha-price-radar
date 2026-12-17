@@ -77,6 +77,7 @@ RECIPE_POLICY_FIELDS = {
     "recipes_enabled": AddonField("recipes_enabled", _boolean),
     **{key: AddonField(key, lambda value, lo=lo, hi=hi: type(value) is int and lo <= value <= hi)
        for key, (lo, hi) in RECIPE_INTEGER_LIMITS.items()},
+    "recipe_menu_preview_enabled": AddonField("recipe_menu_preview_enabled", _boolean),
     "recipe_round_packages": AddonField("recipe_round_packages", _boolean),
     "recipe_criterion": AddonField("recipe_criterion", lambda value: isinstance(value, str) and value in RECIPE_CRITERIA),
     "recipe_chains": AddonField("recipe_chains", _recipe_chains),
