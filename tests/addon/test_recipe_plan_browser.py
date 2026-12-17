@@ -187,6 +187,8 @@ async def test_recipe_plan_latest_scope_explicit_shortage_and_stale_recovery(ope
         assert ingress.returned[CALCULATE][-1]["version"] != version
         await save_plan(page)
         await page.until(f"{STATUS}?.includes('План самовивозу збережено')")
+        assert await page.js("() => document.querySelector('.recipe-plan code')?.textContent") == (
+            ingress.returned[PLAN][-1]["plan_id"])
         assert ingress.posted[PLAN][-1] == {"version": ingress.returned[CALCULATE][-1]["version"],
                                              "chain": "silpo", "allow_partial": True}
         assert await page.js("() => document.querySelector('.recipe-plan').textContent.includes('підключіть акаунт')")

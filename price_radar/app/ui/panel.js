@@ -542,6 +542,9 @@ function createRecipePlan(view, version, chain, onStale) {
     const stores = plan.stores.filter(({items}) => items.length);
     const silpo = stores.filter(({store}) => store.chain === "silpo");
     const receipt = recipeElement("div");
+    const identifier = recipeElement("p", "Ідентифікатор плану: ");
+    identifier.append(recipeElement("code", plan.plan_id));
+    receipt.append(identifier);
     for (const {store, items} of stores) {
       receipt.append(recipeElement("strong", `${store.chain_name ?? names[store.chain] ?? store.chain} · ${store.name}`),
         recipePlanList(items.map(item => `${item.title} — ${recipeAmount(item.quantity, item.sale_unit)}`)));

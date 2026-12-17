@@ -1,11 +1,13 @@
 import json
 from datetime import timedelta
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
 
 from price_radar.app.http import HttpResponse, ReplayTransport
 from price_radar.app.plan_inputs import SEARCH_LIMIT
+from price_radar.app.providers.base import Offer
 from price_radar.app.recipe_pantry import RecipePantry
 from price_radar.app.server import ACCOUNTS, DATABASE, SILPO_OAUTH
 
@@ -153,6 +155,16 @@ async def test_recipe_and_local_need_shortage_only_buys_eight(recipe_panel, cloc
     assert any(change["field"] == "cart_revision" for change in stale["changes"])
     result = await drive(clock, body(panel, "POST", CALCULATE, json=args))
     assert result["cart_revision"] == 2 and result["combined"]["groups"][0]["shortage"] == "5"
+
+
+async def test_changed_packaging_requires_new_confirmation_before_save(recipe_panel, clock):
+    api, panel, replay, _, _, request = await basket_setup(recipe_panel, clock)
+    now = clock.now()
+    packaged = Offer("silpo", silpo.LOCAL, "store", "101", "Яйця курячі 6 шт", Decimal(7),
+                     "https://silpo.ua/product/yaitse", "in_stock", now, sale_kind="packaged", pack_count=6)
+    await api.app[DATABASE].record_observation(packaged, now)
+    rejected = await body(panel, "POST", PLAN, status=409, json=request | {"allow_partial": True})
+    assert rejected["error"] == "recipe_changed" and not replay.calls
 
 
 async def test_plan_preserves_two_pack_sizes_and_confirmed_weight(recipe_panel, clock):
