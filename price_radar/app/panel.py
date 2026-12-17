@@ -446,10 +446,11 @@ def create_panel(
             data = await recipe_json(request, loads=lambda value: json.loads(value, parse_float=Decimal))
 
             async def calculate():
-                return await calculator.calculate(data, generation)
+                if request.match_info.route.name == "recipe-menu-preview":
+                    return await calculator.preview_menu(data, generation)
+                return (await calculator.calculate(data, generation)).payload
 
-            result = await recipe_search.while_enabled(calculate, generation)
-            return web.json_response(result.payload)
+            return web.json_response(await recipe_search.while_enabled(calculate, generation))
         except RecipeSearchDisabled:
             return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))
         except RecipeLibraryError as exc:
@@ -903,6 +904,7 @@ def create_panel(
         web.post(f"{_RECIPES_PATH}/sitemap/cancel", cancel_sitemap),
         web.post(f"{_RECIPES_PATH}/compare", compare_recipe_sku),
         web.post(f"{_RECIPES_PATH}/calculate", calculate_recipes),
+        web.post(f"{_RECIPES_PATH}/menu-preview", calculate_recipes, name="recipe-menu-preview"),
         web.post(f"{_RECIPES_PATH}/plan", save_recipe_plan),
         web.post(f"{_RECIPES_PATH}/cart/prepare", prepare_recipe_cart),
         web.get(f"{_RECIPES_PATH}/commands", recipe_command),

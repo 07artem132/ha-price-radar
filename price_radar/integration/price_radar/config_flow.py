@@ -543,6 +543,9 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
     async def async_step_recipe_suggestion_count(self, user_input=None):
         return await self._recipe_policy_form("recipe_suggestion_count", user_input)
 
+    async def async_step_recipe_menu_preview_enabled(self, user_input=None):
+        return await self._recipe_policy_form("recipe_menu_preview_enabled", user_input)
+
     async def async_step_recipe_round_packages(self, user_input=None):
         return await self._recipe_policy_form("recipe_round_packages", user_input)
 

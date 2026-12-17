@@ -48,6 +48,7 @@
       "menu_options": {
         "recipes_enabled": "Увімкнути рецепти", "recipe_robots_ttl_hours": "Строк дії кешу robots.txt",
         "recipe_sitemap_refresh_days": "Строк дії кешу карти сайту", "recipe_servings": "Типова кількість порцій",
+        "recipe_menu_preview_enabled": "Що додати до меню?",
         "recipe_suggestion_count": "Кількість рекомендацій", "recipe_round_packages": "Округлення до цілих упаковок",
         "recipe_criterion": "Критерій порівняння цін", "recipe_chains": "Торговельні мережі",
         "recipe_pantry_enabled": "Враховувати комору", "recipe_pantry_lots_enabled": "Партії комори",
@@ -78,8 +79,13 @@
     },
     "recipe_suggestion_count": {
       "title": "Кількість рекомендацій",
-      "description": "Чинне значення: {current} ({source}). Вкажіть 1–10 рекомендацій.",
+      "description": "Чинне значення: {current} ({source}). Вкажіть від 1 до 10; це також межа кількості страв для перегляду доповнень до меню.",
       "data": {"recipe_suggestion_count": "Рекомендації", "inherit": "Успадковувати значення add-on’а"}
+    },
+    "recipe_menu_preview_enabled": {
+      "title": "Що додати до меню?",
+      "description": "Чинне значення: {current} ({source}). Порівнює чек із доданою стравою без зміни меню. Потрібні ввімкнені рецепти, комора та партії комори.",
+      "data": {"recipe_menu_preview_enabled": "Дозволити перегляд доповнень до меню", "inherit": "Успадковувати значення add-on’а"}
     },
     "recipe_round_packages": {
       "title": "Округлення до цілих упаковок",

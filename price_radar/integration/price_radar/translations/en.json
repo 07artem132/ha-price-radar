@@ -138,6 +138,7 @@
         "menu_options": {
           "recipes_enabled": "Enable recipes", "recipe_robots_ttl_hours": "Robots.txt cache lifetime",
           "recipe_sitemap_refresh_days": "Sitemap cache lifetime", "recipe_servings": "Default servings",
+          "recipe_menu_preview_enabled": "What can I add to the menu?",
           "recipe_suggestion_count": "Number of suggestions", "recipe_round_packages": "Round up to whole packages",
           "recipe_criterion": "Price comparison criterion", "recipe_chains": "Retail chains",
           "recipe_pantry_enabled": "Use pantry", "recipe_pantry_lots_enabled": "Pantry lots",
@@ -178,8 +179,13 @@
       },
       "recipe_suggestion_count": {
         "title": "Number of suggestions",
-        "description": "Current value: {current} ({source}). Enter 1–10 suggestions.",
+        "description": "Current value: {current} ({source}). Enter 1–10; this also limits how many dishes are considered in the menu preview.",
         "data": {"recipe_suggestion_count": "Suggestions", "inherit": "Inherit the add-on value"}
+      },
+      "recipe_menu_preview_enabled": {
+        "title": "What can I add to the menu?",
+        "description": "Current value: {current} ({source}). Compare the checkout total with an added dish without changing the menu. Requires recipes, the pantry, and pantry lots.",
+        "data": {"recipe_menu_preview_enabled": "Enable menu addition previews", "inherit": "Inherit the add-on value"}
       },
       "recipe_round_packages": {
         "title": "Round up to whole packages",

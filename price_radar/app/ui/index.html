@@ -233,7 +233,10 @@
     .recipe-prices dd { margin-inline-start: 0; font-weight: 700; }
     .recipe-calculated-row { border-inline-start: .2rem solid var(--line); padding-inline-start: .6rem; }
     .recipe-calculated-row p { margin-block: .3rem; }
-    .recipe-calculation-status:empty, #recipe-pantry-status:empty { margin: 0; }
+    .recipe-calculation-status:empty, .recipe-menu-preview-status:empty, #recipe-pantry-status:empty { margin: 0; }
+    .recipe-menu-preview fieldset { min-inline-size: 0; margin-block: .5rem; }
+    .recipe-menu-preview summary { cursor: pointer; min-height: 44px; }
+    .recipe-menu-preview button[aria-disabled="true"] { cursor: default; }
     .recipe-have-label { display: block; min-height: 44px; padding-block: .5rem; }
     #recipe-pantry fieldset { min-inline-size: 0; margin-block: .5rem; }
     #recipe-pantry summary { cursor: pointer; }
@@ -617,6 +620,12 @@
         <fieldset data-recipe-setting="recipe_suggestion_count">
           <legend>Кількість порад</legend>
           <label>Порад (1–10) <input id="recipe-setting-suggestion-count" type="number" min="1" max="10" step="1" required data-value></label>
+          <p>Також обмежує кількість страв у перегляді доповнень до меню.</p>
+        </fieldset>
+        <fieldset data-recipe-setting="recipe_menu_preview_enabled">
+          <legend>Доповнення до меню</legend>
+          <label><input id="recipe-setting-menu-preview" type="checkbox" data-value> Показувати «Що додати до цього меню?»</label>
+          <p>Діє, лише якщо увімкнено рецепти, комору й режим партій. Не змінює «Зараз вигідно».</p>
         </fieldset>
         <fieldset data-recipe-setting="recipe_round_packages">
           <legend>Фасування</legend>
