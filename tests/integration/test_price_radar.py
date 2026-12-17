@@ -1431,6 +1431,29 @@ async def test_discount_options_reject_a_stale_form_until_resubmitted(hass, addo
     assert "min_real_discount" not in entry.options
 
 
+async def test_package_history_option_writes_live_policy_and_can_inherit(hass, addon):
+    hass.config.language = "uk"
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["global"]["package_history_enabled"] = {"value": False, "source": "default"}
+    await install(hass)
+
+    async def package_option():
+        result = await open_options(hass, "settings")
+        result = await select_step(hass, result, next_step_id="discounts")
+        return await select_step(hass, result, next_step_id="package_history")
+
+    form = await package_option()
+    assert form["description_placeholders"]["current"] == "Вимкнено"
+    assert (await select_step(hass, form, package_history_enabled=True, inherit=False))["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"package_history_enabled": True}
+    addon.policy["values"]["package_history_enabled"] = True
+    addon.policy["global"]["package_history_enabled"] = {"value": True, "source": "ha_global"}
+    form = await package_option()
+    assert form["description_placeholders"]["current"] == "Увімкнено"
+    assert (await select_step(hass, form, inherit=True))["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"package_history_enabled": None}
+
+
 async def test_recipe_options_share_revision_and_keep_sensor_local(hass, addon):
     addon.policy = golden("settings-policy")["policy"]
     addon.policy["values"]["recipe_servings"] = 6

@@ -35,6 +35,7 @@ from .messages import personal_message_parts
 from .needs import NeedQuery
 from .panel import PANEL_PORT, create_panel
 from .payloads import evaluation_payload, json_fields, offer_payload, personalize_payload
+from .package_history import public_package
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria, PlanItem, plan
 from .price_targets import PriceTargetsApi
@@ -495,13 +496,20 @@ async def _history(request: web.Request) -> web.Response:
         return web.json_response({"error": "store_not_selected"}, status=404)
     today = request.app[CLOCK].today()
     database = request.app[DATABASE]
-    history = await database.history(product_key, scope_id, today, max(days, 90))
+    include_package = await database.package_history_enabled()
+    history = await database.history(product_key, scope_id, today, max(days, 90), include_package=include_package)
     product = (await database.products_by_key([product_key])).get(product_key)
     cutoff = today - timedelta(days=days)
+    points = []
+    for point in history:
+        if point["day"] > cutoff:
+            payload = json_fields(point)
+            if include_package:
+                payload["package"] = public_package(point["package"], point["price"])
+            points.append(payload)
     return web.json_response({"product_key": product_key, "price_scope": price_scope, "scope_id": scope_id,
                               **({key: product[key] for key in ("title", "url", "image")} if product else {}),
-                              "points": [json_fields(point) for point in history if point["day"] > cutoff],
-                              **json_fields(history_summary(history, today))})
+                              "points": points, **json_fields(history_summary(history, today))})
 
 
 def _plan_number(raw: object, *, minimum: Decimal = Decimal(0), strict: bool = False) -> Decimal:
@@ -781,7 +789,8 @@ def create_app(
         async def _panel_context(app: web.Application):
             panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH],
                                  matching=app[MATCHING], recipe_settings=live_recipe_settings,
-                                 recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock)
+                                 recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock,
+                                 images=app[IMAGES])
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:

@@ -39,6 +39,16 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
+        if: matrix.postgres == 14
+        with:
+          python-version: "3.12"
+      - name: Імпорт сервера на Python доповнення
+        if: matrix.postgres == 14
+        working-directory: price_radar
+        run: |
+          python -m pip install aiohttp asyncpg cryptography pillow
+          python -c "import app.server"
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
           cache: pip

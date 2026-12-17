@@ -96,7 +96,8 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
         size_value=item.size_value, size_unit=item.size_unit, unit_price=item.unit_price,
         unit_price_unit=item.unit_price_unit, category=row.get("category"),
         conditional_offer=row.get("conditional_offer"), weighted=weighted,
-        sale_kind=item.sale_kind, pack_count=item.pack_count,
+        sale_kind=item.sale_kind, pack_count=item.pack_count, explicit_package=item.explicit_package,
+        explicit_pack_count=item.explicit_pack_count, regular_price=discount.get("status") is False,
     )
 
 

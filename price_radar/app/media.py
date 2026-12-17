@@ -14,17 +14,23 @@ from PIL import Image, ImageOps
 from yarl import URL
 
 from .clock import Clock
-from .http import HostBlocked, HostPaused, HttpClient
+from .http import HostBlocked, HostPaused, HttpClient, ResponseStream
 
 CACHE_BYTES = 100 * 1024**2
 PHOTO_AGE = timedelta(days=30).total_seconds()
+_PRODUCT_BYTES = 5 * 1024**2
+_PRODUCT_PIXELS = 16 * 1024**2
+_PRODUCT_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
+_PRODUCT_TYPES = frozenset(("image/jpeg", "image/png", "image/webp", "image/gif", "application/octet-stream"))
 CDN_HOSTS = {
     "images.silpo.ua", "src.zakaz.atbmarket.com", "images.avrora.ua", "varus.ua",
     "pwa-api.eva.ua", "cdn-prod.eva.ua",
 }
 
 
-def _is_provider_cdn(source: str) -> bool:
+def is_provider_cdn(source: str | None) -> bool:
+    if not source:
+        return False
     try:
         url = URL(source)
         return (url.scheme == "https" and url.port == 443 and url.user is None and url.password is None
@@ -33,9 +39,27 @@ def _is_provider_cdn(source: str) -> bool:
         return False
 
 
-def _jpeg(body: bytes) -> bytes | None:
+async def _read_product_image(response: ResponseStream) -> bytes:
+    # Транспорт не розпаковує відповідь; CDN повинен виконати Accept-Encoding: identity.
+    if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+        return b""
+    if response.status == 503:
+        return await response.content.read(4096)  # Ознака браузерної перевірки для спільної паузи.
+    if response.status != 200 or response.content_type not in _PRODUCT_TYPES:
+        return b""
+    with BytesIO() as output:
+        remaining = _PRODUCT_BYTES + 1
+        while remaining and (chunk := await response.content.read(min(remaining, 64 * 1024))):
+            output.write(chunk)
+            remaining -= len(chunk)
+        return output.getvalue() if remaining else b""
+
+
+def _jpeg(body: bytes, *, product: bool = False) -> bytes | None:
     try:
-        with Image.open(BytesIO(body)) as image:
+        with Image.open(BytesIO(body), formats=_PRODUCT_FORMATS if product else None) as image:
+            if product and image.width * image.height > _PRODUCT_PIXELS:
+                return None
             image.thumbnail((600, 600), Image.Resampling.LANCZOS)
             ImageOps.exif_transpose(image, in_place=True)
             output = BytesIO()
@@ -54,21 +78,32 @@ class ImageCache:
         self._downloads = tuple(asyncio.Lock() for _ in range(16))
 
     async def get(self, source: str) -> bytes | None:
-        if not _is_provider_cdn(source):
+        return await self._get(source, fetch=True, product=False)
+
+    async def product_photo(self, source: str, *, fetch: bool) -> bytes | None:
+        return await self._get(source, fetch=fetch, product=True)
+
+    async def _get(self, source: str, *, fetch: bool, product: bool) -> bytes | None:
+        if not is_provider_cdn(source):
             return None
         digest = sha256(source.encode()).hexdigest()
         path = self._directory / f"{digest}.jpg"
+        if not fetch:
+            return await asyncio.to_thread(self._read, path)
         async with self._downloads[int(digest[0], 16)]:
             cached = await asyncio.to_thread(self._read, path)
             if cached is not None:
                 return cached
             try:
-                response = await self._http.request("GET", source)
+                if product:
+                    response = await self._http.request_public_image(source, read_body=_read_product_image)
+                else:
+                    response = await self._http.request("GET", source)
             except (HostBlocked, HostPaused, aiohttp.ClientError, TimeoutError):
                 return None
-            if response.status != 200:
+            if response.status != 200 or not response.body:
                 return None
-            encoded = await asyncio.to_thread(_jpeg, response.body)
+            encoded = await asyncio.to_thread(_jpeg, response.body, product=product)
             if encoded is not None:
                 await asyncio.to_thread(self._write, path, encoded)
             return encoded
