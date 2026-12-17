@@ -1111,26 +1111,22 @@ async def test_product_priorities_rank_known_variants_and_restore_local_choices(
         async def order(*brands):
             await page.until(f"JSON.stringify({titles}) === JSON.stringify({list(brands)!r})")
 
-        async def turn_off(criterion):
+        async def weight(criterion, value):
             selector = f"#priority-{criterion}"
-            await page.click(selector)
+            await page.shown(selector)
+            await page.js("(selector) => document.querySelector(selector).focus()", selector)
             await page.focused(selector)
             await page.key("Home")
-            await page.until(f"document.querySelector({selector!r}).valueAsNumber === 0")
-
-        async def turn_on(criterion):
-            selector = f"#priority-{criterion}"
-            await page.click(selector)
-            await page.focused(selector)
-            await page.key("ArrowRight")
-            await page.until(f"document.querySelector({selector!r}).valueAsNumber > 0")
+            if value == 1:
+                await page.key("ArrowRight")
+            await page.until(f"document.querySelector({selector!r}).valueAsNumber === {value}")
 
         await page.click("#product-priorities summary")
         await page.choose("#product-order", "priorities", "Порядок товарів")
         await order("Ферма", "Долина", "Левада")
         await page.until("document.querySelector('.product-variant').innerText.includes('Ціна:')")
         await page.until("document.querySelector('.product-family').innerText.includes('Поза спільним розрахунком')")
-        await turn_off("price")
+        await weight("price", 0)
         await order("Левада", "Долина", "Ферма")
         await page.until("document.querySelector('.product-family').innerText.includes('Немає публічної оцінки')")
         await page.until("document.querySelector('.product-variant').innerText.includes('300')")
@@ -1148,12 +1144,12 @@ async def test_product_priorities_rank_known_variants_and_restore_local_choices(
 
         await record("Долина", "5", "1", "молоко, закваска")
         await record("Левада", "1", "5", "молоко")
-        await turn_off("public")
-        await turn_off("composition")
+        await weight("public", 0)
+        await weight("composition", 0)
         await order("Долина", "Левада", "Ферма")
         await page.until("document.querySelector('.product-variant').innerText.includes('Власний досвід: 5/5')")
-        await turn_off("experience")
-        await turn_on("composition")
+        await weight("experience", 0)
+        await weight("composition", 1)
         await order("Левада", "Долина", "Ферма")
         await page.until("document.querySelector('.product-variant').innerText.includes('Моя оцінка складу з етикетки: 5/5')")
         await page.capture("priorities", 320, 720, slice_="priorities")
@@ -1176,7 +1172,7 @@ async def test_product_priorities_rank_known_variants_and_restore_local_choices(
         await page.click("#product-back")
         await order("Долина", "Левада", "Ферма")
         await page.click("#product-priorities summary")
-        await turn_off("composition")
+        await weight("composition", 0)
         await page.until("document.querySelector('#product-priority-status').textContent.includes('Усі ваги')")
 
         other = ingress.url.with_path(PREFIX + "-other/")
