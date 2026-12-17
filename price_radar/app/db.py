@@ -1890,12 +1890,13 @@ class Database:
             await connection.execute("INSERT INTO plans (plan_id, payload, created_at) VALUES ($1, $2, $3)",
                                      plan_id, payload, now)
 
-    async def saved_plan(self, plan_id: UUID, now: datetime) -> dict | None:
+    async def saved_plan(self, plan_id: UUID, now: datetime, *, include_recipe_inputs: bool = False) -> dict | None:
+        private = ["_target_inputs"] if include_recipe_inputs else ["_target_inputs", "_recipe_inputs"]
         async with self._connection() as connection:
             return await connection.fetchval(f"""
-                SELECT payload - '_target_inputs' FROM plans
+                SELECT payload - $3::text[] FROM plans
                 WHERE plan_id = $1 AND created_at > $2::timestamptz - {_PLAN_DAYS_SQL} * interval '24 hours'
-                """, plan_id, now)
+                """, plan_id, now, private)
 
     async def target_plan_draft(self, plan_id: UUID, now: datetime) -> list[dict] | None:
         async with self._connection() as connection, connection.transaction(isolation="repeatable_read", readonly=True):

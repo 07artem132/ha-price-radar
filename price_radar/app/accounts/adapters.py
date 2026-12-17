@@ -1,6 +1,6 @@
 """Контракт кабінетів мереж без оформлення й оплати."""
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Protocol
@@ -42,7 +42,10 @@ class CartRejected(Exception):
 class CartAdapter(Protocol):
     async def cart_view(self) -> dict: ...
 
-    async def cart_prepare(self, store: str, items: Sequence[dict], mode: CartMode | None) -> dict: ...
+    async def cart_prepare(
+        self, store: str, items: Sequence[dict], mode: CartMode | None, *,
+        before_write: Callable[[], Awaitable[None]] | None = None, retry_session: bool = True,
+    ) -> dict: ...
 
     async def cart_apply_bonuses(self, amount: Decimal) -> dict: ...
 

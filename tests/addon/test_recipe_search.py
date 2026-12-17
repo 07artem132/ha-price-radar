@@ -14,7 +14,8 @@ from price_radar.app.recipe_network import XML_BYTES, RecipeResourceError, recip
 from price_radar.app.recipe_search import BUILTIN_RECIPE_PROFILES, SHUBA, RecipeJsonApi, RecipeSearchSettings, RecipeSiteProfile
 from price_radar.app.recipe_urls import RecipeURLPolicy, RecipeURLSource, validate_recipe_url
 from price_radar.app.server import (
-    ACCOUNTS, DATABASE, DISCOVERY, HTTP, LOGIN_MANAGER, MATCHING, RECIPE_NETWORK, RECIPE_POLICIES, RECIPE_SEARCH,
+    ACCOUNTS, CART, DATABASE, DISCOVERY, HTTP, LOGIN_MANAGER, MATCHING, RECIPE_NETWORK,
+    RECIPE_PLANS, RECIPE_POLICIES, RECIPE_SEARCH,
 )
 
 ROOT = "https://shuba.life"
@@ -43,7 +44,8 @@ async def recipe_panel(open_client, postgres_dsn, tmp_path, clock):
         panel = TestClient(TestServer(create_panel(api.app[LOGIN_MANAGER], api.app[ACCOUNTS], api.app[DATABASE],
                                                   allowed_peer="127.0.0.1", recipe_search=api.app[RECIPE_SEARCH],
                                                   recipe_policies=api.app[RECIPE_POLICIES], discovery=api.app[DISCOVERY],
-                                                  matching=api.app[MATCHING], clock=clock)))
+                                                  matching=api.app[MATCHING], clock=clock, cart_api=api.app[CART],
+                                                  recipe_plans=api.app[RECIPE_PLANS])))
         await panel.start_server()
         panels.append(panel)
         return api, panel, browser
