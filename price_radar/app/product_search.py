@@ -8,6 +8,7 @@ from secrets import token_urlsafe
 from .clock import Clock
 from .db import Database
 from .discovery import Discovery
+from .local_cart import CartSearchEvidence, CartSkuRequest, SkuUnit
 from .matching import Matching
 from .product_discounts import (
     DiscountPolicy,
@@ -15,6 +16,7 @@ from .product_discounts import (
     normalized_category,
     offer_row,
     panel_discounts,
+    price_valid_until,
     store_locations,
     store_row,
 )
@@ -23,6 +25,7 @@ from .settings import PRODUCTS_ENABLED, InvalidSettings
 
 _SNAPSHOT_LIMIT = 32
 _SNAPSHOT_AGE = timedelta(hours=24)
+_CART_UNIT: dict[str, SkuUnit] = {"piece": "piece", "packaged": "pack", "weighted": "kg"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +98,25 @@ class ProductSearch:
             if len(self._snapshots) > _SNAPSHOT_LIMIT:
                 self._snapshots.popitem(last=False)
         return result
+
+    def cart_evidence(self, item: CartSkuRequest, selection: Locations, now: datetime) -> CartSearchEvidence | None:
+        """Доказ тільки для того SKU й магазину, які повернув явний пошук."""
+        self._prune(now)
+        snapshot = self._snapshots.get(item.search_token) if item.search_token is not None else None
+        if snapshot is None or snapshot.expires_at <= now or snapshot.selection != selection:
+            return None
+        matches = (
+            offer for offer in snapshot.offers
+            if (offer.chain, offer.store_id, offer.product_key) == (item.chain, item.store_id, item.product_key)
+        )
+        offer = next(matches, None)
+        if offer is None or next(matches, None) is not None or offer.stock not in ("in_stock", "running_out"):
+            return None
+        unit = _CART_UNIT.get(offer.sale_kind)
+        expires_at = min(snapshot.expires_at, price_valid_until(offer))
+        if unit is None or not offer.seen_at <= now < expires_at:
+            return None
+        return CartSearchEvidence(offer.title, unit, offer.seen_at, expires_at)
 
     async def refresh(self, body: dict) -> dict:
         token = body.get("token")

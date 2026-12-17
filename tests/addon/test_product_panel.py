@@ -79,7 +79,7 @@ async def test_products_read_only_coverage_and_partial_scan(open_client, postgre
             "size_value": best["size_value"], "size_unit": best["size_unit"],
             "unit_price": best["unit_price"], "unit_price_unit": best["unit_price_unit"],
             "store_name": next(store["name"] for store in data["stores"] if store["chain"] == "metro"),
-            "stock": "running_out", "seen_at": best["last_seen"],
+            "stock": "running_out", "sale_kind": "packaged", "seen_at": best["last_seen"],
             "valid_until": (datetime.fromisoformat(best["last_seen"]) + timedelta(days=1)).isoformat(),
             "category": catalog.product.get("category"),
         }

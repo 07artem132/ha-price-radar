@@ -1,6 +1,6 @@
 "use strict";
 
-function createProductView({ openDetail, closeDetail, setEnabled }) {
+function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   const byId = (id) => document.getElementById(id);
   const heading = byId("product-heading");
   const list = byId("product-list");
@@ -908,6 +908,7 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
   }
 
   let displayedDetail;
+  let cartDraft;
   function select(id) {
     const row = rows.get(id);
     if (activeDetail === id && displayedDetail === row) return id == null ? heading : detailHeading;
@@ -920,6 +921,8 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
     releaseBookmark = undefined;
     releaseWatch?.();
     releaseWatch = undefined;
+    const sameDetail = activeDetail === id;
+    if (!sameDetail) cartDraft = {};
     activeDetail = id;
     displayedDetail = row;
     detail.hidden = id == null;
@@ -928,9 +931,9 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
       return heading;
     }
     const returnDetailFocus = detailContent.contains(document.activeElement);
+    const focusedId = returnDetailFocus && sameDetail ? document.activeElement.id : "";
     detailHeading.textContent = row?.offer.title ?? "Пропозиція більше не актуальна";
     detailContent.replaceChildren(...(row ? summary(row.offer) : [paragraph("Поверніться до списку, щоб переглянути актуальні пропозиції.")]));
-    if (returnDetailFocus) detailHeading.focus({ preventScroll: true });
     if (row) {
       if (row.offer.photo_token) detailContent.prepend(photoControl(row.offer, row));
       const bookmark = bookmarkControl(row.offer.product_key);
@@ -939,10 +942,16 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
       const watch = watchProductControl(row.offer.product_key);
       detailContent.append(watch.group);
       releaseWatch = watch.release;
+      detailContent.append(cart.productControl(row.offer, searched?.refreshToken, cartDraft));
       const evidence = proof(row.offer);
       if (evidence) detailContent.append(evidence);
       detailContent.append(detailActions(row.offer));
       row.button.setAttribute("aria-current", "true");
+    }
+    if (returnDetailFocus) {
+      const cartControl = ["cart-product-quantity", "cart-add-product"].includes(focusedId)
+        ? document.getElementById(focusedId) : null;
+      (cartControl ?? detailHeading).focus({ preventScroll: true });
     }
     return detailHeading;
   }

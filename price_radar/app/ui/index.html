@@ -51,6 +51,11 @@
       border-top: 1px solid var(--line); background: var(--surface);
     }
     #panel-nav button { min-width: 0; border-color: transparent; font-weight: 650; }
+    #cart-count {
+      display: inline-block; margin-inline-start: .15rem; padding-inline: .3rem;
+      border-radius: 1rem; background: var(--selection); color: var(--ink);
+      font-size: .82em; font-variant-numeric: tabular-nums;
+    }
     main { min-width: 0; padding: 1.25rem clamp(.75rem, 3vw, 2rem) calc(5rem + env(safe-area-inset-bottom)); }
     main > section > h2, #saved-section h2 { margin: 0 0 .4rem; font-size: clamp(1.55rem, 4vw, 2.2rem); }
     li { margin: .75rem 0; }
@@ -149,21 +154,29 @@
       border: 1px solid var(--line); border-radius: .9rem; color: var(--ink); background: var(--surface);
     }
     #watch-confirm h3 { margin: 0; }
-    #bookmarks-list, #watches-list {
+    #bookmarks-list, #watches-list, #cart-lines {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
       gap: .75rem; list-style: none; padding: 0;
     }
-    .bookmark-row, .watch-row {
+    .bookmark-row, .watch-row, .cart-row {
       min-width: 0; margin: 0; padding: .9rem; overflow-wrap: anywhere;
       background: var(--surface); border: 1px solid var(--line); border-radius: .9rem;
     }
-    .bookmark-row h3, .watch-row h3 { margin: 0; font-size: 1rem; }
+    .bookmark-row h3, .watch-row h3, .cart-row h3 { margin: 0; font-size: 1rem; }
+    .cart-fields { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; }
+    .cart-fields label { display: grid; gap: .25rem; min-width: 0; }
+    .cart-fields input, .cart-fields select {
+      min-height: 44px; min-width: 0; max-width: 100%; padding: .35rem; font: inherit;
+    }
+    .cart-quantity, #cart-product-quantity, #cart-need-quantity { width: 7rem; }
+    .cart-need-name { flex: 1 1 12rem; }
     .watch-alternatives { padding-inline-start: 1.25rem; }
     .watch-alternatives li { margin-block-end: .5rem; }
     .bookmark-offers { list-style: none; padding: 0; }
     .bookmark-remove { margin-block-start: .5rem; }
     @media (max-width: 900px) {
       html { scroll-padding-bottom: calc(4.5rem + env(safe-area-inset-bottom)); }
+      #panel-nav button { padding-inline: .12rem; font-size: .875rem; }
       .product-layout:has(#product-details:not([hidden])) #product-results { display: none; }
     }
     @media (min-width: 901px) {
@@ -211,6 +224,7 @@
   </style>
   <script src="packages.js" defer></script>
   <script src="products.js" defer></script>
+  <script src="cart.js" defer></script>
   <script src="targets.js" defer></script>
   <script src="plans.js" defer></script>
   <script src="panel.js" defer></script>
@@ -237,6 +251,7 @@
       <button id="show-products" data-route="products" type="button" aria-controls="product-section" aria-current="page">Товари</button>
       <button id="show-saved" data-route="saved" type="button" aria-controls="saved-section">Збережене</button>
       <button id="show-recipes" data-route="recipes" type="button" aria-controls="recipe-section recipe-settings">Рецепти</button>
+      <button id="show-cart" data-route="cart" type="button" aria-controls="cart-section">Кошик<span id="cart-count" aria-hidden="true" hidden></span></button>
     </nav>
     <main id="panel-main" tabindex="-1">
     <section id="product-section" aria-labelledby="product-heading">
@@ -321,6 +336,35 @@
           </div>
         </dialog>
       </div>
+    </section>
+    <section id="cart-section" aria-labelledby="cart-heading" hidden>
+      <h2 id="cart-heading" tabindex="-1">Кошик</h2>
+      <p class="product-coverage">Локальна чернетка покупок. Нічого не надсилається в магазини.</p>
+      <form id="cart-need-form" class="cart-fields" autocomplete="off">
+        <label class="cart-need-name">Що потрібно
+          <input id="cart-need-query" type="text" maxlength="150" required>
+        </label>
+        <label>Кількість
+          <input id="cart-need-quantity" type="text" inputmode="decimal" maxlength="64" required>
+        </label>
+        <label>Одиниця потреби
+          <select id="cart-need-unit" required>
+            <option value="">Вибрати</option>
+            <option value="pcs">шт.</option>
+            <option value="g">г</option>
+            <option value="kg">кг</option>
+            <option value="ml">мл</option>
+            <option value="l">л</option>
+          </select>
+        </label>
+        <button id="cart-add-need" type="submit">Додати потребу</button>
+      </form>
+      <p id="cart-status" role="status"></p>
+      <button id="cart-refresh" type="button" hidden>Оновити кошик</button>
+      <button id="cart-retry-change" type="button" hidden>Повторити непідтверджену дію</button>
+      <p id="cart-empty" hidden>Кошик порожній. Додайте потребу або виберіть товар у «Товарах».</p>
+      <ul id="cart-lines" role="list" aria-label="Рядки кошика"></ul>
+      <p id="cart-removed-draft" hidden></p>
     </section>
     <section id="target-section" aria-labelledby="target-title" hidden>
       <h2 id="target-title" tabindex="-1">Цілі ціни</h2>
