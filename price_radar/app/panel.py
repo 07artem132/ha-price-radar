@@ -27,6 +27,8 @@ from .payloads import offer_payload, personalize_payload
 from .plan_inputs import prepare_plan_inputs
 from .plan_view import read_plan
 from .planning import PlanCriteria
+from .product_comparison import compare_panel_product
+from .product_history import panel_product_history
 from .product_panel import known_products
 from .product_photos import ProductPhotos
 from .product_search import ProductSearch
@@ -36,7 +38,7 @@ from .recipe_library import RecipeLibraryError
 from .recipe_pantry import RecipePantry
 from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError, RecipeSearchSettings
 from .recipe_settings import RecipePolicies
-from .settings import InvalidSettings
+from .settings import PRODUCTS_ENABLED, InvalidSettings
 from .target_panel import add_target_routes
 
 PANEL_PORT = 8099
@@ -175,6 +177,49 @@ def create_panel(
             return product_response(await operation(payload))
         except web.HTTPBadRequest:
             return web.json_response({"error": "invalid_search"}, status=400)
+        except InvalidSettings as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+
+    async def product_detail_data(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        compare = request.method == "POST"
+        if discovery is None or clock is None or (compare and matching is None):
+            raise web.HTTPServiceUnavailable()
+        try:
+            data = await json_object(request, "Некоректний запит деталей товару") if compare else request.query
+            required = {"chain", "store_id", "product_key"}
+            if not compare:
+                required.add("days")
+            if len(data) != len(required) or data.keys() != required or any(
+                not isinstance(value, str) or not 1 <= len(value) <= 256 or not value.isprintable()
+                for value in data.values()
+            ):
+                raise InvalidSettings("invalid_product")
+            chain, store_id, key = data["chain"], data["store_id"], data["product_key"]
+            if chain not in discovery.registry or not key.startswith(f"{chain}:"):
+                raise InvalidSettings("invalid_product")
+            if not compare and data["days"] not in {"14", "30", "90"}:
+                raise InvalidSettings("invalid_period")
+
+            async def selected():
+                settings, policy = await database.settings_state()
+                if not discovery.policy.resolve(PRODUCTS_ENABLED.key, policy["values"], settings)["value"]:
+                    raise InvalidSettings("products_disabled", status=403)
+                return await discovery.selected_stores(refresh=False)
+
+            before = await selected()
+            source = next((store for store in before if (store.chain, store.store_id) == (chain, store_id)), None)
+            if source is None:
+                raise InvalidSettings("selection_changed", status=409)
+            identity = await database.product_identity(key)
+            if identity is None or identity[0] != chain:
+                raise InvalidSettings("invalid_product", status=404)
+            result = (await compare_panel_product(matching, clock, before, source, key) if compare else
+                      await panel_product_history(database, discovery, clock, source, key, int(data["days"])))
+            after = await selected()
+            if (compare and before != after) or (not compare and source not in after):
+                raise InvalidSettings("selection_changed", status=409)
+            return web.json_response(result)
         except InvalidSettings as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
 
@@ -558,6 +603,8 @@ def create_panel(
         web.get(_PRODUCTS_PATH, products),
         web.post(f"{_PRODUCTS_PATH}/search", products_search),
         web.post(f"{_PRODUCTS_PATH}/search/refresh", partial(products_search, refresh=True)),
+        web.get(f"{_PRODUCTS_PATH}/history", product_detail_data),
+        web.post(f"{_PRODUCTS_PATH}/compare", product_detail_data),
         web.get(f"{_PRODUCTS_PATH}/photo/{{token}}", product_photo, allow_head=False),
         web.post(f"{_PRODUCTS_PATH}/photo/{{token}}", product_photo),
         web.get(_RECIPES_PATH, recipes),

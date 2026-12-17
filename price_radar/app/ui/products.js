@@ -46,6 +46,7 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
   let searched;
   let retryQuery;
   let releasePhoto;
+  let releaseDetails;
   let firstPage;
   let cursor = null;
   let activeDetail = null;
@@ -177,6 +178,229 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
     return group;
   }
 
+  async function detailData(action, offer, signal, days) {
+    const input = { chain: offer.chain, store_id: offer.store_id, product_key: offer.product_key };
+    const url = new URL(`products/${action}`, document.baseURI);
+    const options = { signal, cache: "no-store" };
+    if (days == null) {
+      options.method = "POST";
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify(input);
+    } else url.search = new URLSearchParams({ ...input, days });
+    const response = await fetch(url, options);
+    if (!response.ok) {
+      const messages = {
+        409: "Вибрані магазини змінилися. Поверніться до актуального списку.",
+        403: "Товари вимкнено в налаштуваннях.",
+        404: "Цей товар більше не відомий панелі.",
+      };
+      throw new Error("product_detail", { cause: messages[response.status] });
+    }
+    return await response.json();
+  }
+
+  function comparisonRows(rows) {
+    const labels = { source: "Вибраний товар", exact: "Точний EAN", similar: "Схожий відповідник" };
+    const result = document.createElement("ul");
+    result.className = "product-comparison-rows";
+    result.setAttribute("role", "list");
+    for (const row of rows) {
+      const item = document.createElement("li");
+      const store = document.createElement("strong");
+      store.textContent = row.store_name;
+      item.append(store);
+      if (row.status === "error") item.append(paragraph("Не вдалося перевірити магазин."));
+      else if (row.status === "no_match") item.append(paragraph("Збіг не знайдено."));
+      else {
+        const offer = row.offer;
+        item.append(paragraph(labels[row.match]), paragraph(offer.title),
+          paragraph(offer.price == null ? "Ціну не підтверджено" : currency.format(offer.price), "product-price"));
+        item.append(paragraph(offer.size_value == null || !offer.size_unit
+          ? "Фасування не визначено" : amount(offer.size_value, offer.size_unit)));
+        if (offer.unit_price != null && offer.unit_price_unit) {
+          item.append(paragraph(`${currency.format(offer.unit_price)} / ${units[offer.unit_price_unit] ?? offer.unit_price_unit}`));
+        }
+        if (row.cheapest) item.append(paragraph("Найнижча підтверджена ціна за одиницю", "product-deal-label"));
+        else if (!row.comparable) item.append(paragraph("Не враховано у порівнянні цін за одиницю."));
+        item.append(paragraph(`Публічне джерело · ${scopes[offer.price_scope]}`),
+          paragraph(stockLabels[offer.stock] ?? stockLabels.unknown));
+        const observation = paragraph("Спостереження: ");
+        const time = document.createElement("time");
+        time.dateTime = offer.seen_at;
+        time.textContent = date.format(new Date(offer.seen_at));
+        observation.append(time);
+        item.append(observation);
+      }
+      result.append(item);
+    }
+    return result;
+  }
+
+  const dayMs = 86_400_000;
+  const dayFormat = new Intl.DateTimeFormat("uk-UA", { dateStyle: "medium", timeZone: "UTC" });
+
+  function historyChart({ points, from_day: from, to_day: to }) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.classList.add("product-history-chart");
+    svg.setAttribute("viewBox", "0 0 320 120");
+    svg.setAttribute("aria-hidden", "true");
+    let low = Infinity;
+    let high = -Infinity;
+    for (const { price } of points) {
+      low = Math.min(low, price);
+      high = Math.max(high, price);
+    }
+    const start = Date.parse(from);
+    const span = Math.max(dayMs, Date.parse(to) - start);
+    let previous;
+    for (const { day, price } of points) {
+      const at = Date.parse(day);
+      const x = 8 + (at - start) * 304 / span;
+      const y = high === low ? 60 : 112 - (price - low) * 104 / (high - low);
+      if (previous && at - previous.at === dayMs) {
+        const line = document.createElementNS(svg.namespaceURI, "line");
+        line.setAttribute("x1", previous.x);
+        line.setAttribute("y1", previous.y);
+        line.setAttribute("x2", x);
+        line.setAttribute("y2", y);
+        svg.append(line);
+      }
+      const point = document.createElementNS(svg.namespaceURI, "circle");
+      point.setAttribute("cx", x);
+      point.setAttribute("cy", y);
+      point.setAttribute("r", 3);
+      svg.append(point);
+      previous = { at, x, y };
+    }
+    const figure = document.createElement("figure");
+    const range = document.createElement("figcaption");
+    range.textContent = low === high ? `Ціна: ${currency.format(low)}` :
+      `Межі шкали цін: ${currency.format(low)} — ${currency.format(high)}`;
+    figure.append(svg, range);
+    return figure;
+  }
+
+  function historyRows(data) {
+    const from = Date.parse(data.from_day);
+    const to = Date.parse(data.to_day);
+    const span = (to - from) / dayMs + 1;
+    const coverage = paragraph(`${dayFormat.format(from)} — ${dayFormat.format(to)} · ${data.store_name} · ${scopes[data.price_scope]}.`);
+    const retention = paragraph(`Зберігання: до ${data.retained_days} днів. Джерело: локальні спостереження публічної ціни упаковки.`);
+    if (!data.points.length) {
+      return [coverage, retention, paragraph("За цей період немає спостережень; ціну не можна відновити.")];
+    }
+    const gaps = paragraph(`Днів із ціною: ${data.points.length} з ${span}. Прогалини не заповнюються.`);
+    const intro = [coverage, retention, gaps];
+    if (data.summary.ref_price != null) {
+      intro.push(paragraph(`Звична ціна за наявними спостереженнями до сьогодні (до 90 днів): ${currency.format(data.summary.ref_price)}.`));
+    }
+    const table = document.createElement("table");
+    table.className = "product-history-table";
+    table.createCaption().textContent = `Спостереження за ${data.days} днів`;
+    const header = table.createTHead().insertRow();
+    for (const label of ["Дата", "Ціна упаковки"]) {
+      const cell = document.createElement("th");
+      cell.scope = "col";
+      cell.textContent = label;
+      header.append(cell);
+    }
+    const body = table.createTBody();
+    for (const { day, price } of data.points) {
+      const row = body.insertRow();
+      const time = document.createElement("time");
+      time.dateTime = day;
+      time.textContent = dayFormat.format(Date.parse(day));
+      row.insertCell().append(time);
+      row.insertCell().textContent = currency.format(price);
+    }
+    return [...intro, historyChart(data), table];
+  }
+
+  function detailActions(offer) {
+    const container = document.createElement("div");
+    container.className = "product-detail-actions";
+    function action(name, label, render) {
+      const section = document.createElement("section");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.id = name === "history" ? "product-history-toggle" : "product-compare-button";
+      button.textContent = label;
+      const body = document.createElement("div");
+      body.id = name === "history" ? "product-history" : "product-compare-results";
+      const message = paragraph("");
+      message.setAttribute("role", "status");
+      const result = document.createElement("div");
+      button.setAttribute("aria-controls", body.id);
+      body.hidden = true;
+      body.append(message, result);
+      section.append(button, body);
+      container.append(section);
+      let pending;
+      async function read(days) {
+        pending?.abort();
+        const controller = new AbortController();
+        pending = controller;
+        body.hidden = false;
+        button.setAttribute("aria-busy", "true");
+        result.replaceChildren();
+        message.textContent = name === "history" ? "Читаємо локальну історію…" : "Перевіряємо у вибраних магазинах…";
+        try {
+          const data = await detailData(name, offer, controller.signal, days);
+          if (controller.signal.aborted) return;
+          if (name === "compare") {
+            const failures = data.rows.filter(row => row.status === "error").length;
+            message.textContent = failures === data.rows.length ? "Не вдалося перевірити вибрані магазини."
+              : failures ? "Не всі магазини відповіли. Показано доступні дані." : "Порівняння завершено.";
+          } else {
+            message.textContent = data.points.length ? "Історію завантажено." : "Спостережень немає.";
+          }
+          result.replaceChildren(...render(data));
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            message.textContent = error.cause ?? (name === "history"
+              ? "Локальна історія недоступна. Спробуйте ще раз."
+              : "Порівняння недоступне. Спробуйте ще раз.");
+          }
+        } finally {
+          if (pending === controller) {
+            pending = undefined;
+            button.removeAttribute("aria-busy");
+          }
+        }
+      }
+      function cancel() {
+        pending?.abort();
+        pending = undefined;
+        button.removeAttribute("aria-busy");
+      }
+      if (name === "history") {
+        button.setAttribute("aria-expanded", "false");
+        const field = document.createElement("label");
+        const days = document.createElement("select");
+        days.id = "product-history-days";
+        for (const n of [14, 30, 90]) days.add(new Option(`${n} днів`, n));
+        field.append("Період", days);
+        body.prepend(field);
+        days.addEventListener("change", () => read(days.value));
+        button.addEventListener("click", () => {
+          if (!body.hidden) {
+            cancel();
+            body.hidden = true;
+            button.setAttribute("aria-expanded", "false");
+          } else {
+            button.setAttribute("aria-expanded", "true");
+            read(days.value);
+          }
+        });
+      } else button.addEventListener("click", () => { if (!pending) read(); });
+      return cancel;
+    }
+    const cancelCompare = action("compare", "Порівняти в магазинах", data => [comparisonRows(data.rows)]);
+    const cancelHistory = action("history", "Історія ціни", historyRows);
+    releaseDetails = () => { cancelCompare(); cancelHistory(); };
+    return container;
+  }
+
   function rowFor(id, offer) {
     const node = document.createElement("li");
     const title = document.createElement("h3");
@@ -198,6 +422,8 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
     rows.get(activeDetail)?.button.removeAttribute("aria-current");
     releasePhoto?.();
     releasePhoto = undefined;
+    releaseDetails?.();
+    releaseDetails = undefined;
     activeDetail = id;
     displayedDetail = row;
     detail.hidden = id == null;
@@ -205,12 +431,15 @@ function createProductView({ openDetail, closeDetail, setEnabled }) {
       detailContent.replaceChildren();
       return heading;
     }
+    const returnDetailFocus = detailContent.contains(document.activeElement);
     detailHeading.textContent = row?.offer.title ?? "Пропозиція більше не актуальна";
     detailContent.replaceChildren(...(row ? summary(row.offer) : [paragraph("Поверніться до списку, щоб переглянути актуальні пропозиції.")]));
+    if (returnDetailFocus) detailHeading.focus({ preventScroll: true });
     if (row) {
       if (row.offer.photo_token) detailContent.prepend(photoControl(row.offer, row));
       const evidence = proof(row.offer);
       if (evidence) detailContent.append(evidence);
+      detailContent.append(detailActions(row.offer));
       row.button.setAttribute("aria-current", "true");
     }
     return detailHeading;

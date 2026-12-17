@@ -889,17 +889,27 @@ class Database:
             )
 
     async def history(self, product_key: str, scope_id: str, today: date, days: int = HISTORY_RETENTION.default, *,
-                      include_package: bool = False) -> list[PricePoint]:
+                      include_package: bool = False, public_only: bool = False,
+                      now: datetime | None = None) -> list[PricePoint]:
         package = f", CASE WHEN {_PACKAGE_HISTORY_SQL} THEN package END AS package" if include_package else ""
+        cutoff = (now if now is not None else self._clock.now()) if public_only else None
+        retention_day = cutoff.astimezone(KYIV).date() if cutoff is not None else self._clock.today()
+        public_filter = "AND NOT from_mcp AND seen_at <= $6" if public_only else ""
+        params = (product_key, scope_id, today - timedelta(days=days), retention_day, today)
         async with self._connection() as connection:
             rows = await connection.fetch(f"""
                 SELECT day, price, old_price{package} FROM prices
                 WHERE product_key = $1 AND scope_id = $2
                   AND day > GREATEST($3::date, $4::date - {_HISTORY_DAYS_SQL}) AND day <= $5
+                  {public_filter}
                 ORDER BY day
-                """, product_key, scope_id, today - timedelta(days=days), self._clock.today(), today,
+                """, *(params + (cutoff,) if public_only else params),
             )
         return [dict(row) for row in rows]
+
+    async def history_retention_days(self) -> int:
+        async with self._connection() as connection:
+            return await connection.fetchval(f"SELECT {_HISTORY_DAYS_SQL}")
 
     async def package_history_enabled(self) -> bool:
         async with self._connection() as connection:
