@@ -154,6 +154,13 @@
     #package-content th, #package-content td { text-align: start; padding: .25rem .6rem; }
     #package-choices select { font: inherit; max-width: 100%; }
     canvas { display: block; max-width: 100%; height: auto; background: white; touch-action: none; }
+    #target-section form { margin-block: .75rem; }
+    #targets-editor fieldset { min-width: 0; margin-block: .75rem; }
+    #targets-editor label { display: inline-flex; align-items: center; gap: .4rem; flex-wrap: wrap; margin: .3rem; }
+    #target-section :is(input, select) { max-width: 100%; font: inherit; }
+    #targets-list { padding-inline-start: 0; list-style: none; }
+    #targets-list > li { padding: .85rem; border: 1px solid var(--line); border-radius: .8rem; overflow-wrap: anywhere; }
+    #targets-list > li:focus { background: var(--selection); }
     #browser { position: relative; }
     #keyboard { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
     #plan-id { box-sizing: border-box; width: min(100%, 26rem); }
@@ -162,6 +169,7 @@
   </style>
   <script src="packages.js" defer></script>
   <script src="products.js" defer></script>
+  <script src="targets.js" defer></script>
   <script src="plans.js" defer></script>
   <script src="panel.js" defer></script>
 </head>
@@ -176,6 +184,7 @@
           <button id="show-accounts" type="button" aria-controls="account-section">Акаунти мереж</button>
           <button id="show-plans" type="button" aria-controls="plan-section">План покупок</button>
           <button id="show-packages" type="button" aria-controls="package-section">Історія фасування</button>
+          <button id="show-targets" type="button" aria-controls="target-section">Цілі ціни</button>
           <a id="open-ha-settings" href="/config/integrations/integration/price_radar" target="_blank" rel="noopener">Налаштування Home Assistant</a>
         </div>
       </div>
@@ -235,6 +244,36 @@
           <div id="product-detail-content"></div>
         </aside>
       </div>
+    </section>
+    <section id="target-section" aria-labelledby="target-title" hidden>
+      <h2 id="target-title" tabindex="-1">Цілі ціни</h2>
+      <p>Перше повне спостереження задає початкову ціну. Ціновий радар повідомляє окремо від знижок, тільки коли повна ціна переходить із рівня вище межі на межу або нижче.</p>
+      <button id="targets-switch" type="button" role="switch" aria-checked="false" disabled>Оцінювання й сповіщення</button>
+      <button id="targets-reload" type="button">Оновити</button>
+      <p id="targets-status" role="status"></p>
+      <button id="targets-new" type="button" disabled>Нова ціль</button>
+      <form id="targets-draft">
+        <label>Ідентифікатор збереженого плану <input name="plan" required autocomplete="off" maxlength="36"></label>
+        <button type="submit">Заповнити нову ціль із плану</button>
+      </form>
+      <form id="targets-editor" hidden>
+        <fieldset>
+          <legend id="targets-editor-title">Нова ціль</legend>
+          <label>Назва <input name="name" maxlength="100" required></label>
+          <label>Вид <select name="kind"><option value="unit">Ціна за одиницю</option><option value="list">Фіксований список</option></select></label>
+          <label>Межа, ₴ <input name="threshold" required inputmode="decimal" autocomplete="off"></label>
+          <label><input name="enabled" type="checkbox"> Ціль увімкнено</label>
+          <fieldset><legend>Вибрані магазини (до 6)</legend><div id="targets-stores"></div></fieldset>
+          <fieldset><legend>Стеження та одиниці</legend><div id="targets-items"></div>
+            <button id="targets-add-row" type="button">Додати позицію</button>
+          </fieldset>
+          <label id="targets-confirm-import" hidden><input name="confirm" type="checkbox"> Перевірив склад і кількості фіксованого списку</label>
+          <p id="targets-editor-status" role="alert"></p>
+          <button type="submit">Зберегти ціль</button>
+          <button id="targets-cancel" type="button">Скасувати</button>
+        </fieldset>
+      </form>
+      <ul id="targets-list" aria-label="Збережені цілі"></ul>
     </section>
     <section id="plan-section" aria-labelledby="plan-title" hidden>
       <h2 id="plan-title" tabindex="-1">План покупок</h2>

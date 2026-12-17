@@ -1181,8 +1181,10 @@ const sections = new Map([
   ["accounts", accountSection],
   ["plans", document.getElementById("plan-section")],
   ["packages", document.getElementById("package-section")],
+  ["targets", document.getElementById("target-section")],
   ["recipe-settings", recipeSettingsSection],
 ]);
+const priceTargets = createPriceTargetView(sections.get("targets"));
 const entries = new Map();
 let nextEntry = 0;
 let currentEntry;
@@ -1209,6 +1211,7 @@ function leave(route) {
   if (route === "products" || showProducts.hidden) products.leave();
   if (route === "plans") planView.leave();
   if (route === "packages") packageHistory.leave();
+  if (route === "targets") priceTargets.leave();
   if (route === "accounts") {
     accountsRequest?.abort();
     socket?.close();
@@ -1266,6 +1269,8 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
     planView.enter();
   } else if (entry.route === "packages") {
     packageHistory.enter();
+  } else if (entry.route === "targets") {
+    priceTargets.enter(previous == null ? new URLSearchParams(location.search) : null);
   } else if (!recipeSettingsSaving) {
     void loadRecipeSettings();
   }
@@ -1292,7 +1297,9 @@ function navigate(route, { detail, trigger, replace = false, initial = false, fo
   const entry = { id: ++nextEntry, route, detail, parent: previous, top: 0 };
   if (replace && currentEntry) entries.delete(currentEntry.id);
   entries.set(entry.id, entry);
-  history[replace ? "replaceState" : "pushState"]({ panelEntry: entry.id }, "", `#${route}`);
+  history[replace ? "replaceState" : "pushState"](
+    { panelEntry: entry.id }, "", `${location.pathname}${location.search}#${route}`,
+  );
   void renderRoute(entry, { initial, focus });
 }
 
@@ -1304,7 +1311,8 @@ function backTo(route, focus) {
 
 function routeFromHash() {
   const route = location.hash.slice(1);
-  return sections.has(route) ? route : "products";
+  if (sections.has(route)) return route;
+  return new URLSearchParams(location.search).get("tab") === "targets" ? "targets" : "products";
 }
 
 history.scrollRestoration = "manual";
@@ -1323,6 +1331,7 @@ showRecipes.addEventListener("click", () => navigate("recipes"));
 showAccounts.addEventListener("click", () => navigate("accounts", { trigger: showMore }));
 document.getElementById("show-plans").addEventListener("click", () => navigate("plans", { trigger: showMore }));
 document.getElementById("show-packages").addEventListener("click", () => navigate("packages", { trigger: showMore }));
+document.getElementById("show-targets").addEventListener("click", () => navigate("targets", { trigger: showMore }));
 showMore.addEventListener("click", () => setMore(moreOptions.hidden));
 document.addEventListener("pointerdown", event => {
   if (!moreOptions.hidden && !showMore.parentElement.contains(event.target)) setMore(false);
