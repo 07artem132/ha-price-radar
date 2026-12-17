@@ -40,8 +40,8 @@
         "data_description": {
           "chains": "Залиште порожнім, щоб увімкнути всі мережі.",
           "notify_target": "Оберіть сутність або дію notify, або виберіть «—», щоб вимкнути месенджер.",
-          "todo_entity": "Радар відстежує невиконані пункти цього списку. Залиште порожнім, щоб вимкнути синхронізацію.",
-          "pickup_todo_entity": "Залиште порожнім, щоб для самовивозу використовувався список покупок."
+          "todo_entity": "Радар відстежує невиконані пункти. Для запису з рецептів виберіть доступний Local to-do з підтримкою описів. Порожнє поле вимикає синхронізацію.",
+          "pickup_todo_entity": "Для самовивозу виберіть доступний Local to-do з підтримкою описів. Порожнє поле вимикає запис самовивозу."
         },
         "sections": {
           "quiet_hours": {
@@ -141,6 +141,7 @@
         "menu_options": {
           "recipes_enabled": "Увімкнути рецепти", "recipe_robots_ttl_hours": "Строк дії кешу robots.txt",
           "recipe_sitemap_refresh_days": "Строк дії кешу карти сайту", "recipe_servings": "Типова кількість порцій",
+          "recipe_menu_preview_enabled": "Що додати до меню?",
           "recipe_suggestion_count": "Кількість рекомендацій", "recipe_round_packages": "Округлення до цілих упаковок",
           "recipe_criterion": "Критерій порівняння цін", "recipe_chains": "Торговельні мережі",
           "recipe_pantry_enabled": "Враховувати комору", "recipe_pantry_lots_enabled": "Партії комори",
@@ -181,8 +182,13 @@
       },
       "recipe_suggestion_count": {
         "title": "Кількість рекомендацій",
-        "description": "Чинне значення: {current} ({source}). Вкажіть 1–10 рекомендацій.",
+        "description": "Чинне значення: {current} ({source}). Вкажіть від 1 до 10; це також межа кількості страв для перегляду доповнень до меню.",
         "data": {"recipe_suggestion_count": "Рекомендації", "inherit": "Успадковувати значення add-on’а"}
+      },
+      "recipe_menu_preview_enabled": {
+        "title": "Що додати до меню?",
+        "description": "Чинне значення: {current} ({source}). Порівнює чек із доданою стравою без зміни меню. Потрібні ввімкнені рецепти, комора та партії комори.",
+        "data": {"recipe_menu_preview_enabled": "Дозволити перегляд доповнень до меню", "inherit": "Успадковувати значення add-on’а"}
       },
       "recipe_round_packages": {
         "title": "Округлення до цілих упаковок",
@@ -277,8 +283,9 @@
       },
       "local_lists": {
         "title": "Списки Home Assistant",
+        "description": "Список покупок: {shopping}\n\nСписок самовивозу: {pickup}\n\nДля запису виберіть доступний Local to-do з підтримкою створення пунктів і описів. Радар не обирає інший список автоматично.",
         "data": {"todo_entity": "Список покупок", "pickup_todo_entity": "Список самовивозу"},
-        "data_description": {"todo_entity": "Порожнє поле вимикає синхронізацію.", "pickup_todo_entity": "Типово — список покупок."}
+        "data_description": {"todo_entity": "Порожнє поле вимикає синхронізацію.", "pickup_todo_entity": "Порожнє поле вимикає запис самовивозу."}
       },
       "need_interval": {
         "title": "Інтервал підбору потреб",
@@ -401,6 +408,11 @@
       "cannot_update_watch": "Не вдалося змінити стеження. Спробуйте ще раз або відкрийте форму заново.",
       "invalid_scan_times": "Введіть 1–12 різних годин у форматі HH:MM.",
       "invalid_poll_interval": "Введіть ціле число від 5 до 120.",
+      "todo_ready": "сумісний із записом",
+      "todo_unconfigured": "не налаштовано",
+      "todo_unavailable": "недоступний",
+      "todo_unsupported_platform": "потрібен Local to-do",
+      "todo_unsupported_features": "не підтримує створення пунктів з описом",
       "invalid_retention_days": "Введіть ціле число в межах, зазначених для цього поля.",
       "invalid_recipe_value": "Введіть значення зазначеного типу в межах поля.",
       "invalid_policy_value": "Введіть значення в зазначених межах. Для кількості днів, кандидатів і магазинів потрібне ціле число.",

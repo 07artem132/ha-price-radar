@@ -3,7 +3,7 @@
 from homeassistant.components import frontend, persistent_notification
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_URL, Platform
+from homeassistant.const import CONF_URL, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import llm
 from homeassistant.helpers.storage import Store
@@ -59,12 +59,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> boo
     await coordinator.async_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(llm.async_register_api(hass, RadarAPI(hass, entry.entry_id, coordinator)))
+
+    async def stop_commands(_event) -> None:
+        await coordinator.recipe_commands.async_stop()
+
+    entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, stop_commands))
+    coordinator.recipe_commands.async_start()
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> bool:
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
+    await entry.runtime_data.recipe_commands.async_stop()
     entry.runtime_data.repairs.async_clear()
     return True
 

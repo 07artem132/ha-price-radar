@@ -314,7 +314,8 @@ async function recipeResponse(path, payload, signal) {
   const response = await fetch(path, {...options, signal, cache: "no-store"});
   const data = response.status === 204 ? null : await response.json().catch(() => null);
   if (!response.ok) {
-    if (response.status === 403 && !path.startsWith("recipes/pantry") && path !== "recipes/extra-servings") {
+    if (response.status === 403 && !path.startsWith("recipes/pantry") &&
+        path !== "recipes/menu-preview" && path !== "recipes/extra-servings") {
       disableRecipes();
       void loadRecipeSources();
     }
@@ -510,6 +511,144 @@ function recipePlanChanges(before, after) {
   return changes;
 }
 
+const todoTargetStatus = {
+  ready: "Сумісний Local to-do",
+  unconfigured: "Список не вибрано",
+  unavailable: "Інтеграція або список недоступні",
+  unsupported_platform: "Це не список Local to-do",
+  unsupported_features: "Список не підтримує читання пунктів або запис з описом",
+};
+const todoCommandStatus = {
+  waiting: "Очікує Home Assistant…",
+  claimed: "Home Assistant записує рядки…",
+  success: "Список підтверджено.",
+  partial: "Підтверджено лише частину рядків. Перед повтором звірте список.",
+  error: "Не вдалося записати список. Звірте його перед новим підтвердженням.",
+  cancelled: "Запис зупинено. Перевірте стан рядків.",
+  expired: "Строк підтвердження минув. Звірте список перед новим підтвердженням.",
+  uncertain: "Результат невідомий. Звірте список; запис не повторюється автоматично.",
+};
+const todoRowStatus = {
+  pending: "Очікує", added: "Додано", present: "Уже є", error: "Помилка",
+  cancelled: "Зупинено", expired: "Строк минув", uncertain: "Результат невідомий",
+};
+
+function describeTodoTarget(target) {
+  const reason = todoTargetStatus[target?.status] ?? todoTargetStatus.unavailable;
+  return `${target?.name ? `${target.name}: ` : ""}${reason}.` +
+    (target?.status === "ready" ? "" : " Виберіть Local to-do в налаштуваннях інтеграції Home Assistant.");
+}
+
+function createRecipeTodo(kind, source) {
+  const section = recipeElement("section");
+  const status = recipeElement("p");
+  status.setAttribute("role", "status");
+  const detail = recipeElement("div");
+  const start = recipeButton(kind === "shopping" ? "Переглянути список покупок HA" :
+    "Переглянути список самовивозу HA", () => void preview(start));
+  let mustCheck = false;
+  section.append(start, status, detail);
+
+  function failed(error) {
+    status.textContent = error.data?.destination ? describeTodoTarget(error.data.destination) : error.message;
+    if (error.data?.error === "target_changed") status.textContent += " Перегляньте список знову.";
+  }
+
+  async function preview(control) {
+    control.disabled = true;
+    detail.replaceChildren();
+    status.textContent = "Перевіряємо призначення…";
+    try {
+      const draft = await recipeResponse("recipes/commands/preview", {kind, ...source});
+      if (!section.isConnected) return;
+      status.textContent = describeTodoTarget(draft.destination);
+      const choices = new Map();
+      const list = recipeElement("ul");
+      const optional = new Set(draft.optional);
+      for (const row of draft.rows) {
+        const line = recipeElement("li");
+        const choice = recipeInput("checkbox", `recipe-todo-${kind}-${row.id}`);
+        choice.checked = !optional.has(row.id);
+        choice.disabled = kind === "pickup";
+        const label = optional.has(row.id) ? `${row.summary} (без підтвердженої покупки)` : row.summary;
+        line.append(kind === "shopping" ? recipeLabel(label, choice) : recipeElement("span", label));
+        if (kind === "shopping") {
+          const note = row.description.split("\n").slice(0, -1).join(" · ");
+          if (note) line.append(recipeElement("p", note));
+        }
+        choices.set(row.id, choice);
+        list.append(line);
+      }
+      const needsCheck = draft.reconciliation_required || mustCheck;
+      const checked = recipeInput("checkbox", `recipe-todo-${kind}-reconcile`);
+      const confirm = recipeButton("Підтвердити додавання до HA", () => void submit());
+      const update = () => { confirm.disabled = (needsCheck && !checked.checked) ||
+        ![...choices.values()].some(choice => choice.checked); };
+      for (const choice of choices.values()) choice.addEventListener("change", update);
+      checked.addEventListener("change", update);
+      detail.append(list);
+      if (needsCheck) detail.append(recipeLabel("Я звірив пункти в цьому списку Home Assistant", checked));
+      detail.append(confirm);
+      update();
+      (list.querySelector("input:not([disabled])") ?? (needsCheck ? checked : confirm)).focus();
+
+      async function submit() {
+        if (confirm.disabled) return;
+        const selected = [...choices].filter(([, choice]) => choice.checked).map(([id]) => id);
+        confirm.disabled = start.disabled = checked.disabled = true;
+        for (const choice of choices.values()) choice.disabled = true;
+        try {
+          const command = await recipeResponse("recipes/commands/confirm", {
+            preview_id: draft.preview_id, selected, ...(needsCheck ? {reconcile: true} : {}),
+          });
+          if (section.isConnected) show(command, draft);
+        } catch (error) {
+          mustCheck ||= !error.status || error.status >= 500 || error.data?.error === "reconciliation_required";
+          if (mustCheck && (!error.status || error.status >= 500)) {
+            status.textContent = "Підтвердження не отримано. Спершу звірте список у Home Assistant.";
+          } else {
+            failed(error);
+          }
+          detail.replaceChildren();
+          start.disabled = false;
+        }
+      }
+    } catch (error) {
+      failed(error);
+    } finally {
+      control.disabled = false;
+    }
+  }
+
+  function show(command, draft) {
+    const running = command.status === "waiting" || command.status === "claimed";
+    const reason = command.reason === "target_changed" ? " Призначення змінилося; потрібен новий перегляд." :
+      command.reason === "recipient_unavailable" ? " Отримувач Home Assistant недоступний." :
+      command.reason === "recipes_disabled" ? " Рецепти вимкнено." : "";
+    status.textContent = `${todoCommandStatus[command.status] ?? todoCommandStatus.uncertain}${reason}`;
+    const titles = new Map(draft.rows.map(row => [row.id, row.summary]));
+    detail.replaceChildren(recipePlanList(command.rows.map(row =>
+      `${titles.get(row.id)} — ${todoRowStatus[row.status] ?? todoRowStatus.uncertain}`)));
+    if (!running) {
+      mustCheck = command.status !== "success";
+      start.disabled = false;
+      return;
+    }
+    setTimeout(async () => {
+      if (!section.isConnected) return;
+      try {
+        show(await recipeResponse(`recipes/commands/${command.id}`), draft);
+      } catch {
+        status.textContent = "Не вдалося прочитати результат. Звірте список у Home Assistant.";
+        mustCheck = true;
+        start.disabled = false;
+      }
+    }, 1000);
+  }
+
+  return section;
+}
+
 function createRecipePlan(view, version, chain, onStale) {
   const section = recipeElement("section");
   section.className = "recipe-plan";
@@ -569,6 +708,7 @@ function createRecipePlan(view, version, chain, onStale) {
     if (shortages.length) receipt.append(recipeElement("p", "Дефіцит залишився поза покупками:"),
       recipePlanList(shortages));
     section.insertBefore(receipt, actions);
+    section.append(createRecipeTodo("pickup", {plan_id: plan.plan_id}));
     if (!silpo.length) {
       actions.append(recipeElement("p", "У плані немає товарів Сільпо. Для цих магазинів підготовка кошика акаунта недоступна."));
     } else if (silpo.length > 1) {
@@ -700,6 +840,283 @@ function createRecipePlan(view, version, chain, onStale) {
 
 const cartChangedMessage = "Кошик змінився. Оновіть ціни, щоб враховувати нову чернетку.";
 
+const menuPreviewUnavailable = "Перегляд доповнень вимкнено в налаштуваннях рецептів або комори.";
+const menuPreviewStale = "Знімок доповнень більше не чинний. Запустіть перегляд знову.";
+const menuPreviewReasons = {
+  no_candidates: "Немає придатних збережених страв. Уточніть порції або перевірте відкриті партії.",
+  no_eligible_lots: "Немає доступних відкритих партій із чинною датою після резерву для меню.",
+  unknown_servings: "Уточніть вихід оригіналу збережених страв, щоб розглянути їх.",
+  collection_incomplete: recipeReasons.collection_incomplete,
+  collection_error: recipeReasons.collection_error,
+  time: "Вичерпано час підбору. Результатів немає.",
+  memory: "Вичерпано пам’ять підбору. Результатів немає.",
+  states: "Вичерпано межу варіантів підбору. Результатів немає.",
+  cancelled: "Підбір скасовано. Результатів немає.",
+};
+
+function menuPreviewBasketChanges(before, after) {
+  const purchaseLine = item => `${item.store_name} · ${item.title} (${item.product_key}): `
+    + `${recipeAmount(item.quantity, item.sale_unit)} · ${recipeCost(item.cost_cents)}`;
+  const storeLine = store => `${store.name} · товари: ${recipeCost(store.subtotal_cents)} · `
+    + `видача: ${recipeCost(store.fee_cents)}`;
+  const changes = (oldRows, newRows, format) => {
+    const oldLines = new Set(oldRows.map(format));
+    const newLines = new Set(newRows.map(format));
+    return [
+      ...[...oldLines].filter(line => !newLines.has(line)).map(line => `Було: ${line}`),
+      ...[...newLines].filter(line => !oldLines.has(line)).map(line => `Стало: ${line}`),
+    ];
+  };
+  const purchases = changes(before.purchases, after.purchases, purchaseLine);
+  const stores = changes(before.stores, after.stores, storeLine);
+  return [
+    recipeElement("p", `Видача: ${recipeCost(before.fee_cents)} → ${recipeCost(after.fee_cents)}`),
+    recipeElement("p", purchases.length ? "Зміни покупок:" : "Вибрані покупки не змінилися."),
+    ...(purchases.length ? [recipePlanList(purchases)] : []),
+    ...(stores.length ? [recipeElement("p", "Зміни за магазинами:"), recipePlanList(stores)] : []),
+  ];
+}
+
+function paintMenuPreview(out, next) {
+  const result = document.createDocumentFragment();
+  if (next.candidates.length) {
+    const criterion = next.criterion === "unit_with_pantry"
+      ? "ціна одиниці з урахуванням запасів" : "менший чек";
+    result.append(recipeElement("p", `Критерій для обох кошиків: ${criterion}. Повні порівняння впорядковано за `
+      + "найближчою датою використаної відкритої партії, потім за меншою зміною чека; у разі рівності порядок сталий."));
+  }
+  for (const item of next.candidates) {
+    const card = recipeElement("article");
+    card.className = "recipe-calculated-row";
+    const source = recipeElement("p");
+    source.append("Джерело: ", recipeLink(item.site_name, item.source_url));
+    card.append(recipeElement("h6", item.title), source, recipeElement("p", `Порції: ${item.servings}`));
+    if (item.earliest_date) card.append(recipeElement("p", `Найближча дата з етикетки: ${item.earliest_date}`));
+    if (item.lots.length) {
+      card.append(recipeElement("p", "Партії після резерву для меню:"), recipePlanList(item.lots.map(lot =>
+        `${lot.product} · ${pantryLabel(lot)} · використано б ${recipeAmount(lot.used, lot.unit)} · `
+        + `лишилося б ${recipeAmount(lot.leftover, lot.unit)}`)));
+    }
+    card.append(recipeElement("p", item.needs.length ? "Потреба в докупівлі до округлення:" : "Докуповувати не потрібно."));
+    if (item.needs.length) card.append(recipePlanList(item.needs.map(need =>
+      `${need.product}: ${recipeAmount(need.quantity, need.unit)}`)));
+    if (item.before && item.after && item.delta_cents != null) {
+      const delta = `${item.delta_cents < 0 ? "−" : item.delta_cents > 0 ? "+" : ""}`
+        + recipeCost(Math.abs(item.delta_cents));
+      card.append(recipeElement("p", `Повний чек: ${recipeCost(item.before.checkout_cents)} → `
+        + `${recipeCost(item.after.checkout_cents)} (зміна чека: ${delta})`),
+      ...menuPreviewBasketChanges(item.before, item.after));
+    } else {
+      card.append(recipeElement("p", "Повні чеки не можна порівняти."));
+    }
+    if (item.reasons.length) card.append(recipeElement("p", recipeReasonText(item.reasons)));
+    result.append(card);
+  }
+  out.replaceChildren(result);
+}
+
+let menuPreviewPolicy = {enabled: false};
+
+async function readMenuPreviewPolicy(signal) {
+  const settings = await recipeResponse("recipes/settings", undefined, signal);
+  const enabled = ["recipes_enabled", "recipe_pantry_enabled", "recipe_pantry_lots_enabled", "recipe_menu_preview_enabled"]
+    .every(key => settings.effective[key]?.value === true);
+  return {enabled, revision: settings.revision};
+}
+
+function updateMenuPreviewPolicy(next) {
+  if (next.revision < menuPreviewPolicy.revision ||
+      (next.revision === menuPreviewPolicy.revision && next.enabled === menuPreviewPolicy.enabled)) return;
+  menuPreviewPolicy = next;
+  forRecipeCalculations(calculation => calculation.refreshMenuPreview());
+}
+
+function createMenuPreview(mount, forms, hasMenu, getPayload, onStale, fallbackFocus) {
+  const section = recipeElement("section");
+  section.className = "recipe-menu-preview";
+  const title = "Що додати до цього меню?";
+  section.setAttribute("aria-label", title);
+  const options = recipeElement("details");
+  const fields = recipeElement("div");
+  options.append(recipeElement("summary", "Уточнити порції збережених страв"), recipeElement("p",
+    "Залиште кількість порцій порожньою, щоб не перевизначати її. Якщо вихід не зазначено, введіть вихід "
+    + "оригіналу (1–24), щоб розглянути цю страву."), fields);
+  const status = recipeElement("p");
+  status.className = "recipe-menu-preview-status";
+  status.setAttribute("role", "status");
+  const out = recipeElement("div");
+  out.className = "recipe-menu-preview-result";
+  const preview = recipeButton("Переглянути доповнення", () => void run());
+  const tools = recipeElement("div");
+  tools.className = "recipe-tools";
+  tools.append(preview);
+  section.append(recipeElement("h5", title), recipeElement("p",
+    "Порівнюємо повний чек меню та меню з однією доданою стравою. Це не ціна страви й не «Зараз вигідно». "
+    + "Перегляд не змінює меню, кошик чи комору."), options, tools, status, out);
+  mount.append(section);
+
+  let request, expiry, cartRevision;
+  const inputs = new Map();
+
+  function clear(message = "", resetPortions = false) {
+    clearTimeout(expiry);
+    request?.abort();
+    request = cartRevision = undefined;
+    const restoreFocus = out.contains(document.activeElement) ||
+      (resetPortions && options.contains(document.activeElement));
+    out.replaceChildren();
+    status.textContent = message;
+    preview.removeAttribute("aria-disabled");
+    out.removeAttribute("aria-busy");
+    if (resetPortions) {
+      options.open = false;
+      fields.replaceChildren();
+      inputs.clear();
+    }
+    if (restoreFocus) preview.focus({preventScroll: true});
+  }
+
+  function refresh(policyChanged = false) {
+    const hide = !menuPreviewPolicy.enabled || !hasMenu();
+    if (policyChanged || hide) {
+      const restoreFocus = hide && section.contains(document.activeElement);
+      clear(menuPreviewPolicy.enabled && (request || out.hasChildNodes())
+        ? "Склад меню або налаштування змінилися. Запустіть перегляд знову." : "", true);
+      section.hidden = hide;
+      if (restoreFocus) fallbackFocus();
+    } else {
+      section.hidden = false;
+    }
+  }
+
+  function refreshOptions() {
+    if (!options.open || savedRecipes === null || fields.hasChildNodes()) return;
+    const menu = new Set(forms().map(entry => entry.id));
+    for (const [, , , recipe] of savedRecipes) {
+      if (menu.has(recipe.id)) continue;
+      const controls = recipeElement("fieldset");
+      controls.className = "recipe-tools";
+      controls.append(recipeElement("legend", recipe.title));
+      const portion = (label, className) => {
+        const input = recipeInput("number", className);
+        input.min = "1";
+        input.max = "24";
+        input.step = "1";
+        controls.append(recipeLabel(label, input));
+        return input;
+      };
+      const servings = portion("Кількість порцій", "recipe-servings-number");
+      const base = recipe.servings == null ? portion("Вихід оригіналу, порцій", "recipe-base-servings") : null;
+      inputs.set(recipe.id, {servings, base});
+      fields.append(controls);
+    }
+    if (!inputs.size) fields.append(recipeElement("p", "Поза меню немає збережених страв."));
+  }
+
+  options.addEventListener("toggle", refreshOptions);
+  fields.addEventListener("input", event => {
+    for (const {base, servings} of inputs.values()) {
+      if (base && (event.target === base || event.target === servings)) {
+        base.required = servings.value !== "";
+        break;
+      }
+    }
+    if (request || out.hasChildNodes()) clear("Порції змінено. Запустіть перегляд знову.");
+  });
+
+  function cartChanged(revision) {
+    if (cartRevision != null && cartRevision < revision) clear(cartChangedMessage);
+  }
+
+  async function run() {
+    if (request || section.hidden) return;
+    const payload = getPayload(true, form => {
+      status.textContent = `Перевірте порції (1–24): ${form.title}.`;
+    });
+    if (!payload) return;
+    const menu = new Set(payload.recipes.map(entry => entry.id));
+    const candidatePortions = {};
+    for (const [id, {servings, base}] of inputs) {
+      if (menu.has(id)) continue;
+      if (![servings, base].every(input => !input || input.validity.valid)) {
+        options.open = true;
+        const invalid = [servings, base].find(input => input && !input.validity.valid);
+        invalid.reportValidity();
+        status.textContent = "Перевірте кількість порцій і вихід оригіналу (1–24).";
+        return;
+      }
+      if (servings.value || base?.value) candidatePortions[id] = {
+        ...(servings.value ? {servings: servings.valueAsNumber} : {}),
+        ...(base?.value ? {base_servings: base.valueAsNumber} : {}),
+      };
+    }
+    clear();
+    const policy = menuPreviewPolicy;
+    const controller = new AbortController();
+    request = controller;
+    cartRevision = payload.include_cart ? cart.revision : undefined;
+    const started = Date.now();
+    preview.setAttribute("aria-disabled", "true");
+    out.setAttribute("aria-busy", "true");
+    status.textContent = "Порівнюємо повні чеки…";
+    try {
+      const next = await recipeResponse("recipes/menu-preview",
+        {...payload, candidate_portions: candidatePortions}, controller.signal);
+      if (request !== controller || !section.isConnected || section.closest("[hidden]")) return;
+      const [currentPolicy] = await Promise.all([
+        readMenuPreviewPolicy(controller.signal),
+        ...(next.cart_revision == null ? [] : [cart.load()]),
+      ]);
+      if (request !== controller || section.closest("[hidden]")) return;
+      updateMenuPreviewPolicy(currentPolicy);
+      if (request !== controller || policy !== menuPreviewPolicy) return;
+      if (next.cart_revision != null && next.cart_revision < cart.revision) {
+        clear(cartChangedMessage);
+        return;
+      }
+      cartRevision = next.cart_revision;
+      const ttl = Date.parse(next.valid_until) - Date.parse(next.observed_at) - (Date.now() - started);
+      if (Number.isFinite(ttl) && ttl <= 0) {
+        clear(menuPreviewStale);
+        return;
+      }
+      const limited = next.status === "limited";
+      if (!limited && next.status !== "error") paintMenuPreview(out, next);
+      const scanned = `Перевірено: ${next.screened}; придатних: ${next.eligible}.`;
+      const capped = !limited && next.eligible > next.screened
+        ? ` Розрахунок обмежено ${next.screened} стравами.` : "";
+      const explanation = menuPreviewReasons[next.reason] ?? {
+        limited: "Підбір не вклався в обчислювальні межі. Результатів немає.",
+        incomplete: "Не вдалося отримати всі дані для порівняння.",
+        error: "Не вдалося виконати перегляд.",
+        complete: next.candidates.length ? "Перегляд завершено." : menuPreviewReasons.no_candidates,
+      }[next.status];
+      status.textContent = `${explanation} ${scanned}${capped}`;
+      if (Number.isFinite(ttl)) expiry = setTimeout(() => clear(menuPreviewStale), ttl);
+    } catch (error) {
+      if (request !== controller) return;
+      if (error.status === 403) {
+        updateMenuPreviewPolicy({...menuPreviewPolicy, enabled: false});
+        onStale(menuPreviewUnavailable, false);
+      } else if (error.status === 409) {
+        onStale(error.message, true);
+        status.textContent = error.data?.error === "calculation_required"
+          ? "Спочатку розрахуйте меню із закріпленими товарами кошика." : menuPreviewStale;
+      } else {
+        status.textContent = error.status ? error.message : "Не вдалося виконати перегляд. Спробуйте ще раз.";
+      }
+    } finally {
+      if (request === controller) {
+        request = undefined;
+        preview.removeAttribute("aria-disabled");
+        out.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  return {clear, refresh, refreshOptions, cartChanged};
+}
+
 function createRecipeCalculation(mount, forms, buttonText) {
   mount.classList.add("recipe-calculation");
   const controls = recipeElement("div");
@@ -742,6 +1159,11 @@ function createRecipeCalculation(mount, forms, buttonText) {
   let failed = false;
   let extraRequest, extraTimer;
   let stalePlanView;
+  const menuPreview = createMenuPreview(mount, forms, () => includeCart.checked || forms().length > 0,
+    calculationPayload, (message, stale) => {
+      if (stale) invalidate(message);
+      else notice.textContent = message;
+    }, () => (calculate.disabled ? includeCart : calculate).focus({preventScroll: true}));
 
   function clearProjection(message = "") {
     clearTimeout(extraTimer);
@@ -805,7 +1227,9 @@ function createRecipeCalculation(mount, forms, buttonText) {
         "Зміни після оновлення цін:" : "Позиції й суми після оновлення цін не змінилися."));
       if (changes.length) planControls.append(recipePlanList(changes));
     }
-    if (!view.can_confirm || view.stale || view.limit) return;
+    if (view.stale || view.limit) return;
+    if (view.can_list) planControls.append(createRecipeTodo("shopping", {version, ...(chain ? {chain} : {})}));
+    if (!view.can_confirm) return;
     const controls = createRecipePlan(view, version, chain, error => {
       if (!planControls.contains(controls)) return;
       const previous = {chain, view};
@@ -832,15 +1256,19 @@ function createRecipeCalculation(mount, forms, buttonText) {
     notice.textContent = message;
     calculate.textContent = failed ? "Оновити ціни" : buttonText;
     calculate.disabled = !includeCart.checked && !forms().length;
+    menuPreview.clear(message && "Склад або дані меню змінилися. Запустіть перегляд знову.", true);
+    menuPreview.refresh();
     mount.removeAttribute("aria-busy");
     if (restoreFocus) calculate.focus();
   }
 
   function cartChanged(revision) {
     if (data?.cart_revision != null && data.cart_revision < revision) invalidate(cartChangedMessage);
+    else menuPreview.cartChanged(revision);
   }
 
   function edited(delay = 0) {
+    menuPreview.clear("Параметри меню змінено. Запустіть перегляд знову.");
     if (failed) return;
     clearProjection();
     if (request && !version) {
@@ -864,23 +1292,14 @@ function createRecipeCalculation(mount, forms, buttonText) {
     chains.value = chain;
   }
 
-  async function run(fresh = true, explicit = true) {
-    clearProjection();
-    clearTimeout(timer);
-    planControls.replaceChildren();
+  function calculationPayload(explicit, invalid, reuseVersion = true) {
     const entries = forms();
     if (!entries.length && !includeCart.checked) return;
-    for (const form of entries) {
-      if (form.view?.valid(explicit) === false || !Number.isInteger(form.servings) ||
-          (form.baseServings !== undefined && !Number.isInteger(form.baseServings))) {
-        request?.abort();
-        request = undefined;
-        result.hidden = true;
-        notice.textContent = `Перевірте порції (1–24): ${form.title}.`;
-        mount.removeAttribute("aria-busy");
-        calculate.disabled = false;
-        return;
-      }
+    const bad = entries.find(form => form.view?.valid(explicit) === false || !Number.isInteger(form.servings) ||
+      (form.baseServings !== undefined && !Number.isInteger(form.baseServings)));
+    if (bad) {
+      invalid(bad);
+      return;
     }
     const recipes = entries.map(form => {
       const payload = {id: form.id, servings: form.servings};
@@ -888,11 +1307,28 @@ function createRecipeCalculation(mount, forms, buttonText) {
       for (const [id, checked] of form.overrides) (payload[checked ? "have" : "need"] ??= []).push(id);
       return payload;
     });
+    return {recipes, include_cart: includeCart.checked, ...(reuseVersion && version ? {version} : {})};
+  }
+
+  async function run(fresh = true, explicit = true) {
+    clearProjection();
+    clearTimeout(timer);
+    planControls.replaceChildren();
+    menuPreview.clear();
+    const payload = calculationPayload(explicit, form => {
+      request?.abort();
+      request = undefined;
+      result.hidden = true;
+      notice.textContent = `Перевірте порції (1–24): ${form.title}.`;
+      mount.removeAttribute("aria-busy");
+      calculate.disabled = false;
+    }, !fresh);
+    if (!payload) return;
     if (fresh) {
       version = undefined;
       data = undefined;
     }
-    const payload = {recipes, include_cart: includeCart.checked, ...(version ? {version} : {})};
+    menuPreview.refresh();
     request?.abort();
     const controller = new AbortController();
     request = controller;
@@ -918,6 +1354,7 @@ function createRecipeCalculation(mount, forms, buttonText) {
       updateChoices();
       paint();
       paintPlan();
+      const entries = forms();
       pantry.hidden = !entries.some(entry => entry.pantryEnabled);
       extra.hidden = !next.extra_servings_enabled || !entries.length;
       if (!extra.hidden) {
@@ -955,6 +1392,9 @@ function createRecipeCalculation(mount, forms, buttonText) {
   invalidate("");
   return {
     run, edited, invalidate, cartChanged,
+    refreshMenuPreview: () => menuPreview.refresh(true),
+    refreshMenuPreviewOptions: menuPreview.refreshOptions,
+    clearMenuPreview: () => menuPreview.clear("", true),
     includesCart: () => includeCart.checked,
     runWithCart: () => { includeCart.checked = true; return run(); },
   };
@@ -962,6 +1402,11 @@ function createRecipeCalculation(mount, forms, buttonText) {
 
 const sharedCalculation = createRecipeCalculation(document.getElementById("recipe-shared-result"),
   () => [...selectedRecipes].map(id => recipeForms.get(id)), "Розрахувати разом");
+
+function forRecipeCalculations(visit) {
+  visit(sharedCalculation);
+  for (const form of recipeForms.values()) if (form.view) visit(form.view.calculation);
+}
 
 function showRecipeSelection(changed = false) {
   const count = selectedRecipes.size;
@@ -1798,7 +2243,7 @@ async function loadRecipeSuggestions() {
       return;
     }
     const badges = new Set(data.badges);
-    for (const [, , badge, id] of savedRecipes) badge.hidden = !badges.has(id);
+    for (const [, , badge, recipe] of savedRecipes) badge.hidden = !badges.has(recipe.id);
     const money = value => `${recipeMoney.format(value)} грн`;
     for (const row of data.suggestions) {
       const item = recipeElement("li");
@@ -1844,6 +2289,7 @@ async function loadRecipes() {
   suggestionRequest?.abort();
   suggestionRequest = undefined;
   clearRecipeSuggestions();
+  sharedCalculation.clearMenuPreview();
   savedRecipes = null;
   recipeRetry.hidden = true;
   for (const form of recipeForms.values()) {
@@ -1879,8 +2325,9 @@ async function loadRecipes() {
       const control = recipeButton("Деталі", () => void openRecipeDetails(row, details, control));
       item.append(control, details);
       recipeList.append(item);
-      return [item, `${row.title}\n${row.site_name}`.toLocaleLowerCase("uk"), badge, row.id];
+      return [item, `${row.title}\n${row.site_name}`.toLocaleLowerCase("uk"), badge, row];
     });
+    sharedCalculation.refreshMenuPreviewOptions();
     filterRecipes();
     void loadRecipeSuggestions();
   } catch {
@@ -1952,10 +2399,15 @@ function loadRecipeSources() {
 
 async function fetchRecipeSources(request) {
   try {
-    const response = await fetch("recipes/sources", {cache: "no-store", signal: request.controller.signal});
+    const signal = request.controller.signal;
+    const [response, policy] = await Promise.all([
+      fetch("recipes/sources", {cache: "no-store", signal}),
+      readMenuPreviewPolicy(signal).catch(() => null),
+    ]);
     if (!response.ok) throw new Error();
     const {enabled, sources} = await response.json();
     if (request !== sourcesRequest) return;
+    updateMenuPreviewPolicy(policy ?? {...menuPreviewPolicy, enabled: false});
     if (!enabled) {
       disableRecipes();
       return;
@@ -2115,6 +2567,8 @@ const recipeSettingsForm = document.querySelector("#recipe-settings-form");
 const recipeSettingsOpen = document.querySelector("#recipe-settings-open");
 const recipeSettingsBack = document.querySelector("#recipe-settings-back");
 const recipeSettingsStatus = document.querySelector("#recipe-settings-status");
+const recipeTodoSettings = recipeElement("div");
+recipeSettingsStatus.after(recipeTodoSettings);
 const recipeSettingsError = document.querySelector("#recipe-settings-error");
 const recipeSettingsReload = document.querySelector("#recipe-settings-reload");
 const recipeSettingsSave = document.querySelector("#recipe-settings-save");
@@ -2233,6 +2687,7 @@ async function loadRecipeSettings(notice = "", restoreFocus = null) {
   lockRecipeSettings(false);
   recipeSettingsForm.hidden = true;
   recipeSettingsReload.hidden = true;
+  recipeTodoSettings.replaceChildren();
   recipeSettingsError.textContent = "";
   recipeSettingsStatus.textContent = notice ? `${notice} Оновлення…` : "Завантаження налаштувань…";
   recipeSettingsSection.setAttribute("aria-busy", "true");
@@ -2243,6 +2698,7 @@ async function loadRecipeSettings(notice = "", restoreFocus = null) {
     if (request !== recipeSettingsRequest) return;
     renderRecipeSettings(snapshot);
     recipeSettingsForm.hidden = false;
+    void loadTodoSettings(request.signal);
     if (restoreFocus && document.activeElement === document.body) restoreFocus.focus();
   } catch (error) {
     if (request !== recipeSettingsRequest) return;
@@ -2258,6 +2714,20 @@ async function loadRecipeSettings(notice = "", restoreFocus = null) {
       recipeSettingsStatus.textContent = notice;
     }
   }
+}
+
+async function loadTodoSettings(signal) {
+  let targets;
+  try {
+    targets = await recipeResponse("recipes/commands", undefined, signal);
+  } catch {
+    if (signal.aborted) return;
+  }
+  if (signal.aborted) return;
+  recipeTodoSettings.replaceChildren(recipePlanList([
+    `Список покупок HA: ${describeTodoTarget(targets?.shopping)}`,
+    `Список самовивозу HA: ${describeTodoTarget(targets?.pickup)}`,
+  ]));
 }
 
 function readSettingJson(control, kind, nullable = false) {
@@ -2419,6 +2889,7 @@ recipePaste.addEventListener("submit", event => {
 });
 document.querySelector("#recipe-preview-close").addEventListener("click", closeRecipePreview);
 window.addEventListener("pagehide", () => {
+  forRecipeCalculations(calculation => calculation.clearMenuPreview());
   clearSearch();
   closeRecipePreview();
 });
@@ -2490,6 +2961,7 @@ function leave({ route, savedView }) {
     socket?.close();
   }
   if (route === "recipes") {
+    forRecipeCalculations(calculation => calculation.clearMenuPreview());
     sourcesRequest?.controller.abort();
     sourcesRequest = null;
     libraryRequest?.abort();

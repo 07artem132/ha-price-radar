@@ -8,10 +8,12 @@ from collections.abc import Callable, Sequence
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
+from uuid import UUID
 
 from aiohttp import WSMsgType, web
 
 from .accounts import CHAINS
+from .accounts.adapters import CartRejected
 from .accounts.browser_login import LoginBusy, LoginManager
 from .accounts.cart import CartApi
 from .accounts.flows import LoginNeedsLogout, LoginResult
@@ -39,6 +41,7 @@ from .product_photos import ProductPhotos
 from .product_search import ProductSearch
 from .providers.base import Store
 from .recipe_calculator import RecipeCalculator
+from .recipe_commands import RecipeCommandError, RecipeCommands
 from .recipe_inputs import RecipeNeed
 from .recipe_library import RecipeLibraryError
 from .recipe_pantry import RecipePantry
@@ -46,6 +49,7 @@ from .recipe_plans import RecipePlans
 from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInputError, RecipeSearchSettings
 from .recipe_settings import RecipePolicies
 from .recipe_suggestions import RecipeSuggestions
+from .recipe_todo import pickup_rows, shopping_rows
 from .settings import PRODUCTS_ENABLED, InvalidSettings
 from .target_panel import add_target_routes
 from .watchlist import Watchlist
@@ -96,7 +100,7 @@ def create_panel(
     recipe_policies: RecipePolicies | None = None, discovery: Discovery | None = None, clock: Clock | None = None,
     images: ImageCache | None = None, listex: Listex | None = None,
     cart_api: CartApi | None = None, recipe_plans: RecipePlans | None = None,
-    recipe_suggestions: RecipeSuggestions | None = None,
+    recipe_commands: RecipeCommands | None = None, recipe_suggestions: RecipeSuggestions | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
@@ -442,10 +446,11 @@ def create_panel(
             data = await recipe_json(request, loads=lambda value: json.loads(value, parse_float=Decimal))
 
             async def calculate():
-                return await calculator.calculate(data, generation)
+                if request.match_info.route.name == "recipe-menu-preview":
+                    return await calculator.preview_menu(data, generation)
+                return (await calculator.calculate(data, generation)).payload
 
-            result = await recipe_search.while_enabled(calculate, generation)
-            return web.json_response(result.payload)
+            return web.json_response(await recipe_search.while_enabled(calculate, generation))
         except RecipeSearchDisabled:
             return library_error(RecipeLibraryError(403, "Рецепти вимкнено"))
         except RecipeLibraryError as exc:
@@ -484,6 +489,78 @@ def create_panel(
             return web.json_response({"error": "unsupported"}, status=501)
         return await cart_api.prepare_plan(SILPO_CHAIN, await recipe_json(request, loads=_load_unique_json),
                                            recipe_only=True)
+
+    async def recipe_command(request: web.Request) -> web.Response:
+        if recipe_commands is None or recipe_search is None:
+            return library_error(RecipeLibraryError(503, "Запис у списки Home Assistant недоступний"))
+        try:
+            if request.method in {"GET", "HEAD"}:
+                # Результат уже підтвердженої дії можна прочитати й після вимкнення рецептів.
+                command_id = request.match_info.get("command_id")
+                return web.json_response(recipe_commands.status(command_id) if command_id
+                                         else recipe_commands.destinations())
+            generation = recipe_search.require_enabled()
+            data = await recipe_json(request, loads=_load_unique_json)
+            bad_request = RecipeLibraryError(400, "Некоректний запит списку Home Assistant")
+            if request.path.endswith("/confirm"):
+                preview_id, selected, reconcile = data.get("preview_id"), data.get("selected"), data.get("reconcile", False)
+                if (data.keys() - {"preview_id", "selected", "reconcile"} or not isinstance(preview_id, str)
+                        or not isinstance(selected, list) or type(reconcile) is not bool):
+                    raise bad_request
+                return web.json_response(await recipe_commands.confirm(preview_id, selected=selected,
+                                                                      reconcile=reconcile), status=201)
+            kind = data.get("kind")
+            if kind not in ("shopping", "pickup"):
+                raise bad_request
+            destination = recipe_commands.destinations()[kind]
+            optional = []
+            if kind == "shopping":
+                chain, version = data.get("chain"), data.get("version")
+                if data.keys() - {"kind", "version", "chain"} or chain is not None and not isinstance(chain, str):
+                    raise bad_request
+                calculator = request.app.get(RECIPE_CALCULATOR)
+                if calculator is None or recipe_policies is None:
+                    raise RecipeLibraryError(503, "Калькуляція рецептів недоступна")
+
+                async def load():
+                    recipe_search.require_enabled(generation)
+                    return await calculator.require_shopping(version, chain)
+
+                calculation = await load()
+                view = calculation.payload["combined"] if chain is None else calculation.payload["by_chain"][chain]
+                rows, optional = shopping_rows(view, recipe_policies.current)
+            else:
+                plan = data.get("plan_id")
+                if data.keys() != {"kind", "plan_id"} or not isinstance(plan, str) or len(plan) != 36:
+                    raise bad_request
+                try:
+                    plan_id = UUID(plan)
+                except ValueError:
+                    raise bad_request from None
+                if recipe_plans is None:
+                    raise RecipeLibraryError(503, "Збережені плани недоступні")
+
+                async def load():
+                    recipe_search.require_enabled(generation)
+                    return await recipe_plans.require_pickup(plan_id)
+
+                rows = pickup_rows(await load())
+            if not rows:
+                raise RecipeLibraryError(409, "Немає рядків для додавання до списку")
+
+            async def revalidate() -> None:
+                await load()
+
+            result = recipe_commands.preview(kind, rows, revalidate=revalidate, destination=destination)
+            return web.json_response({**result, "optional": optional})
+        except RecipeSearchDisabled:
+            return library_error(RecipeLibraryError(403, "Рецепти вимкнено", error="recipes_disabled"))
+        except RecipeLibraryError as exc:
+            return library_error(exc)
+        except RecipeCommandError as exc:
+            return web.json_response(exc.details, status=exc.status)
+        except CartRejected as exc:
+            return web.json_response(exc.payload, status=exc.status)
 
     async def recipe_pantry(request: web.Request) -> web.Response:
         if recipe_search is None or recipe_policies is None:
@@ -842,8 +919,13 @@ def create_panel(
         web.post(f"{_RECIPES_PATH}/compare", compare_recipe_sku),
         web.post(f"{_RECIPES_PATH}/calculate", calculate_recipes),
         web.post(f"{_RECIPES_PATH}/extra-servings", recipe_extra_servings),
+        web.post(f"{_RECIPES_PATH}/menu-preview", calculate_recipes, name="recipe-menu-preview"),
         web.post(f"{_RECIPES_PATH}/plan", save_recipe_plan),
         web.post(f"{_RECIPES_PATH}/cart/prepare", prepare_recipe_cart),
+        web.get(f"{_RECIPES_PATH}/commands", recipe_command),
+        web.post(f"{_RECIPES_PATH}/commands/preview", recipe_command),
+        web.post(f"{_RECIPES_PATH}/commands/confirm", recipe_command),
+        web.get(f"{_RECIPES_PATH}/commands/{{command_id}}", recipe_command),
         web.get(f"{_RECIPES_PATH}/pantry", recipe_pantry),
         web.post(f"{_RECIPES_PATH}/pantry/preview", recipe_pantry),
         web.post(f"{_RECIPES_PATH}/pantry/confirm", recipe_pantry),
