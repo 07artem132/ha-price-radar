@@ -24,7 +24,7 @@ from .accounts.silpo_oauth import CALLBACK_PATH, SILPO_BASE_URL, SilpoLoginFlow,
 from .accounts.store import AccountStore
 from .accounts.sync import AccountSync
 from .accounts.vault import Vault
-from .analysis import history_summary
+from .analysis import history_read_days
 from .browser import BrowserEngine, BrowserTransport
 from .clock import Clock
 from .db import MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
@@ -37,11 +37,11 @@ from .messages import personal_message_parts
 from .needs import NeedQuery
 from .panel import PANEL_PORT, create_panel
 from .payloads import evaluation_payload, json_fields, offer_payload, personalize_payload
-from .package_history import public_package
 from .plan_inputs import prepare_plan_inputs
 from .plan_view import apply_plan_visibility, read_plan
 from .planning import PlanCriteria, PlanItem, plan
 from .price_targets import PriceTargetsApi
+from .product_history import parse_history_days, stream_history
 from .providers import create_registry
 from .providers.base import ProviderError, Stock, Store
 from .purchases import Habit, purchase_stats
@@ -57,7 +57,7 @@ from .recipe_suggestions import RecipeSuggestions, SeasonalSnapshot
 from .render_cache import RenderCache
 from .scheduler import Scheduler
 from .settings import (
-    MAX_HISTORY_DAYS, PLAN_FIELDS, PRODUCTS_ENABLED, PROMOTION_EVIDENCE, SCAN_TIMES,
+    PLAN_FIELDS, PRODUCTS_ENABLED, PROMOTION_EVIDENCE, SCAN_TIMES,
     InvalidSettings, PolicyField, PolicyRegistry, account_sync_field,
 )
 from .watchlist import Watchlist
@@ -490,21 +490,15 @@ async def _history_scope(request: web.Request, chain: str, price_scope: str) -> 
     return selection.store_id if selection is not None else None
 
 
-def _history_days(request: web.Request, default: int, minimum: int) -> int:
-    try:
-        days = int(request.query.get("days", default))
-    except ValueError:
-        return 0
-    return days if minimum <= days <= MAX_HISTORY_DAYS else 0
-
-
-async def _history(request: web.Request) -> web.Response:
+async def _history(request: web.Request) -> web.StreamResponse:
     product_key = request.query.get("product_key", "")
     chain, _, ref = product_key.partition(":")
     registry = request.app[DISCOVERY].registry
     if not ref or chain not in registry:
         return web.json_response({"error": "invalid_product_key"}, status=400)
-    if not (days := _history_days(request, MAX_HISTORY_DAYS, 1)):
+    try:
+        days = parse_history_days(request.query.get("days", "all"))
+    except ValueError:
         return web.json_response({"error": "invalid_days"}, status=400)
     price_scope = registry[chain].price_scope
     if (scope_id := await _history_scope(request, chain, price_scope)) is None:
@@ -512,19 +506,13 @@ async def _history(request: web.Request) -> web.Response:
     today = request.app[CLOCK].today()
     database = request.app[DATABASE]
     include_package = await database.package_history_enabled()
-    history = await database.history(product_key, scope_id, today, max(days, 90), include_package=include_package)
     product = (await database.products_by_key([product_key])).get(product_key)
-    cutoff = today - timedelta(days=days)
-    points = []
-    for point in history:
-        if point["day"] > cutoff:
-            payload = json_fields(point)
-            if include_package:
-                payload["package"] = public_package(point["package"], point["price"])
-            points.append(payload)
-    return web.json_response({"product_key": product_key, "price_scope": price_scope, "scope_id": scope_id,
-                              **({key: product[key] for key in ("title", "url", "image")} if product else {}),
-                              "points": points, **json_fields(history_summary(history, today))})
+    metadata = {"product_key": product_key, "price_scope": price_scope, "scope_id": scope_id}
+    if product:
+        metadata.update((key, product[key]) for key in ("title", "url", "image"))
+    history = database.iter_history(product_key, scope_id, today, history_read_days(days),
+                                    include_package=include_package)
+    return await stream_history(request, history, today, days, lambda _: metadata, include_package=include_package)
 
 
 def _plan_number(raw: object, *, minimum: Decimal = Decimal(0), strict: bool = False) -> Decimal:
@@ -658,7 +646,9 @@ async def _chart(request: web.Request) -> web.Response:
     registry = request.app[DISCOVERY].registry
     if not ref or chain not in registry:
         return web.json_response({"error": "invalid_product_key"}, status=400)
-    if not (days := _history_days(request, 90, 14)):
+    try:
+        days = parse_history_days(request.query.get("days", "90"), minimum=14)
+    except ValueError:
         return web.json_response({"error": "invalid_days"}, status=400)
     scope_id = await _history_scope(request, chain, registry[chain].price_scope)
     if scope_id is not None:

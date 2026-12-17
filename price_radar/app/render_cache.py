@@ -4,20 +4,73 @@ import asyncio
 import logging
 import os
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha1
 from pathlib import Path
 from threading import Lock
 
-from .analysis import PricePoint, history_summary
+from .analysis import SUMMARY_HISTORY_DAYS, PricePoint, history_read_days, history_summary, history_window_start
 from .clock import KYIV, Clock
 from .db import Database
 from .media import ImageCache
-from .render import render_card, render_chart
+from .render import CHART_COLUMNS, render_card, render_chart
 
 CHART_LIMIT = 128
 _LOGGER = logging.getLogger(__name__)
+
+
+def _keep_column(points: list[PricePoint], *extrema: PricePoint | None) -> None:
+    selected = {point["day"]: point for point in extrema if point is not None}
+    points.extend(selected[day] for day in sorted(selected))
+
+
+async def _chart_points(
+    history: AsyncIterator[PricePoint], today: date, days: int | None,
+) -> tuple[int, int, list[PricePoint], list[PricePoint]]:
+    start = history_window_start(today, days) if days is not None else None
+    span = (today - start).days + 1 if start is not None else 0
+    recent_start = history_window_start(today, SUMMARY_HISTORY_DAYS)
+    points = []
+    recent = []
+    column = -1
+    observed_days = 0
+    first = last = low = high = old_low = old_high = None
+    async for point in history:
+        day, price, old = point["day"], point["price"], point["old_price"]
+        if day >= recent_start:
+            recent.append(point)
+        if start is None:
+            start, span = day, (today - day).days + 1
+        if day < start:
+            continue
+        observed_days += 1
+        if span <= CHART_COLUMNS:
+            points.append(point)
+            continue
+        # На кожному стовпці лишаємо межі та екстремуми обох цін.
+        bucket = (day - start).days * CHART_COLUMNS // span
+        if bucket != column:
+            if first is not None:
+                _keep_column(points, first, last, low, high, old_low, old_high)
+            column = bucket
+            first = last = low = high = point
+            old_low = old_high = point if old is not None else None
+        else:
+            last = point
+            if price < low["price"]:
+                low = point
+            if price > high["price"]:
+                high = point
+            if old is not None:
+                if old_low is None or old < old_low["old_price"]:
+                    old_low = point
+                if old_high is None or old > old_high["old_price"]:
+                    old_high = point
+    if column != -1:
+        _keep_column(points, first, last, low, high, old_low, old_high)
+    return span, observed_days, points, recent
 
 
 class RenderCache:
@@ -29,9 +82,9 @@ class RenderCache:
         self._chart_lock = asyncio.Lock()
         self._card_locks = tuple(asyncio.Lock() for _ in range(16))
         self._chart_version: tuple[date, str | None, int | None] | None = None
-        self._charts: OrderedDict[tuple[str, str, int], bytes] = OrderedDict()
+        self._charts: OrderedDict[tuple[str, str, int | None], bytes] = OrderedDict()
 
-    async def chart(self, product_key: str, scope_id: str, days: int) -> bytes | None:
+    async def chart(self, product_key: str, scope_id: str, days: int | None) -> bytes | None:
         key = (product_key, scope_id, days)
         async with self._chart_lock:
             today = self._clock.today()
@@ -42,20 +95,23 @@ class RenderCache:
             if key in self._charts:
                 self._charts.move_to_end(key)
                 return self._charts[key]
-            history = await self._database.history(product_key, scope_id, today, max(days, 90))
-            if not history or (today - history[-1]["day"]).days >= days:
+            async with self._database.iter_history(product_key, scope_id, today, history_read_days(days)) as history:
+                span, observed_days, points, recent = await _chart_points(history, today, days)
+            if not points:
                 return None
-            body = await asyncio.to_thread(self._draw_chart, history, today, days)
+            body = await asyncio.to_thread(self._draw_chart, points, recent, today, span, observed_days)
             self._charts[key] = body
             if len(self._charts) > CHART_LIMIT:
                 self._charts.popitem(last=False)
             return body
 
-    def _draw_chart(self, history: list[PricePoint], today: date, days: int) -> bytes:
-        summary = history_summary(history, today)
+    def _draw_chart(
+        self, points: list[PricePoint], recent: list[PricePoint], today: date, days: int, observed_days: int,
+    ) -> bytes:
+        summary = history_summary(recent, today)
         with self._render_lock:
-            return render_chart(history, today=today, days=days, ref_price=summary["ref_price"],
-                                pre_promo_min=summary["pre_promo_min"])
+            return render_chart(points, today=today, days=days, ref_price=summary["ref_price"],
+                                pre_promo_min=summary["pre_promo_min"], observed_days=observed_days)
 
     async def card(self, deal_id: str, images: ImageCache) -> bytes | None:
         async with self._card_locks[hash(deal_id) % len(self._card_locks)]:

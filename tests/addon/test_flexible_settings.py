@@ -85,19 +85,22 @@ async def test_reset_preview_preserves_discovery_and_pending_retention(open_clie
         }})
 
     initial = await read()
-    configured = (await write(initial, {
+    await write(initial, {
         "scan_times": ["12:00"], "scan_times_overrides": {"metro": ["13:00"]},
         "min_real_discount": 20, "min_real_discount_overrides": {"metro": 25},
         "plan_max_stores": 3, "history_retention_days": 240, "deal_retention_days": 45,
         "account_sync_days_overrides": {"silpo": "off"}, "private_hint": "private-synthetic-value",
         "keep_setting": 9,
-    }))["policy"]
+    }, confirm_retention={"history_retention_days": 240})
+    last_scan = await scan(client, clock, last_scan)
+    configured = await read()
     queued = (await write(configured, {"deal_retention_days": 20, "plan_retention_days": 3},
                           confirm_retention={"deal_retention_days": 20, "plan_retention_days": 3}))["policy"]
     forecast = queued["reset"]
     assert forecast["global"]["scan_times"] == {"value": ["09:00"], "source": "addon"}
     assert forecast["chains"]["metro"]["min_real_discount"] == {"value": 15, "source": "default"}
-    assert forecast["shortenings"] == {"history_retention_days": 180, "deal_retention_days": 30}
+    assert forecast["global"]["history_retention_days"] == {"value": "unlimited", "source": "default"}
+    assert forecast["shortenings"] == {"deal_retention_days": 30}
     assert forecast["private"] is True
     assert "private-synthetic-value" not in str(queued)
 
@@ -109,8 +112,9 @@ async def test_reset_preview_preserves_discovery_and_pending_retention(open_clie
     })
     assert await read() == queued
     reset = (await write(queued, {}, reset=True, confirm_retention=forecast["shortenings"]))["policy"]
-    assert reset["values"] == {"history_retention_days": 240, "deal_retention_days": 45, "keep_setting": 9}
-    assert reset["pending_retention"]["values"] == {"history_retention_days": None, "deal_retention_days": None}
+    assert reset["values"] == {"deal_retention_days": 45, "keep_setting": 9}
+    assert reset["pending_retention"]["values"] == {"deal_retention_days": None}
+    assert reset["global"]["history_retention_days"] == {"value": "unlimited", "source": "default"}
     assert reset["pending_retention"]["shortenings"] == forecast["shortenings"]
     assert reset["global"]["plan_retention_days"] == {"value": 7, "source": "default"}
     assert reset["reset"]["changed"] is False
@@ -124,7 +128,7 @@ async def test_reset_preview_preserves_discovery_and_pending_retention(open_clie
     await scan(client, clock, last_scan)
     activated = await read()
     assert activated["pending_retention"] is None
-    assert activated["global"]["history_retention_days"] == {"value": 180, "source": "default"}
+    assert activated["global"]["deal_retention_days"] == {"value": 30, "source": "default"}
 
 
 async def test_live_policy_golden_and_atomic_analysis_bounds(open_client, postgres_dsn):
@@ -170,7 +174,7 @@ async def test_upgrade_keeps_discovery_without_replaying_old_ha_values(open_clie
             INSERT INTO settings (key, value) VALUES ('discovery', '{
                 "latitude":50.4501,"longitude":30.5234,"city_override":"Київ","radius_km":15,
                 "radius_overrides":{"metro":7},"chains":["metro"],"min_real_discount":24
-            }');
+            }'), ('policy.history_retention_days', '180'::jsonb);
         """)
     catalog = Catalogue()
     version = len(migrations)
@@ -197,6 +201,7 @@ async def test_upgrade_keeps_discovery_without_replaying_old_ha_values(open_clie
     await expect_database(client, "ok", version=version)
     effective = (await request(client, "GET", "/api/settings"))["policy"]
     assert effective["global"]["min_real_discount"]["source"] == "default"
+    assert effective["global"]["history_retention_days"] == {"value": 180, "source": "ha_global"}
 
 
 async def test_schedule_moves_and_scans_only_due_chains(open_client, postgres_dsn, clock):

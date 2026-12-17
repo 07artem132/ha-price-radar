@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 
 import asyncpg
 
-from .analysis import PricePoint
+from .analysis import PricePoint, history_window_start
 from .clock import KYIV, Clock
 from .http import HostPause
 from .local_cart import (
@@ -54,7 +54,19 @@ def _retention_days_sql(field: PolicyField) -> str:
     return f"COALESCE((SELECT value::int FROM settings WHERE key = 'policy.{field.key}'), {field.default})"
 
 
-_HISTORY_DAYS_SQL = _retention_days_sql(HISTORY_RETENTION)
+_ANALYSIS_HISTORY_DAYS = 180
+_STALE_PRODUCT_DAYS = 180
+_HISTORY_DAYS_SQL = (
+    f"(SELECT NULLIF(value, '\"{HISTORY_RETENTION.default}\"'::jsonb)::int "
+    f"FROM settings WHERE key = 'policy.{HISTORY_RETENTION.key}')"
+)
+
+
+def _history_start_sql(day: str) -> str:
+    # За відсутності строку (NULL) LEAST обирає найранішу дату Python.
+    return f"{day}::date - LEAST({_HISTORY_DAYS_SQL} - 1, {day}::date - DATE '0001-01-01')"
+
+
 _DEAL_DAYS_SQL = _retention_days_sql(DEAL_RETENTION)
 _PLAN_DAYS_SQL = _retention_days_sql(PLAN_RETENTION)
 _PACKAGE_HISTORY_SQL = (
@@ -914,10 +926,10 @@ class Database:
                 SELECT h.product_key, h.scope_id, h.day, h.price, h.old_price
                 FROM unnest($1::text[], $2::text[]) AS s(product_key, scope_id)
                 JOIN prices h USING (product_key, scope_id)
-                WHERE NOT h.from_mcp AND h.day > $3::date - {_HISTORY_DAYS_SQL}
+                WHERE NOT h.from_mcp AND h.day >= GREATEST($5::date, {_history_start_sql("$3")})
                   AND h.day < $3 AND h.seen_at <= $4
                 ORDER BY h.day
-                """, *zip(*scopes), today, now)
+                """, *zip(*scopes), today, now, history_window_start(today, _ANALYSIS_HISTORY_DAYS))
         histories = defaultdict(list)
         for row in rows:
             histories[row["product_key"], row["scope_id"]].append(
@@ -1141,26 +1153,43 @@ class Database:
                 """, product_key, store_id, now,
             )
 
-    async def history(self, product_key: str, scope_id: str, today: date, days: int = HISTORY_RETENTION.default, *,
-                      include_package: bool = False, public_only: bool = False,
-                      now: datetime | None = None) -> list[PricePoint]:
+    def _history_query(
+        self, product_key: str, scope_id: str, today: date, days: int | None, *,
+        include_package: bool, public_only: bool, now: datetime | None,
+    ) -> tuple[str, tuple]:
         package = f", CASE WHEN {_PACKAGE_HISTORY_SQL} THEN package END AS package" if include_package else ""
         cutoff = (now if now is not None else self._clock.now()) if public_only else None
         retention_day = cutoff.astimezone(KYIV).date() if cutoff is not None else self._clock.today()
         public_filter = "AND NOT from_mcp AND seen_at <= $6" if public_only else ""
-        params = (product_key, scope_id, today - timedelta(days=days), retention_day, today)
+        params = (product_key, scope_id, history_window_start(today, days), retention_day, today)
+        return f"""
+            SELECT day, price, old_price{package} FROM prices
+            WHERE product_key = $1 AND scope_id = $2
+              AND day >= GREATEST($3::date, {_history_start_sql("$4")}) AND day <= $5
+              {public_filter}
+            ORDER BY day
+            """, params + (cutoff,) if public_only else params
+
+    async def history(self, product_key: str, scope_id: str, today: date, days: int | None = _ANALYSIS_HISTORY_DAYS, *,
+                      include_package: bool = False, public_only: bool = False,
+                      now: datetime | None = None) -> list[PricePoint]:
+        sql, params = self._history_query(product_key, scope_id, today, days, include_package=include_package,
+                                          public_only=public_only, now=now)
         async with self._connection() as connection:
-            rows = await connection.fetch(f"""
-                SELECT day, price, old_price{package} FROM prices
-                WHERE product_key = $1 AND scope_id = $2
-                  AND day > GREATEST($3::date, $4::date - {_HISTORY_DAYS_SQL}) AND day <= $5
-                  {public_filter}
-                ORDER BY day
-                """, *(params + (cutoff,) if public_only else params),
-            )
+            rows = await connection.fetch(sql, *params)
         return [dict(row) for row in rows]
 
-    async def history_retention_days(self) -> int:
+    @asynccontextmanager
+    async def iter_history(
+        self, product_key: str, scope_id: str, today: date, days: int | None, *,
+        include_package: bool = False, public_only: bool = False, now: datetime | None = None,
+    ) -> AsyncIterator[AsyncIterator[PricePoint]]:
+        sql, params = self._history_query(product_key, scope_id, today, days, include_package=include_package,
+                                          public_only=public_only, now=now)
+        async with self._connection() as connection, connection.transaction(readonly=True):
+            yield (dict(row) async for row in connection.cursor(sql, *params))
+
+    async def history_retention_days(self) -> int | None:
         async with self._connection() as connection:
             return await connection.fetchval(f"SELECT {_HISTORY_DAYS_SQL}")
 
@@ -1177,7 +1206,7 @@ class Database:
                             CASE WHEN scope_id = '*' THEN 'Мережа в цілому' ELSE COALESCE(s.name, scope_id) END)
                         FROM (
                             SELECT DISTINCT scope_id FROM prices
-                            WHERE product_key = p.product_key AND day > $1::date - {_HISTORY_DAYS_SQL} AND day <= $1
+                            WHERE product_key = p.product_key AND day >= {_history_start_sql("$1")} AND day <= $1
                         ) scopes
                         LEFT JOIN stores s ON s.chain = p.chain AND s.store_id = scope_id
                         ORDER BY scope_id
@@ -1198,7 +1227,7 @@ class Database:
         return await connection.fetch(f"""
             WITH history AS (
                 SELECT product_key, day, price, package FROM prices
-                WHERE product_key = $1 AND scope_id = $2 AND day > $3::date - {_HISTORY_DAYS_SQL} AND day <= $3
+                WHERE product_key = $1 AND scope_id = $2 AND day >= {_history_start_sql("$3")} AND day <= $3
             ), families AS (
                 SELECT DISTINCT package->>'family' AS family FROM history WHERE package->>'family' IS NOT NULL
             ), matching_gtins AS (
@@ -1206,7 +1235,7 @@ class Database:
                 FROM families JOIN prices ON prices.package->>'family' = families.family
                 JOIN products p ON p.product_key = prices.product_key
                 WHERE scope_id = $2 AND p.chain = split_part($1, ':', 1)
-                  AND day > $3::date - {_HISTORY_DAYS_SQL} AND day <= $3
+                  AND day >= {_history_start_sql("$3")} AND day <= $3
             )
             SELECT * FROM history
             UNION ALL
@@ -1214,7 +1243,7 @@ class Database:
             FROM matching_gtins JOIN prices ON prices.package->>'gtin' = matching_gtins.gtin
             JOIN products p ON p.product_key = prices.product_key
             WHERE scope_id = $2 AND prices.product_key <> $1 AND p.chain = split_part($1, ':', 1)
-              AND day > $3::date - {_HISTORY_DAYS_SQL} AND day <= $3
+              AND day >= {_history_start_sql("$3")} AND day <= $3
             ORDER BY day, product_key
             """, key, scope, today,
         )
@@ -2083,19 +2112,25 @@ class Database:
                 return timedelta(days=registry.resolve(field.key, policy["values"], discovery)["value"])
 
             today = now.astimezone(KYIV).date()
-            retention = age(HISTORY_RETENTION)
-            await connection.execute("DELETE FROM prices WHERE day <= $1", today - retention)
+            limit = registry.resolve(HISTORY_RETENTION.key, policy["values"], discovery)["value"]
+            retention = limit if type(limit) is int else None
+            if retention is not None and (start := history_window_start(today, retention)) > date.min:
+                await connection.execute("DELETE FROM prices WHERE day < $1", start)
             await connection.execute("DELETE FROM account_request_limits WHERE day < $1", today)
             await connection.execute("DELETE FROM personal_offers WHERE fetched_at < $1 OR valid_until <= $2",
                                      now - PERSONAL_AGE, now)
             await connection.execute("DELETE FROM deal_snapshots WHERE last_seen < $1", now - age(DEAL_RETENTION))
             await connection.execute("DELETE FROM plans WHERE created_at <= $1", now - age(PLAN_RETENTION))
-            await connection.execute("""
-                DELETE FROM products p WHERE last_seen < $1
-                  AND NOT EXISTS (SELECT FROM watches w WHERE w.product_key = p.product_key)
-                  AND NOT EXISTS (SELECT FROM watch_products wp WHERE wp.product_key = p.product_key)
-                """, now - retention,
-            )
+            product_days = _STALE_PRODUCT_DAYS if retention is None else retention
+            if product_days < now.date().toordinal():
+                # Видалення товару каскадно видаляє ціни, які ще можуть підлягати зберіганню.
+                await connection.execute("""
+                    DELETE FROM products p WHERE last_seen < $1
+                      AND NOT EXISTS (SELECT FROM watches w WHERE w.product_key = p.product_key)
+                      AND NOT EXISTS (SELECT FROM watch_products wp WHERE wp.product_key = p.product_key)
+                      AND NOT EXISTS (SELECT FROM prices h WHERE h.product_key = p.product_key)
+                    """, now - timedelta(days=product_days),
+                )
             return activate and DEAL_RETENTION.key in current["pending_retention"]["shortenings"]
 
     async def active_host_pauses(self) -> dict[str, HostPause]:

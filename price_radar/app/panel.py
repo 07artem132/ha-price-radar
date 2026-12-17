@@ -35,7 +35,7 @@ from .planning import PlanCriteria
 from .product_comparison import compare_panel_product
 from .product_discounts import store_locations
 from .product_external_reviews import review_variant, verified_review_gtin
-from .product_history import panel_product_history
+from .product_history import panel_product_history, parse_history_days
 from .product_panel import known_products, saved_products
 from .product_photos import ProductPhotos
 from .product_search import ProductSearch
@@ -339,7 +339,7 @@ def create_panel(
             raise InvalidSettings("selection_changed", status=409)
         return source
 
-    async def product_detail_data(request: web.Request) -> web.Response:
+    async def product_detail_data(request: web.Request) -> web.StreamResponse:
         check_product_ingress(request)
         compare = request.method == "POST"
         if discovery is None or clock is None or (compare and matching is None):
@@ -347,19 +347,22 @@ def create_panel(
         try:
             data = await json_object(request, "Некоректний запит деталей товару") if compare else request.query
             chain, store_id, key = product_scope(data, discovery.registry, set() if compare else {"days"})
-            if not compare and data["days"] not in {"14", "30", "90"}:
+            if not compare and data["days"] not in {"14", "30", "90", "all"}:
                 raise InvalidSettings("invalid_period")
             before = await selected_product_stores(discovery)
             source = product_source(before, chain, store_id)
             identity = await database.product_identity(key)
             if identity is None or identity[0] != chain:
                 raise InvalidSettings("invalid_product", status=404)
-            result = (await compare_panel_product(matching, clock, before, source, key) if compare else
-                      await panel_product_history(database, discovery, clock, source, key, int(data["days"])))
-            after = await selected_product_stores(discovery)
-            if (compare and before != after) or (not compare and source not in after):
+            if compare:
+                result = await compare_panel_product(matching, clock, before, source, key)
+                if before != await selected_product_stores(discovery):
+                    raise InvalidSettings("selection_changed", status=409)
+                return web.json_response(result)
+            if source not in await selected_product_stores(discovery):
                 raise InvalidSettings("selection_changed", status=409)
-            return web.json_response(result)
+            days = parse_history_days(data["days"])
+            return await panel_product_history(request, database, discovery, clock, source, key, days)
         except InvalidSettings as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
 

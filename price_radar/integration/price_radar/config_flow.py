@@ -24,7 +24,7 @@ from .const import (
 )
 from .notifications import default_notify_target
 from .settings import (
-    ADDON_FIELDS, CHAINS, LOCAL_FIELDS, RECIPE_CRITERIA, RECIPE_INTEGER_LIMITS, RECIPE_POLICY_FIELDS,
+    ADDON_FIELDS, CHAINS, HISTORY_RETENTION, LOCAL_FIELDS, RECIPE_CRITERIA, RECIPE_INTEGER_LIMITS, RECIPE_POLICY_FIELDS,
     RETENTION_LIMITS as _RETENTION_LIMITS, chain_rows, effective_rows, local_settings, pending_days,
 )
 from .todo_writer import TODO_KINDS, todo_target
@@ -343,6 +343,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
                 return selectors[f"{source_prefix}account_sync_mode.options.off"]
             if isinstance(value, list):
                 return ", ".join(map(str, value))
+            if key == HISTORY_RETENTION and value is not None:
+                return self._retention_display(value)
             return "—" if value is None else str(value)
 
         local_changes = []
@@ -416,19 +418,25 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             return await self._retention_form()
         policy = self._retention_policy
         current = {key: policy["global"][key]["value"] for key in _RETENTION_LIMITS}
-        pending = (policy.get("pending_retention") or {}).get("shortenings", {})
+        pending = pending_days((policy.get("pending_retention") or {}).get("shortenings"))
         errors, changes = {}, {}
-        for key, (minimum, maximum) in _RETENTION_LIMITS.items():
+        for key in _RETENTION_LIMITS:
             days = user_input[key]
-            if type(days) not in (int, float) or not minimum <= days <= maximum or int(days) != days:
+            if key == HISTORY_RETENTION and type(days) in (int, float) and days == 0:
+                value = "unlimited"
+            elif not ADDON_FIELDS[key].accepts(days) or type(days) not in (int, float):
                 errors[key] = "invalid_retention_days"
-            elif days != pending.get(key, current[key]):
-                changes[key] = int(days)
+                continue
+            else:
+                value = int(days)
+            if value != pending.get(key, current[key]):
+                changes[key] = value
         if errors:
             return await self._retention_form(errors, policy=policy, submitted=user_input)
         if not changes:
             return self.async_create_entry(data=None)
-        shortenings = {key: days for key, days in changes.items() if days < current[key]}
+        shortenings = {key: days for key, days in changes.items()
+                       if days != "unlimited" and (current[key] == "unlimited" or days < current[key])}
         if not shortenings:
             return await self._save_retention(changes)
         self._retention_preview = (changes, shortenings)
@@ -446,9 +454,14 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             step_id="retention_confirm",
             data_schema=vol.Schema({vol.Required("confirm", default=False): selector.BooleanSelector()}),
             description_placeholders={"reductions": "\n".join(
-                f"- {labels[key]}: {current[key]['value']} → {days}" for key, days in shortenings.items()
+                f"- {labels[key]}: {self._retention_display(current[key]['value'])} → {days}"
+                for key, days in shortenings.items()
             )},
         )
+
+    @staticmethod
+    def _retention_display(value):
+        return "∞" if value == "unlimited" else str(value)
 
     async def _retention_labels(self):
         strings = await translation.async_get_translations(self.hass, self.hass.config.language, "options", [DOMAIN])
@@ -473,18 +486,19 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         placeholders = dict.fromkeys((*_RETENTION_LIMITS, "pending"), "—")
         if policy is not None:
             if all(key in policy["global"] for key in _RETENTION_LIMITS):
-                pending = (policy.get("pending_retention") or {}).get("shortenings", {})
+                pending = pending_days((policy.get("pending_retention") or {}).get("shortenings"))
                 if pending:
                     labels = await self._retention_labels()
                     placeholders["pending"] = ", ".join(f"{labels[key]}: {days}" for key, days in pending.items())
                 for key, (minimum, maximum) in _RETENTION_LIMITS.items():
                     current = policy["global"][key]["value"]
-                    placeholders[key] = str(current)
+                    placeholders[key] = self._retention_display(current)
                     default = submitted[key] if submitted is not None and key not in (errors or {}) else (
                         pending.get(key, current)
                     )
-                    fields[vol.Required(key, default=default)] = selector.NumberSelector(
-                        selector.NumberSelectorConfig(min=minimum, max=maximum, step=1,
+                    fields[vol.Required(key, default=0 if default == "unlimited" else default)] = selector.NumberSelector(
+                        selector.NumberSelectorConfig(min=0 if key == HISTORY_RETENTION else minimum,
+                                                      max=maximum, step=1,
                                                       mode=selector.NumberSelectorMode.BOX),
                     )
             else:
