@@ -50,7 +50,7 @@ class PantryStock:
     query: str
     quantity: Fraction
     unit: str
-    cost_cents: int | None  # Собівартість усієї цієї кількості.
+    cost_cents: int | Fraction | None  # Точна собівартість усієї цієї кількості.
 
 
 @dataclass(slots=True)
@@ -87,6 +87,10 @@ class DemandGroup:
 
 def _fold_query(query: str) -> str:
     return normalize_ingredient_text(query).casefold()
+
+
+def pantry_identity(product: str, query: str) -> tuple[str, str]:
+    return canonical_product(product), _fold_query(query)
 
 
 def _convert(policy: RecipePolicy, product: str, quantity: Fraction, source: str, target: str):
