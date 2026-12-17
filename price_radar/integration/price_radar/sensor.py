@@ -1,16 +1,20 @@
-"""Останній скан і поточні або останні відомі ціни стеження."""
+"""Останній скан, поточні ціни й підсумки порад щодо рецептів."""
+
+from collections.abc import Callable
+from datetime import datetime
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.util.dt import parse_datetime
+from homeassistant.helpers.event import async_track_point_in_utc_time
+from homeassistant.util.dt import parse_datetime, utcnow
 
 from . import RadarConfigEntry
 from .accounts import ACCOUNT_CHAINS, ACCOUNT_STATES
 from .const import DOMAIN, PRICE_LABEL
-from .coordinator import RadarCoordinator
+from .coordinator import RadarCoordinator, RecipeSummary
 from .entity import RadarEntity
 from .media import chart_path
 
@@ -48,10 +52,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry, async_
         DealCountSensor(coordinator, "fake_discounts", "fakes"),
     ])
     added_accounts: set[str] = set()
+    recipe_sensor_added = False
 
     @callback
     def sync_sensors() -> None:
+        nonlocal recipe_sensor_added
         sync_watches()
+        if coordinator.recipe_sensor_enabled and not recipe_sensor_added:
+            recipe_sensor_added = True
+            async_add_entities([RecipeMinimumSensor(coordinator)])
         if coordinator.data is None:
             return
         for chain, name in ACCOUNT_CHAINS.items():
@@ -121,6 +130,65 @@ class AccountBonusesSensor(AccountSensor):
     @property
     def extra_state_attributes(self) -> dict | None:
         return {"card": bonuses["card"]} if (bonuses := self._bonuses) else None
+
+
+class RecipeMinimumSensor(RadarEntity, SensorEntity):
+    _attr_unique_id = "recipe_minimum"
+    _attr_translation_key = "recipe_minimum"
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_native_unit_of_measurement = "UAH"
+
+    def __init__(self, coordinator: RadarCoordinator) -> None:
+        super().__init__(coordinator)
+        self._cancel_expiry: Callable[[], None] | None = None
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.coordinator.recipe_summary is not None
+
+    @property
+    def _current_summary(self) -> RecipeSummary | None:
+        summary = self.coordinator.recipe_summary
+        if summary is not None and summary.expires_at is not None and summary.expires_at > utcnow():
+            return summary
+        return None
+
+    @property
+    def native_value(self) -> int | float | None:
+        return summary.minimum if (summary := self._current_summary) is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        if (summary := self._current_summary) is not None and summary.expires_at is not None:
+            return {"expires_at": summary.expires_at.isoformat()}
+        return None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._async_cancel_expiry)
+        self._async_schedule_expiry()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._async_schedule_expiry()
+        super()._handle_coordinator_update()
+
+    @callback
+    def _async_schedule_expiry(self) -> None:
+        self._async_cancel_expiry()
+        if (summary := self._current_summary) is not None and summary.expires_at is not None:
+            self._cancel_expiry = async_track_point_in_utc_time(self.hass, self._async_expire, summary.expires_at)
+
+    @callback
+    def _async_cancel_expiry(self) -> None:
+        if self._cancel_expiry is not None:
+            self._cancel_expiry()
+            self._cancel_expiry = None
+
+    @callback
+    def _async_expire(self, _now: datetime) -> None:
+        self._cancel_expiry = None
+        self.async_write_ha_state()
 
 
 class LastScanSensor(RadarEntity, SensorEntity):

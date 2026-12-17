@@ -414,7 +414,8 @@
         "error": "Error"
       }
     },
-    "bonuses": {"name": "{chain}: rewards balance"}
+    "bonuses": {"name": "{chain}: rewards balance"},
+    "recipe_minimum": {"name": "Lowest checkout cost per serving"}
   }},
   "services": {
     "search": {

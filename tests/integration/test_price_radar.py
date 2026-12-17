@@ -61,6 +61,12 @@ class FakeAddonClient:
         self.policy_changes = []
         self.reset_settings = None
         self.health = {"api_version": 1, "database": "ok", "last_scan": "2025-01-20T22:30:04+00:00"}
+        self.recipe_suggestion_requests = []
+        self.recipe_suggestions = {"suggestions": [], "reason": None, "truncated": False}
+        self.recipe_suggestions_error = None
+        self.recipe_summary = {"minimum_uah": None, "expires_at": None}
+        self.recipe_summary_error = None
+        self.recipe_summary_calls = 0
         self.watches = golden("watchlist")
         self.stores = golden("stores")
         self.deals = {"deals": [], "fakes": []}
@@ -105,6 +111,23 @@ class FakeAddonClient:
         from custom_components.price_radar.client import PriceTargetCandidate
 
         return [PriceTargetCandidate.from_payload(row) for row in self.targets]
+
+    async def async_recipe_suggestions(self, *, servings=None, limit=None):
+        self.recipe_suggestion_requests.append((servings, limit, False))
+        if not self.online:
+            raise self.error("cannot_connect")
+        if self.recipe_suggestions_error:
+            raise self.recipe_suggestions_error
+        return self.recipe_suggestions
+
+    async def async_recipe_suggestion_summary(self):
+        self.recipe_suggestion_requests.append((None, None, True))
+        self.recipe_summary_calls += 1
+        if not self.online:
+            raise self.error("cannot_connect")
+        if self.recipe_summary_error:
+            raise self.recipe_summary_error
+        return self.recipe_summary
 
     async def async_chains(self):
         return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"},
@@ -2329,6 +2352,110 @@ async def test_sensor_keeps_addon_evaluation_and_caps_deal_attributes(hass, addo
         assert attribute in state.state_info["unrecorded_attributes"]
 
 
+async def test_recipe_minimum_sensor_expires_without_polling(hass, addon, frozen):
+    addon.health["recipes_enabled"] = True
+    expiry = dt_util.utcnow() + timedelta(minutes=1)
+    addon.recipe_summary = {"minimum_uah": 24.50, "expires_at": expiry.isoformat()}
+    registry, _ = await install(hass, recipe_sensor=True)
+    sensor = registry.async_get_entity_id("sensor", DOMAIN, "recipe_minimum")
+    state = hass.states.get(sensor)
+    assert float(state.state) == 24.50
+    assert state.attributes["unit_of_measurement"] == "UAH"
+    assert state.attributes["expires_at"] == expiry.isoformat()
+    assert state.attributes.keys() <= {"unit_of_measurement", "expires_at", "device_class", "friendly_name"}
+
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    expiry += timedelta(minutes=1)
+    addon.recipe_summary = {"minimum_uah": 21.50, "expires_at": expiry.isoformat()}
+    await entry.runtime_data.async_refresh()
+    polls = addon.polls
+    assert addon.recipe_summary_calls == 2
+
+    await tick(hass, frozen, 1)
+    assert float(hass.states.get(sensor).state) == 21.50
+    assert hass.states.get(sensor).attributes["expires_at"] == expiry.isoformat()
+    await tick(hass, frozen, 1)
+    state = hass.states.get(sensor)
+    assert state.state == "unknown"
+    assert "expires_at" not in state.attributes
+    assert addon.polls == polls and addon.recipe_summary_calls == 2
+    assert addon.store_queries == []
+
+
+async def test_recipe_minimum_sensor_distinguishes_empty_and_failed_summary(hass, addon, frozen):
+    addon.health["recipes_enabled"] = True
+    summary = {"minimum_uah": 24, "expires_at": (dt_util.utcnow() + timedelta(minutes=10)).isoformat()}
+    addon.recipe_summary = summary
+    registry, watch_id = await install(hass, recipe_sensor=True)
+    sensor = registry.async_get_entity_id("sensor", DOMAIN, "recipe_minimum")
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    assert float(hass.states.get(sensor).state) == 24
+
+    addon.recipe_summary = {"minimum_uah": None, "expires_at": None}
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(sensor).state == "unknown"
+
+    addon.recipe_summary = summary
+    await entry.runtime_data.async_refresh()
+    assert float(hass.states.get(sensor).state) == 24
+    addon.recipe_summary_error = addon.error("cannot_connect")
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(sensor).state == STATE_UNAVAILABLE
+    assert hass.states.get(watch_id).state == "90.0"
+
+    addon.recipe_summary_error = None
+    await entry.runtime_data.async_refresh()
+    assert float(hass.states.get(sensor).state) == 24
+    addon.online = False
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(sensor).state == STATE_UNAVAILABLE
+    assert hass.states.get(watch_id).state == "90.0"
+
+
+async def test_recipe_minimum_sensor_follows_live_local_and_addon_settings(hass, addon, frozen):
+    addon.health["recipes_enabled"] = True
+    addon.recipe_summary = {"minimum_uah": 24, "expires_at": (dt_util.utcnow() + timedelta(minutes=10)).isoformat()}
+    registry, _ = await install(hass)
+    assert registry.async_get_entity_id("sensor", DOMAIN, "recipe_minimum") is None
+    assert addon.recipe_summary_calls == 0
+    entry, = hass.config_entries.async_entries(DOMAIN)
+
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "recipe_sensor": True})
+    await hass.async_block_till_done()
+    await entry.runtime_data.async_refresh()
+    sensor = registry.async_get_entity_id("sensor", DOMAIN, "recipe_minimum")
+    assert float(hass.states.get(sensor).state) == 24
+    assert addon.recipe_summary_calls == 1
+
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "recipe_sensor": False})
+    await hass.async_block_till_done()
+    assert hass.states.get(sensor).state == STATE_UNAVAILABLE
+    await entry.runtime_data.async_refresh()
+    assert addon.recipe_summary_calls == 1
+
+    addon.health["recipes_enabled"] = False
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "recipe_sensor": True})
+    await hass.async_block_till_done()
+    assert hass.states.get(sensor).state == STATE_UNAVAILABLE
+    await entry.runtime_data.async_refresh()
+    assert addon.recipe_summary_calls == 1
+
+    addon.health["recipes_enabled"] = True
+    await entry.runtime_data.async_refresh()
+    assert float(hass.states.get(sensor).state) == 24
+
+    addon.health["recipes_enabled"] = False
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(sensor).state == STATE_UNAVAILABLE
+    assert addon.recipe_summary_calls == 2
+
+    addon.health["recipes_enabled"] = True
+    addon.recipe_summary["minimum_uah"] = 22
+    await entry.runtime_data.async_refresh()
+    assert float(hass.states.get(sensor).state) == 22
+    assert addon.recipe_summary_calls == 3
+
+
 async def test_watch_survives_catalogue_and_connection_failures(hass, addon, frozen):
     registry, watch_id = await install(hass)
     state = hass.states.get(watch_id)
@@ -2469,6 +2596,122 @@ async def test_assistant_api_lifetime_and_admin(hass, addon, hass_admin_user, ha
     assert exported["get_watchlist"].inputSchema["properties"] == {}
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert api_id not in {api.id for api in llm.async_get_apis(hass)}
+
+
+def recipe_tool_policy(addon, enabled):
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["global"]["recipes_enabled"] = {"value": enabled, "source": "addon"}
+
+
+def recipe_suggestion():
+    return {
+        "title": "<b>Гречка</b>",
+        "servings": 2,
+        "checkout_uah": 80.25,
+        "used_uah": 43.10,
+        "checkout_per_serving_uah": 40.13,
+        "used_per_serving_uah": 21.55,
+        "stores": [{"chain": "silpo", "name": "Київ"}],
+        "deals": [{"ingredient": "Гречка", "verdict": "great"}],
+        "source": {"name": "Кухня", "url": "https://example.com/recipes/kasha?id=17"},
+    }
+
+
+async def test_recipe_tool_live_policy_and_admin(hass, addon, hass_admin_user, hass_read_only_user):
+    recipe_tool_policy(addon, False)
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    api_id = f"{DOMAIN}-{entry.entry_id}"
+    context = assistant_context(hass_admin_user)
+    name = "suggest_cheap_recipes"
+    server = await create_server(hass, api_id, context)
+    async with create_connected_server_and_client_session(server) as session:
+        assert name not in {tool.name for tool in (await session.list_tools()).tools}
+
+        recipe_tool_policy(addon, True)
+        exported = {tool.name: tool for tool in (await session.list_tools()).tools}
+        tool = exported[name]
+        assert tool.annotations.readOnlyHint and tool.annotations.idempotentHint
+        assert not tool.annotations.destructiveHint
+        assert tool.inputSchema.get("required", []) == []
+        for key, maximum in (("servings", 24), ("limit", 10)):
+            parameter = tool.inputSchema["properties"][key]
+            assert (parameter["type"], parameter["minimum"], parameter["maximum"]) == ("integer", 1, maximum)
+
+        with pytest.raises(Unauthorized):
+            await llm.async_get_api(hass, api_id, assistant_context(hass_read_only_user))
+        await hass.auth.async_deactivate_user(hass_admin_user)
+        with pytest.raises(Unauthorized):
+            await llm.async_get_api(hass, api_id, context)
+        await hass.auth.async_activate_user(hass_admin_user)
+
+        api = await llm.async_get_api(hass, api_id, context)
+        recipe_tool_policy(addon, False)
+        addon.recipe_suggestions_error = addon.response_error(403)
+        result = await call_tool(api, name)
+        assert result.error and "вимкнено" in result.data["message"]
+        assert name not in {tool.name for tool in (await session.list_tools()).tools}
+
+
+async def test_recipe_tool_strict_inputs_and_public_result(hass, addon, hass_admin_user):
+    recipe_tool_policy(addon, True)
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    api = await llm.async_get_api(hass, f"{DOMAIN}-{entry.entry_id}", assistant_context(hass_admin_user))
+    name = "suggest_cheap_recipes"
+    before = list(addon.recipe_suggestion_requests)
+    for arguments in (
+        {"servings": 0}, {"servings": 25}, {"limit": 0}, {"limit": 11},
+        {"servings": True}, {"limit": True}, {"servings": 2.0}, {"limit": 1.5},
+        {"servings": "2"}, {"limit": None}, {"query": "гречка"},
+    ):
+        result = await call_tool(api, name, **arguments)
+        assert result.error and "параметри" in result.data["message"], arguments
+    assert addon.recipe_suggestion_requests == before
+
+    public = recipe_suggestion()
+    addon.recipe_suggestions = {"suggestions": [{
+        **public, "instructions": "Текст рецепта", "pantry": {"гречка": 100}, "account": {"label": "Приватне"},
+        "stores": [{**public["stores"][0], "address": "Приватна адреса"}],
+        "deals": [{**public["deals"][0], "product_key": "silpo:42"}],
+        "source": {**public["source"], "raw_html": "<p>Приватне</p>"},
+    }], "reason": None, "truncated": False, "private": "Приватне"}
+    result = await call_tool(api, name, servings=24, limit=1)
+    assert result == llm.ToolResult({"suggestions": [public], "reason": None, "truncated": False})
+    assert addon.recipe_suggestion_requests[len(before):] == [(24, 1, False)]
+    assert not addon.plans and not addon.policy_changes and not addon.shopping and not addon.running
+
+    reason = "Знайдіть і збережіть рецепт у панелі."
+    addon.recipe_suggestions = {"suggestions": [], "reason": reason, "truncated": False}
+    assert await call_tool(api, name) == llm.ToolResult(addon.recipe_suggestions)
+    assert addon.recipe_suggestion_requests[-1] == (None, None, False)
+
+    addon.recipe_suggestions_error = addon.error("докладні приватні дані про збій")
+    assert await call_tool(api, name, servings=1, limit=10) == llm.ToolResult(
+        {"message": "Add-on Цінового радара недоступний"}, error=True,
+    )
+    assert addon.recipe_suggestion_requests[-1] == (1, 10, False)
+
+
+async def test_recipe_tool_mcp_budget_keeps_only_complete_prefix(hass, addon, hass_admin_user):
+    recipe_tool_policy(addon, True)
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    server = await create_server(hass, f"{DOMAIN}-{entry.entry_id}", assistant_context(hass_admin_user))
+    first = recipe_suggestion()
+    oversized = {**first, "title": "ї" * 8500}
+    tail = {**first, "title": "Суп"}
+    async with create_connected_server_and_client_session(server) as session:
+        for rows, expected in (([first, oversized, tail], [first]), ([oversized, tail], [])):
+            addon.recipe_suggestions = {"suggestions": rows, "reason": None, "truncated": False}
+            response = await session.call_tool("suggest_cheap_recipes", {})
+            assert not response.isError
+            (content,) = response.content
+            assert len(content.text.encode()) <= 16 * 1024
+            data = json.loads(content.text)
+            assert data["truncated"] is True and data["suggestions"] == expected
+            if not expected:
+                assert data["reason"]
 
 
 async def test_personal_offers_surface_in_watched_sensor_and_llm(hass, addon, hass_admin_user):
