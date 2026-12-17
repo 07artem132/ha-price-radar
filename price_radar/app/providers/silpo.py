@@ -59,7 +59,7 @@ def _quantity(value: object) -> Decimal:
     return number
 
 
-def _conditional_offer(row: dict, seen_at: datetime, weighted: bool) -> PublicQuantityOffer | None:
+def _conditional_offer(row: dict, seen_at: datetime, *, pieces_available: bool) -> PublicQuantityOffer | None:
     labels, terms = [], []
     for offer in row.get("specialPrices") or ():
         if offer.get("type") == "from":
@@ -67,7 +67,7 @@ def _conditional_offer(row: dict, seen_at: datetime, weighted: bool) -> PublicQu
             if type(count) is not int or count < 2:
                 raise ValueError
             labels.append(f"від {count} шт — {_quantity(offer['price']):.2f} ₴")
-            if not weighted:
+            if pieces_available:
                 terms.append(QuantityTerm("threshold", "piece", seen_at + timedelta(hours=24),
                                           threshold=Decimal(count)))
     return PublicQuantityOffer("; ".join(labels), tuple(terms)) if labels else None
@@ -93,7 +93,7 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     item = normalize(title, price, old_price=old_price, weighted=weighted, pack_label=label)
     ean = next((code for barcode in row.get("barcodes") or ()
                 if isinstance(barcode, str) and (code := gtin13(barcode)) is not None), None)
-    condition = _conditional_offer(row, seen_at, weighted)
+    condition = _conditional_offer(row, seen_at, pieces_available=not weighted and bool(stock_qty))
     return Offer(
         chain="silpo", store_id=store.store_id, price_scope="store", product_id=str(product_id), title=title,
         price=item.price, old_price=item.old_price, brand=row.get("brandTitle"), ean=ean,

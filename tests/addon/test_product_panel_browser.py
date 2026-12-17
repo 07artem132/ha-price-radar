@@ -260,11 +260,13 @@ async def test_saved_plan_keyboard_explanation_and_live_switch(open_panel, postg
         await set_quantity_explanations(api, True)
         calls = list(catalog.transport.requests)
 
-        await page.call("goto", url=str(ingress.url))
-        await page.shown("#show-more")
+        await open_products(page, ingress, 0)
+        await page.until("document.querySelector('#product-status').textContent.length > 0")
         await page.click("#show-more")
-        await page.click("#more-options button", "План покупок")
+        await page.shown("#show-plans")
+        await page.click("#show-plans")
         await page.shown("#plan-id")
+        assert await page.js("() => document.documentElement.scrollWidth === innerWidth")
         await page.click("#plan-id")
         await page.call("input", events=[{"type": "text", "text": str(pid)}])
         await page.key("Enter")
@@ -290,8 +292,7 @@ async def test_saved_plan_keyboard_explanation_and_live_switch(open_panel, postg
         await page.until("!document.querySelector('.plan-conditions')")
         assert await page.js("() => document.querySelector('#plan-result h3').textContent") == total
 
-        await page.click("#show-more")
-        await page.click("#more-options button", "План покупок")
+        await page.click("#plan-id")
         unknown = uuid4()
         await page.js("() => document.querySelector('#plan-id').select()")
         await page.call("input", events=[{"type": "text", "text": str(unknown)}])

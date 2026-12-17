@@ -94,6 +94,39 @@ def test_quantity_threshold_explains_selection_without_changing_prices(amount, r
     assert actual == baseline
 
 
+def test_threshold_explanations_never_add_units_from_another_store():
+    local = _store("silpo", store_id="local")
+    other = _store("silpo", store_id="other")
+    fact = PublicQuantityOffer("від 3 шт", (
+        QuantityTerm("threshold", "piece", _NOW + timedelta(hours=1), threshold=Decimal(3)),
+    ))
+    result = _plan(
+        (local, other),
+        _position(_offer(local, "20", qty=2, public_quantity=fact), amount="2"),
+        _position(_offer(other, "20", qty=2, public_quantity=fact), amount="2"),
+        max_stores=2, store_penalty_uah=Decimal(0),
+    )
+    left, right = result["stores"]
+    for store in (left, right):
+        condition, = store["quantity_explanations"]
+        assert (condition["selected"], condition["reached"]) == (2, False)
+
+
+def test_threshold_keeps_different_conditions_separate_for_same_sku_and_store():
+    silpo = _store("silpo")
+    expiry = _NOW + timedelta(hours=1)
+    first, second = (
+        _offer(silpo, "20", qty=10, public_quantity=PublicQuantityOffer(f"від {n} шт", (
+            QuantityTerm("threshold", "piece", expiry, threshold=Decimal(n)),
+        ))) for n in (3, 4)
+    )
+    result = _plan((silpo,), _position(first, amount="2"), _position(second, amount="2"))
+    explanations = result["stores"][0]["quantity_explanations"]
+    assert [(row["threshold"], row["selected"], row["reached"]) for row in explanations] == [
+        (3, 2, False), (4, 2, False),
+    ]
+
+
 @pytest.mark.parametrize(("rows", "maximum", "bundles", "remaining", "uncertain"), [
     (("3",), 1, 1, 0, False),
     (("5",), None, 1, 2, False),
