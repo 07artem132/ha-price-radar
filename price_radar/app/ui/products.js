@@ -37,7 +37,9 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     out_of_stock: "Немає в наявності на момент пошуку",
     unknown: "Наявність не підтверджено",
   };
-  const rows = new Map();
+  let rows = new Map();
+  const photos = byId("product-photos");
+  const rating = new Intl.NumberFormat("uk-UA", { maximumFractionDigits: 2, minimumFractionDigits: 1 });
   const dealLabels = { great: "Дуже вигідна ціна", good: "Вигідна ціна", fake: "Оманлива знижка" };
   const selectedChains = new Map();
   let deal = "";
@@ -47,6 +49,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   let retryQuery;
   let releasePhoto;
   let releaseDetails;
+  let reviewRequest;
+  const externalReviews = new Map();
   let releaseBookmark;
   let releaseWatch;
   let firstPage;
@@ -610,13 +614,80 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     return new URL(`products/photo/${encodeURIComponent(token)}`, document.baseURI);
   }
 
+  async function loadPhoto(url, signal) {
+    const response = await fetch(url, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+      signal, cache: "no-store",
+    });
+    if (!response.ok || response.headers.get("Content-Type") !== "image/jpeg") throw new Error();
+    return await response.blob();
+  }
+
+  const visiblePhotos = new Set();
+  const loadingPhotos = new Map();
+  const observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const image = entry.target.querySelector("img");
+      if (!image) continue;
+      if (entry.isIntersecting && entry.target.isConnected) visiblePhotos.add(image);
+      else visiblePhotos.delete(image);
+    }
+    fillPhotos();
+  });
+
+  function fillPhotos() {
+    if (!photos.checked) return;
+    for (const image of visiblePhotos) {
+      if (loadingPhotos.size >= 2) break;
+      if (!image.isConnected || !image.complete || image.naturalWidth || image.dataset.attempted) continue;
+      const controller = new AbortController();
+      loadingPhotos.set(image, controller);
+      image.dataset.attempted = "true";
+      loadPhoto(image.src, controller.signal).then(blob => {
+        if (controller.signal.aborted || !image.isConnected) return;
+        const url = URL.createObjectURL(blob);
+        const release = () => URL.revokeObjectURL(url);
+        image.addEventListener("load", release, { once: true });
+        image.addEventListener("error", release, { once: true });
+        image.src = url;
+      }).catch(() => {
+        if (!controller.signal.aborted) image.classList.remove("ready");
+      }).finally(() => {
+        loadingPhotos.delete(image);
+        fillPhotos();
+      });
+    }
+  }
+
+  function stopPhotos() {
+    for (const [image, controller] of loadingPhotos) {
+      controller.abort();
+      delete image.dataset.attempted;
+    }
+    visiblePhotos.clear();
+    observer.disconnect();
+  }
+
+  photos.addEventListener("change", () => {
+    if (!photos.checked) stopPhotos();
+    else {
+      for (const image of list.querySelectorAll("img")) {
+        delete image.dataset.attempted;
+        observer.observe(image.closest(".product-variant"));
+      }
+    }
+  });
+
   function thumbnail(offer) {
     const image = document.createElement("img");
     image.className = "product-thumbnail";
     image.alt = "";
     image.loading = "lazy";
-    image.addEventListener("error", () => { image.style.visibility = "hidden"; });
-    image.addEventListener("load", () => { image.style.visibility = ""; });
+    image.addEventListener("error", () => {
+      image.classList.remove("ready");
+      fillPhotos();
+    });
+    image.addEventListener("load", () => image.classList.add("ready"));
     image.src = photoUrl(offer.photo_token);
     return image;
   }
@@ -646,12 +717,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       button.setAttribute("aria-disabled", "true");
       message.textContent = "Завантажуємо фото…";
       try {
-        const response = await fetch(url, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-          signal: controller.signal, cache: "no-store",
-        });
-        if (!response.ok || response.headers.get("Content-Type") !== "image/jpeg") throw new Error();
-        const jpeg = await response.blob();
+        const jpeg = await loadPhoto(url, controller.signal);
         if (controller.signal.aborted) return;
         objectUrl = URL.createObjectURL(jpeg);
         image.src = objectUrl;
@@ -894,17 +960,171 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   }
 
   function rowFor(id, offer) {
-    const node = document.createElement("li");
-    const title = document.createElement("h3");
+    const node = document.createElement("div");
+    node.className = "product-offer";
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = offer.title;
     button.addEventListener("click", () => openDetail(id));
-    title.append(button);
-    const image = offer.photo_token ? thumbnail(offer) : null;
-    if (image) node.append(image);
-    node.append(title, ...summary(offer));
-    return { node, button, offer, thumbnail: image };
+    button.setAttribute("aria-label", `${offer.title} · ${offer.store_name} · ${currency.format(offer.price)}`);
+    return { node, button, offer, thumbnail: null };
+  }
+
+  function reviewLine(review) {
+    const line = paragraph(`${rating.format(review.mean)} / 5 · Голосів: ${quantity.format(review.count)} · ${review.source}`, "product-rating");
+    line.title = `Оцінки покупців станом на ${date.format(new Date(review.observed_at))}`;
+    return line;
+  }
+
+  function externalRating(offer) {
+    const section = document.createElement("section");
+    const button = document.createElement("button");
+    button.id = "product-listex";
+    button.type = "button";
+    button.textContent = "Перевірити рейтинг у Listex";
+    const message = document.createElement("div");
+    message.className = "product-meta";
+    message.textContent = "До Listex буде надіслано лише штрихкод товару.";
+    message.setAttribute("role", "status");
+    const { chain, store_id, product_key, group_key } = offer;
+    const current = externalReviews.get(group_key);
+    if (current) message.replaceChildren(reviewLine(current));
+    section.append(button, message);
+    button.addEventListener("click", async () => {
+      if (reviewRequest) return;
+      const controller = new AbortController();
+      reviewRequest = controller;
+      button.setAttribute("aria-busy", "true");
+      message.textContent = "Перевіряємо штрихкод у Listex…";
+      try {
+        const response = await fetch(new URL("products/reviews", document.baseURI), {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chain, store_id, product_key, group_key, search_token: searched?.refreshToken }),
+          signal: controller.signal, cache: "no-store",
+        });
+        if (controller.signal.aborted) return;
+        if (response.status === 404 || response.status === 409) {
+          message.textContent = "Не вдалося підтвердити товар. Оновіть пропозиції.";
+          return;
+        }
+        if (!response.ok) throw new Error();
+        const { review } = await response.json();
+        if (controller.signal.aborted) return;
+        if (review) {
+          externalReviews.set(group_key, review);
+          message.replaceChildren(reviewLine(review));
+        } else {
+          externalReviews.delete(group_key);
+          message.textContent = "У Listex немає підтвердженої оцінки за цим штрихкодом.";
+        }
+        renderCards();
+      } catch {
+        if (!controller.signal.aborted) message.textContent = "Listex недоступний. Спробуйте пізніше.";
+      } finally {
+        if (reviewRequest === controller) reviewRequest = undefined;
+        button.removeAttribute("aria-busy");
+      }
+    });
+    return section;
+  }
+
+  function variantCard(offers, grouped) {
+    const variant = document.createElement("article");
+    variant.className = "product-variant";
+    const lead = offers[0].offer;
+    const title = document.createElement("h3");
+    const imageRow = offers.find(row => row.offer.photo_token);
+    if (imageRow) {
+      imageRow.thumbnail ??= thumbnail(imageRow.offer);
+      if (photos.checked) observer.observe(variant);
+    }
+    const reviews = new Map();
+    const external = externalReviews.get(lead.group_key);
+    if (external) reviews.set(external.source, external);
+    for (const { offer } of offers) {
+      const review = offer.review;
+      if (review && (!reviews.has(review.source) || review.observed_at > reviews.get(review.source).observed_at)) {
+        reviews.set(review.source, review);
+      }
+    }
+    for (const [index, { node, button, offer }] of offers.entries()) {
+      node.replaceChildren();
+      if (!index) {
+        if (imageRow) node.append(imageRow.thumbnail);
+        button.textContent = grouped && lead.brand ? lead.brand : lead.title;
+        title.append(button);
+        node.append(title);
+        if (!grouped && lead.size_value != null && lead.size_unit) {
+          node.append(paragraph(amount(lead.size_value, lead.size_unit), "product-pack"));
+        }
+        for (const review of reviews.values()) node.append(reviewLine(review));
+        if (grouped && !reviews.size) node.append(paragraph("Немає даних про оцінки", "product-rating"));
+      }
+      const line = document.createElement("div");
+      line.className = "product-store-price";
+      if (index) {
+        button.textContent = offer.store_name;
+        line.append(button);
+      } else line.append(paragraph(offer.store_name, "product-store"));
+      line.append(paragraph(currency.format(offer.price), "product-price"));
+      node.append(line);
+      const info = [];
+      if (offer.unit_price != null && offer.unit_price_unit) {
+        info.push(`${currency.format(offer.unit_price)} / ${units[offer.unit_price_unit] ?? offer.unit_price_unit}`);
+      }
+      info.push(scopes[offer.price_scope]);
+      node.append(paragraph(info.filter(Boolean).join(" · ")));
+      const stock = paragraph(`${stockLabels[offer.stock]?.replace(/ на момент (спостереження|пошуку)$/, "") ?? ""} · `);
+      const time = document.createElement("time");
+      time.dateTime = offer.seen_at;
+      time.textContent = date.format(new Date(offer.seen_at));
+      stock.append(time);
+      node.append(stock);
+      const label = dealLabels[offer.discount?.verdict];
+      if (label) node.append(paragraph(label, "product-deal-label"));
+      variant.append(node);
+    }
+    return variant;
+  }
+
+  function renderCards() {
+    const focused = list.contains(document.activeElement) ? document.activeElement : null;
+    const products = new Map();
+    observer.disconnect();
+    visiblePhotos.clear();
+    for (const row of rows.values()) {
+      if (row.node.hidden) continue;
+      const key = row.offer.group_key;
+      let offers = products.get(key);
+      if (!offers) products.set(key, offers = []);
+      offers.push(row);
+    }
+    const families = new Map();
+    for (const offers of products.values()) {
+      const { family_key } = offers[0].offer;
+      let variants = families.get(family_key);
+      if (!variants) families.set(family_key, variants = []);
+      variants.push(offers);
+    }
+    const cards = document.createDocumentFragment();
+    for (const variants of families.values()) {
+      const card = document.createElement("li");
+      const first = variants[0][0].offer;
+      const grouped = variants.length > 1 && !!first.family_title;
+      if (grouped) {
+        card.className = "product-family";
+        const heading = document.createElement("h3");
+        heading.textContent = first.family_title;
+        card.append(heading);
+      }
+      for (const offers of variants) {
+        offers.sort((a, b) => Number(a.offer.price) - Number(b.offer.price));
+        card.append(variantCard(offers, grouped));
+      }
+      cards.append(card);
+    }
+    list.replaceChildren(cards);
+    photos.parentElement.hidden = !list.querySelector("img");
+    if (focused?.isConnected) focused.focus({ preventScroll: true });
   }
 
   let displayedDetail;
@@ -915,6 +1135,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     rows.get(activeDetail)?.button.removeAttribute("aria-current");
     releasePhoto?.();
     releasePhoto = undefined;
+    reviewRequest?.abort();
+    reviewRequest = undefined;
     releaseDetails?.();
     releaseDetails = undefined;
     releaseBookmark?.();
@@ -936,6 +1158,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     detailContent.replaceChildren(...(row ? summary(row.offer) : [paragraph("Поверніться до списку, щоб переглянути актуальні пропозиції.")]));
     if (row) {
       if (row.offer.photo_token) detailContent.prepend(photoControl(row.offer, row));
+      if (row.offer.review) detailContent.append(reviewLine(row.offer.review));
+      if (row.offer.group_key.startsWith("gtin:")) detailContent.append(externalRating(row.offer));
       const bookmark = bookmarkControl(row.offer.product_key);
       detailContent.append(bookmark.group);
       releaseBookmark = bookmark.release;
@@ -986,6 +1210,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       }
     }
     if (removed) {
+      if (searched == null || !rows.size) renderCards();
       if (searched != null && rows.size) showSearchCount();
       else status.textContent = rows.size ? "Неактуальні пропозиції прибрано."
         : searched != null ? "Результати пошуку застаріли. Щоб оновити, надішліть запит ще раз."
@@ -997,6 +1222,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   }
 
   function clearPage() {
+    stopPhotos();
+    photos.parentElement.hidden = true;
     rows.clear();
     list.replaceChildren();
     more.hidden = true;
@@ -1069,6 +1296,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       );
       if (!node.hidden) visible += 1;
     }
+    renderCards();
     return visible;
   }
 
@@ -1123,27 +1351,22 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       paged = true;
       cursor = data.next_cursor;
     }
-    let predecessor = null;
+    const ordered = append ? rows : new Map();
+    const focused = document.activeElement;
+    let restore;
     for (const [index, offer] of data.offers.entries()) {
       const id = incoming[index];
       let row = rows.get(id);
       if (!row || JSON.stringify(row.offer) !== JSON.stringify(offer)) {
         const replacement = rowFor(id, offer);
-        if (row) {
-          const focused = row.button === document.activeElement;
-          row.node.replaceWith(replacement.node);
-          if (focused) replacement.button.focus({ preventScroll: true });
-        }
-        rows.set(id, replacement);
+        if (row?.button === focused) restore = replacement.button;
         row = replacement;
       }
-      if (append) {
-        if (!row.node.parentNode) list.append(row.node);
-      } else {
-        const before = predecessor ? predecessor.nextElementSibling : list.firstElementChild;
-        if (before !== row.node) list.insertBefore(row.node, before);
-        predecessor = row.node;
-      }
+      ordered.set(id, row);
+    }
+    if (!append) {
+      for (const [id, row] of rows) if (!ordered.has(id)) ordered.set(id, row);
+      rows = ordered;
     }
     if (stores.dataset.state !== storeState) {
       stores.dataset.state = storeState;
@@ -1159,6 +1382,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     const partial = data.stores.some((store) => store.error || ["error", "incomplete"].includes(store.status));
     settings.hidden = searched == null ? data.coverage !== "no_stores" : data.stores.length !== 0;
     if (searched == null) {
+      renderCards();
       warning.textContent = partial ? "Частину вибраних магазинів не вдалося прочитати. Показуємо лише відомі пропозиції." : "";
       retry.textContent = "Оновити список";
       retry.hidden = data.coverage !== "no_offers";
@@ -1178,6 +1402,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       searched.refreshToken = data.refresh_token;
       showSearchCount();
     }
+    if (restore?.isConnected) restore.focus({ preventScroll: true });
     more.hidden = cursor == null;
     more.textContent = rows.size ? "Ще товари" : "Перевірити далі";
     expire();
@@ -1255,6 +1480,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
 
   function disable() {
     clear();
+    externalReviews.clear();
     setSource(null);
     filters.hidden = true;
     retryQuery = undefined;
@@ -1406,6 +1632,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       request = undefined;
       list.removeAttribute("aria-busy");
       more.disabled = false;
+      stopPhotos();
       select(null);
     },
   };

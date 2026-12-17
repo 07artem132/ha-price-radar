@@ -10,7 +10,9 @@ from itertools import islice
 from .clock import Clock
 from .db import Database
 from .discovery import Discovery
-from .product_discounts import DiscountPolicy, local_offer, offer_row, panel_discounts, store_locations, store_row
+from .product_discounts import (
+    DiscountPolicy, local_offer, offer_row, panel_discounts, panel_reviews, store_locations, store_row,
+)
 from .settings import HISTORY_RETENTION, PRODUCTS_ENABLED, InvalidSettings
 
 _PAGE_SIZE = 24
@@ -93,6 +95,7 @@ async def known_products(
     rows = await database.known_product_offers(scoped, now, after, budget + 1, category=category) if scoped else []
     batch = [local_offer(row) for row in islice(rows, budget)]
     discounts = await panel_discounts(database, discovery, locations, batch, now, discount_policy)
+    reviews = await panel_reviews(database, discovery, batch, now)
 
     diagnostics = discovery.errors
     stores = []
@@ -108,7 +111,8 @@ async def known_products(
     for index, offer in enumerate(batch):
         discount = discounts.get(offer.product_key)
         if not verdicts or discount is not None and discount["verdict"] in verdicts:
-            offers.append(offer_row(offer, names[offer.chain, offer.store_id], discount))
+            offers.append(offer_row(offer, names[offer.chain, offer.store_id], discount,
+                                    grouped=True, review=reviews.get(index)))
         if len(offers) == _PAGE_SIZE or index + 1 == len(batch):
             if index + 1 < len(rows):
                 next_cursor = _encode_cursor(selection, rows[index])

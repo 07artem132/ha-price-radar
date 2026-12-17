@@ -122,6 +122,20 @@ def _conditional(row: dict, today: date, now: datetime, weighted: bool, confirme
     return PublicQuantityOffer("; ".join(labels), tuple(terms)) if labels else None
 
 
+def _image(row: dict) -> str | None:
+    try:
+        sku = _id(row.get("sku"))
+    except ValueError:
+        return None
+    source = f"{_SITE}img/product/294/294/{sku}"
+    try:
+        stamp = _id(row.get("fv_image_timestamp"))
+    except ValueError:
+        # Штамп лише оновлює кеш; публічний шлях працює й без нього.
+        return source
+    return f"{source}?t={stamp}"
+
+
 def _offer(store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime) -> Offer:
     regular = _amount(local["price"])
     special = _active_price(local, "special_price", today)
@@ -137,11 +151,10 @@ def _offer(store: Store, product_id: str, row: dict, local: dict, today: date, n
     condition = _conditional(local, today, now, weighted, in_stock is True or qty is not None and qty > 0)
     item = normalize(title, special if special is not None else regular,
                      old_price=regular if special is not None else None, weighted=weighted)
-    sku, stamp = row.get("sku"), row.get("fv_image_timestamp")
-    image = f"{_SITE}img/product/294/294/{quote(str(sku), safe='')}?t={_id(stamp)}" if sku and stamp else None
     return Offer(
         chain=store.chain, store_id=store.store_id, price_scope="store", product_id=product_id,
-        title=title, url=_SITE + quote(path.lstrip("/")), image=image, brand=(row.get("brand_data") or {}).get("name"),
+        title=title, url=_SITE + quote(path.lstrip("/")), image=_image(row),
+        brand=(row.get("brand_data") or {}).get("name"),
         price=item.price, old_price=item.old_price, size_value=item.size_value, size_unit=item.size_unit,
         unit_price=item.unit_price, unit_price_unit=item.unit_price_unit, stock=stock, stock_qty=qty,
         ean=gtin13(row.get("barCode") or ""), conditional_offer=condition.text if condition else None, seen_at=now,

@@ -28,10 +28,15 @@ class ProductPhotos:
     def _sign(self, scope: str) -> str:
         return hmac.digest(self._secret, scope.encode("ascii"), "sha256").hex()
 
-    def decorate(self, payload: dict) -> None:
+    async def decorate(self, payload: dict, *, from_search: bool) -> None:
+        if not (rows := payload.get("offers")):
+            return
+        # Пошуковий рядок може не містити фото, хоча SKU вже має локальне джерело.
+        saved = await self._db.product_panel_photo_keys([row["product_key"] for row in rows]) if from_search else None
         expires = int((self._clock.now() + _GRANT_AGE).timestamp())
-        for row in payload.get("offers", ()):
-            if not row.pop("_has_photo", False):
+        for row in rows:
+            has_photo = row.pop("_has_photo", False)
+            if not (has_photo if saved is None else row["product_key"] in saved):
                 continue
             scope = row["chain"], row["store_id"], row["product_key"], expires
             encoded = urlsafe_b64encode(json.dumps(scope, separators=(",", ":")).encode()).decode().rstrip("=")

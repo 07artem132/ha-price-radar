@@ -99,12 +99,14 @@ async def test_fetch_offer_uses_recorded_product_envelope(clock):
     assert offer.image == detail["img"]["s350x350"]
 
     detail.update(weight=None, title="Гречка 2х500 г", available_for_cart=False)
+    detail["img"]["s350x350"] = "https://img2.zakaz.ua.example.invalid/photo.jpg"
     responses[("GET", f"{ROOT}48215610/products/{detail['ean']}/")] = replay_json(200, {"product": detail})
     clock.advance(timedelta(seconds=1))
     offer = await provider.fetch_offer(store, detail["ean"])
     assert (offer.size_value, offer.size_unit, offer.unit_price) == (1000, "g", Decimal("109.00"))
     assert offer.stock == "out_of_stock"
     assert (offer.sale_kind, offer.pack_count) == ("packaged", 2)
+    assert offer.image == detail["img"]["s200x200"]
 
     detail.update(title="Яйця 10 шт", weight=640)
     responses[("GET", f"{ROOT}48215610/products/{detail['ean']}/")] = replay_json(200, {"product": detail})

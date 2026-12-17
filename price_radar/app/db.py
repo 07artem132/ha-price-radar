@@ -21,6 +21,7 @@ from .http import HostPause
 from .local_cart import (
     CartEdit, CartMutation, CartNeed, CartSearchEvidence, CartSku, CartSkuRequest, CartSnapshot, require_cart_quantity,
 )
+from .media import is_provider_cdn
 from .needs import NeedQuery
 from .package_history import observation_package, package_view
 from .personal_offers import PERSONAL_AGE, PersonalOffer, PersonalOffers
@@ -63,9 +64,10 @@ _PACKAGE_HISTORY_SQL = (
 _PANEL_STORES = "unnest($1::text[], $2::text[], $3::text[]) AS s(chain, store_id, price_scope)"
 _PANEL_CATEGORY = "NULLIF(btrim(p.category), '')"
 _PANEL_OFFER_COLUMNS = f"""
-    p.chain, o.store_id, p.product_key, p.product_id, p.ean, p.title, o.price, o.old_price,
+    p.chain, o.store_id, p.product_key, p.product_id, p.ean, p.title, p.brand, o.price, o.old_price,
     p.size_value, p.size_unit, p.image, {_PANEL_CATEGORY} AS category,
-    o.unit_price, o.unit_price_unit, s.price_scope, o.stock, o.seen_at, o.promotion_ends_at, o.sale_kind
+    o.unit_price, o.unit_price_unit, s.price_scope, o.stock, o.seen_at, o.promotion_ends_at, o.sale_kind,
+    o.weighted, o.pack_count
 """
 _PANEL_AVAILABLE = """
     o.stock IN ('in_stock', 'running_out') AND o.not_found_since IS NULL
@@ -157,25 +159,42 @@ _REACTIVATE_NEED = f"""
 """
 
 
-_PRODUCT_UPSERT = """
+_NEWER_REVIEW = """
+    (products.review_observed_at IS NULL OR EXCLUDED.review_observed_at > products.review_observed_at
+     OR (EXCLUDED.review_observed_at = products.review_observed_at AND EXCLUDED.review_mean IS NULL))
+"""
+_PRODUCT_UPSERT = f"""
     INSERT INTO products (
         chain, product_id, title, title_norm, norm_version, brand, ean, size_value, size_unit,
-        url, image, category, last_seen
-    ) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12)
+        url, image, category, last_seen, review_mean, review_count, review_variant, review_observed_at
+    ) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12, $14, $15, $16, $17)
     ON CONFLICT (product_key) DO UPDATE SET
         title = EXCLUDED.title, title_norm = EXCLUDED.title_norm, norm_version = EXCLUDED.norm_version,
         brand = EXCLUDED.brand, ean = CASE WHEN $13 THEN EXCLUDED.ean ELSE COALESCE(EXCLUDED.ean, products.ean) END,
         size_value = EXCLUDED.size_value,
-        size_unit = EXCLUDED.size_unit, url = EXCLUDED.url, image = EXCLUDED.image,
-        category = EXCLUDED.category, last_seen = EXCLUDED.last_seen
+        size_unit = EXCLUDED.size_unit, url = EXCLUDED.url, image = COALESCE(EXCLUDED.image, products.image),
+        category = EXCLUDED.category, last_seen = EXCLUDED.last_seen,
+        review_mean = CASE WHEN {_NEWER_REVIEW} THEN EXCLUDED.review_mean ELSE products.review_mean END,
+        review_count = CASE WHEN {_NEWER_REVIEW} THEN EXCLUDED.review_count ELSE products.review_count END,
+        review_variant = CASE WHEN {_NEWER_REVIEW} THEN EXCLUDED.review_variant ELSE products.review_variant END,
+        review_observed_at = GREATEST(EXCLUDED.review_observed_at, products.review_observed_at)
     WHERE products.last_seen <= EXCLUDED.last_seen
 """
 
 
+def _review_variant(offer: Offer, title_norm: str) -> list[str | None]:
+    return [title_norm, offer.ean, str(offer.size_value.normalize()) if offer.size_value is not None else None,
+            offer.size_unit, str(offer.pack_count) if offer.pack_count is not None else None]
+
+
 def _product_values(offer: Offer, now: datetime, *, complete: bool) -> tuple:
-    return (offer.chain, offer.product_id, offer.title, " ".join(offer.title.casefold().split()),
-            offer.brand, offer.ean, offer.size_value, offer.size_unit, offer.url, offer.image,
-            offer.category, now, complete)
+    title_norm = " ".join(offer.title.casefold().split())
+    review = offer.review
+    return (offer.chain, offer.product_id, offer.title, title_norm,
+            offer.brand, offer.ean, offer.size_value, offer.size_unit, offer.url,
+            offer.image if is_provider_cdn(offer.image) else None, offer.category, now, complete,
+            review.mean if review is not None else None, review.count if review is not None else None,
+            _review_variant(offer, title_norm) if review is not None else None, offer.seen_at)
 
 
 class Database:
@@ -815,6 +834,22 @@ class Database:
                 LIMIT $9
                 """, *zip(*locations), now, *(after or (None, None, None, None)), limit, category)
 
+    async def panel_reviews(self, offers: Sequence[Offer], now: datetime) -> dict[int, asyncpg.Record]:
+        if not offers:
+            return {}
+        keys = {offer.product_key for offer in offers}
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT product_key, review_mean, review_count, review_variant, review_observed_at
+                FROM products
+                WHERE product_key = ANY($1::text[]) AND review_mean IS NOT NULL
+                  AND review_observed_at <= $2 AND review_observed_at > $3
+                """, keys, now, now - timedelta(days=30))
+        by_key = {row["product_key"]: row for row in rows}
+        return {index: row for index, offer in enumerate(offers)
+                if (row := by_key.get(offer.product_key)) is not None
+                and row["review_variant"] == _review_variant(offer, " ".join(offer.title.casefold().split()))}
+
     async def product_bookmark_saved(self, key: str) -> bool:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT EXISTS (SELECT FROM product_bookmarks WHERE product_key = $1)", key)
@@ -934,9 +969,17 @@ class Database:
 
     async def product_panel_image(self, chain: str, product_key: str) -> str | None:
         async with self._connection() as connection:
-            return await connection.fetchval("""
+            source = await connection.fetchval("""
                 SELECT image FROM products WHERE product_key = $1 AND chain = $2
                 """, product_key, chain)
+        return source if is_provider_cdn(source) else None
+
+    async def product_panel_photo_keys(self, product_keys: Sequence[str]) -> set[str]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT product_key, image FROM products WHERE product_key = ANY($1::text[]) AND image IS NOT NULL
+                """, product_keys)
+        return {row["product_key"] for row in rows if is_provider_cdn(row["image"])}
 
     async def report_store_scan(self, store: Store, *, failed: bool) -> int:
         async with self._connection() as connection:
@@ -972,7 +1015,7 @@ class Database:
             package = (observation_package(offer, from_mcp)
                        if await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}") else None)
             if from_mcp:
-                offer = replace(offer, public_quantity=None)
+                offer = replace(offer, public_quantity=None, review=None)
                 public = await connection.fetchrow("""
                     SELECT p.price, p.old_price, o.unit_price, o.unit_price_unit, o.weighted, o.sale_kind, o.pack_count,
                            o.stock, o.stock_qty, o.conditional_offer, o.promotion_ends_at, o.public_quantity
@@ -1559,6 +1602,20 @@ class Database:
         async with self._connection() as connection:
             row = await connection.fetchrow("SELECT chain, product_id, ean FROM products WHERE product_key = $1", key)
         return tuple(row) if row is not None else None
+
+    async def search_review_metadata(self, offer: Offer) -> asyncpg.Record | None:
+        async with self._connection() as connection:
+            return await connection.fetchrow("""
+                SELECT p.ean, p.title, p.size_value, p.size_unit,
+                       CASE WHEN o.seen_at >= $3 THEN o.unit_price_unit ELSE $4 END AS unit_price_unit,
+                       CASE WHEN o.seen_at >= $3 THEN o.weighted ELSE $5 END AS weighted,
+                       CASE WHEN o.seen_at >= $3 THEN o.pack_count ELSE $6 END AS pack_count
+                FROM products p
+                LEFT JOIN offers o ON o.product_key = p.product_key AND o.store_id = $2
+                WHERE p.product_key = $1 AND (o.not_found_since IS NULL OR o.not_found_since < $3)
+                  AND (o.seen_at IS NULL OR o.seen_at < $3 OR o.stock IN ('in_stock', 'running_out'))
+                """, offer.product_key, offer.store_id, offer.seen_at, offer.unit_price_unit, offer.weighted,
+                offer.pack_count)
 
     async def products_by_key(self, keys: Sequence[str]) -> dict[str, asyncpg.Record]:
         async with self._connection() as connection:

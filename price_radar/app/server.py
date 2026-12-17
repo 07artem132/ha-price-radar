@@ -29,6 +29,7 @@ from .clock import Clock
 from .db import MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery
 from .http import AiohttpTransport, HostBlocked, HostPaused, HttpClient, Transport, public_https_session
+from .listex import Listex
 from .matching import Matching
 from .media import ImageCache
 from .messages import personal_message_parts
@@ -789,7 +790,7 @@ def create_app(
             panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH],
                                  matching=app[MATCHING], recipe_settings=live_recipe_settings,
                                  recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock,
-                                 images=app[IMAGES])
+                                 images=app[IMAGES], listex=Listex(app[HTTP], clock))
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:

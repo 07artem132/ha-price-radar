@@ -73,7 +73,7 @@ async def test_products_read_only_coverage_and_partial_scan(open_client, postgre
         offer, = data["offers"]
         discount = offer["discount"]
         assert discount["verdict"] == "normal" and discount["history_days"] == 0
-        assert {key: value for key, value in offer.items() if key != "discount"} == {
+        assert {key: value for key, value in offer.items() if key not in {"discount", "group_key", "family_key"}} == {
             "chain": "metro", "store_id": METRO, "product_key": watch["product_key"],
             "title": catalog.product["title"], "price": 123.45, "price_scope": "store",
             "size_value": best["size_value"], "size_unit": best["size_unit"],
@@ -82,6 +82,9 @@ async def test_products_read_only_coverage_and_partial_scan(open_client, postgre
             "stock": "running_out", "sale_kind": "packaged", "seen_at": best["last_seen"],
             "valid_until": (datetime.fromisoformat(best["last_seen"]) + timedelta(days=1)).isoformat(),
             "category": catalog.product.get("category"),
+            "brand": catalog.product.get("brand"),
+            "family_title": "Metro Chef Buckwheat · 1000 г",
+            "review": None,
         }
         assert {store["chain"]: store.get("error") for store in data["stores"]} == {
             "metro": None, "megamarket": "format_changed",

@@ -43,6 +43,14 @@ class Store:
 
 
 @dataclass(frozen=True, slots=True)
+class ReviewAggregate:
+    """Середня публічна оцінка 1–5 і кількість голосів за конкретний товар."""
+
+    mean: Decimal
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
 class Offer:
     chain: str
     store_id: str
@@ -75,6 +83,7 @@ class Offer:
     explicit_pack_count: int | None = None
     regular_price: bool = False
     public_quantity: PublicQuantityOffer | None = None
+    review: ReviewAggregate | None = None
 
     @property
     def product_key(self) -> str:

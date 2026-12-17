@@ -11,6 +11,7 @@ from aiohttp import ClientError
 
 from ..clock import Clock
 from ..http import HostBlocked, HostPaused, HttpClient
+from ..media import is_provider_cdn
 from ..normalize import gtin13, normalize
 from .base import Coordinates, Offer, ProviderError, Stock, Store
 
@@ -74,9 +75,11 @@ def _stock(row: dict) -> Stock:
 
 
 def _image(row: dict) -> str | None:
-    images = row.get("img") or {}
-    return next((images[key] for key in ("s350x350", "s200x200", "s150x150", "s1350x1350")
-                 if images.get(key)), None)
+    images = row.get("img")
+    if not isinstance(images, dict):
+        return None
+    return next((source for key in ("s350x350", "s200x200", "s150x150", "s1350x1350")
+                 if is_provider_cdn(source := images.get(key))), None)
 
 
 def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:

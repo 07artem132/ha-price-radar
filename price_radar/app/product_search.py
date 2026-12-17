@@ -16,11 +16,13 @@ from .product_discounts import (
     normalized_category,
     offer_row,
     panel_discounts,
+    panel_reviews,
     price_valid_until,
     store_locations,
     store_row,
 )
-from .providers.base import Offer
+from .product_groups import product_group_fields
+from .providers.base import Offer, Store
 from .settings import PRODUCTS_ENABLED, InvalidSettings
 
 _SNAPSHOT_LIMIT = 32
@@ -118,6 +120,38 @@ class ProductSearch:
             return None
         return CartSearchEvidence(offer.title, unit, offer.seen_at, expires_at)
 
+    def review_offer(
+        self, token: str, selection: Locations, source: Store, key: str, group: str, now: datetime,
+    ) -> Offer | None:
+        self._prune(now)
+        snapshot = self._snapshots.get(token)
+        if snapshot is None or snapshot.selection != selection:
+            return None
+
+        def matching(snapshot: _SearchSnapshot):
+            return (offer for offer in snapshot.offers
+                    if (offer.chain, offer.store_id, offer.product_key) == (source.chain, source.store_id, key))
+
+        def eligible(offer: Offer) -> bool:
+            return (offer.stock in ("in_stock", "running_out") and offer.seen_at <= now < price_valid_until(offer)
+                    and product_group_fields(offer)["group_key"] == group)
+
+        matches = matching(snapshot)
+        offer = next(matches, None)
+        if offer is None or next(matches, None) is not None or not eligible(offer):
+            return None
+        # Новіший результат може замінити або відкликати поточний варіант цього SKU.
+        for current in reversed(self._snapshots.values()):
+            if current is snapshot:
+                break
+            if current.selection != selection:
+                continue
+            matches = matching(current)
+            newer = next(matches, None)
+            if newer is not None and newer.seen_at >= offer.seen_at:
+                return newer if next(matches, None) is None and eligible(newer) else None
+        return offer
+
     async def refresh(self, body: dict) -> dict:
         token = body.get("token")
         if body.keys() != {"token"} or not isinstance(token, str) or len(token) != 32:
@@ -138,6 +172,7 @@ class ProductSearch:
         discount_policy = DiscountPolicy.read(self._discovery, settings, values, snapshot.selection)
         discounts = await panel_discounts(self._db, self._discovery, snapshot.selection, snapshot.offers,
                                           now, discount_policy, from_search=True)
+        reviews = await panel_reviews(self._db, self._discovery, snapshot.offers, now)
         current = await self._discovery.selected_stores(refresh=False)
         settings, policy = await self._db.settings_state()
         if not self._enabled(settings, policy["values"]):
@@ -149,6 +184,7 @@ class ProductSearch:
         names = {(row["chain"], row["store_id"]): row["name"] for row in snapshot.stores}
         categories = {category for offer in snapshot.offers if (category := normalized_category(offer.category))}
         return {"enabled": True, "offers": [offer_row(offer, names[offer.chain, offer.store_id],
-                                                   discounts.get(offer.product_key)) for offer in snapshot.offers],
+                                                   discounts.get(offer.product_key), grouped=True, review=reviews.get(index))
+                                          for index, offer in enumerate(snapshot.offers)],
                 "stores": snapshot.stores, "categories": sorted(categories), "observed_at": now.isoformat(),
                 "refresh_token": token}
