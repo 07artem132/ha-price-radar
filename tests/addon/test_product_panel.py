@@ -49,8 +49,10 @@ async def test_products_read_only_coverage_and_partial_scan(open_client, postgre
     api = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",), data_dir=tmp_path)
     await ready(api)
     async with ingress(api, clock, tmp_path) as panel:
-        assert await products(panel) == {"enabled": True, "coverage": "no_stores", "offers": [],
-                                         "stores": [], "next_cursor": None, "observed_at": clock.now().isoformat()}
+        empty = await products(panel)
+        assert empty.pop("filter_context")
+        assert empty == {"enabled": True, "coverage": "no_stores", "offers": [], "categories": [],
+                         "stores": [], "next_cursor": None, "observed_at": clock.now().isoformat()}
         await drive(clock, catalog.settings(api, chains=["metro", "megamarket"],
                                             store_overrides={"metro": METRO, "megamarket": MEGAMARKET}))
         last = await wait_for_scan(api, timeout=15)
@@ -68,7 +70,9 @@ async def test_products_read_only_coverage_and_partial_scan(open_client, postgre
         data = await products(panel)
         assert data["coverage"] == "known"
         offer, = data["offers"]
-        assert offer == {
+        discount = offer["discount"]
+        assert discount["verdict"] == "normal" and discount["history_days"] == 0
+        assert {key: value for key, value in offer.items() if key != "discount"} == {
             "chain": "metro", "store_id": METRO, "product_key": watch["product_key"],
             "title": catalog.product["title"], "price": 123.45, "price_scope": "store",
             "size_value": best["size_value"], "size_unit": best["size_unit"],
@@ -76,6 +80,7 @@ async def test_products_read_only_coverage_and_partial_scan(open_client, postgre
             "store_name": next(store["name"] for store in data["stores"] if store["chain"] == "metro"),
             "stock": "running_out", "seen_at": best["last_seen"],
             "valid_until": (datetime.fromisoformat(best["last_seen"]) + timedelta(days=1)).isoformat(),
+            "category": catalog.product.get("category"),
         }
         assert {store["chain"]: store.get("error") for store in data["stores"]} == {
             "metro": None, "megamarket": "format_changed",
