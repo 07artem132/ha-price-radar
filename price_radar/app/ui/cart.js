@@ -1,6 +1,6 @@
 "use strict";
 
-function createCartView({ disable }) {
+function createCartView({ disable, onRevision }) {
   const byId = id => document.getElementById(id);
   const heading = byId("cart-heading");
   const list = byId("cart-lines");
@@ -8,6 +8,7 @@ function createCartView({ disable }) {
   const count = byId("cart-count");
   const status = byId("cart-status");
   const refresh = byId("cart-refresh");
+  const calculate = byId("cart-calculate");
   const retry = byId("cart-retry-change");
   const empty = byId("cart-empty");
   const removedDraft = byId("cart-removed-draft");
@@ -116,7 +117,9 @@ function createCartView({ disable }) {
 
   function show(draft) {
     if (revision != null && draft.cart_revision < revision) return;
+    const changed = revision !== draft.cart_revision;
     revision = draft.cart_revision;
+    calculate.disabled = draft.lines.length === 0;
     count.textContent = draft.lines.length;
     count.hidden = false;
     tab.setAttribute("aria-label", `Кошик · рядків: ${draft.lines.length}`);
@@ -155,6 +158,7 @@ function createCartView({ disable }) {
     }
     showDetached();
     empty.hidden = draft.lines.length !== 0;
+    if (changed) onRevision(revision);
   }
 
   function load() {
@@ -319,5 +323,5 @@ function createCartView({ disable }) {
     return group;
   }
 
-  return { load, productControl };
+  return { load, productControl, get revision() { return revision; } };
 }

@@ -11,7 +11,8 @@ from price_radar.app.panel import create_panel
 from price_radar.app.server import ACCOUNTS, DATABASE, DISCOVERY, LOGIN_MANAGER, MATCHING, RECIPE_POLICIES, RECIPE_SEARCH
 
 import test_atb as atb
-from test_product_panel_browser import Ingress, Page
+from test_local_cart import cart, mutation
+from test_product_panel_browser import Ingress, Page, add_cart_grams, cart_count, open_cart
 from test_providers import replay_json
 from test_recipe_import import CONFIRM, PAGE, ROBOTS, URL, page as recipe_page, preview as import_preview, selection, settings
 from test_recipe_inputs import card, listing
@@ -39,8 +40,8 @@ class RecipeIngress(Ingress):
             payload = await request.json()
             self.calculations.append(payload)
         response = await super().forward(request)
-        if payload is not None and self.hold and payload["recipes"][0]["servings"] == 2:
-            arrived, release = self.hold
+        if payload is not None and self.hold and self.hold[0](payload):
+            _, arrived, release = self.hold
             arrived.set()
             await release.wait()
         return response
@@ -90,7 +91,7 @@ async def open_recipes(open_client, postgres_dsn, clock, abkit_host, tmp_path):
                     yield page, ingress, panel_client, transport, rows
                 finally:
                     if ingress.hold:
-                        ingress.hold[1].set()
+                        ingress.hold[2].set()
                     await host.close()
 
     return open_
@@ -119,8 +120,8 @@ async def test_recipe_calculation_latest_response_reuses_snapshot_and_requires_e
         await page.choose(".recipe-calculation-result select", "atb", "Мережа")
         await page.click(".recipe-per-serving")
         assert await page.js("() => document.querySelector('.recipe-calculation-result').textContent.includes('7,50')")
-        ingress.hold = asyncio.Event(), asyncio.Event()
-        arrived, release = ingress.hold
+        arrived, release = asyncio.Event(), asyncio.Event()
+        ingress.hold = lambda args: args["recipes"][0]["servings"] == 2, arrived, release
         await enter(page, ".recipe-servings-number", "2")
         async with asyncio.timeout(3):
             await arrived.wait()
@@ -193,3 +194,87 @@ async def test_recipe_shared_calculation_and_pantry_conflict_keep_explicit_confi
         entries = (await body(panel_client, "GET", PANTRY))["entries"]
         assert [(item["quantity"], item["cost_cents"]) for item in entries] == [("5", 350)]
         assert not any(method == "POST" and path.startswith("/products/cart") for method, path in ingress.requests)
+
+
+async def test_cart_opens_shared_calculation_and_never_reprices_a_changed_draft(open_recipes, clock):
+    async with open_recipes() as (page, ingress, panel, _, rows):
+        await open_cart(page)
+        await add_cart_grams(page, "борошно", "350")
+        await cart_count(page, 1)
+        saved = await cart(panel)
+        before = await body(panel, "GET", PANTRY)
+        await body(panel, "POST", PANTRY + "/confirm", json=change(before["revision"],
+                   line(product="борошно", query="борошно", unit="g", acquired="100", cost=1000)))
+        stocked = await body(panel, "GET", PANTRY)
+
+        assert not ingress.calculations
+        start = len(ingress.requests)
+        await page.click("#cart-calculate")
+        await page.focused("#recipe-shared-title")
+        await drive(clock, page.until("document.querySelector('#recipe-shared-result').innerText.includes('Із комори: 100 г')"))
+        assert ingress.calculations == [{"recipes": [], "include_cart": True}]
+        assert await page.js("() => !document.querySelector('#cart-section').checkVisibility()")
+
+        await page.click("#recipes-list > li:first-child button", "Деталі")
+        await page.shown("#recipes-list > li:first-child .recipe-combine-choice")
+        await page.click("#recipes-list > li:first-child .recipe-combine-choice")
+        await page.click("#recipe-shared-result button", "Оновити ціни")
+        await drive(clock, page.until("""document.querySelector('#recipe-shared-result').innerText.includes('100,00') &&
+            document.querySelector('#recipe-shared-result').innerText.includes('Вже є · купувати не потрібно')"""))
+        assert ingress.calculations[-1]["include_cart"]
+        assert len(ingress.calculations[-1]["recipes"]) == 1
+        assert ingress.calculations[-1]["recipes"][0]["id"] in {row["id"] for row in rows}
+        assert await page.js("""() => {
+            const result = document.querySelector('#recipe-shared-result');
+            return result.innerText.includes('65,00') && result.innerText.match(/Із комори: 100 г/g)?.length === 1;
+        }""")
+
+        await page.click("#recipes-list > li:first-child .recipe-have:checked")
+        await drive(clock, page.until("""document.querySelector('#recipe-shared-result').innerText.includes('частково') &&
+            document.querySelector('#recipe-shared-result').innerText.includes('Не знайдено товар')"""))
+        assert "version" in ingress.calculations[-1]
+        assert await page.js("() => document.documentElement.scrollWidth === innerWidth")
+        assert await body(panel, "GET", PANTRY) == stocked
+        assert await cart(panel) == saved
+        assert [(method, path) for method, path in ingress.requests[start:] if method != "GET"] == [
+            ("POST", CALCULATE), ("POST", CALCULATE), ("POST", CALCULATE),
+        ]
+        assert not any(path.startswith(("/api/accounts", "/recipes/pantry", "/recipes/commands", "/recipes/cart"))
+                       for _, path in ingress.requests[start:])
+
+        newer = await cart(panel, mutation(saved["cart_revision"], "update",
+                                          line_id=saved["lines"][0]["id"], quantity="450"))
+        await page.call("nav", go="back")
+        await page.focused("#cart-calculate")
+        await page.until("document.querySelector('#cart-lines input').value === '450'")
+        await page.call("nav", go="forward")
+        await page.until("document.querySelector('#recipe-shared-result .recipe-calculation-status').innerText.includes('Кошик змінився')")
+        assert len(ingress.calculations) == 3
+        assert await page.js("() => document.querySelector('#recipe-shared-result .recipe-calculation-result').hidden")
+        await page.click("#recipe-shared-result button", "Оновити ціни")
+        await drive(clock, page.until("document.querySelector('#recipe-shared-result').innerText.includes('450 г')"))
+        assert "version" not in ingress.calculations[-1]
+        assert await cart(panel) == newer
+        assert await body(panel, "GET", PANTRY) == stocked
+
+
+async def test_cart_revision_beats_in_flight_calculation_response(open_recipes, clock):
+    async with open_recipes() as (page, ingress, panel, _, _):
+        await open_cart(page)
+        await add_cart_grams(page, "борошно", "350")
+        await cart_count(page, 1)
+        before = await cart(panel)
+        arrived, release = asyncio.Event(), asyncio.Event()
+        ingress.hold = lambda args: args["include_cart"], arrived, release
+        await page.click("#cart-calculate")
+        await drive(clock, arrived.wait())
+
+        await cart(panel, mutation(before["cart_revision"], "update",
+                                  line_id=before["lines"][0]["id"], quantity="450"))
+        await page.call("nav", go="back")
+        await page.until("document.querySelector('#cart-lines input').value === '450'")
+        await page.call("nav", go="forward")
+        release.set()
+        await page.until("document.querySelector('#recipe-shared-result .recipe-calculation-status').innerText.includes('Кошик змінився')")
+        assert len(ingress.calculations) == 1
+        assert await page.js("() => document.querySelector('#recipe-shared-result .recipe-calculation-result').hidden")

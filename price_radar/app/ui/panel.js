@@ -681,6 +681,8 @@ function createRecipePlan(view, version, chain, onStale) {
   return section;
 }
 
+const cartChangedMessage = "Кошик змінився. Оновіть ціни, щоб враховувати нову чернетку.";
+
 function createRecipeCalculation(mount, forms, buttonText) {
   mount.classList.add("recipe-calculation");
   const controls = recipeElement("div");
@@ -745,6 +747,7 @@ function createRecipeCalculation(mount, forms, buttonText) {
     request?.abort();
     request = undefined;
     data = undefined;
+    const restoreFocus = result.contains(document.activeElement);
     stalePlanView = undefined;
     planControls.replaceChildren();
     if (discardVersion) version = undefined;
@@ -753,8 +756,13 @@ function createRecipeCalculation(mount, forms, buttonText) {
     result.hidden = true;
     notice.textContent = message;
     calculate.textContent = failed ? "Оновити ціни" : buttonText;
-    calculate.disabled = false;
+    calculate.disabled = !includeCart.checked && !forms().length;
     mount.removeAttribute("aria-busy");
+    if (restoreFocus) calculate.focus();
+  }
+
+  function cartChanged(revision) {
+    if (data?.cart_revision != null && data.cart_revision < revision) invalidate(cartChangedMessage);
   }
 
   function edited(delay = 0) {
@@ -784,7 +792,7 @@ function createRecipeCalculation(mount, forms, buttonText) {
     clearTimeout(timer);
     planControls.replaceChildren();
     const entries = forms();
-    if (!entries.length) return;
+    if (!entries.length && !includeCart.checked) return;
     for (const form of entries) {
       if (form.view?.valid(explicit) === false || !Number.isInteger(form.servings) ||
           (form.baseServings !== undefined && !Number.isInteger(form.baseServings))) {
@@ -803,7 +811,10 @@ function createRecipeCalculation(mount, forms, buttonText) {
       for (const [id, checked] of form.overrides) (payload[checked ? "have" : "need"] ??= []).push(id);
       return payload;
     });
-    if (fresh) version = undefined;
+    if (fresh) {
+      version = undefined;
+      data = undefined;
+    }
     const payload = {recipes, include_cart: includeCart.checked, ...(version ? {version} : {})};
     request?.abort();
     const controller = new AbortController();
@@ -817,6 +828,10 @@ function createRecipeCalculation(mount, forms, buttonText) {
     try {
       const next = await recipeResponse("recipes/calculate", payload, controller.signal);
       if (request !== controller || !mount.isConnected) return;
+      if (next.cart_revision != null && next.cart_revision < cart.revision) {
+        invalidate(cartChangedMessage);
+        return;
+      }
       version = next.version;
       if (dirty) {
         void run(false, false);
@@ -850,9 +865,14 @@ function createRecipeCalculation(mount, forms, buttonText) {
   chains.addEventListener("change", () => { chain = chains.value; paint(); paintPlan(); });
   perServing.addEventListener("change", paint);
   includeCart.addEventListener("change", () => {
-    if (version || request || failed) invalidate("Склад калькуляції змінено. Оновіть ціни.");
+    invalidate(version || request || failed ? "Склад калькуляції змінено. Оновіть ціни." : "");
   });
-  return {run, edited, invalidate};
+  invalidate("");
+  return {
+    run, edited, invalidate, cartChanged,
+    includesCart: () => includeCart.checked,
+    runWithCart: () => { includeCart.checked = true; return run(); },
+  };
 }
 
 const sharedCalculation = createRecipeCalculation(document.getElementById("recipe-shared-result"),
@@ -866,9 +886,10 @@ function showRecipeSelection(changed = false) {
     const form = recipeForms.get(id);
     return `${form.title} (${Number.isInteger(form.servings) ? form.servings : "?"} порц.)`;
   }).join(" · ");
-  if (changed) sharedCalculation.invalidate(count >= 2 && !sharedRecipeSection.hidden
-    ? "Вибір рецептів змінено. Розрахуйте їх разом." : "");
-  if (count < 2) sharedRecipeSection.hidden = true;
+  const canShow = count >= 2 || sharedCalculation.includesCart();
+  if (changed) sharedCalculation.invalidate(canShow && !sharedRecipeSection.hidden
+    ? "Вибір рецептів змінено. Оновіть ціни." : "");
+  if (!canShow) sharedRecipeSection.hidden = true;
 }
 
 recipeCombine.addEventListener("click", () => {
@@ -1709,6 +1730,7 @@ async function loadRecipeSources() {
     recipeSearch.hidden = recipePaste.hidden = active.length === 0;
     recipeSettingsAction.hidden = !recipeSearch.hidden;
     recipeAvailability.textContent = active.length ? "" : sources.length ? "Увімкніть сайт" : "Додайте сайт";
+    return true;
   } catch {
     if (request === sourcesRequest) recipeAvailability.textContent = "Не вдалося прочитати налаштування сайтів.";
   } finally {
@@ -2166,7 +2188,14 @@ function setProductsEnabled(enabled) {
   if (!enabled && productRoutes.has(currentEntry.route)) navigate("recipes", { replace: true });
   else if (enabled && changed) void cart.load();
 }
-const cart = createCartView({ disable: () => setProductsEnabled(false) });
+const cartCalculate = document.getElementById("cart-calculate");
+const cart = createCartView({
+  disable: () => setProductsEnabled(false),
+  onRevision: revision => {
+    sharedCalculation.cartChanged(revision);
+    for (const form of recipeForms.values()) form.view?.calculation.cartChanged(revision);
+  },
+});
 const products = createProductView({
   openDetail: detail => navigate("products", { detail }),
   closeDetail: () => backTo("products"),
@@ -2212,7 +2241,7 @@ function leave({ route, savedView }) {
   }
 }
 
-async function renderRoute(entry, { restore = false, initial = false, focus } = {}) {
+async function renderRoute(entry, { restore = false, initial = false, focus, calculateCart = false } = {}) {
   const previous = currentEntry;
   currentEntry = entry;
   if (previous && (previous.route !== entry.route || previous.savedView !== entry.savedView)) leave(previous);
@@ -2229,6 +2258,7 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
   const section = sections.get(entry.route);
   const heading = section.querySelector("h2");
   let target = focus ?? heading;
+  let recipeSourcesLoading;
   if (entry.route === "products") {
     target = products.select(entry.detail ?? null);
     if (entry.detail == null && (previous?.detail || previous?.route !== "products")) {
@@ -2265,7 +2295,7 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
   } else if (entry.route === "accounts") {
     void refresh();
   } else if (entry.route === "recipes") {
-    void loadRecipeSources();
+    recipeSourcesLoading = loadRecipeSources();
   } else if (entry.route === "plans") {
     planView.enter();
   } else if (entry.route === "packages") {
@@ -2277,7 +2307,7 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
   }
 
   if (restore && entry.detailOrigin == null && entry.trigger?.isConnected &&
-      !entry.trigger.closest("[hidden]") && entry.trigger !== document.body) {
+      !entry.trigger.closest("[hidden]") && !entry.trigger.disabled && entry.trigger !== document.body) {
     target = entry.trigger;
   }
   if (!initial) {
@@ -2285,9 +2315,14 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
     window.scrollTo(0, restore ? entry.top : (entry.detail ? heading.offsetTop : 0));
     if (entry.detail || entry.detailOrigin) target.scrollIntoView({ block: "nearest" });
   }
+  if (calculateCart && await recipeSourcesLoading && currentEntry === entry) {
+    sharedRecipeSection.hidden = false;
+    if (document.activeElement === heading) sharedRecipeTitle.focus();
+    void sharedCalculation.runWithCart();
+  }
 }
 
-function navigate(route, { detail, savedView, trigger, replace = false, initial = false, focus } = {}) {
+function navigate(route, { detail, savedView, trigger, replace = false, initial = false, focus, calculateCart = false } = {}) {
   if (productRoutes.has(route) && showProducts.hidden) route = "recipes";
   savedView = route === "saved" ? (savedView ?? "bookmarks") : undefined;
   if (!replace && currentEntry?.route === route && currentEntry.detail === detail && currentEntry.savedView === savedView) return;
@@ -2302,7 +2337,7 @@ function navigate(route, { detail, savedView, trigger, replace = false, initial 
   history[replace ? "replaceState" : "pushState"](
     { panelEntry: entry.id }, "", `${location.pathname}${location.search}#${savedView === "watches" ? "watches" : route}`,
   );
-  void renderRoute(entry, { initial, focus });
+  void renderRoute(entry, { initial, focus, calculateCart });
 }
 
 function backTo(route, focus) {
@@ -2334,6 +2369,7 @@ window.addEventListener("popstate", event => {
 showProducts.addEventListener("click", () => navigate("products"));
 showSaved.addEventListener("click", () => navigate("saved"));
 showCart.addEventListener("click", () => navigate("cart"));
+cartCalculate.addEventListener("click", () => navigate("recipes", { trigger: cartCalculate, calculateCart: true }));
 for (const [savedView, { button }] of Object.entries(savedViews)) {
   button.addEventListener("click", () => navigate("saved", { savedView }));
 }
