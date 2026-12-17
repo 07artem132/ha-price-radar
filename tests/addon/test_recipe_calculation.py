@@ -1,8 +1,9 @@
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 import pytest
 
+from price_radar.app.clock import KYIV
 from price_radar.app.http import ReplayTransport
 from price_radar.app.panel import RECIPE_CALCULATOR
 from price_radar.app.providers.base import Offer
@@ -14,7 +15,7 @@ from test_local_cart import cart, mutation
 from test_providers import replay_json
 from test_recipe_import import CONFIRM, IMPORT, PAGE, ROBOTS, URL, page, selection, settings
 from test_recipe_inputs import card, listing
-from test_recipe_pantry import configure
+from test_recipe_pantry import PANTRY, configure, lot, lot_change
 from test_recipe_search import NOT_FOUND, finish, recipe_panel
 from test_store_discovery import CENTER, body, drive
 
@@ -77,6 +78,42 @@ async def test_extra_servings_use_only_current_fixed_selection(recipe_panel, clo
     await body(panel, "POST", EXTRA_SERVINGS, status=409, json=request(manual))
     await configure(panel, recipe_extra_servings_enabled=False)
     await body(panel, "POST", EXTRA_SERVINGS, status=403, json=args)
+
+
+async def test_extra_servings_respect_lot_reserve_and_local_midnight(recipe_panel, clock):
+    midnight = datetime.combine(clock.today() + timedelta(days=1), time(), KYIV)
+    clock.advance(midnight - clock.now() - timedelta(seconds=3))
+    _, _, routes, stock = atb.replay(clock)
+    routes.update({ROBOTS: NOT_FOUND, PAGE: page("300 г борошна"),
+                   ("GET", atb.search_url("борошно")): listing(card("97606", "Борошно 500 г", 50)),
+                   ("GET", stock): replay_json(200, [{"id": 1262}])})
+    api, panel, _ = await recipe_panel(ReplayTransport(routes), settings=settings)
+    await drive(clock, body(api, "POST", "/api/settings", json={**CENTER, "chains": ["atb"],
+                                                               "store_overrides": {"atb": "1262"}}))
+    preview = await finish(clock, panel.post(IMPORT, json={"url": URL}))
+    saved = await body(panel, "POST", CONFIRM, status=201, json=selection(await preview.json()))
+    await configure(panel, recipe_pantry_enabled=True, recipe_pantry_lots_enabled=True,
+                    recipe_extra_servings_enabled=True)
+    initial = await body(panel, "GET", PANTRY)
+    await body(panel, "POST", f"{PANTRY}/confirm", json=lot_change(
+        initial, lot(product="борошно", query="борошно", unit="g", acquired="600",
+                     label_date=clock.today().isoformat(), date_kind="use_by")))
+    before = await body(panel, "GET", PANTRY)
+
+    calculated = await drive(clock, body(panel, "POST", CALCULATE,
+                                         json={"recipes": [{"id": saved["id"], "servings": 4}]}))
+    group, = calculated["combined"]["groups"]
+    assert group["pantry_lots"][0]["leftover"] == "300"
+    version = {"version": calculated["version"], "dish_id": saved["id"]}
+    projected = await body(panel, "POST", EXTRA_SERVINGS, json=version)
+    assert projected["servings"] == 0
+    assert projected["limits"] == [{"product": "борошно", "unit": "g", "shortage": "75"}]
+    valid_until = datetime.fromisoformat(calculated["valid_until"])
+    assert valid_until.time() == time()
+    assert projected["valid_for_ms"] == int((valid_until - clock.now()).total_seconds() * 1000)
+    assert await body(panel, "GET", PANTRY) == before
+    clock.advance(valid_until - clock.now())
+    await body(panel, "POST", EXTRA_SERVINGS, status=409, json=version)
 
 
 async def test_calculate_purchase_and_used_from_same_collection(recipe_panel, clock):

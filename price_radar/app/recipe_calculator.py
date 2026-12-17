@@ -320,7 +320,7 @@ class RecipeCalculator:
         projection = fixed_basket_servings(dish, view["groups"], baseline=baseline)
         if projection is None:
             return {"servings": None, "message": "Для цієї страви бракує вимірюваних кількостей або сумісних мір."}
-        validity = (result.snapshot.expires_at - self._clock.now()).total_seconds()
+        validity = (result.expires_at - self._clock.now()).total_seconds()
         if validity <= 0:
             raise _expired()
         return {**projection, "valid_for_ms": int(validity * 1000)}
