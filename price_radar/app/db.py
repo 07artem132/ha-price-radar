@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import asyncpg
 
@@ -20,6 +20,9 @@ from .clock import KYIV, Clock
 from .http import HostPause
 from .needs import NeedQuery
 from .personal_offers import PERSONAL_AGE, PersonalOffer, PersonalOffers
+from .price_targets import (
+    MAX_TARGETS, PRICE_TARGETS_KEY, InvalidPriceTarget, comparable, target_issues, target_items, target_payload,
+)
 from .product_identity import ProductIdentity
 from .providers.base import Offer, PriceScope, Stock, Store
 from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
@@ -294,6 +297,95 @@ class Database:
                 self._mark_unavailable()
             raise DatabaseUnavailable from exc
 
+    async def _lock_price_targets(self, connection: asyncpg.Connection) -> None:
+        await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('price_targets'))", self._schema)
+
+    @staticmethod
+    async def _price_target_references(
+        connection: asyncpg.Connection, definitions: Sequence[dict],
+    ) -> tuple[dict[int, str | None], set[tuple[str, str]]]:
+        watch_ids = {item["watch_id"] for definition in definitions for item in target_items(definition)}
+        watches = dict(await connection.fetch("""
+            SELECT id, candidate_unit FROM watches w
+            WHERE id = ANY($1::bigint[]) AND NOT dismissed
+                AND EXISTS (SELECT FROM watch_sources WHERE watch_id = w.id)
+            """, list(watch_ids)))
+        stores = await connection.fetch("""
+            SELECT ss.chain, ss.store_id FROM store_selection ss JOIN stores s USING (chain, store_id)
+            LEFT JOIN settings d ON d.key = 'discovery'
+            WHERE s.gone_at IS NULL AND (
+                COALESCE(jsonb_array_length(d.value->'chains'), 0) = 0 OR d.value->'chains' ? ss.chain
+            )
+            """)
+        return watches, {(row["chain"], row["store_id"]) for row in stores}
+
+    async def price_targets(self) -> dict:
+        async with self._connection() as connection, connection.transaction(isolation="repeatable_read", readonly=True):
+            enabled = await connection.fetchval("SELECT value FROM settings WHERE key = $1",
+                                                f"policy.{PRICE_TARGETS_KEY}") is True
+            rows = await connection.fetch("SELECT * FROM price_targets ORDER BY lower(name), id")
+            if not rows:
+                return {"enabled": enabled, "targets": []}
+            watches, stores = await self._price_target_references(connection, [row["definition"] for row in rows])
+            return {"enabled": enabled, "targets": [target_payload(row, watches, stores) for row in rows]}
+
+    async def mutate_price_target(self, target_id: UUID | None, revision: int | None, value: dict | None) -> dict | None:
+        async with self._connection() as connection, connection.transaction():
+            await self._lock_price_targets(connection)
+            previous = None
+            if target_id is not None:
+                previous = await connection.fetchrow("SELECT * FROM price_targets WHERE id = $1", target_id)
+                if previous is None:
+                    raise InvalidPriceTarget("not_found", 404)
+                if previous["revision"] != revision:
+                    raise InvalidPriceTarget("stale_revision", 409)
+            if value is None:
+                await connection.execute("DELETE FROM price_targets WHERE id = $1", target_id)
+                return None
+            if previous is None and await connection.fetchval("SELECT count(*) FROM price_targets") >= MAX_TARGETS:
+                raise InvalidPriceTarget("target_limit", limit=MAX_TARGETS)
+
+            await self._lock_watch_lifecycle(connection)
+            definition = value["definition"]
+            watches, stores = await self._price_target_references(connection, (definition,))
+            issues = list(target_issues(definition, watches, stores))
+            if issues:
+                # Збережені посилання не зникають: можна виправляти їх по одному або вимкнути ціль.
+                if previous is None:
+                    retained = []
+                else:
+                    old = previous["definition"]
+                    retained = list(target_issues(old, watches, stores))
+                    unchanged = {item["watch_id"]: item for item in target_items(old)}
+                    if old["kind"] == definition["kind"]:
+                        retained_ids = {item["watch_id"] for item in target_items(definition)
+                                        if item["unit"] == unchanged.get(item["watch_id"], {}).get("unit")}
+                    else:
+                        retained_ids = set()
+                    retained = [issue for issue in retained if "watch_id" not in issue or issue["watch_id"] in retained_ids]
+                for issue in issues:
+                    if issue not in retained:
+                        raise InvalidPriceTarget(issue["code"], **{key: value for key, value in issue.items() if key != "code"})
+
+            args = (value["name"], value["enabled"], value["threshold_cents"], definition)
+            if previous is None:
+                row = await connection.fetchrow("""
+                    INSERT INTO price_targets (id, name, enabled, threshold_cents, definition)
+                    VALUES ($1, $2, $3, $4, $5) RETURNING *
+                    """, uuid4(), *args)
+            else:
+                if not comparable(previous, value):
+                    await connection.execute("""
+                        UPDATE price_targets SET epoch = epoch + 1, last_complete_above = NULL,
+                            crossing_seq = 0, crossed_at = NULL, evaluation = NULL,
+                            last_complete = NULL, valid_until = NULL, observed_at = NULL WHERE id = $1
+                        """, target_id)
+                row = await connection.fetchrow("""
+                    UPDATE price_targets SET revision = revision + 1, name = $2, enabled = $3,
+                        threshold_cents = $4, definition = $5 WHERE id = $1 RETURNING *
+                    """, target_id, *args)
+            return target_payload(row, watches, stores)
+
     async def list_recipes(self) -> list[dict]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
@@ -356,6 +448,7 @@ class Database:
         self, catalog: str, chains: list[str], stores: Sequence[Store], now: datetime, location: str | None,
     ) -> None:
         async with self._connection() as connection, connection.transaction():
+            await self._lock_price_targets(connection)
             # Магазини, що зникли, лишаються в БД разом з їхніми ціновими областями.
             await connection.execute("""
                 UPDATE stores SET gone_at = $1
@@ -401,6 +494,7 @@ class Database:
         *, stores_changed: bool, policy: dict | None = None, previous_policy: dict | None = None,
     ) -> None:
         async with self._connection() as connection, connection.transaction():
+            await self._lock_price_targets(connection)
             if policy is not None:
                 await self._save_policy(connection, policy, previous_policy)
             if settings is not None:
