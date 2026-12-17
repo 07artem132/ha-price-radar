@@ -118,8 +118,12 @@
     canvas { display: block; max-width: 100%; height: auto; background: white; touch-action: none; }
     #browser { position: relative; }
     #keyboard { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+    #plan-id { box-sizing: border-box; width: min(100%, 26rem); }
+    #plan-result { overflow-wrap: anywhere; }
+    .plan-conditions { margin-block: .4rem; }
   </style>
   <script src="products.js" defer></script>
+  <script src="plans.js" defer></script>
   <script src="panel.js" defer></script>
 </head>
 <body>
@@ -131,6 +135,7 @@
         <button id="show-more" type="button" aria-expanded="false" aria-controls="more-options">Ще</button>
         <div id="more-options" hidden>
           <button id="show-accounts" type="button" aria-controls="account-section">Акаунти мереж</button>
+          <button id="show-plans" type="button" aria-controls="plan-section">План покупок</button>
           <a id="open-ha-settings" href="/config/integrations/integration/price_radar" target="_blank" rel="noopener">Налаштування Home Assistant</a>
         </div>
       </div>
@@ -161,6 +166,19 @@
           <div id="product-detail-content"></div>
         </aside>
       </div>
+    </section>
+    <section id="plan-section" aria-labelledby="plan-title" hidden>
+      <h2 id="plan-title" tabindex="-1">План покупок</h2>
+      <p>Перегляд збереженого плану не оновлює ціни й не змінює кошик.</p>
+      <form id="plan-lookup">
+        <label for="plan-id">ID збереженого плану</label>
+        <input id="plan-id" type="text" required maxlength="36" size="36" spellcheck="false" autocomplete="off"
+               autocapitalize="off" pattern="[0-9A-Fa-f]{8}\x2D[0-9A-Fa-f]{4}\x2D[0-9A-Fa-f]{4}\x2D[0-9A-Fa-f]{4}\x2D[0-9A-Fa-f]{12}"
+               title="Введіть ID із відповіді планування">
+        <button type="submit">Відкрити план</button>
+      </form>
+      <p id="plan-status" role="status"></p>
+      <div id="plan-result"></div>
     </section>
     <section id="account-section" aria-labelledby="account-title" hidden>
       <h2 id="account-title" tabindex="-1">Акаунти мереж</h2>

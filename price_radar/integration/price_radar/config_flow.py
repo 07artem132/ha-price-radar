@@ -153,7 +153,7 @@ _SCAN_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 _ACCOUNT_SYNC_DAYS = "account_sync_days"
 _ACCOUNT_SYNC_OVERRIDES = f"{_ACCOUNT_SYNC_DAYS}_overrides"
 _PLAN_STEPS = ("plan_mode", "plan_max_stores", "plan_max_distance_km", "plan_store_penalty_uah",
-               "plan_deals_premium_pct", "plan_max_overbuy_ratio")
+               "plan_deals_premium_pct", "plan_max_overbuy_ratio", "conditional_explanations_enabled")
 SETTINGS_GROUPS = {
     "scanning": ("scan_global", "scan_chain", "poll_interval", "need_interval", "candidate_global", "candidate_chain",
                  "scan_networks", "stores", "local_lists"),
@@ -691,6 +691,10 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
     async def async_step_plan_max_overbuy_ratio(self, user_input=None):
         return await self._policy_form("plan_max_overbuy_ratio", "plan_max_overbuy_ratio", user_input)
 
+    async def async_step_conditional_explanations_enabled(self, user_input=None):
+        return await self._policy_form("conditional_explanations_enabled", "conditional_explanations_enabled",
+                                       user_input)
+
     async def _choose_policy_chain(self, step, next_step, user_input):
         if user_input is not None:
             self._policy_chain = user_input["chain"]
@@ -721,7 +725,7 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
                 return await self.async_step_legacy_discount()
             errors.setdefault("base", "unsupported_settings")
         distance = key == "plan_max_distance_km"
-        boolean = key in ("products_enabled", "promotion_evidence_enabled")
+        boolean = key in ("products_enabled", "promotion_evidence_enabled", "conditional_explanations_enabled")
         unlimited = distance and user_input is not None and user_input.get("unlimited", False)
         value = user_input.get(key) if user_input is not None else None
         inherit = user_input is not None and user_input.get("inherit", False)

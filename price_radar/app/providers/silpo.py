@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from math import isfinite
 from urllib.parse import quote
@@ -12,6 +12,7 @@ from aiohttp import ClientError
 from ..clock import Clock
 from ..http import HostBlocked, HostPaused, HttpClient
 from ..normalize import gtin13, normalize
+from ..quantity_offers import PublicQuantityOffer, QuantityTerm
 from .base import Coordinates, Offer, ProviderError, Stock, Store
 
 LOGGER = logging.getLogger(__name__)
@@ -58,15 +59,18 @@ def _quantity(value: object) -> Decimal:
     return number
 
 
-def _conditional_offer(row: dict) -> str | None:
-    terms = []
+def _conditional_offer(row: dict, seen_at: datetime, weighted: bool) -> PublicQuantityOffer | None:
+    labels, terms = [], []
     for offer in row.get("specialPrices") or ():
         if offer.get("type") == "from":
             count = offer["count"]
             if type(count) is not int or count < 2:
                 raise ValueError
-            terms.append(f"від {count} шт — {_quantity(offer['price']):.2f} ₴")
-    return "; ".join(terms) or None
+            labels.append(f"від {count} шт — {_quantity(offer['price']):.2f} ₴")
+            if not weighted:
+                terms.append(QuantityTerm("threshold", "piece", seen_at + timedelta(hours=24),
+                                          threshold=Decimal(count)))
+    return PublicQuantityOffer("; ".join(labels), tuple(terms)) if labels else None
 
 
 def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
@@ -89,6 +93,7 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     item = normalize(title, price, old_price=old_price, weighted=weighted, pack_label=label)
     ean = next((code for barcode in row.get("barcodes") or ()
                 if isinstance(barcode, str) and (code := gtin13(barcode)) is not None), None)
+    condition = _conditional_offer(row, seen_at, weighted)
     return Offer(
         chain="silpo", store_id=store.store_id, price_scope="store", product_id=str(product_id), title=title,
         price=item.price, old_price=item.old_price, brand=row.get("brandTitle"), ean=ean,
@@ -96,7 +101,8 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
         stock_qty=stock_qty, seen_at=seen_at,
         size_value=item.size_value, size_unit=item.size_unit, unit_price=item.unit_price,
         weighted=weighted, sale_kind=item.sale_kind, pack_count=item.pack_count,
-        unit_price_unit=item.unit_price_unit, category=row.get("sectionSlug"), conditional_offer=_conditional_offer(row),
+        unit_price_unit=item.unit_price_unit, category=row.get("sectionSlug"),
+        conditional_offer=condition.text if condition else None, public_quantity=condition,
         url=f"https://silpo.ua/product/{slug}",
         image=f"https://images.silpo.ua/products/300x300/{quote(icon, safe='')}" if icon else None,
     )

@@ -22,6 +22,7 @@ from .matching import Matching
 from .needs import NeedQuery
 from .payloads import offer_payload, personalize_payload
 from .plan_inputs import prepare_plan_inputs
+from .plan_view import read_plan
 from .planning import PlanCriteria
 from .product_panel import known_products
 from .recipe_calculator import RecipeCalculator
@@ -84,6 +85,20 @@ def create_panel(
 
     async def products_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "products.js")
+
+    async def plans_javascript(_: web.Request) -> web.FileResponse:
+        return web.FileResponse(_UI / "plans.js")
+
+    async def saved_plan(request: web.Request) -> web.Response:
+        if not _PREFIX.fullmatch(request.headers.get("X-Ingress-Path", "")):
+            raise web.HTTPBadRequest()
+        if discovery is None or clock is None:
+            raise web.HTTPServiceUnavailable()
+        payload = await read_plan(database, discovery.policy, request.match_info["plan_id"], clock.now())
+        if payload is None:
+            return web.json_response({"error": "План не знайдено або строк його зберігання минув."},
+                                     status=404, headers={"Cache-Control": "no-store"})
+        return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
     async def products(request: web.Request) -> web.Response:
         if not _PREFIX.fullmatch(request.headers.get("X-Ingress-Path", "")):
@@ -469,6 +484,8 @@ def create_panel(
         web.get("/", index),
         web.get("/panel.js", javascript),
         web.get("/products.js", products_javascript),
+        web.get("/plans.js", plans_javascript),
+        web.get("/api/plans/{plan_id}", saved_plan),
         web.get(_PRODUCTS_PATH, products),
         web.get(_RECIPES_PATH, recipes),
         web.get(f"{_RECIPES_PATH}/settings", configure_recipes),

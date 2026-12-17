@@ -298,7 +298,13 @@
         "title": "План самовивозу",
         "menu_options": {"plan_mode": "Режим", "plan_max_stores": "Максимум магазинів", "plan_max_distance_km": "Максимальна відстань",
                          "plan_store_penalty_uah": "Доплата за магазин", "plan_deals_premium_pct": "Премія за вигідні",
-                         "plan_max_overbuy_ratio": "Множник надлишку", "settings": "До груп налаштувань"}
+                         "plan_max_overbuy_ratio": "Множник надлишку", "conditional_explanations_enabled": "Пояснення кількісних акцій",
+                         "settings": "До груп налаштувань"}
+      },
+      "conditional_explanations_enabled": {
+        "title": "Пояснення кількісних акцій",
+        "description": "Чинне значення: {current} ({source}). Показує довідку в збережених планах, не змінюючи склад, ціни або кошик.",
+        "data": {"conditional_explanations_enabled": "Показувати пояснення", "inherit": "Успадковувати значення add-on’а"}
       },
       "plan_mode": {
         "title": "Типовий режим плану",

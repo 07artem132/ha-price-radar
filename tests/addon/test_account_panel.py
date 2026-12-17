@@ -28,7 +28,7 @@ async def test_non_ingress_peer_is_refused(open_client, postgres_dsn, clock, tmp
     async with ClientSession() as session:
         manager = LoginManager(BrowserEngine(tmp_path / "engine", session), store, clock, tmp_path)
         async with TestClient(TestServer(create_panel(manager, store, api.app[DATABASE]))) as panel:
-            for path in ("/", "/api/accounts", LOGIN):
+            for path in ("/", "/api/accounts", LOGIN, "/api/plans/01918897-9e64-7eef-a5cb-07922855ddc4"):
                 response = await panel.get(path, headers={"X-Forwarded-For": "172.30.32.2"})
                 assert response.status == 403
         assert (await api.get(LOGIN)).status == 404
