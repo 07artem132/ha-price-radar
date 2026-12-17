@@ -271,9 +271,9 @@ class Scheduler:
             )
             target_results = ()
             if targets is not None:
-                await targets.collect_stock(stores, self._discovery, self._clock)
                 refs = await self._db.price_target_matching(targets.definitions)
-                target_results = targets.results(refs, stores, scanned, failed | matching_failures, self._clock.now())
+                await targets.collect(stores, self._discovery, self._clock, refs)
+                target_results = await targets.results(refs, stores, scanned, failed | matching_failures, self._clock.now())
             await self._db.finish_scan(now, snapshots, best, best_habitual, scanned=scanned, enabled=enabled,
                                        target_results=target_results)
         except DatabaseUnavailable:

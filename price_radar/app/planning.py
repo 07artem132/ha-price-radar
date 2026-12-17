@@ -2,12 +2,15 @@
 
 import re
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from fractions import Fraction
 from itertools import combinations
 from math import ceil, floor
 
+from .normalize import unit_basis
 from .payloads import personal_payload
 from .providers.base import Offer, Store
 from .providers.zakaz import ZAKAZ_CHAINS
@@ -104,24 +107,35 @@ class _Pick:
                 self.candidate.offer.product_key, self.store)
 
 
+def sale_quantity(amount: Decimal, unit: str, *, weighted: bool, size: Decimal | None,
+                  size_unit: str | None, pack_count: int | None) -> tuple[Decimal | None, Decimal | None]:
+    """Return checkout quantity and size per sale; None size indicates an unknown measure."""
+    if weighted:
+        return (amount, Decimal(1)) if unit == "kg" else (None, Decimal(1))
+    if unit == "pack":
+        return Decimal(ceil(amount)), Decimal(1)
+    if unit == "pcs" and pack_count is not None and pack_count > 0:
+        pack_size = Decimal(pack_count)
+    else:
+        basis = unit_basis(size, size_unit, weighted=False)
+        if basis is None or (unit == "pcs" and basis[0] != unit):
+            return None, None
+        dimension, scale, quantity = basis
+        if dimension != unit:
+            return None, Decimal(1)
+        pack_size = quantity / scale
+    return Decimal(ceil(Fraction(amount) / Fraction(pack_size))), pack_size
+
+
 def _pick(item: PlanItem, candidate: PlanCandidate, criteria: PlanCriteria) -> _Pick | None:
     offer = candidate.offer
     if offer.stock not in ("in_stock", "running_out", "unknown"):
         return None
-    if offer.weighted:
-        if item.unit != "kg":
-            return None
-        pack_size = Decimal(1)
-        packs = item.amount
-    else:
-        if item.unit == "pack":
-            pack_size = Decimal(1)
-        elif (offer.size_unit == {"kg": "g", "l": "ml"}[item.unit]
-              and offer.size_value is not None and offer.size_value > 0):
-            pack_size = offer.size_value / 1000
-        else:
-            return None
-        packs = Decimal(ceil(item.amount / pack_size))
+    packs, pack_size = sale_quantity(item.amount, item.unit, weighted=offer.weighted,
+                                    size=offer.size_value, size_unit=offer.size_unit, pack_count=offer.pack_count)
+    if packs is None:
+        return None
+    assert pack_size is not None
     quantity = packs
     if offer.stock_qty is not None:
         available = offer.stock_qty if offer.weighted else Decimal(floor(offer.stock_qty))
@@ -139,7 +153,7 @@ def _pick(item: PlanItem, candidate: PlanCandidate, criteria: PlanCriteria) -> _
     elif price < offer.price:
         unit_price = unit_price * price / offer.price
     return _Pick(candidate, _store_key(offer), packs, quantity, coverage,
-                 coverage > criteria.max_overbuy_ratio * item.amount, price, _money(price * quantity), unit_price)
+                 coverage > criteria.max_overbuy_ratio * item.amount, price, line_cost(price, quantity), unit_price)
 
 
 def _options(position: PlanPosition, stores: dict[_StoreKey, PlanStore], criteria: PlanCriteria) -> list[_Pick]:
@@ -165,10 +179,21 @@ def _options(position: PlanPosition, stores: dict[_StoreKey, PlanStore], criteri
     return picks
 
 
+def pickup_rate(rates: Iterable[tuple[Decimal, Decimal | None]]) -> tuple[Decimal, Decimal | None]:
+    fee, free_from = _ZERO, _ZERO
+    for next_fee, threshold in rates:
+        if next_fee > _ZERO:
+            fee = max(fee, next_fee)
+            free_from = None if threshold is None or free_from is None else max(free_from, threshold)
+    return fee, free_from
+
+
+def pickup_fee(subtotal: Decimal, fee: Decimal, free_from: Decimal | None) -> Decimal:
+    return fee if free_from is None or subtotal < free_from else _ZERO
+
+
 def _fee(store: PlanStore, subtotal: Decimal) -> Decimal:
-    if store.store.pickup_mode == "online_pickup" and (store.free_from is None or subtotal < store.free_from):
-        return store.fee
-    return _ZERO
+    return pickup_fee(subtotal, store.fee, store.free_from) if store.store.pickup_mode == "online_pickup" else _ZERO
 
 
 def _select(options: list[list[_Pick]], stores: dict[_StoreKey, PlanStore], criteria: PlanCriteria) -> list[_Pick | None]:
@@ -205,6 +230,10 @@ def _select(options: list[list[_Pick]], stores: dict[_StoreKey, PlanStore], crit
 
 def _money(value: Decimal) -> Decimal:
     return value.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def line_cost(price: Decimal, quantity: Decimal) -> Decimal:
+    return _money(price * quantity)
 
 
 def _number(value: Decimal | None) -> float | None:
