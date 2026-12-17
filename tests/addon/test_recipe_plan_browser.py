@@ -309,7 +309,8 @@ async def test_recipe_cart_requires_explicit_conflict_resolution(open_plan, cloc
             assert cart_calls[-1][1]["products"] == [{"productId": "101", "quantity": 8}]
             if outcome == "uncertain":
                 await page.shown(".recipe-plan a[href='https://silpo.ua/']")
-                assert not await page.js("() => document.querySelector('.recipe-plan button') !== null")
+                assert not await page.js("() => document.querySelector('.recipe-plan .recipe-tools button') !== null")
+                await page.shown(".recipe-plan section button")
             else:
                 await page.shown(f".recipe-plan a[href='{CHECKOUT_URL}']")
                 for text in ("Яйце куряче — 7", "Недоступна потрібна кількість", "35,00" if mode == "replace" else "60,00"):
