@@ -19,6 +19,7 @@ from .media import card_path, chart_path
 from .notifications import RadarNotifications
 from .repairs import RadarRepairs
 from .shopping import ShoppingSync
+from .target_delivery import PriceTargetDelivery
 
 _LOGGER = logging.getLogger(__name__)
 RETRY_INTERVALS = tuple(timedelta(minutes=minutes) for minutes in (2, 5, 10, 15))
@@ -60,6 +61,7 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         self.client = client
         self.repairs = repairs
         self._notifications = notifications
+        self._target_delivery = PriceTargetDelivery(hass, entry, client, notifications)
         self._shopping = None
         self._todo_entity = None
         self._stop_shopping = None
@@ -206,4 +208,5 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         accounts_by_chain = {account["chain"]: account for account in accounts}
         self.repairs.async_check_accounts(accounts_by_chain)
         await self._notifications.async_update(health.get("last_scan"), deals, fakes)
+        await self._target_delivery.async_poll()
         return RadarData(health, {watch["id"]: watch for watch in watches}, stores_by_id, deals, fakes, accounts_by_chain)

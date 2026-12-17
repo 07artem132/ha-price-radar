@@ -70,16 +70,20 @@ class RadarNotifications:
                     offer = deal["offer"]
                     deal["chart_path"] = chart_path(offer["product_key"], offer.get("store_id"))
 
-    def _quiet(self, now: datetime) -> bool:
+    def is_quiet(self, now: datetime) -> bool:
         local = now.astimezone(ZoneInfo(self._hass.config.time_zone)).time()
         if self._start > self._end:
             return local >= self._start or local < self._end
         return self._start <= local < self._end
 
+    @property
+    def notify_target(self) -> str:
+        return self._target if self._target is not None else default_notify_target(self._hass)
+
     async def async_update(self, last_scan: str | None, deals: list[dict], fakes: list[dict]) -> None:
         if last_scan is None or (scan := dt_util.parse_datetime(last_scan)) is None:
             return
-        quiet = self._quiet(dt_util.utcnow())
+        quiet = self.is_quiet(dt_util.utcnow())
         state = {}
         batches = {}
         for kind, offers in (("deals", deals), ("fakes", fakes)):
@@ -123,6 +127,5 @@ class RadarNotifications:
         )
         for deal in deals:
             self._hass.bus.async_fire(_DEAL_EVENT, deal)
-        target = self._target if self._target is not None else default_notify_target(self._hass)
-        if target and deals:
+        if deals and (target := self.notify_target):
             await async_notify(self._hass, self._client, target, deals)
