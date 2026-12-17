@@ -788,7 +788,8 @@ def create_app(
         async def _panel_context(app: web.Application):
             panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH],
                                  matching=app[MATCHING], recipe_settings=live_recipe_settings,
-                                 recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock)
+                                 recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock,
+                                 images=app[IMAGES])
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:

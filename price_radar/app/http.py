@@ -316,7 +316,7 @@ class HttpClient:
     ) -> None:
         self._transport = transport
         self._browser = browser
-        self._recipe_transport = recipe_transport
+        self._public_transport = recipe_transport
         self._clock = clock
         self._pauses = pauses
         self._hosts: dict[str, _Host] = {}
@@ -335,6 +335,15 @@ class HttpClient:
         return await self._request(method, target, self._transport, headers=headers, data=data, cookies=cookies,
                                    browser_fallback=browser_fallback, read_body=read_body)
 
+    async def request_public_image(self, source: str, *, read_body: ResponseReader) -> HttpResponse:
+        # CDN уже звірено з переліком провайдерів; DNS перевіряється при підключенні.
+        if self._public_transport is None:
+            raise aiohttp.ClientConnectionError("Безпечний HTTPS-транспорт недоступний")
+        return await self._request(
+            "GET", URL(source), self._public_transport,
+            headers={"Accept-Encoding": "identity"}, read_body=read_body, single_attempt=True,
+        )
+
     async def set_recipe_interval(self, host: str, interval: float) -> None:
         state = self._host(host)
         async with state.lock:
@@ -350,10 +359,10 @@ class HttpClient:
         interval_from_response: Callable[[HttpResponse], float] | None = None,
         before_start: Callable[[], None] | None = None,
     ) -> HttpResponse:
-        if self._recipe_transport is None:
+        if self._public_transport is None:
             raise RecipeConnectionError("Безпечний транспорт рецептів недоступний")
         try:
-            return await self._request(method, target.url, self._recipe_transport, data=data, read_body=read_body,
+            return await self._request(method, target.url, self._public_transport, data=data, read_body=read_body,
                                        recipe=True, interval_from_response=interval_from_response,
                                        before_start=before_start)
         except TimeoutError:
@@ -386,7 +395,7 @@ class HttpClient:
     async def _request(
         self, method: str, target: URL, plain_transport: Transport, *, headers=None, data=None,
         cookies: aiohttp.CookieJar | None = None, browser_fallback: bool = False,
-        read_body: ResponseReader | None = None, recipe: bool = False,
+        read_body: ResponseReader | None = None, recipe: bool = False, single_attempt: bool = False,
         interval_from_response: Callable[[HttpResponse], float] | None = None,
         before_start: Callable[[], None] | None = None,
     ) -> HttpResponse:
@@ -429,7 +438,7 @@ class HttpClient:
                 except RecipeChallenge:
                     raise HostPaused(await self._pause(host, pause)) from None
                 except TimeoutError:
-                    if recipe:
+                    if recipe or single_attempt:
                         raise
                     _LOGGER.debug("HTTP %s: час очікування вичерпано", method)
                     attempt += 1
@@ -456,5 +465,5 @@ class HttpClient:
                 if pause is not None and 200 <= response.status < 300:
                     await self._pauses.clear(host)
                 attempt += 1
-                if recipe or response.status < 500 or attempt == 3:
+                if recipe or single_attempt or response.status < 500 or attempt == 3:
                     return response
