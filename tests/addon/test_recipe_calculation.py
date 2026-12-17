@@ -1,12 +1,16 @@
 from datetime import timedelta
+from decimal import Decimal
 
 import pytest
 
 from price_radar.app.http import ReplayTransport
 from price_radar.app.panel import RECIPE_CALCULATOR
+from price_radar.app.providers.base import Offer
 from price_radar.app.recipe_library import RecipeLibraryError
+from price_radar.app.server import DATABASE
 
 import test_atb as atb
+from test_local_cart import cart, mutation
 from test_providers import replay_json
 from test_recipe_import import CONFIRM, IMPORT, PAGE, ROBOTS, URL, page, selection, settings
 from test_recipe_inputs import card, listing
@@ -73,3 +77,78 @@ async def test_calculate_purchase_and_used_from_same_collection(recipe_panel, cl
     assert not missing["optimal"] and missing["combined"]["checkout_cents"] is None
     assert "no_stores" in missing["combined"]["reasons"]
     assert replay.requests.count(query) == 1
+
+
+async def test_two_dishes_and_real_cart_share_a_head_without_writing(recipe_panel, clock):
+    _, _, routes, stock = atb.replay(clock)
+    query = ("GET", atb.search_url("часник"))
+    other_url = URL.replace("id=42", "id=43")
+    routes.update({ROBOTS: NOT_FOUND, PAGE: page("2 зубчики часнику"),
+                   ("GET", other_url): page("2 зубчики часнику", canonical=other_url),
+                   query: listing(card("97606", "Часник 1 голівка", 20)),
+                   ("GET", stock): replay_json(200, [{"id": 1262}])})
+    replay = ReplayTransport(routes)
+    api, panel, _ = await recipe_panel(replay, settings=settings)
+    await drive(clock, body(api, "POST", "/api/settings", json={**CENTER, "chains": ["atb"],
+                                                               "store_overrides": {"atb": "1262"}}))
+    preview = await finish(clock, panel.post(IMPORT, json={"url": URL}))
+    a = await body(panel, "POST", CONFIRM, status=201, json=selection(await preview.json()))
+    preview = await finish(clock, panel.post(IMPORT, json={"url": other_url}))
+    b = await body(panel, "POST", CONFIRM, status=201, json=selection(await preview.json()))
+    inputs = {"recipes": [{"id": a["id"], "servings": 4}, {"id": b["id"], "servings": 4}]}
+    without = await drive(clock, body(panel, "POST", CALCULATE, json=inputs))
+    assert without["combined"]["groups"][0]["leftover"] == "6"
+
+    added = await cart(panel, mutation(0, "add", kind="need", query="часник", quantity="1", unit="clove"))
+    args = inputs | {"include_cart": True}
+    calculated = await drive(clock, body(panel, "POST", CALCULATE, json=args))
+    result = calculated["combined"]
+    assert calculated["cart_revision"] == 1
+    assert result == calculated["by_chain"]["atb"]
+    group, = result["groups"]
+    purchase, = group["purchases"]
+    assert (group["needed"], group["leftover"], purchase["quantity"]) == ("5", "5", "1")
+    assert (result["checkout_cents"], result["used_cents"]) == (2000, 1000)
+    assert [dish["checkout_cents"] for dish in result["dishes"]] == [800, 800]
+    assert result["basket"]["checkout_cents"] == 400
+    assert (await cart(panel)) == added
+    cached = await body(panel, "POST", CALCULATE, json=args | {"version": calculated["version"]})
+    assert cached["combined"] == result
+    assert replay.requests.count(query) == 2
+    await cart(panel, mutation(1, "update", line_id=added["lines"][0]["id"], quantity="2"))
+    await body(panel, "POST", CALCULATE, status=409, json=args | {"version": calculated["version"]})
+    calculator = panel.server.app[RECIPE_CALCULATOR]
+    with pytest.raises(RecipeLibraryError, match="Дані калькуляції змінилися"):
+        await calculator.require_result(calculated["version"])
+
+
+async def test_real_cart_pin_is_reused_and_only_deficit_is_bought(recipe_panel, clock):
+    _, _, routes, stock = atb.replay(clock)
+    query = ("GET", atb.search_url("яйце"))
+    routes.update({ROBOTS: NOT_FOUND, PAGE: page("2 яйця"),
+                   query: listing(card("97606", "Яйце 1 шт", 7)),
+                   ("GET", stock): replay_json(200, [{"id": 1262}])})
+    api, panel, _ = await recipe_panel(ReplayTransport(routes), settings=settings)
+    await drive(clock, body(api, "POST", "/api/settings", json={**CENTER, "chains": ["atb"],
+                                                               "store_overrides": {"atb": "1262"}}))
+    now = clock.now()
+    offer = Offer("atb", "1262", "store", "97606", "Яйце 1 шт", Decimal(7),
+                  "https://www.atbmarket.com/product/97606", "in_stock", now, sale_kind="piece", pack_count=1)
+    await api.app[DATABASE].record_observation(offer, now)
+    added = await cart(panel, mutation(0, "add", kind="sku", chain=offer.chain, store_id=offer.store_id,
+                                       product_key=offer.product_key, quantity="1", unit="piece"))
+    preview = await finish(clock, panel.post(IMPORT, json={"url": URL}))
+    saved = await body(panel, "POST", CONFIRM, status=201, json=selection(await preview.json()))
+    args = {"recipes": [{"id": saved["id"], "servings": 4}], "include_cart": True}
+    result = (await drive(clock, body(panel, "POST", CALCULATE, json=args)))["combined"]
+    assert (result["checkout_cents"], result["used_cents"]) == (1400, 1400)
+    assert result["checkout_complete"] and result["can_confirm"]
+    dish, = result["dishes"]
+    ingredient, = dish["ingredients"]
+    assert (ingredient["cart_covered"], ingredient["needed"]) == ("1", "1")
+    assert dish["checkout_cents"] == 1400 and result["basket"]["checkout_cents"] == 0
+    extra, fixed = result["groups"]
+    assert "fixed" not in extra and fixed["fixed"]["store_id"] == offer.store_id
+    assert [group["purchases"][0]["quantity"] for group in (extra, fixed)] == ["1", "1"]
+    assert fixed["purchases"][0]["sale_unit"] == "piece"
+    assert await cart(panel) == added

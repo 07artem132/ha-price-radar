@@ -3,19 +3,21 @@
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
 
+from .local_cart import CartSku
 from .normalize import without_package
 from .providers.base import Offer
 from .recipe_inputs import RecipeCandidate, RecipeInputs
 from .recipe_measures import canonical_product, convert_quantity, normalize_ingredient_text
-from .recipe_optimizer import RecipeDemand, RecipeOptimization, RecipeSale, RecipeStore
+from .recipe_optimizer import RecipeDemand, RecipeOptimization, RecipeSale, RecipeStore, SKUKey, sale_coverage
 from .recipe_settings import RecipePolicy
 
 ZERO = Fraction(0)
 _UNCERTAIN = {"stale", "no_price", "unknown_stock", "pickup_unknown"}
+_SKU_UNITS = {"piece": "piece", "packaged": "pack", "weighted": "kg"}
 _WHOLE = {"морква": "pcs", "цибуля": "pcs", "картопля": "pcs", "буряк": "pcs", "часник": "head"}
 _PACK_LABEL = re.compile(r"\b(?:(?P<count>[1-9][0-9]{0,5})\s+)?(?P<unit>гол[іо]вк(?:а|и|у)|гол[іо]вок|пучок|пучк(?:а|и|ів))\b")
 _CLOVE_CONTENT = re.compile(r"\b(?P<count>[1-9][0-9]{0,5})\s+зубчик(?:и|ів)?\b")
@@ -62,13 +64,14 @@ class _Part:
     have: bool = False
     issue: str | None = None
     approximate: bool = False
+    cart_covered: Fraction = ZERO
     pantry: Fraction = ZERO
     pantry_cost: Fraction = ZERO
     unknown_home_cost: bool = False
 
     @property
     def remaining(self) -> Fraction | None:
-        return ZERO if self.have else None if self.quantity is None else self.quantity - self.pantry
+        return ZERO if self.have else None if self.quantity is None else self.quantity - self.cart_covered - self.pantry
 
 
 @dataclass(slots=True)
@@ -78,6 +81,9 @@ class DemandGroup:
     query: str | None
     unit: str | None
     parts: list[_Part] = field(default_factory=list)
+    fixed: CartSku | None = None
+    fixed_candidate: SKUKey | None = None
+    fixed_shares: dict[str, Fraction] = field(default_factory=dict)
 
     @property
     def remaining(self) -> Fraction | None:
@@ -143,6 +149,11 @@ def group_demands(recipes: Sequence[dict], portions: Sequence[DishPortions], bas
     for row in basket:
         add(_Part(None, row.id, row.query, row.quantity), canonical_product(row.product), row.query, row.unit)
 
+    _apply_pantry(groups, policy, pantry)
+    return tuple(groups)
+
+
+def _apply_pantry(groups: Sequence[DemandGroup], policy: RecipePolicy, pantry: Sequence[PantryStock]) -> None:
     if pantry and policy.pantry_enabled:
         # Один і той самий фізичний запас не можна відняти вдруге навіть в іншій одиниці.
         left = [stock.quantity for stock in pantry]
@@ -168,7 +179,6 @@ def group_demands(recipes: Sequence[dict], portions: Sequence[DishPortions], bas
                         part.unknown_home_cost = True
                     else:
                         part.pantry_cost += Fraction(stock.cost_cents) * used / stock.quantity
-    return tuple(groups)
 
 
 def _sale(offer: Offer, price: Decimal, key: tuple[str, str, str]) -> RecipeSale:
@@ -194,9 +204,9 @@ def _sale(offer: Offer, price: Decimal, key: tuple[str, str, str]) -> RecipeSale
     return RecipeSale(key, price, kind, count, size, unit, offer.stock_qty, pack_unit, whole)
 
 
-def optimizer_inputs(groups: Sequence[DemandGroup], snapshot: RecipeInputs):
-    sales = {}
-    by_group = defaultdict(dict)
+def _candidate_sales(snapshot: RecipeInputs):
+    sales: dict[SKUKey, RecipeSale] = {}
+    by_group: dict[str, dict[SKUKey, None]] = defaultdict(dict)
     for row in snapshot.rows:
         for candidate in row.candidates:
             if candidate.purchasable:
@@ -205,7 +215,21 @@ def optimizer_inputs(groups: Sequence[DemandGroup], snapshot: RecipeInputs):
                 if key not in sales:
                     sales[key] = _sale(candidate.offer, candidate.price, key)
                 by_group[row.need_key][key] = None
-    demands = tuple(RecipeDemand(g.key, g.product, g.remaining, g.unit or "", tuple(by_group[g.key])) for g in groups)
+    return sales, by_group
+
+
+def _demands(groups: Sequence[DemandGroup], by_group: Mapping[str, Mapping[SKUKey, None]]) -> tuple[RecipeDemand, ...]:
+    return tuple(RecipeDemand(g.key, g.product, g.remaining, g.unit or "",
+                              (() if g.fixed_candidate is None else (g.fixed_candidate,)) if g.fixed else
+                              tuple(by_group.get(g.key, ())), fixed=g.fixed is not None) for g in groups)
+
+
+def optimizer_inputs(groups: Sequence[DemandGroup], snapshot: RecipeInputs):
+    sales, by_group = _candidate_sales(snapshot)
+    return _demands(groups, by_group), tuple(sales.values()), _optimizer_stores(snapshot)
+
+
+def _optimizer_stores(snapshot: RecipeInputs) -> tuple[RecipeStore, ...]:
     stores = {(s.store.chain, s.store.store_id): RecipeStore((s.store.chain, s.store.store_id), s.distance_km,
               cents(s.fee * 100), None if s.free_from is None else cents(s.free_from * 100)) for s in snapshot.stores}
     # Мережа без придатних пропозицій лишається у порівнянні; такий магазин optimizer не може вибрати.
@@ -213,7 +237,84 @@ def optimizer_inputs(groups: Sequence[DemandGroup], snapshot: RecipeInputs):
         key = row.store.chain, row.store.store_id
         if key not in stores:
             stores[key] = RecipeStore(key)
-    return demands, tuple(sales.values()), tuple(stores.values())
+    return tuple(stores.values())
+
+
+def shared_inputs(recipes: Sequence[dict], portions: Sequence[DishPortions], basket: Sequence[BasketNeed],
+                  fixed: Sequence[CartSku], policy: RecipePolicy, pantry: Sequence[PantryStock],
+                  snapshot: RecipeInputs, max_stores: int):
+    """Покриття закріпленим вмістом залежить від області, решту покриває комора."""
+    sales, by_query = _candidate_sales(snapshot)
+    stores = _optimizer_stores(snapshot)
+    confirmed_units = {
+        (row.need_key, row.store.chain, row.store.store_id, candidate.offer.product_key):
+            _SKU_UNITS.get(candidate.offer.sale_kind)
+        for row in snapshot.rows if row.need_key.startswith("basket:")
+        for candidate in row.candidates if candidate.purchasable
+    } if fixed else {}
+
+    def scope(chain: str | None):
+        groups = group_demands(recipes, portions, basket, policy)
+        chosen_stores = set()
+        reserved: dict[SKUKey, Fraction] = defaultdict(Fraction)
+        fixed_groups = []
+        for line in fixed:
+            key = (line.chain, line.store_id, line.product_key)
+            identity = f"basket:{line.id}"
+            quantity = Fraction(line.quantity)
+            product = canonical_product(line.title)
+            group = DemandGroup(identity, product, line.title, line.unit,
+                                [_Part(None, identity, line.title, quantity)], fixed=line)
+            fixed_groups.append(group)
+            if key not in by_query.get(identity, ()) or (chain is not None and chain != line.chain):
+                continue
+            sale = sales[key]
+            sale_unit = confirmed_units.get((identity, *key))
+            # Не переносимо кількість зі старої одиниці продажу та не вигадуємо запас.
+            if line.unit != sale_unit or (sale.stock_qty is not None and reserved[key] + quantity > sale.stock_qty):
+                continue
+            if key[:2] not in chosen_stores and len(chosen_stores) == max_stores:
+                continue
+            chosen_stores.add(key[:2])
+            reserved[key] += quantity
+            group.fixed_candidate = key
+            left = quantity
+            for target in groups:
+                if not left:
+                    break
+                if not target.remaining or target.unit is None or key not in by_query.get(target.query, ()):
+                    continue
+                converted = sale_coverage(target.product, target.unit, sale, measure_overrides=policy.measure_overrides,
+                                          produce_weight_overrides=policy.produce_weight_overrides)
+                if converted is None:
+                    continue
+                rate, approximate = converted
+                for part in target.parts:
+                    if not left:
+                        break
+                    if part.remaining:
+                        used = min(left, part.remaining / rate)
+                        part.cart_covered += used * rate
+                        part.approximate |= approximate
+                        group.fixed_shares[part.id] = used
+                        left -= used
+            if left:
+                group.fixed_shares[identity] = left
+        _apply_pantry(groups, policy, pantry)
+        return (*groups, *fixed_groups)
+
+    combined = scope(None)
+    # Пошук і статус пари складник–магазин не залежать від залишку чи області перегляду.
+    by_group = {g.key: by_query.get(g.key if g.fixed else g.query, {}) for g in combined}
+    keys = defaultdict(list)
+    for group in combined:
+        keys[group.key if group.fixed else group.query].append(group.key)
+    grouped = tuple(replace(row, need_key=key) for row in snapshot.rows for key in keys[row.need_key])
+    chains = dict.fromkeys(store.key[0] for store in stores)
+    chain_groups = {chain: scope(chain) for chain in chains} if fixed and len(chains) > 1 else {}
+    return (combined, chain_groups, replace(snapshot, rows=grouped),
+            (_demands(combined, by_group), tuple(sales.values()), stores),
+            {chain: _demands(groups, by_group) for chain, groups in chain_groups.items()} or None)
 
 
 def _split(total: int | Fraction, shares: Mapping[str, Fraction | int]) -> dict[str, int]:
@@ -259,6 +360,12 @@ def costing_payload(groups: Sequence[DemandGroup], portions: Sequence[DishPortio
     group_results = {} if selection is None else {g.key: g for g in selection.groups}
     totals = defaultdict(dict)
     purchases_by_store = defaultdict(lambda: defaultdict(Fraction))
+    fixed_checkout = defaultdict(int)
+    for group in groups:
+        if group.fixed and (computed := group_results.get(group.key)) is not None:
+            for purchase in computed.purchases:
+                for part_id, amount in _split(purchase.cost_cents, group.fixed_shares).items():
+                    fixed_checkout[part_id] += amount
     parts_payload = {}
     group_payload = []
     all_reasons = set()
@@ -271,7 +378,7 @@ def costing_payload(groups: Sequence[DemandGroup], portions: Sequence[DishPortio
         checkout_by_part = defaultdict(int)
         shares = {p.id: p.remaining for p in group.parts if p.remaining}
         shortage = computed.shortage if computed is not None else None
-        used = {} if computed is None or computed.used_cents is None else _split(computed.used_cents, shares)
+        used = {} if group.fixed or computed is None or computed.used_cents is None else _split(computed.used_cents, shares)
         collection = rows[group.key]
         row_reasons = {reason for row in collection for reason in row.reasons}
         uncertain = bool(row_reasons & _UNCERTAIN) or any(row.status != "complete" for row in collection)
@@ -285,11 +392,14 @@ def costing_payload(groups: Sequence[DemandGroup], portions: Sequence[DishPortio
             if any(row.status == "incomplete" for row in collection):
                 row_reasons.add("collection_incomplete")
             if shortage:
-                row_reasons.add("shortage")
+                row_reasons.add("fixed_unavailable" if group.fixed else "shortage")
                 if any(c.purchasable and c.offer.sale_kind == "unknown" for row in collection for c in row.candidates):
                     row_reasons.add("unknown_package")
         if computed is not None and computed.purchases:
-            checkout_by_part.update(_split(sum(p.cost_cents for p in computed.purchases), shares))
+            if group.fixed:
+                shares = group.fixed_shares
+            else:
+                checkout_by_part.update(_split(sum(p.cost_cents for p in computed.purchases), shares))
             total_share = sum(shares.values())
             for purchase in computed.purchases:
                 key = purchase.key[:2]
@@ -315,17 +425,24 @@ def costing_payload(groups: Sequence[DemandGroup], portions: Sequence[DishPortio
             used_complete = checkout_complete and not part.unknown_home_cost
             all_reasons.update(part_reasons)
             coverage += checkout_complete
-            checkout_value = (checkout_by_part[part.id] if part.id in checkout_by_part else
-                              0 if current and remaining == 0 else None)
-            known_used = (used.get(part.id, 0) + known_pantry.get(part.id, 0)
-                          if part.id in used or part.id in known_pantry else 0 if used_complete else None)
+            bought = fixed_checkout.get(part.id)
+            checkout_value = (checkout_by_part.get(part.id, 0) + (bought or 0)
+                              if part.id in checkout_by_part or bought is not None else
+                              0 if current and (remaining == 0 or checkout_complete) else None)
+            known_used = (used.get(part.id, 0) + known_pantry.get(part.id, 0) + (bought or 0)
+                          if part.id in used or part.id in known_pantry or bought is not None else
+                          0 if used_complete else None)
             parts_payload[part.id] = {"id": part.id, "raw": part.raw, "group": group.key, "quantity": _quantity(part.quantity),
-                                      "pantry": str(part.pantry), "needed": _quantity(remaining), "have": part.have,
+                                      "pantry": str(part.pantry), "cart_covered": str(part.cart_covered),
+                                      "needed": _quantity(remaining), "have": part.have,
                                       "approximate": part.approximate, "checkout_cents": checkout_value,
                                       "used_cents": known_used, "checkout_complete": checkout_complete,
                                       "used_complete": used_complete, "reasons": sorted(part_reasons)}
             totals[part.dish][part.id] = parts_payload[part.id]
+        fixed = group.fixed
         group_payload.append({"id": group.key, "unit": group.unit, "product": group.product, "query": group.query,
+                              **({"fixed": {"chain": fixed.chain, "store_id": fixed.store_id,
+                                            "product_key": fixed.product_key}} if fixed is not None else {}),
                               "needed": _quantity(need), "shortage": _quantity(shortage),
                               "leftover": None if computed is None else str(computed.leftover), "purchases": purchases,
                               "collection": [{"chain": row.store.chain, "store_id": row.store.store_id,

@@ -308,15 +308,659 @@ async function recipeResponse(path, payload, signal) {
   const response = await fetch(path, {...options, signal, cache: "no-store"});
   const data = response.status === 204 ? null : await response.json().catch(() => null);
   if (!response.ok) {
-    if (response.status === 403) {
+    if (response.status === 403 && !path.startsWith("recipes/pantry")) {
       disableRecipes();
       void loadRecipeSources();
     }
     const until = data?.until ? ` до ${new Date(data.until).toLocaleString("uk")}` : "";
-    throw Object.assign(new Error(`${data?.message ?? "Не вдалося виконати дію з рецептом"}${until}.`), {data});
+    throw Object.assign(new Error(`${data?.message ?? "Не вдалося виконати дію з рецептом"}${until}.`),
+      {data, status: response.status});
   }
   return data;
 }
+
+const recipeForms = new Map();
+const selectedRecipes = new Set();
+const recipeCombine = document.getElementById("recipe-combine");
+const sharedRecipeSection = document.getElementById("recipe-shared");
+const sharedRecipeSelection = document.getElementById("recipe-shared-selection");
+const sharedRecipeTitle = document.getElementById("recipe-shared-title");
+const recipeUnits = {
+  g: "г", kg: "кг", ml: "мл", l: "л", pcs: "шт.", tsp: "ч. л.", tbsp: "ст. л.",
+  cup: "скл.", clove: "зубч.", head: "гол.", bunch: "пуч.", pack: "уп.", piece: "шт.",
+};
+const recipeReasons = {
+  no_stores: "Виберіть магазини в налаштуваннях Цінового радара",
+  no_price: "Без ціни", no_product: "Не знайдено товар", unknown_stock: "Не підтверджено наявність",
+  stale: "Ціни або наявність застаріли", pickup_unknown: "Невідомі умови видачі",
+  shortage: "Не вистачає товару", unknown_package: "Невідоме фасування",
+  unknown_home_cost: "Невідома собівартість запасу", optimization_incomplete: "Підбір не завершено",
+  collection_error: "Помилка отримання цін", collection_incomplete: "Отримано не всі дані",
+  unknown_quantity: "Невідома кількість", unknown_unit: "Невідома міра",
+  unknown_servings: "Уточніть вихід оригіналу", unmatched: "Уточніть товарний відповідник",
+  fixed_unavailable: "Не вдалося підтвердити закріплений товар кошика, магазин або кількість",
+};
+const recipeMoney = new Intl.NumberFormat("uk", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+
+function recipeLabel(text, input) {
+  const label = recipeElement("label", text + " ");
+  label.append(input);
+  return label;
+}
+
+function recipeInput(type, className, value = "") {
+  const input = recipeElement("input");
+  input.type = type;
+  input.className = className;
+  input.value = value;
+  return input;
+}
+
+function recipeAmount(amount, unit) {
+  return amount == null ? "невідомо" : `${amount}${unit ? ` ${recipeUnits[unit] ?? unit}` : ""}`;
+}
+
+function recipeCost(cents, complete = true) {
+  return cents == null ? "Без цін" : `${recipeMoney.format(cents / 100)} грн${complete ? "" : " (частково)"}`;
+}
+
+function recipePricePair(total, perServing = false) {
+  const prices = recipeElement("dl");
+  prices.className = "recipe-prices";
+  for (const [kind, label] of [["checkout", "Чек"], ["used", "Використано"]]) {
+    const line = recipeElement("div");
+    const amount = total[`${kind}${perServing ? "_per_serving" : ""}_cents`];
+    line.append(recipeElement("dt", perServing ? `${label} за порцію` : label),
+      recipeElement("dd", recipeCost(amount, total[`${kind}_complete`])));
+    prices.append(line);
+  }
+  return prices;
+}
+
+function recipeReasonText(reasons) {
+  return reasons.map(code => recipeReasons[code] ?? "Потрібно уточнити дані складника").join(" · ");
+}
+
+function showRecipePurchases(group) {
+  const section = recipeElement("div");
+  if (group.fixed) {
+    const {chain, store_id, product_key} = group.fixed;
+    section.append(recipeElement("p", `Закріплено в кошику: ${names[chain] ?? chain} · магазин ${store_id} · SKU: ${product_key}`));
+  }
+  const list = recipeElement("ul");
+  for (const item of group.purchases) {
+    const line = recipeElement("li");
+    line.append(`${item.store_name} · ${item.title} (SKU: ${item.product_key}) — купити `,
+      recipeAmount(item.quantity, item.sale_unit), ` · чек ${recipeCost(item.cost_cents)}`);
+    if (item.whole_count != null) line.append(` · ${item.whole_count} шт.`);
+    if (item.approximate || item.reference_weight) line.append(" · приблизно");
+    list.append(line);
+  }
+  if (list.childElementCount) section.append(list);
+  if (group.shortage && group.shortage !== "0") {
+    section.append(recipeElement("p", `Не вистачає: ${recipeAmount(group.shortage, group.unit)}`));
+  }
+  section.append(recipeElement("p", `Лишиться: ${recipeAmount(group.leftover, group.unit)}`));
+  return section;
+}
+
+function renderRecipeCalculation(body, view, perServing, forms) {
+  const fragment = document.createDocumentFragment();
+  const groups = new Map(view.groups.map(group => [group.id, group]));
+  const shared = forms.length > 1 || view.basket != null;
+  if (shared) fragment.append(recipePricePair(view));
+  fragment.append(recipeElement("p", `Пораховано ${view.covered} із ${view.ingredient_count}.`));
+  if (view.stale && !view.reasons.includes("stale")) fragment.append(recipeElement("p", recipeReasons.stale));
+  if (view.message) fragment.append(recipeElement("p", view.message));
+  if (view.reasons.length) fragment.append(recipeElement("p", recipeReasonText(view.reasons)));
+  if (view.reasons.includes("no_stores")) fragment.append(recipeLink("Налаштувати магазини в Home Assistant",
+    "/config/integrations/integration/price_radar"));
+  const shown = new Set();
+  function rows(items) {
+    const list = recipeElement("ul");
+    for (const item of items) {
+      const group = groups.get(item.group);
+      const row = recipeElement("li");
+      row.className = "recipe-calculated-row";
+      const needed = recipeAmount(item.needed, group.unit);
+      row.append(recipeElement("strong", item.raw),
+        recipeElement("p", item.have ? "Вже є · купувати не потрібно" :
+          `Потрібно: ${needed}${item.approximate ? " · приблизно" : ""}`));
+      if (item.pantry !== "0") row.append(recipeElement("p", `Із комори: ${recipeAmount(item.pantry, group.unit)}`));
+      if (item.cart_covered !== "0") row.append(recipeElement("p", `Із кошика: ${recipeAmount(item.cart_covered, group.unit)}`));
+      row.append(recipePricePair(item));
+      if (item.reasons.length) row.append(recipeElement("p", recipeReasonText(item.reasons)));
+      if (!shared && !shown.has(group.id)) {
+        shown.add(group.id);
+        row.append(showRecipePurchases(group));
+      }
+      list.append(row);
+    }
+    return list;
+  }
+  for (const dish of view.dishes) {
+    if (shared) fragment.append(recipeElement("h5", recipeForms.get(dish.id).title));
+    fragment.append(recipeElement("p", `Порцій: ${dish.servings}`), recipePricePair(dish, perServing),
+      rows(dish.ingredients));
+  }
+  if (view.basket) fragment.append(recipeElement("h5", "Локальний кошик"), recipePricePair(view.basket),
+    rows(view.basket.items ?? []));
+  if (shared && view.groups.length) {
+    fragment.append(recipeElement("h5", "Спільні покупки й залишки"));
+    for (const group of view.groups) {
+      fragment.append(recipeElement("strong", group.product ?? group.query),
+        recipeElement("p", `Потрібно: ${recipeAmount(group.needed, group.unit)}`), showRecipePurchases(group));
+    }
+  }
+  if (view.stores.some(store => store.fee_cents)) {
+    const fees = recipeElement("ul");
+    for (const store of view.stores) {
+      if (store.fee_cents) fees.append(recipeElement("li", `${store.name} · видача: ${recipeCost(store.fee_cents)}`));
+    }
+    fragment.append(fees);
+  }
+  body.replaceChildren(fragment);
+}
+
+function createRecipeCalculation(mount, forms, buttonText) {
+  mount.classList.add("recipe-calculation");
+  const controls = recipeElement("div");
+  controls.className = "recipe-tools";
+  const notice = recipeElement("p");
+  notice.className = "recipe-calculation-status";
+  notice.setAttribute("role", "status");
+  const result = recipeElement("div");
+  result.className = "recipe-calculation-result";
+  result.hidden = true;
+  const resultControls = recipeElement("div");
+  resultControls.className = "recipe-tools";
+  const chains = recipeElement("select");
+  const perServing = recipeInput("checkbox", "recipe-per-serving");
+  const includeCart = recipeInput("checkbox", "recipe-include-cart");
+  const body = recipeElement("div");
+  const calculate = recipeButton(buttonText, () => void run(!failed || !version));
+  const pantry = recipeButton("Записати фактичний рух комори", () => {
+    const view = chain ? data.by_chain[chain] : data.combined;
+    void openRecipePantry(view.groups);
+  });
+  const cartLabel = recipeLabel("Врахувати локальний кошик", includeCart);
+  resultControls.append(recipeLabel("Мережа", chains), recipeLabel("За порцію (замість «Разом»)", perServing), pantry);
+  result.append(resultControls, body);
+  controls.append(cartLabel, calculate);
+  mount.append(controls, notice, result);
+
+  let version, request, data, timer, dirty, chain = "";
+  let failed = false;
+
+  function paint() {
+    renderRecipeCalculation(body, chain ? data.by_chain[chain] : data.combined, perServing.checked, forms());
+  }
+
+  function invalidate(message, discardVersion = true) {
+    clearTimeout(timer);
+    request?.abort();
+    request = undefined;
+    data = undefined;
+    if (discardVersion) version = undefined;
+    failed = Boolean(message);
+    dirty = false;
+    result.hidden = true;
+    notice.textContent = message;
+    calculate.textContent = failed ? "Оновити ціни" : buttonText;
+    calculate.disabled = false;
+    mount.removeAttribute("aria-busy");
+  }
+
+  function edited(delay = 0) {
+    if (failed) return;
+    if (request && !version) {
+      dirty = true;
+    } else if (version) {
+      request?.abort();
+      request = undefined;
+      clearTimeout(timer);
+      result.hidden = true;
+      if (delay) timer = setTimeout(() => void run(false, false), delay);
+      else void run(false, false);
+    }
+  }
+
+  function updateChoices() {
+    const options = [["", "Поєднання"], ...Object.keys(data.by_chain).map(key => [key, names[key] ?? key])];
+    if (!options.some(([key]) => key === chain)) chain = "";
+    chains.replaceChildren(...options.map(([key, label]) => new Option(label, key)));
+    chains.value = chain;
+  }
+
+  async function run(fresh = true, explicit = true) {
+    clearTimeout(timer);
+    const entries = forms();
+    if (!entries.length) return;
+    for (const form of entries) {
+      if (form.view?.valid(explicit) === false || !Number.isInteger(form.servings) ||
+          (form.baseServings !== undefined && !Number.isInteger(form.baseServings))) {
+        request?.abort();
+        request = undefined;
+        result.hidden = true;
+        notice.textContent = `Перевірте порції (1–24): ${form.title}.`;
+        mount.removeAttribute("aria-busy");
+        calculate.disabled = false;
+        return;
+      }
+    }
+    const recipes = entries.map(form => {
+      const payload = {id: form.id, servings: form.servings};
+      if (form.baseServings !== undefined) payload.base_servings = form.baseServings;
+      for (const [id, checked] of form.overrides) (payload[checked ? "have" : "need"] ??= []).push(id);
+      return payload;
+    });
+    if (fresh) version = undefined;
+    const payload = {recipes, include_cart: includeCart.checked, ...(version ? {version} : {})};
+    request?.abort();
+    const controller = new AbortController();
+    request = controller;
+    dirty = false;
+    failed = false;
+    calculate.disabled = true;
+    notice.textContent = "Розраховуємо…";
+    mount.setAttribute("aria-busy", "true");
+    result.hidden = true;
+    try {
+      const next = await recipeResponse("recipes/calculate", payload, controller.signal);
+      if (request !== controller || !mount.isConnected) return;
+      version = next.version;
+      if (dirty) {
+        void run(false, false);
+        return;
+      }
+      data = next;
+      updateChoices();
+      paint();
+      pantry.hidden = !entries.some(entry => entry.pantryEnabled);
+      result.hidden = false;
+      const view = chain ? next.by_chain[chain] : next.combined;
+      notice.textContent = `Пораховано ${view.covered} із ${view.ingredient_count}.`;
+      calculate.textContent = "Оновити ціни";
+    } catch (error) {
+      if (request !== controller) return;
+      const expired = error.status === 409;
+      invalidate(error.message, expired);
+      calculate.textContent = expired ? "Оновити ціни" : "Повторити розрахунок";
+    } finally {
+      if (request === controller) {
+        request = undefined;
+        calculate.disabled = false;
+        mount.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  chains.addEventListener("change", () => { chain = chains.value; paint(); });
+  perServing.addEventListener("change", paint);
+  includeCart.addEventListener("change", () => {
+    if (version || request || failed) invalidate("Склад калькуляції змінено. Оновіть ціни.");
+  });
+  return {run, edited, invalidate};
+}
+
+const sharedCalculation = createRecipeCalculation(document.getElementById("recipe-shared-result"),
+  () => [...selectedRecipes].map(id => recipeForms.get(id)), "Розрахувати разом");
+
+function showRecipeSelection(changed = false) {
+  const count = selectedRecipes.size;
+  recipeCombine.disabled = count < 2;
+  document.getElementById("recipe-selection-count").textContent = `Вибрано рецептів: ${count}`;
+  sharedRecipeSelection.textContent = [...selectedRecipes].map(id => {
+    const form = recipeForms.get(id);
+    return `${form.title} (${Number.isInteger(form.servings) ? form.servings : "?"} порц.)`;
+  }).join(" · ");
+  if (changed) sharedCalculation.invalidate(count >= 2 && !sharedRecipeSection.hidden
+    ? "Вибір рецептів змінено. Розрахуйте їх разом." : "");
+  if (count < 2) sharedRecipeSection.hidden = true;
+}
+
+recipeCombine.addEventListener("click", () => {
+  sharedRecipeSection.hidden = false;
+  sharedRecipeTitle.focus();
+  void sharedCalculation.run();
+});
+
+function recipeDefaults(settings) {
+  const effective = settings.effective;
+  return {
+    portions: effective.recipe_servings.value,
+    pantryEnabled: effective.recipe_pantry_enabled.value,
+    have: new Set(effective.recipe_pantry_enabled.value ? effective.recipe_have_by_default.value : []),
+  };
+}
+
+function getRecipeForm(recipe, defaults) {
+  const previous = recipeForms.get(recipe.id);
+  if (previous) {
+    previous.title = recipe.title;
+    previous.defaults = defaults.have;
+    previous.pantryEnabled = defaults.pantryEnabled;
+    if (recipe.servings != null) previous.baseServings = undefined;
+    const ids = new Set(recipe.ingredients.map(ingredient => ingredient.id));
+    for (const id of previous.overrides.keys()) if (!ids.has(id)) previous.overrides.delete(id);
+    return previous;
+  }
+  const form = {id: recipe.id, title: recipe.title, servings: defaults.portions,
+    defaults: defaults.have, pantryEnabled: defaults.pantryEnabled, overrides: new Map()};
+  recipeForms.set(recipe.id, form);
+  return form;
+}
+
+function recipePortions(form, original, edited) {
+  const fields = recipeElement("div");
+  fields.className = "recipe-tools";
+  const range = recipeInput("range", "recipe-servings-range", form.servings);
+  const number = recipeInput("number", "recipe-servings-number", form.servings);
+  const base = original == null ? recipeInput("number", "recipe-base-servings", form.baseServings) : null;
+  for (const input of [range, number, ...(base ? [base] : [])]) {
+    input.min = "1";
+    input.max = "24";
+    input.step = "1";
+  }
+  range.value = number.value = Number.isInteger(form.servings) ? form.servings : "";
+  number.required = true;
+  range.addEventListener("input", () => {
+    number.value = range.value;
+    form.servings = range.valueAsNumber;
+    edited(120);
+  });
+  number.addEventListener("input", () => {
+    form.servings = number.validity.valid ? number.valueAsNumber : NaN;
+    if (number.validity.valid) range.value = number.value;
+    edited(120);
+  });
+  fields.append(recipeLabel("Порції, повзунок", range), recipeLabel("Кількість порцій", number));
+  if (base) {
+    base.addEventListener("input", () => {
+      form.baseServings = base.validity.badInput ? NaN : base.value === "" ? undefined :
+        base.validity.valid ? base.valueAsNumber : NaN;
+      edited(120);
+    });
+    fields.append(recipeLabel("Вихід оригіналу, порцій", base));
+  }
+  return {fields, valid: explicit => [number, ...(base ? [base] : [])].every(input =>
+    explicit ? input.reportValidity() : input.validity.valid)};
+}
+
+function recipeHaveControl(ingredient, form, edited) {
+  const input = recipeInput("checkbox", "recipe-have");
+  input.checked = form.overrides.get(ingredient.id) ?? form.defaults.has(ingredient.product);
+  input.setAttribute("aria-label", `Вже є: ${ingredient.raw}`);
+  input.addEventListener("change", () => {
+    form.overrides.set(ingredient.id, input.checked);
+    edited();
+  });
+  return recipeLabel("Вже є", input);
+}
+
+function invalidateRecipeCalculations(message) {
+  for (const form of recipeForms.values()) form.view?.calculation.invalidate(message);
+  sharedCalculation.invalidate(!sharedRecipeSection.hidden ? message : "");
+}
+
+const recipePantry = document.getElementById("recipe-pantry");
+const recipePantryOpen = document.getElementById("recipe-pantry-open");
+const recipePantryTitle = document.getElementById("recipe-pantry-title");
+const recipePantryStatus = document.getElementById("recipe-pantry-status");
+const recipePantryStock = document.getElementById("recipe-pantry-stock");
+const recipePantryForm = document.getElementById("recipe-pantry-form");
+const recipePantryLines = document.getElementById("recipe-pantry-lines");
+const recipePantryAdd = document.getElementById("recipe-pantry-add");
+const recipePantryPreview = document.getElementById("recipe-pantry-preview");
+const recipePantryConfirm = document.getElementById("recipe-pantry-confirm");
+const recipePantryMovements = document.getElementById("recipe-pantry-movements");
+let pantrySnapshot, pantryRequest, pantryDraft;
+
+function pantryMoney(cents) {
+  return cents == null ? "вартість невідома" : recipeCost(cents);
+}
+
+function pantryConfirmationId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function clearPantryPreview() {
+  pantryDraft = undefined;
+  recipePantryMovements.replaceChildren();
+  recipePantryConfirm.hidden = true;
+  recipePantryConfirm.textContent = "Підтвердити рух";
+}
+
+function setPantryBusy(busy) {
+  recipePantry.setAttribute("aria-busy", String(busy));
+  recipePantryOpen.disabled = busy;
+  recipePantry.querySelector("#recipe-pantry-close").disabled = busy;
+  recipePantryAdd.disabled = busy || recipePantryLines.childElementCount >= 100;
+  recipePantryPreview.disabled = recipePantryConfirm.disabled = busy;
+  for (const fieldset of recipePantryLines.children) fieldset.disabled = busy;
+  for (const button of recipePantryStock.querySelectorAll("button")) button.disabled = busy;
+}
+
+const pantryRowReaders = new WeakMap();
+
+function newPantryRow({product = "", query = "", unit = "g"} = {}) {
+  if (recipePantryLines.childElementCount >= 100) return;
+  const row = recipeElement("fieldset");
+  row.append(recipeElement("legend", "Рух складника"));
+  const fields = recipeElement("div");
+  fields.className = "recipe-tools";
+  const productInput = recipeInput("text", "recipe-pantry-product", product);
+  const queryInput = recipeInput("text", "recipe-pantry-query", query);
+  const units = recipeElement("select");
+  units.className = "recipe-pantry-unit";
+  units.append(...Object.entries(recipeUnits).filter(([key]) => key !== "pack" && key !== "piece")
+    .map(([key, label]) => new Option(label, key)));
+  units.value = unit;
+  const acquired = recipeInput("text", "recipe-pantry-acquired", "0");
+  const used = recipeInput("text", "recipe-pantry-used", "0");
+  const cost = recipeInput("number", "recipe-pantry-cost");
+  const correction = recipeInput("checkbox", "recipe-pantry-correct");
+  const corrected = recipeInput("number", "recipe-pantry-corrected-cost");
+  for (const input of [productInput, queryInput]) {
+    input.required = true;
+    input.maxLength = 200;
+  }
+  for (const input of [acquired, used]) {
+    input.required = true;
+    input.pattern = "[0-9]{1,9}([./][0-9]{1,9})?";
+    input.title = "Приклад: 0, 12, 1.5 або 1/2";
+    input.maxLength = 19;
+  }
+  for (const input of [cost, corrected]) {
+    input.min = "0";
+    input.max = String(Number.MAX_SAFE_INTEGER);
+    input.step = "1";
+  }
+  const correctedLabel = recipeLabel("Нова вартість залишку, коп. (порожньо — невідомо)", corrected);
+  correctedLabel.hidden = true;
+  corrected.disabled = true;
+  correction.addEventListener("change", () => {
+    correctedLabel.hidden = corrected.disabled = !correction.checked;
+  });
+  const remove = recipeButton("Прибрати рядок", () => {
+    row.remove();
+    clearPantryPreview();
+    if (!recipePantryLines.childElementCount) newPantryRow();
+    setPantryBusy(false);
+    recipePantryAdd.focus();
+  });
+  fields.append(recipeLabel("Складник", productInput), recipeLabel("Товарний запит", queryInput),
+    recipeLabel("Міра", units), recipeLabel("Фактично придбано", acquired), recipeLabel("Фактично використано", used),
+    recipeLabel("Вартість надходження, коп. (порожньо — невідомо)", cost),
+    recipeLabel("Виправити загальну вартість залишку", correction), correctedLabel, remove);
+  row.append(fields);
+  recipePantryLines.append(row);
+  const line = () => ({
+    product: productInput.value.trim(), query: queryInput.value.trim(), unit: units.value,
+    acquired: acquired.value, used: used.value, acquired_cost_cents: cost.value === "" ? null : cost.valueAsNumber,
+    ...(correction.checked ? {corrected_cost_cents: corrected.value === "" ? null : corrected.valueAsNumber} : {}),
+  });
+  pantryRowReaders.set(row, line);
+  recipePantryAdd.disabled = recipePantryLines.childElementCount >= 100;
+  return productInput;
+}
+
+function showPantryStock(snapshot) {
+  pantrySnapshot = snapshot;
+  const list = recipeElement("ul");
+  for (const entry of snapshot.entries) {
+    const item = recipeElement("li");
+    const edit = recipeButton("Записати рух", () => {
+      if (pantryRequest) return;
+      clearPantryPreview();
+      removeEmptyPantryDraft();
+      newPantryRow(entry)?.focus();
+    });
+    edit.setAttribute("aria-label", `Записати рух: ${entry.product} (${entry.query}, ${recipeUnits[entry.unit]})`);
+    item.append(`${entry.product} (${entry.query}): ${recipeAmount(entry.quantity, entry.unit)} · ${pantryMoney(entry.cost_cents)} `, edit);
+    list.append(item);
+  }
+  recipePantryStock.replaceChildren(snapshot.entries.length ? list : recipeElement("p", "Комора порожня."));
+  recipePantryForm.hidden = false;
+  if (!recipePantryLines.childElementCount) newPantryRow();
+}
+
+function removeEmptyPantryDraft() {
+  if (recipePantryLines.childElementCount !== 1) return;
+  const row = recipePantryLines.firstElementChild;
+  const draft = pantryRowReaders.get(row)();
+  if (!draft.product && !draft.query && draft.acquired === "0" && draft.used === "0" &&
+      draft.acquired_cost_cents === null && !Object.hasOwn(draft, "corrected_cost_cents")) row.remove();
+}
+
+async function openRecipePantry(groups = []) {
+  if (pantryRequest) return;
+  recipePantry.hidden = false;
+  recipePantryOpen.setAttribute("aria-expanded", "true");
+  recipePantryTitle.focus();
+  clearPantryPreview();
+  setPantryBusy(true);
+  const controller = new AbortController();
+  pantryRequest = controller;
+  recipePantryStatus.textContent = "Читаємо залишки…";
+  try {
+    const snapshot = await recipeResponse("recipes/pantry", undefined, controller.signal);
+    if (pantryRequest !== controller) return;
+    showPantryStock(snapshot);
+    const existing = new Set(Array.from(recipePantryLines.children, row => {
+      const draft = pantryRowReaders.get(row)();
+      return JSON.stringify([draft.product, draft.query, draft.unit]);
+    }));
+    for (const {product, query, unit} of groups) {
+      if (!product || !query || !Object.hasOwn(recipeUnits, unit) || unit === "pack" || unit === "piece") continue;
+      const key = JSON.stringify([product, query, unit]);
+      if (existing.has(key)) continue;
+      removeEmptyPantryDraft();
+      newPantryRow({product, query, unit});
+      existing.add(key);
+    }
+    recipePantryStatus.textContent = "";
+  } catch (error) {
+    if (pantryRequest !== controller) return;
+    recipePantryStatus.textContent = error.message;
+    recipePantryForm.hidden = true;
+    recipePantryStock.replaceChildren();
+  } finally {
+    if (pantryRequest === controller) {
+      pantryRequest = undefined;
+      setPantryBusy(false);
+    }
+  }
+}
+
+function closeRecipePantry(restoreFocus = true) {
+  pantryRequest?.abort();
+  pantryRequest = undefined;
+  clearPantryPreview();
+  setPantryBusy(false);
+  recipePantry.hidden = true;
+  recipePantryOpen.setAttribute("aria-expanded", "false");
+  if (restoreFocus) recipePantryOpen.focus();
+}
+
+function showPantryMovements(result) {
+  const lines = recipeElement("ul");
+  for (const line of result.lines) {
+    lines.append(recipeElement("li", `${line.product} (${line.query}): ${line.before} + ${line.acquired} − ${
+      line.used} = ${recipeAmount(line.after, line.unit)} · залишок: ${pantryMoney(line.cost_cents)}`));
+  }
+  recipePantryMovements.replaceChildren(
+    recipeElement("p", "Було + придбано − використано = стало"), lines);
+}
+
+async function moveRecipePantry(action, draft) {
+  setPantryBusy(true);
+  const controller = new AbortController();
+  pantryRequest = controller;
+  try {
+    const result = await recipeResponse(`recipes/pantry/${action}`, draft, controller.signal);
+    if (pantryRequest !== controller) return;
+    showPantryMovements(result);
+    if (action === "preview") {
+      pantryDraft = draft;
+      recipePantryConfirm.hidden = false;
+      recipePantryStatus.textContent = "Перевірте рух і підтвердьте його окремо.";
+    } else {
+      pantryDraft = undefined;
+      recipePantryConfirm.hidden = true;
+      recipePantryLines.replaceChildren();
+      newPantryRow();
+      invalidateRecipeCalculations("Запаси комори змінилися. Оновіть ціни.");
+      recipePantryStatus.textContent = "Збережено.";
+      const current = await recipeResponse("recipes/pantry", undefined, controller.signal);
+      if (pantryRequest === controller) showPantryStock(current);
+    }
+  } catch (error) {
+    if (pantryRequest !== controller) return;
+    if (error.status === 409) {
+      clearPantryPreview();
+      if (error.data?.current) showPantryStock(error.data.current);
+      recipePantryStatus.textContent = `Комора змінилася. ${error.message} Перевірте залишки й перегляньте рух знову.`;
+      invalidateRecipeCalculations("Запаси комори змінилися. Оновіть ціни.");
+    } else if (action === "confirm" && pantryDraft) {
+      recipePantryStatus.textContent = `${error.message} Повторити можна лише те саме підтвердження.`;
+      recipePantryConfirm.textContent = "Повторити підтвердження";
+    } else if (action === "confirm") {
+      recipePantryForm.hidden = true;
+      recipePantryStatus.textContent = `Рух збережено, але залишки недоступні. ${error.message} Відкрийте комору знову.`;
+    } else {
+      recipePantryStatus.textContent = error.message;
+    }
+  } finally {
+    if (pantryRequest === controller) {
+      pantryRequest = undefined;
+      setPantryBusy(false);
+      if (!recipePantryConfirm.hidden) recipePantryConfirm.focus();
+    }
+  }
+}
+
+recipePantryOpen.addEventListener("click", () => void openRecipePantry());
+document.getElementById("recipe-pantry-close").addEventListener("click", () => closeRecipePantry());
+recipePantryAdd.addEventListener("click", () => {
+  clearPantryPreview();
+  newPantryRow()?.focus();
+});
+recipePantryForm.addEventListener("input", clearPantryPreview);
+recipePantryForm.addEventListener("change", clearPantryPreview);
+recipePantryForm.addEventListener("submit", event => {
+  event.preventDefault();
+  clearPantryPreview();
+  const lines = Array.from(recipePantryLines.children, row => pantryRowReaders.get(row)());
+  void moveRecipePantry("preview", {confirmation_id: pantryConfirmationId(), revision: pantrySnapshot.revision, lines});
+});
+recipePantryConfirm.addEventListener("click", () => {
+  if (pantryDraft) void moveRecipePantry("confirm", pantryDraft);
+});
 
 const recipeQuerySources = {
   automatic: "Автоматичний запит", row: "Виправлено тут",
@@ -419,6 +1063,12 @@ function recipeIngredient(ingredient, recipe, update, signal, draft) {
               compare.disabled = false;
             }
           });
+          if (offer.title.length <= input.maxLength) {
+            offerRow.append(recipeButton("Уточнити запит назвою товару", () => {
+              input.value = offer.title;
+              input.focus();
+            }));
+          }
           offerRow.append(compare, explanation);
           list.append(offerRow);
         }
@@ -443,10 +1093,43 @@ function recipeIngredient(ingredient, recipe, update, signal, draft) {
 async function openRecipeDetails(row, details, control) {
   control.disabled = true;
   try {
-    let recipe = await recipeResponse(`recipes/${row.id}`);
+    const [initial, settings] = await Promise.all([
+      recipeResponse(`recipes/${row.id}`), recipeResponse("recipes/settings"),
+    ]);
+    if (!details.isConnected) return;
+    let recipe = initial;
+    const form = getRecipeForm(recipe, recipeDefaults(settings));
     let requests = new AbortController();
+    const editor = recipeElement("div");
+    editor.className = "recipe-tools";
+    const choice = recipeInput("checkbox", "recipe-combine-choice");
+    choice.checked = selectedRecipes.has(recipe.id);
+    choice.addEventListener("change", () => {
+      if (choice.checked && selectedRecipes.size >= 16) {
+        choice.checked = false;
+        recipeStatus.textContent = "Можна об’єднати до 16 рецептів.";
+        return;
+      }
+      if (choice.checked) selectedRecipes.add(recipe.id);
+      else selectedRecipes.delete(recipe.id);
+      showRecipeSelection(true);
+    });
+    editor.append(recipeLabel("Вибрати для об’єднання", choice));
+    const prices = recipeElement("div");
+    const calculation = createRecipeCalculation(prices, () => [form], "Розрахувати");
+    const edited = delay => {
+      calculation.edited(delay);
+      if (selectedRecipes.has(form.id)) {
+        showRecipeSelection();
+        sharedCalculation.edited(delay);
+      }
+    };
+    let portions = recipePortions(form, recipe.servings, edited);
+    form.view = {valid: explicit => portions.valid(explicit), calculation};
     const close = () => {
       requests.abort();
+      calculation.invalidate("");
+      form.view = undefined;
       details.replaceChildren();
       control.hidden = false;
       control.focus();
@@ -469,6 +1152,7 @@ async function openRecipeDetails(row, details, control) {
         } catch (error) {
           if (error.data?.current) {
             requests.abort();
+            calculation.invalidate("");
             details.replaceChildren();
             await openRecipeDetails(row, details, control);
           } else {
@@ -493,6 +1177,9 @@ async function openRecipeDetails(row, details, control) {
         const input = prior?.querySelector("input");
         const keepDraft = !(saved && ingredient.id === openId) && input && input.value !== input.defaultValue;
         const item = recipeIngredient(ingredient, recipe, update, requests.signal, keepDraft ? input.value : undefined);
+        const have = recipeHaveControl(ingredient, form, edited);
+        have.className = "recipe-have-label";
+        item.querySelector("span").after(have);
         const editor = item.querySelector("details");
         editor.open = prior?.open || ingredient.id === openId;
         if (ingredient.id === openId && (!focused || focused === openId)) focus = editor.querySelector("summary");
@@ -505,14 +1192,22 @@ async function openRecipeDetails(row, details, control) {
       if (!details.isConnected) return;
       requests.abort();
       requests = new AbortController();
+      const original = recipe.servings;
       recipe = next;
+      getRecipeForm(recipe, {have: form.defaults, pantryEnabled: form.pantryEnabled});
+      if (recipe.servings !== original) {
+        const nextPortions = recipePortions(form, recipe.servings, edited);
+        portions.fields.replaceWith(nextPortions.fields);
+        portions = nextPortions;
+      }
       render(openId, saved);
+      invalidateRecipeCalculations("Товарний відповідник змінився. Оновіть ціни.");
       recipeStatus.textContent = message;
     }
     render();
-    details.replaceChildren(title, ingredients, remove, recipeButton("Закрити деталі", close));
+    details.replaceChildren(editor, portions.fields, prices, title, ingredients, remove, recipeButton("Закрити деталі", close));
     control.hidden = true;
-    remove.focus();
+    choice.focus();
   } catch (error) {
     recipeStatus.textContent = error.message;
   } finally {
@@ -631,6 +1326,10 @@ async function loadRecipes() {
   libraryRequest = request;
   savedRecipes = null;
   recipeRetry.hidden = true;
+  for (const form of recipeForms.values()) {
+    form.view?.calculation.invalidate("");
+    form.view = undefined;
+  }
   recipeList.replaceChildren();
   recipeStatus.textContent = "Завантаження…";
   try {
@@ -643,6 +1342,14 @@ async function loadRecipes() {
     if (!response.ok) throw new Error();
     const rows = await response.json();
     if (request !== libraryRequest || recipeLibrary.hidden) return;
+    const ids = new Set(rows.map(row => row.id));
+    let changed = false;
+    for (const id of recipeForms.keys()) {
+      if (ids.has(id)) continue;
+      recipeForms.delete(id);
+      changed = selectedRecipes.delete(id) || changed;
+    }
+    if (changed) showRecipeSelection(true);
     savedRecipes = rows.map(row => {
       const item = recipeCard(row);
       const details = recipeElement("div");
@@ -681,6 +1388,10 @@ function hideRecipeLibrary() {
   refreshRecipes = false;
   savedRecipes = null;
   recipeLibrary.hidden = true;
+  invalidateRecipeCalculations("");
+  for (const form of recipeForms.values()) form.view = undefined;
+  sharedRecipeSection.hidden = true;
+  closeRecipePantry(false);
   recipeList.replaceChildren();
 }
 

@@ -22,6 +22,7 @@ class RecipeNeed:
     query: str
     known_keys: tuple[str, ...] = ()
     excluded: frozenset[str] = frozenset()
+    fixed_store: tuple[str, str] | None = None  # known_keys тут задає точний SKU без пошуку.
 
 
 def public_price_until(offer: Offer) -> datetime:

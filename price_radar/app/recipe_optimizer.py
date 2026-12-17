@@ -31,6 +31,7 @@ class RecipeDemand:
     quantity: Quantity | None
     unit: str
     candidates: tuple[SKUKey, ...]
+    fixed: bool = False  # Один закріплений SKU в точній одиниці продажу.
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +73,7 @@ class RecipeBudget:
 class RecipePurchase:
     key: SKUKey
     quantity: Fraction  # Упаковки/штуки або кг (також для цілого плоду).
-    sale_unit: Literal["pack", "kg"]
+    sale_unit: Literal["piece", "pack", "kg"]
     covered: Fraction  # У мірі попиту, включно із залишком.
     price: Decimal
     cost_cents: int
@@ -229,6 +230,14 @@ def _normalize(
                    converted.approximate or reference_weight, reference_weight)
 
 
+def sale_coverage(product: str, unit: str, sale: RecipeSale, *,
+                  measure_overrides: MeasureOverrides | None = None,
+                  produce_weight_overrides: Mapping[str, Reference] | None = None) -> tuple[Fraction, bool] | None:
+    """Підтверджена міра використання однієї одиниці продажу, без округлення покупки."""
+    option = _normalize(RecipeDemand("", product, 1, unit, ()), sale, 0, measure_overrides, produce_weight_overrides)
+    return None if option is None else (option.coverage / option.step, option.approximate)
+
+
 @dataclass(slots=True)
 class _Group:
     demand: RecipeDemand
@@ -288,7 +297,7 @@ class _Search:
             budget.reserve(self._OPTION_BYTES + (_size(need) if need is not None else 0))
             scale = need.denominator if need else 1
             options = []
-            if need:
+            if need and not demand.fixed:
                 candidate_bytes = 128 * len(demand.candidates)
                 budget.reserve(candidate_bytes)
                 for key in sorted(set(demand.candidates)):
@@ -307,6 +316,17 @@ class _Search:
                 budget.bytes -= candidate_bytes
             self.groups.append(_Group(demand, scale, int(need * scale) if need is not None else None))
             self.discrete.extend((opt, int(opt.coverage * scale)) for opt in options)
+            if demand.fixed and need and demand.candidates:
+                key, = demand.candidates
+                if key[:2] not in stores or key not in sales:
+                    continue
+                sale = sales[key]
+                budget.reserve(self._OPTION_BYTES + _size(need))
+                option = _Option(sale, len(self.groups) - 1, key[:2], Fraction(1), Fraction(1),
+                                 Fraction(sale.price) * 100, False, False)
+                available = self._available(option)
+                if self._allows(option) and (available is None or available >= need):
+                    self._push(option, need, int(need * scale), scale)
 
     def _remember(self, stage: int) -> bool:
         # Не зливаємо різні суми магазину, витрати групи або спільний залишок.
@@ -458,11 +478,14 @@ class _Search:
         purchases: list[list[RecipePurchase]] = [[] for _ in self.groups]
         for row in self.path:
             opt = row.option
-            weighted = opt.sale.sale_kind == "weighted"
+            group = self.groups[opt.group]
+            sale_unit = ("kg" if opt.sale.sale_kind == "weighted" else
+                         "piece" if group.demand.fixed and opt.sale.sale_kind == "piece" else "pack")
             purchases[opt.group].append(RecipePurchase(
-                opt.sale.key, row.quantity, "kg" if weighted else "pack",
-                Fraction(row.covered, self.groups[opt.group].scale), opt.sale.price, row.cents,
-                int(row.quantity / opt.step) if opt.sale.whole_unit else None, opt.approximate, opt.reference_weight,
+                opt.sale.key, row.quantity, sale_unit,
+                Fraction(row.covered, group.scale), opt.sale.price, row.cents,
+                int(row.quantity / opt.step) if opt.sale.whole_unit and not group.demand.fixed else None,
+                opt.approximate, opt.reference_weight,
             ))
         groups = tuple(RecipeGroupCost(
             g.demand.key, g.demand.unit, None if g.need is None else Fraction(g.need, g.scale),
@@ -504,6 +527,7 @@ def optimize_recipes(
     store_penalty_cents: int = 0, measure_overrides: MeasureOverrides | None = None,
     produce_weight_overrides: Mapping[str, Reference] | None = None, budget: RecipeBudget = RecipeBudget(),
     monotonic: Callable[[], float] = monotonic_time, cancelled: Callable[[], bool] | None = None,
+    chain_demands: Mapping[str, Sequence[RecipeDemand]] | None = None,
 ) -> RecipeComparisons:
     """Порівняти мережі й поєднання за одним бюджетом; викликати поза циклом HTTP.
 
@@ -519,9 +543,9 @@ def optimize_recipes(
         limit.reserve(256 * (1 + len(demands) + len(sales) + len(stores)))
         candidates = {sale.key: sale for sale in sales}
 
-        def solve(scope: Mapping[StoreKey, RecipeStore]) -> RecipeOptimization:
+        def solve(rows: Sequence[RecipeDemand], scope: Mapping[StoreKey, RecipeStore]) -> RecipeOptimization:
             base = limit.bytes
-            search = _Search(demands, scope, candidates, limit, max_stores=max_stores,
+            search = _Search(rows, scope, candidates, limit, max_stores=max_stores,
                              penalty=store_penalty_cents, unit=pantry_enabled and criterion == "unit_with_pantry",
                              measure_overrides=measure_overrides, produce_weight_overrides=produce_weight_overrides)
             selection = search.run()
@@ -531,9 +555,10 @@ def optimize_recipes(
             return RecipeOptimization(selection)
 
         for chain in chain_names:
-            by_chain[chain] = solve({store.key: store for store in stores if store.key[0] == chain})
-        combined = (by_chain[chain_names[0]] if len(chain_names) == 1 else
-                    solve({store.key: store for store in stores}))
+            rows = demands if chain_demands is None else chain_demands[chain]
+            by_chain[chain] = solve(rows, {store.key: store for store in stores if store.key[0] == chain})
+        combined = (by_chain[chain_names[0]] if len(chain_names) == 1 and chain_demands is None else
+                    solve(demands, {store.key: store for store in stores}))
         return RecipeComparisons(combined, by_chain)
     except _Stopped as stopped:
         result = RecipeOptimization(None, stopped.reason)

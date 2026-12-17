@@ -1,9 +1,8 @@
 """Один збір для мереж і поєднання; версії для перерахунку та явних дій."""
 
 import asyncio
-import re
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 from threading import Event
@@ -12,21 +11,18 @@ from uuid import UUID, uuid4
 from .clock import Clock
 from .db import Database
 from .discovery import Discovery
+from .local_cart import CartNeed
 from .matching import Matching
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria
-from .recipe_costing import BasketNeed, DishPortions, cents, costing_payload, group_demands, optimizer_inputs
+from .recipe_costing import BasketNeed, DishPortions, cents, costing_payload, shared_inputs
 from .recipe_inputs import RecipeInputs, RecipeNeed
 from .recipe_library import RecipeLibraryError
-from .recipe_measures import UNIT_ALIASES
 from .recipe_optimizer import RecipeBudget, RecipeComparisons, RecipeSelection, optimize_recipes
 from .recipe_pantry import RecipePantry
 from .recipe_search import RecipeSearch
 from .recipe_settings import RecipePolicies, RecipePolicy
 
-_UNITS = frozenset(UNIT_ALIASES.values())
-_AMOUNT = re.compile(r"(?:\d{1,9}(?:/\d{1,9}|\.\d{1,9})?)", re.ASCII)
-_BASKET_ID = re.compile(r"[\w-]{1,64}")
 _LIMIT = 16
 _CAN_CONFIRM = {"shortage", "no_product", "unknown_home_cost"}
 
@@ -60,12 +56,6 @@ def _ids(value: object) -> frozenset[str]:
     return frozenset(map(_id, value))
 
 
-def _text(value: object) -> str:
-    if not isinstance(value, str) or len(value) > 200 or "\0" in value or not (value := value.strip()):
-        raise _invalid()
-    return value
-
-
 def _decimal(value: object) -> Decimal:
     if type(value) not in (int, float, Decimal):
         raise _invalid()
@@ -75,14 +65,13 @@ def _decimal(value: object) -> Decimal:
     return number
 
 
-def _parse(payload: dict, policy: RecipePolicy) -> tuple[tuple[DishPortions, ...], tuple[BasketNeed, ...], str | None]:
-    if payload.keys() - {"recipes", "basket", "criteria", "version"}:
+def _parse(payload: dict, policy: RecipePolicy) -> tuple[tuple[DishPortions, ...], bool, str | None]:
+    if payload.keys() - {"recipes", "include_cart", "criteria", "version"}:
         raise _invalid()
-    rows, extra = payload.get("recipes", []), payload.get("basket", [])
-    if (not isinstance(rows, list) or not isinstance(extra, list) or not (rows or extra)
-            or len(rows) > 16 or len(extra) > 100):
+    rows, include_cart = payload.get("recipes", []), payload.get("include_cart", False)
+    if not isinstance(rows, list) or type(include_cart) is not bool or not (rows or include_cart) or len(rows) > 16:
         raise _invalid()
-    portions, basket = [], []
+    portions = []
     for row in rows:
         if not isinstance(row, dict) or row.keys() - {"id", "servings", "base_servings", "have", "need"}:
             raise _invalid()
@@ -91,23 +80,9 @@ def _parse(payload: dict, policy: RecipePolicy) -> tuple[tuple[DishPortions, ...
             raise _invalid()
         portions.append(DishPortions(_id(row.get("id")), _servings(row.get("servings", policy.servings)),
                                     _servings(row["base_servings"]) if "base_servings" in row else None, have, need))
-    for row in extra:
-        if not isinstance(row, dict) or row.keys() != {"id", "product", "query", "quantity", "unit"}:
-            raise _invalid()
-        row_id, amount, unit = map(_text, (row["id"], row["quantity"], row["unit"]))
-        if not _BASKET_ID.fullmatch(row_id) or not _AMOUNT.fullmatch(amount) or unit not in _UNITS:
-            raise _invalid()
-        try:
-            quantity = Fraction(amount)
-        except (ValueError, ZeroDivisionError):
-            raise _invalid() from None
-        if quantity <= 0:
-            raise _invalid()
-        # Відокремлюємо стабільний простір ключів кошика від UUID складників.
-        basket.append(BasketNeed(f"basket:{row_id}", _text(row["product"]), _text(row["query"]), quantity, unit))
-    if len({p.id for p in portions}) != len(portions) or len({b.id for b in basket}) != len(basket):
+    if len({p.id for p in portions}) != len(portions):
         raise _invalid()
-    return tuple(portions), tuple(basket), _id(payload["version"]) if "version" in payload else None
+    return tuple(portions), include_cart, _id(payload["version"]) if "version" in payload else None
 
 
 def _criteria(raw: object, discovery: Discovery, settings: dict, values: dict,
@@ -142,6 +117,7 @@ class _Context:
     chains: tuple[str, ...]
     recipe_revision: tuple
     pantry_revision: int | None
+    cart_revision: int | None
     queries: tuple[str, ...]
 
 
@@ -169,17 +145,21 @@ class RecipeCalculator:
         self._versions: OrderedDict[str, RecipeCalculation] = OrderedDict()
         self._optimizer_slot = asyncio.Lock()
 
+    async def _cart_current(self, context: _Context) -> bool:
+        return context.cart_revision is None or await self._database.local_cart_revision() == context.cart_revision
+
     async def _current(self, snapshot: RecipeInputs, context: _Context) -> bool:
         rows = await self._search.library.get_many(tuple(row[0] for row in context.recipe_revision))
         return (context.policy is self._policies.current and _recipe_revision(rows) == context.recipe_revision
                 and await self._database.recipe_input_revision((), (), ()) == context.settings_revision
                 and (context.pantry_revision is None or await self._pantry.revision() == context.pantry_revision)
                 and await snapshot.matches_source(self._database, self._clock, revision=context)
+                and await self._cart_current(context)
                 and context.policy is self._policies.current)
 
     async def calculate(self, data: dict, generation: int) -> RecipeCalculation:
         policy = self._policies.current
-        portions, basket, version = _parse(data, policy)
+        portions, include_cart, version = _parse(data, policy)
         settings_revision = await self._database.recipe_input_revision((), (), ())
         settings, settings_policy = await self._database.settings_state()
         criteria, chains = _criteria(data.get("criteria", {}), self._discovery, settings, settings_policy["values"], policy)
@@ -189,11 +169,20 @@ class RecipeCalculator:
             if not (portion.have | portion.need) <= valid or (portion.base_servings is not None and recipe["servings"]):
                 raise _invalid()
         pantry = await self._pantry.snapshot() if policy.pantry_enabled else None
+        cart = await self._database.local_cart_snapshot() if include_cart else None
+        basket, fixed = [], []
+        if cart is not None:
+            for line in cart.lines:
+                if isinstance(line, CartNeed):
+                    query = line.query.title
+                    basket.append(BasketNeed(f"basket:{line.id}", query, query, Fraction(line.quantity), line.unit))
+                else:
+                    fixed.append(line)
         # Запити не залежать від порцій, вибору «вже є» чи того, чи відома міра.
         queries = tuple(sorted({q for recipe in recipes for row in recipe["ingredients"]
                                 if (q := row["correspondence"]["query"])} | {row.query for row in basket}))
         context = _Context(generation, policy, settings_revision, criteria, chains, _recipe_revision(recipes),
-                           pantry.revision if pantry else None, queries)
+                           pantry.revision if pantry else None, cart.cart_revision if cart is not None else None, queries)
         if version is not None:
             previous = self._versions.get(version)
             if (previous is None or previous._context != context or previous._context.policy is not policy
@@ -201,38 +190,39 @@ class RecipeCalculator:
                 raise _expired()
             source = previous.snapshot
         else:
+            needs = [RecipeNeed(query, query) for query in queries]
+            needs.extend(RecipeNeed(f"basket:{line.id}", line.title, (line.product_key,),
+                                    fixed_store=(line.chain, line.store_id)) for line in fixed)
             source = await prepare_plan_inputs((), criteria, database=self._database, discovery=self._discovery,
-                                               matching=self._matching, clock=self._clock,
-                                               recipes=tuple(RecipeNeed(query, query) for query in queries),
+                                               matching=self._matching, clock=self._clock, recipes=tuple(needs),
                                                recipe_chains=chains, recipe_revision=context)
-        groups = group_demands(recipes, portions, basket, policy, pantry.entries if pantry else ())
-        # Кандидати збиралися один раз за запитом; групи різних мір не ділять попит, але ділять запас SKU.
-        by_query = {}
-        for group in groups:
-            if group.query is not None:
-                by_query.setdefault(group.query, []).append(group.key)
-        snapshot = replace(source, rows=tuple(replace(row, need_key=key) for row in source.rows
-                                                for key in by_query.get(row.need_key, ())))
-        demands, sales, stores = optimizer_inputs(groups, snapshot)
         cancelled = Event()
+
+        def solve():
+            groups, chain_groups, snapshot, opt_inputs, chain_demands = shared_inputs(
+                recipes, portions, basket, fixed, policy, pantry.entries if pantry else (), source, criteria.max_stores)
+            comparisons = optimize_recipes(
+                *opt_inputs, chain_demands=chain_demands, budget=self._budget, cancelled=cancelled.is_set,
+                criterion=policy.criterion, pantry_enabled=policy.pantry_enabled,
+                max_stores=criteria.max_stores, store_penalty_cents=cents(criteria.store_penalty_uah * 100),
+                measure_overrides=policy.measure_overrides, produce_weight_overrides=policy.produce_weight_overrides,
+            )
+            return groups, chain_groups, snapshot, comparisons
+
         async with self._optimizer_slot:
             try:
-                comparisons = await asyncio.to_thread(
-                    optimize_recipes, demands, sales, stores, budget=self._budget, cancelled=cancelled.is_set,
-                    criterion=policy.criterion, pantry_enabled=policy.pantry_enabled,
-                    max_stores=criteria.max_stores, store_penalty_cents=cents(criteria.store_penalty_uah * 100),
-                    measure_overrides=policy.measure_overrides, produce_weight_overrides=policy.produce_weight_overrides,
-                )
+                groups, chain_groups, snapshot, comparisons = await asyncio.to_thread(solve)
             finally:
                 cancelled.set()
         current = await self._current(source, context)
-        self._search.require_enabled(generation)
-        # Неповний збір можна показати, але не знімок, замінений під час обчислень.
-        if not current and (source.coherent or version is not None):
+        # Неповний збір можна показати, але не якщо кошик змінився під час обчислень.
+        if not current and (source.coherent or version is not None or not await self._cart_current(context)):
             raise _expired()
+        self._search.require_enabled(generation)
 
         def view(result, chain):
-            item = costing_payload(groups, portions, snapshot, result, chain=chain, round_packages=policy.round_packages)
+            item = costing_payload(chain_groups.get(chain, groups), portions, snapshot, result,
+                                   chain=chain, round_packages=policy.round_packages)
             fresh = current and (source.status == "complete" or chain is not None)
             if not fresh:
                 reason = "collection_error" if source.status == "error" else "collection_incomplete"
@@ -245,7 +235,8 @@ class RecipeCalculator:
 
         new_version = str(uuid4())
         combined = view(comparisons.combined, None)
-        payload = {"version": new_version, "observed_at": source.now.isoformat(), "valid_until": source.expires_at.isoformat(),
+        payload = {"version": new_version, "cart_revision": context.cart_revision,
+                   "observed_at": source.now.isoformat(), "valid_until": source.expires_at.isoformat(),
                    "status": source.status, "criterion": policy.criterion if policy.pantry_enabled else "checkout",
                    "optimal": combined["optimal"], "combined": combined,
                    "by_chain": {chain: view(result, chain) for chain, result in comparisons.by_chain.items()}}
