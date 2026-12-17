@@ -1,5 +1,7 @@
 """Строгі докази публічної ціни та переходи порівняльної епохи."""
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
