@@ -330,10 +330,12 @@ class HttpClient:
     async def request(
         self, method: str, url: str, *, params=None, headers=None, data=None,
         cookies: aiohttp.CookieJar | None = None, browser_fallback: bool = True, read_body: ResponseReader | None = None,
+        single_attempt: bool = False, before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> HttpResponse:
         target = URL(url).extend_query(params) if params is not None else URL(url)
         return await self._request(method, target, self._transport, headers=headers, data=data, cookies=cookies,
-                                   browser_fallback=browser_fallback, read_body=read_body)
+                                   browser_fallback=browser_fallback, read_body=read_body,
+                                   single_attempt=single_attempt, before_send=before_send)
 
     async def request_public_image(self, source: str, *, read_body: ResponseReader) -> HttpResponse:
         # CDN уже звірено з переліком провайдерів; DNS перевіряється при підключенні.
@@ -398,6 +400,7 @@ class HttpClient:
         read_body: ResponseReader | None = None, recipe: bool = False, single_attempt: bool = False,
         interval_from_response: Callable[[HttpResponse], float] | None = None,
         before_start: Callable[[], None] | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> HttpResponse:
         host = target.host
         if host is None:
@@ -424,6 +427,8 @@ class HttpClient:
                     await charge()
                 if before_start is not None:
                     before_start()
+                if before_send is not None:
+                    await before_send()
                 state.last_start = self._clock.now()
                 transport = self._browser if browser else plain_transport
                 request_headers = headers

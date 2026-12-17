@@ -468,6 +468,227 @@ function renderRecipeCalculation(body, view, perServing, forms) {
   body.replaceChildren(fragment);
 }
 
+let recipeCartBusy = false;
+let uncertainRecipePlan;
+
+function recipePlanList(rows) {
+  const list = recipeElement("ul");
+  for (const row of rows) list.append(recipeElement("li", row));
+  return list;
+}
+
+function recipePlanShortages(view) {
+  return view.groups.filter(group => group.shortage && group.shortage !== "0").map(group =>
+    `${group.product ?? group.query}: ${recipeAmount(group.shortage, group.unit)}`);
+}
+
+function recipePlanChanges(before, after) {
+  function lines(view) {
+    return new Set([
+      `Чек: ${recipeCost(view.checkout_cents, view.checkout_complete)}`,
+      ...view.groups.flatMap(group => group.purchases.map(item =>
+        `${item.store_name} · ${item.title} (SKU: ${item.product_key}) — ` +
+        `${recipeAmount(item.quantity, item.sale_unit)} × ${recipeCost(item.price_cents)}`)),
+      ...recipePlanShortages(view).map(line => `Не вистачає: ${line}`),
+    ]);
+  }
+  const oldLines = lines(before);
+  const newLines = lines(after);
+  const changes = [...oldLines].filter(line => !newLines.has(line)).map(line => `Було: ${line}`);
+  for (const line of newLines) if (!oldLines.has(line)) changes.push(`Стало: ${line}`);
+  return changes;
+}
+
+function createRecipePlan(view, version, chain, onStale) {
+  const section = recipeElement("section");
+  section.className = "recipe-plan";
+  const actions = recipeElement("div");
+  actions.className = "recipe-tools";
+  const status = recipeElement("p");
+  status.setAttribute("role", "status");
+  const shortages = recipePlanShortages(view);
+  const shortage = recipeInput("checkbox", "recipe-plan-shortage");
+  const save = recipeButton("Підтвердити й зберегти план", () => void savePlan());
+  save.disabled = shortages.length > 0;
+  if (shortages.length) {
+    section.append(recipeElement("p", "Не вистачає (не буде додано до покупок):"), recipePlanList(shortages));
+    actions.append(recipeLabel("Погоджуюсь зберегти план лише з доступними товарами", shortage));
+    shortage.addEventListener("change", () => { save.disabled = !shortage.checked; });
+  }
+  actions.append(save);
+  section.append(recipeElement("h5", "План самовивозу"),
+    recipeElement("p", "Збереження плану не змінює локальний кошик або кошик акаунта."), actions, status);
+
+  let plan;
+  let cartGroup;
+  let connected;
+  let saving = false;
+
+  async function savePlan() {
+    if (saving || plan || save.disabled) return;
+    saving = true;
+    save.disabled = shortage.disabled = true;
+    status.textContent = "Зберігаємо план…";
+    try {
+      plan = await recipeResponse("recipes/plan", {
+        version, ...(chain ? {chain} : {}), ...(shortages.length ? {allow_partial: true} : {}),
+      });
+    } catch (error) {
+      if (error.data?.error === "recipe_changed") onStale(error);
+      else status.textContent = error.message;
+    } finally {
+      saving = false;
+      shortage.disabled = false;
+      save.disabled = shortages.length > 0 && !shortage.checked;
+    }
+    if (!plan) return;
+
+    actions.replaceChildren();
+    status.textContent = "План самовивозу збережено.";
+    const stores = plan.stores.filter(({items}) => items.length);
+    const silpo = stores.filter(({store}) => store.chain === "silpo");
+    const receipt = recipeElement("div");
+    const identifier = recipeElement("p", "Ідентифікатор плану: ");
+    identifier.append(recipeElement("code", plan.plan_id));
+    receipt.append(identifier);
+    for (const {store, items} of stores) {
+      receipt.append(recipeElement("strong", `${store.chain_name ?? names[store.chain] ?? store.chain} · ${store.name}`),
+        recipePlanList(items.map(item => `${item.title} — ${recipeAmount(item.quantity, item.sale_unit)}`)));
+    }
+    if (shortages.length) receipt.append(recipeElement("p", "Дефіцит залишився поза покупками:"),
+      recipePlanList(shortages));
+    section.insertBefore(receipt, actions);
+    if (!silpo.length) {
+      actions.append(recipeElement("p", "У плані немає товарів Сільпо. Для цих магазинів підготовка кошика акаунта недоступна."));
+    } else if (silpo.length > 1) {
+      actions.append(recipeElement("p", "У плані кілька магазинів Сільпо. Створіть окремий план з одним магазином Сільпо."));
+    } else {
+      cartGroup = silpo[0];
+      connected = cartGroup.store.account === "connected";
+      const otherStores = stores.filter(({store}) => store.chain !== "silpo");
+      if (otherStores.length) section.insertBefore(recipeElement("p", "Поза кошиком Сільпо залишаться: " +
+        otherStores.map(({store}) => `${store.chain_name ?? names[store.chain] ?? store.chain} · ${store.name}`).join(", ") + "."), actions);
+      showPrepare();
+    }
+  }
+
+  function showPrepare() {
+    actions.replaceChildren();
+    if (uncertainRecipePlan) {
+      actions.append(recipeLink("Відкрити сайт Сільпо й перевірити кошик", "https://silpo.ua/"));
+      if (uncertainRecipePlan !== plan.plan_id) {
+        actions.append(recipeElement("p", "Попередній результат невідомий. Звірте вміст кошика перед новою дією."),
+          recipeButton("Я перевірив кошик Сільпо", () => {
+            uncertainRecipePlan = undefined;
+            showPrepare();
+          }));
+      }
+    } else if (!connected) {
+      actions.append(recipeElement("p", "Для підготовки підключіть акаунт Сільпо."),
+        recipeButton("Підключити акаунт", event => navigate("accounts", {trigger: event.currentTarget})),
+        recipeButton("Перевірити підключення", async event => {
+          const control = event.currentTarget;
+          control.disabled = true;
+          try {
+            const accounts = await recipeResponse("api/accounts");
+            connected = accounts.some(row => row.chain === "silpo" && row.state === "connected");
+            status.textContent = connected ? "План збережено. Акаунт Сільпо підключено." :
+              "План збережено. Акаунт Сільпо не підключено.";
+            showPrepare();
+          } catch {
+            status.textContent = "Не вдалося перевірити підключення акаунта Сільпо.";
+            control.disabled = false;
+          }
+        }));
+    } else {
+      actions.append(recipeElement("p", `До кошика акаунта підуть лише товари магазину Сільпо: ${cartGroup.store.name}.`),
+        recipeButton("Підтвердити підготовку кошика Сільпо", () => void prepare()));
+    }
+  }
+
+  async function prepare(mode) {
+    if (recipeCartBusy) {
+      status.textContent = "Дочекайтеся завершення підготовки кошика Сільпо.";
+      return;
+    }
+    if (uncertainRecipePlan) {
+      status.textContent = "Спершу перевірте кошик Сільпо. Не повторюйте невизначену дію.";
+      showPrepare();
+      return;
+    }
+    recipeCartBusy = true;
+    actions.replaceChildren();
+    status.textContent = "Готуємо кошик Сільпо…";
+    try {
+      const cart = await recipeResponse("recipes/cart/prepare", {
+        plan_id: plan.plan_id, ...(mode ? {mode} : {}),
+      });
+      if (!Array.isArray(cart?.added) || !Array.isArray(cart.unavailable)) throw new Error();
+      status.textContent = "Підготовку кошика Сільпо завершено.";
+      if (cart.added.length) actions.append(recipeElement("p", "Додано до кошика:"), cartItems(cart.added));
+      else actions.append(recipeElement("p", "Нічого не додано до кошика."));
+      if (cart.unavailable.length) {
+        const products = new Map(cartGroup.items.map(item => [item.product_key.slice("silpo:".length), item.title]));
+        actions.append(recipeElement("p", "Недоступні позиції:"), recipePlanList(cart.unavailable.map(item =>
+          `${products.get(item.product_id) ?? item.product_id} — ${item.reason}`)));
+      }
+      if (cart.total != null) actions.append(recipeElement("p", `Сума кошика: ${recipeMoney.format(cart.total)} грн`));
+      if (cart.checkout_url) actions.append(recipeLink("Переглянути кошик на сайті Сільпо", cart.checkout_url));
+    } catch (error) {
+      switch (error.data?.error) {
+        case "cart_not_empty":
+          status.textContent = "Кошик Сільпо не порожній. Виберіть дію; поки що кошик не змінено.";
+          actions.append(cartItems(error.data.items),
+            recipeButton("Додати", () => void prepare("merge")),
+            recipeButton("Замінити", () => void prepare("replace")),
+            recipeButton("Скасувати", () => {
+              actions.replaceChildren();
+              status.textContent = "Підготовку скасовано. Кошик Сільпо не змінено.";
+            }));
+          break;
+        case "recipe_changed":
+        case "plan_stale":
+        case "plan_not_found":
+        case "account_changed":
+        case "cart_confirmation_required":
+          onStale(error);
+          break;
+        case "account_not_connected":
+          connected = false;
+          status.textContent = "План збережено. Підготовку зупинено: акаунт Сільпо не підключено.";
+          showPrepare();
+          break;
+        case "multiple_pickup_stores":
+          status.textContent = "Створіть окремий план з одним магазином Сільпо.";
+          break;
+        case "no_chain_items":
+          status.textContent = "У плані немає товарів Сільпо.";
+          break;
+        case "no_pickup_slots":
+          status.textContent = "У магазині Сільпо немає доступного часу самовивозу.";
+          break;
+        case "unsupported":
+          status.textContent = "Підготовка кошика Сільпо недоступна.";
+          break;
+        default:
+          uncertainRecipePlan = plan.plan_id;
+          status.textContent = "Результат підготовки невідомий. Перевірте кошик Сільпо й не повторюйте цю дію.";
+          showPrepare();
+      }
+    } finally {
+      recipeCartBusy = false;
+    }
+  }
+
+  function cartItems(items) {
+    return recipePlanList(items.map(item => `${item.title} — ${item.quantity}`));
+  }
+
+  return section;
+}
+
+const cartChangedMessage = "Кошик змінився. Оновіть ціни, щоб враховувати нову чернетку.";
+
 function createRecipeCalculation(mount, forms, buttonText) {
   mount.classList.add("recipe-calculation");
   const controls = recipeElement("div");
@@ -484,22 +705,47 @@ function createRecipeCalculation(mount, forms, buttonText) {
   const perServing = recipeInput("checkbox", "recipe-per-serving");
   const includeCart = recipeInput("checkbox", "recipe-include-cart");
   const body = recipeElement("div");
+  const planControls = recipeElement("div");
   const calculate = recipeButton(buttonText, () => void run(!failed || !version));
   const pantry = recipeButton("Записати фактичний рух комори", () => {
-    const view = chain ? data.by_chain[chain] : data.combined;
-    void openRecipePantry(view.groups);
+    void openRecipePantry(currentView().groups);
   });
   const cartLabel = recipeLabel("Врахувати локальний кошик", includeCart);
   resultControls.append(recipeLabel("Мережа", chains), recipeLabel("За порцію (замість «Разом»)", perServing), pantry);
-  result.append(resultControls, body);
+  result.append(resultControls, body, planControls);
   controls.append(cartLabel, calculate);
   mount.append(controls, notice, result);
 
   let version, request, data, timer, dirty, chain = "";
   let failed = false;
+  let stalePlanView;
+
+  function currentView() {
+    return chain ? data.by_chain[chain] : data.combined;
+  }
 
   function paint() {
-    renderRecipeCalculation(body, chain ? data.by_chain[chain] : data.combined, perServing.checked, forms());
+    renderRecipeCalculation(body, currentView(), perServing.checked, forms());
+  }
+
+  function paintPlan() {
+    const view = currentView();
+    planControls.replaceChildren();
+    if (stalePlanView?.chain === chain) {
+      const changes = recipePlanChanges(stalePlanView.view, view);
+      planControls.append(recipeElement("p", changes.length ?
+        "Зміни після оновлення цін:" : "Позиції й суми після оновлення цін не змінилися."));
+      if (changes.length) planControls.append(recipePlanList(changes));
+    }
+    if (!view.can_confirm || view.stale || view.limit) return;
+    const controls = createRecipePlan(view, version, chain, error => {
+      if (!planControls.contains(controls)) return;
+      const previous = {chain, view};
+      const message = error.data?.message?.replace(/\.$/, "") ?? "План більше не чинний";
+      invalidate(`${message}. Оновіть ціни та підтвердьте новий план.`);
+      stalePlanView = previous;
+    });
+    planControls.append(controls);
   }
 
   function invalidate(message, discardVersion = true) {
@@ -507,14 +753,22 @@ function createRecipeCalculation(mount, forms, buttonText) {
     request?.abort();
     request = undefined;
     data = undefined;
+    const restoreFocus = result.contains(document.activeElement);
+    stalePlanView = undefined;
+    planControls.replaceChildren();
     if (discardVersion) version = undefined;
     failed = Boolean(message);
     dirty = false;
     result.hidden = true;
     notice.textContent = message;
     calculate.textContent = failed ? "Оновити ціни" : buttonText;
-    calculate.disabled = false;
+    calculate.disabled = !includeCart.checked && !forms().length;
     mount.removeAttribute("aria-busy");
+    if (restoreFocus) calculate.focus();
+  }
+
+  function cartChanged(revision) {
+    if (data?.cart_revision != null && data.cart_revision < revision) invalidate(cartChangedMessage);
   }
 
   function edited(delay = 0) {
@@ -526,6 +780,8 @@ function createRecipeCalculation(mount, forms, buttonText) {
       request = undefined;
       clearTimeout(timer);
       result.hidden = true;
+      stalePlanView = undefined;
+      planControls.replaceChildren();
       if (delay) timer = setTimeout(() => void run(false, false), delay);
       else void run(false, false);
     }
@@ -540,8 +796,9 @@ function createRecipeCalculation(mount, forms, buttonText) {
 
   async function run(fresh = true, explicit = true) {
     clearTimeout(timer);
+    planControls.replaceChildren();
     const entries = forms();
-    if (!entries.length) return;
+    if (!entries.length && !includeCart.checked) return;
     for (const form of entries) {
       if (form.view?.valid(explicit) === false || !Number.isInteger(form.servings) ||
           (form.baseServings !== undefined && !Number.isInteger(form.baseServings))) {
@@ -560,7 +817,10 @@ function createRecipeCalculation(mount, forms, buttonText) {
       for (const [id, checked] of form.overrides) (payload[checked ? "have" : "need"] ??= []).push(id);
       return payload;
     });
-    if (fresh) version = undefined;
+    if (fresh) {
+      version = undefined;
+      data = undefined;
+    }
     const payload = {recipes, include_cart: includeCart.checked, ...(version ? {version} : {})};
     request?.abort();
     const controller = new AbortController();
@@ -574,6 +834,10 @@ function createRecipeCalculation(mount, forms, buttonText) {
     try {
       const next = await recipeResponse("recipes/calculate", payload, controller.signal);
       if (request !== controller || !mount.isConnected) return;
+      if (next.cart_revision != null && next.cart_revision < cart.revision) {
+        invalidate(cartChangedMessage);
+        return;
+      }
       version = next.version;
       if (dirty) {
         void run(false, false);
@@ -582,15 +846,18 @@ function createRecipeCalculation(mount, forms, buttonText) {
       data = next;
       updateChoices();
       paint();
+      paintPlan();
       pantry.hidden = !entries.some(entry => entry.pantryEnabled);
       result.hidden = false;
-      const view = chain ? next.by_chain[chain] : next.combined;
+      const view = currentView();
       notice.textContent = `Пораховано ${view.covered} із ${view.ingredient_count}.`;
       calculate.textContent = "Оновити ціни";
     } catch (error) {
       if (request !== controller) return;
       const expired = error.status === 409;
+      const previous = stalePlanView;
       invalidate(error.message, expired);
+      stalePlanView = previous;
       calculate.textContent = expired ? "Оновити ціни" : "Повторити розрахунок";
     } finally {
       if (request === controller) {
@@ -601,12 +868,17 @@ function createRecipeCalculation(mount, forms, buttonText) {
     }
   }
 
-  chains.addEventListener("change", () => { chain = chains.value; paint(); });
+  chains.addEventListener("change", () => { chain = chains.value; paint(); paintPlan(); });
   perServing.addEventListener("change", paint);
   includeCart.addEventListener("change", () => {
-    if (version || request || failed) invalidate("Склад калькуляції змінено. Оновіть ціни.");
+    invalidate(version || request || failed ? "Склад калькуляції змінено. Оновіть ціни." : "");
   });
-  return {run, edited, invalidate};
+  invalidate("");
+  return {
+    run, edited, invalidate, cartChanged,
+    includesCart: () => includeCart.checked,
+    runWithCart: () => { includeCart.checked = true; return run(); },
+  };
 }
 
 const sharedCalculation = createRecipeCalculation(document.getElementById("recipe-shared-result"),
@@ -620,9 +892,10 @@ function showRecipeSelection(changed = false) {
     const form = recipeForms.get(id);
     return `${form.title} (${Number.isInteger(form.servings) ? form.servings : "?"} порц.)`;
   }).join(" · ");
-  if (changed) sharedCalculation.invalidate(count >= 2 && !sharedRecipeSection.hidden
-    ? "Вибір рецептів змінено. Розрахуйте їх разом." : "");
-  if (count < 2) sharedRecipeSection.hidden = true;
+  const canShow = count >= 2 || sharedCalculation.includesCart();
+  if (changed) sharedCalculation.invalidate(canShow && !sharedRecipeSection.hidden
+    ? "Вибір рецептів змінено. Оновіть ціни." : "");
+  if (!canShow) sharedRecipeSection.hidden = true;
 }
 
 recipeCombine.addEventListener("click", () => {
@@ -1484,12 +1757,17 @@ function selectedRecipeSources() {
   return [...recipeSources.querySelectorAll("input:checked")].map(input => input.value);
 }
 
-async function loadRecipeSources() {
-  if (sourcesRequest) return;
-  const request = new AbortController();
+function loadRecipeSources() {
+  if (sourcesRequest) return sourcesRequest.promise;
+  const request = {controller: new AbortController()};
   sourcesRequest = request;
+  request.promise = fetchRecipeSources(request);
+  return request.promise;
+}
+
+async function fetchRecipeSources(request) {
   try {
-    const response = await fetch("recipes/sources", {cache: "no-store", signal: request.signal});
+    const response = await fetch("recipes/sources", {cache: "no-store", signal: request.controller.signal});
     if (!response.ok) throw new Error();
     const {enabled, sources} = await response.json();
     if (request !== sourcesRequest) return;
@@ -1528,6 +1806,7 @@ async function loadRecipeSources() {
     recipeSearch.hidden = recipePaste.hidden = active.length === 0;
     recipeSettingsAction.hidden = !recipeSearch.hidden;
     recipeAvailability.textContent = active.length ? "" : sources.length ? "Увімкніть сайт" : "Додайте сайт";
+    return true;
   } catch {
     if (request === sourcesRequest) recipeAvailability.textContent = "Не вдалося прочитати налаштування сайтів.";
   } finally {
@@ -1835,7 +2114,7 @@ function readRecipeSetting(key, control) {
 }
 
 function refreshRecipePane() {
-  sourcesRequest?.abort();
+  sourcesRequest?.controller.abort();
   sourcesRequest = null;
   hideRecipeLibrary();
   clearSearch();
@@ -1990,7 +2269,14 @@ function setProductsEnabled(enabled) {
   if (!enabled && productRoutes.has(currentEntry.route)) navigate("recipes", { replace: true });
   else if (enabled && changed) void cart.load();
 }
-const cart = createCartView({ disable: () => setProductsEnabled(false) });
+const cartCalculate = document.getElementById("cart-calculate");
+const cart = createCartView({
+  disable: () => setProductsEnabled(false),
+  onRevision: revision => {
+    sharedCalculation.cartChanged(revision);
+    for (const form of recipeForms.values()) form.view?.calculation.cartChanged(revision);
+  },
+});
 const products = createProductView({
   openDetail: detail => navigate("products", { detail }),
   closeDetail: () => backTo("products"),
@@ -2019,7 +2305,7 @@ function leave({ route, savedView }) {
     socket?.close();
   }
   if (route === "recipes") {
-    sourcesRequest?.abort();
+    sourcesRequest?.controller.abort();
     sourcesRequest = null;
     libraryRequest?.abort();
     libraryRequest = null;
@@ -2036,7 +2322,7 @@ function leave({ route, savedView }) {
   }
 }
 
-async function renderRoute(entry, { restore = false, initial = false, focus } = {}) {
+async function renderRoute(entry, { restore = false, initial = false, focus, calculateCart = false } = {}) {
   const previous = currentEntry;
   currentEntry = entry;
   if (previous && (previous.route !== entry.route || previous.savedView !== entry.savedView)) leave(previous);
@@ -2053,6 +2339,7 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
   const section = sections.get(entry.route);
   const heading = section.querySelector("h2");
   let target = focus ?? heading;
+  let recipeSourcesLoading;
   if (entry.route === "products") {
     target = products.select(entry.detail ?? null);
     if (entry.detail == null && (previous?.detail || previous?.route !== "products")) {
@@ -2089,7 +2376,7 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
   } else if (entry.route === "accounts") {
     void refresh();
   } else if (entry.route === "recipes") {
-    void loadRecipeSources();
+    recipeSourcesLoading = loadRecipeSources();
   } else if (entry.route === "plans") {
     planView.enter();
   } else if (entry.route === "packages") {
@@ -2101,7 +2388,7 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
   }
 
   if (restore && entry.detailOrigin == null && entry.trigger?.isConnected &&
-      !entry.trigger.closest("[hidden]") && entry.trigger !== document.body) {
+      !entry.trigger.closest("[hidden]") && !entry.trigger.disabled && entry.trigger !== document.body) {
     target = entry.trigger;
   }
   if (!initial) {
@@ -2109,9 +2396,14 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
     window.scrollTo(0, restore ? entry.top : (entry.detail ? heading.offsetTop : 0));
     if (entry.detail || entry.detailOrigin) target.scrollIntoView({ block: "nearest" });
   }
+  if (calculateCart && await recipeSourcesLoading && currentEntry === entry) {
+    sharedRecipeSection.hidden = false;
+    if (document.activeElement === heading) sharedRecipeTitle.focus();
+    void sharedCalculation.runWithCart();
+  }
 }
 
-function navigate(route, { detail, savedView, trigger, replace = false, initial = false, focus } = {}) {
+function navigate(route, { detail, savedView, trigger, replace = false, initial = false, focus, calculateCart = false } = {}) {
   if (productRoutes.has(route) && showProducts.hidden) route = "recipes";
   savedView = route === "saved" ? (savedView ?? "bookmarks") : undefined;
   if (!replace && currentEntry?.route === route && currentEntry.detail === detail && currentEntry.savedView === savedView) return;
@@ -2126,7 +2418,7 @@ function navigate(route, { detail, savedView, trigger, replace = false, initial 
   history[replace ? "replaceState" : "pushState"](
     { panelEntry: entry.id }, "", `${location.pathname}${location.search}#${savedView === "watches" ? "watches" : route}`,
   );
-  void renderRoute(entry, { initial, focus });
+  void renderRoute(entry, { initial, focus, calculateCart });
 }
 
 function backTo(route, focus) {
@@ -2158,6 +2450,7 @@ window.addEventListener("popstate", event => {
 showProducts.addEventListener("click", () => navigate("products"));
 showSaved.addEventListener("click", () => navigate("saved"));
 showCart.addEventListener("click", () => navigate("cart"));
+cartCalculate.addEventListener("click", () => navigate("recipes", { trigger: cartCalculate, calculateCart: true }));
 for (const [savedView, { button }] of Object.entries(savedViews)) {
   button.addEventListener("click", () => navigate("saved", { savedView }));
 }

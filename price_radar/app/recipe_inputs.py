@@ -88,6 +88,11 @@ class RecipeInputs:
     def expires_at(self) -> datetime:
         return self.valid_until or self.now + PRICE_AGE
 
+    def source_revision(self) -> dict:
+        """Відомості для повторної локальної перевірки збереженого плану."""
+        return {"keys": self._keys, "chains": self._chains, "queries": self._queries,
+                "revision": self._database_revision}
+
     async def matches_source(self, database: Database, clock: Clock, *, revision: object) -> bool:
         """Повторний перегляд не потребує повноти збору, але потребує тих самих джерел."""
         if not self.coherent or self.revision != revision or clock.now() >= self.expires_at:
