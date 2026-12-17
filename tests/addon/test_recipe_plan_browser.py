@@ -17,7 +17,8 @@ from price_radar.app.server import (
 
 import test_atb as atb
 import test_silpo as silpo
-from test_product_panel_browser import Ingress, Page
+from test_local_cart import cart
+from test_product_panel_browser import Ingress, Page, add_cart_grams, cart_count, open_cart
 from test_providers import replay_json
 from test_recipe_calculation_browser import enter
 from test_recipe_import import CONFIRM, PAGE, ROBOTS, page as recipe_page, preview as import_preview, selection, settings
@@ -57,7 +58,7 @@ class PlanIngress(Ingress):
 @pytest.fixture
 async def open_plan(open_client, postgres_dsn, clock, abkit_host, tmp_path):
     @asynccontextmanager
-    async def open_(*, connected=False, outcome=None):
+    async def open_(*, connected=False, outcome=None, open_details=True):
         _, _, routes, stock = atb.replay(clock)
         flour = card("97606", "Борошно 500 г", 50)
         egg = {**silpo.fixture("product"), "externalProductId": 101, "title": "Яйце куряче 1 шт",
@@ -146,8 +147,9 @@ async def open_plan(open_client, postgres_dsn, clock, abkit_host, tmp_path):
                     page = Page(host, opened["block"])
                     await page.call("goto", url=f"{ingress.url}#recipes")
                     await page.shown("#recipes-list > li button")
-                    await page.click("#recipes-list > li button", "Деталі")
-                    await page.shown(".recipe-calculation")
+                    if open_details:
+                        await page.click("#recipes-list > li button", "Деталі")
+                        await page.shown(".recipe-calculation")
                     yield page, ingress, panel_client, cart_calls
                 finally:
                     await host.close()
@@ -198,6 +200,40 @@ async def test_recipe_plan_latest_scope_explicit_shortage_and_stale_recovery(ope
         await page.until("document.querySelector('.recipe-plan').textContent.includes('У плані немає товарів Сільпо')")
         assert not ingress.posted[PREPARE] and not cart_calls
         assert not any(method == "POST" and path.startswith("/products/cart") for method, path in ingress.requests)
+
+
+async def test_local_cart_through_recipe_checkout_keeps_the_same_draft(open_plan, clock):
+    async with open_plan(connected=True, open_details=False) as (page, ingress, panel, cart_calls):
+        await open_cart(page)
+        await add_cart_grams(page, "борошно", "350")
+        await cart_count(page, 1)
+        draft = await cart(panel)
+        await page.click("#cart-calculate")
+        await page.focused("#recipe-shared-title")
+        await drive(clock, page.shown("#recipe-shared-result .recipe-calculation-result:not([hidden])"))
+        await page.click("#recipes-list > li:first-child button", "Деталі")
+        await page.shown("#recipes-list > li:first-child .recipe-combine-choice")
+        await page.click("#recipes-list > li:first-child .recipe-combine-choice")
+        await page.click("#recipe-shared-result button", "Оновити ціни")
+        await drive(clock, page.shown("#recipe-shared-result .recipe-plan"))
+        assert ingress.posted[CALCULATE][-1]["include_cart"]
+        assert len(ingress.posted[CALCULATE][-1]["recipes"]) == 1
+
+        await save_plan(page)
+        await page.until(f"{STATUS}?.includes('План самовивозу збережено')")
+        saved = ingress.returned[PLAN][-1]
+        pickups = {group["store"]["chain"]: group["items"][0] for group in saved["stores"]}
+        assert [(pickups[chain]["packs"], pickups[chain]["quantity"]) for chain in ("atb", "silpo")] == [(2, 2), (8, 8)]
+        assert saved["recipe"]["cart_revision"] == draft["cart_revision"]
+        assert saved["recipe"]["shortages"][0]["shortage"] == "4"
+        assert not cart_calls
+
+        await page.click(".recipe-plan button", PREPARE_BUTTON)
+        await drive(clock, page.until(f"{STATUS}?.includes('не порожній')"))
+        await page.click(".recipe-plan button", "Додати")
+        await drive(clock, page.until(f"{STATUS}?.includes('завершено')"))
+        assert cart_calls[-1][1]["products"] == [{"productId": "101", "quantity": 8}]
+        assert await cart(panel) == draft
 
 
 @pytest.mark.parametrize(
