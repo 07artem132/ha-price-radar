@@ -76,16 +76,33 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   };
   const weightInputs = criteria.map(id => byId(`priority-${id}`));
   const weightOutputs = criteria.map(id => priorityFields.querySelector(`output[for="priority-${id}"]`));
-  const priorities = productPriorities.storage(() => localStorage, new URL(document.baseURI).pathname);
+  const legacyNotice = byId("product-legacy-priorities");
+  const importButton = byId("product-import-priorities");
+  let priorities;
   const scoreFormat = new Intl.NumberFormat("uk-UA", { maximumFractionDigits: 1 });
   let enabledCriteria = [];
-  let profileSaveFailed = false;
+  let pendingProfile;
+  let savingProfile = false;
 
-  const storedProfile = priorities.profile();
-  priorityOrder.value = storedProfile.order;
-  for (const [i, input] of weightInputs.entries()) input.value = storedProfile.weights[criteria[i]];
+  async function loadPriorities() {
+    try {
+      priorities = await productPriorities.load();
+      const { profile } = priorities;
+      priorityOrder.value = profile?.order ?? "default";
+      for (const [i, input] of weightInputs.entries()) input.value = profile?.weights[criteria[i]] ?? 25;
+      legacyNotice.hidden = !productPriorities.legacyKeys().length;
+      priorityOrder.disabled = false;
+      setPriorityControls();
+    } catch {
+      priorities = null;
+      priorityOrder.disabled = true;
+      priorityOrder.value = "default";
+      legacyNotice.hidden = true;
+      setPriorityControls("Не вдалося завантажити профіль Home Assistant. Оновіть сторінку.");
+    }
+  }
 
-  function setPriorityControls() {
+  function setPriorityControls(message = "") {
     priorityFields.hidden = priorityOrder.value !== "priorities";
     enabledCriteria = [];
     for (const [i, input] of weightInputs.entries()) {
@@ -97,25 +114,55 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     const empty = !priorityFields.hidden && !enabledCriteria.length;
     priorityStatus.textContent = [
       empty ? "Усі ваги дорівнюють нулю. Показано звичайний порядок." : "",
-      profileSaveFailed ? "Браузер не дозволив зберегти налаштування. Вони діють лише до закриття сторінки." : "",
+      message,
     ].filter(Boolean).join(" ");
   }
 
-  function updatePriorities() {
-    profileSaveFailed = !priorities.saveProfile({
+  async function updatePriorities() {
+    pendingProfile = {
       order: priorityOrder.value,
       weights: Object.fromEntries(criteria.map((id, i) => [id, weightInputs[i].valueAsNumber])),
-    });
-    setPriorityControls();
+    };
+    setPriorityControls("Зберігаємо…");
     renderCards();
+    if (savingProfile) return;
+    savingProfile = true;
+    importButton.disabled = true;
+    while (pendingProfile) {
+      const profile = pendingProfile;
+      pendingProfile = null;
+      try {
+        await productPriorities.save(priorities.scope, { profile });
+        if (!pendingProfile) setPriorityControls("Збережено.");
+      } catch {
+        if (!pendingProfile) setPriorityControls("Не вдалося зберегти зміни. Змініть вагу або порядок ще раз.");
+      }
+    }
+    savingProfile = false;
+    importButton.disabled = false;
   }
 
-  setPriorityControls();
+  importButton.addEventListener("click", async () => {
+    importButton.disabled = priorityOrder.disabled = priorityFields.disabled = true;
+    try {
+      await productPriorities.importLegacy(priorities.scope);
+      await loadPriorities();
+      if (priorities) setPriorityControls("Перенесено. Наявні записи акаунта залишено без змін.");
+      renderCards();
+    } catch {
+      setPriorityControls("Не вдалося перенести дані. Перевірте вхід у Home Assistant і спробуйте ще раз.");
+    } finally {
+      priorityOrder.disabled = !priorities;
+      importButton.disabled = priorityFields.disabled = false;
+    }
+  });
+
   priorityOrder.addEventListener("change", updatePriorities);
   priorityFields.addEventListener("input", updatePriorities);
 
   function personalControl({ group_key }) {
-    const entry = priorities.entry(group_key);
+    if (!priorities) return paragraph("Особисті оцінки недоступні. Оновіть сторінку Home Assistant.");
+    const entry = priorities.entries[group_key];
     const section = document.createElement("details");
     section.id = "product-personal";
     const label = document.createElement("summary");
@@ -149,7 +196,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     message.id = "product-personal-status";
     message.setAttribute("role", "status");
     form.append(save, message);
-    form.addEventListener("submit", event => {
+    form.addEventListener("submit", async event => {
       event.preventDefault();
       const record = {
         experience: Number(experience.value) || null,
@@ -162,11 +209,19 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
         return;
       }
       const value = record.experience || record.ingredients ? record : null;
-      if (!priorities.saveEntry(group_key, value)) {
-        message.textContent = "Не вдалося зберегти запис у цьому браузері.";
+      save.disabled = experience.disabled = composition.disabled = ingredients.disabled = true;
+      message.textContent = "Зберігаємо…";
+      try {
+        await productPriorities.save(priorities.scope, { key: group_key, entry: value });
+      } catch {
+        message.textContent = "Не вдалося зберегти запис. Перевірте вхід у Home Assistant і спробуйте ще раз.";
         return;
+      } finally {
+        save.disabled = experience.disabled = composition.disabled = ingredients.disabled = false;
       }
-      message.textContent = "Збережено лише в цьому браузері.";
+      if (value) priorities.entries[group_key] = value;
+      else delete priorities.entries[group_key];
+      message.textContent = "Збережено.";
       if (enabledCriteria.length) renderCards();
     });
     section.append(label, paragraph(
@@ -1343,7 +1398,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
           const ranking = productPriorities.rank(variants.map(({ offers, reviews }) => ({
             prices: hasPrice ? priorityPrices(offers, now) : null,
             reviews: reviews.values(),
-            personal: hasPersonal ? priorities.entry(offers[0].offer.group_key) : null,
+            personal: hasPersonal ? priorities.entries[offers[0].offer.group_key] : null,
           })), enabledCriteria);
           const notice = ranking.shared.length
             ? `Порівняно ${ranking.known} з ${variants.length} варіантів: ${
@@ -1779,6 +1834,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
         disable();
         return;
       }
+      if (priorities === undefined) await loadPriorities();
+      if (request !== controller) return;
       setEnabled(true);
       if (validateSearch) {
         clear();

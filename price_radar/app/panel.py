@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable, Sequence
 from decimal import Decimal
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
@@ -38,6 +39,7 @@ from .product_external_reviews import review_variant, verified_review_gtin
 from .product_history import panel_product_history, parse_history_days
 from .product_panel import known_products, saved_products
 from .product_photos import ProductPhotos
+from .product_priorities import read_priorities, save_priorities
 from .product_search import ProductSearch
 from .providers.base import Store
 from .recipe_calculator import RecipeCalculator
@@ -231,6 +233,31 @@ def create_panel(
         if not current_discovery.policy.resolve(PRODUCTS_ENABLED.key, values, settings)["value"]:
             raise InvalidSettings("products_disabled", status=403)
         return settings, values
+
+    async def product_priorities(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        owners = request.headers.getall("X-Remote-User-Id", [])
+        if len(owners) != 1 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", owners[0]):
+            raise web.HTTPForbidden()
+        if discovery is None:
+            raise web.HTTPServiceUnavailable()
+        if request.query:
+            raise web.HTTPBadRequest()
+        try:
+            await require_products_enabled(discovery)
+        except InvalidSettings as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        owner = owners[0]
+        # A tab left open across a change of HA login must not write to the next user's profile.
+        scope = sha256(f"priorities:{owner}".encode()).hexdigest()
+        if request.method == "POST":
+            data = await json_object(request, "Некоректні пріоритети", loads=_load_unique_json)
+            if data.pop("scope", None) != scope:
+                raise web.HTTPForbidden()
+            if not await save_priorities(database, owner, data):
+                raise web.HTTPBadRequest()
+            return web.Response(status=204)
+        return web.json_response({"scope": scope, **await read_priorities(database, owner)})
 
     async def product_cart(request: web.Request) -> web.Response:
         check_product_ingress(request)
@@ -908,6 +935,8 @@ def create_panel(
         web.get(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.post(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.delete(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
+        web.get(f"{_PRODUCTS_PATH}/priorities", product_priorities),
+        web.post(f"{_PRODUCTS_PATH}/priorities", product_priorities),
         web.get(f"{_PRODUCTS_PATH}/cart", product_cart),
         web.post(f"{_PRODUCTS_PATH}/cart", product_cart),
         web.get(_WATCHES_PATH, product_watches),
