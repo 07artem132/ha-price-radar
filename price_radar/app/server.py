@@ -9,12 +9,12 @@ from contextlib import AsyncExitStack, suppress
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
 
 from .accounts import CHAINS
-from .accounts.adapters import CartMode
+from .accounts.adapters import CartMode, CartRejected
 from .accounts.browser_login import LoginBusy, LoginManager
 from .accounts.cart import CartApi
 from .accounts.silpo import SilpoAdapter
@@ -46,6 +46,8 @@ from .providers import create_registry
 from .providers.base import ProviderError, Stock, Store
 from .purchases import Habit, purchase_stats
 from .receipts import checkbox_receipt_url, parse_receipt
+from .recipe_commands import RecipeCommands
+from .recipe_library import RecipeLibraryError
 from .recipe_network import RecipeNetwork
 from .recipe_plans import RecipePlans
 from .recipe_search import RecipeSearch, RecipeSearchSettings
@@ -80,6 +82,7 @@ RECIPE_NETWORK = web.AppKey("recipe_network", RecipeNetwork)
 RECIPE_SEARCH = web.AppKey("recipe_search", RecipeSearch)
 RECIPE_POLICIES = web.AppKey("recipe_policies", RecipePolicies)
 RECIPE_PLANS = web.AppKey("recipe_plans", RecipePlans)
+RECIPE_COMMANDS = web.AppKey("recipe_commands", RecipeCommands)
 SITEMAP_JOBS = web.AppKey("sitemap_jobs", SitemapJobs)
 RENDERS = web.AppKey("renders", RenderCache)
 
@@ -600,12 +603,35 @@ async def _create_plan(request: web.Request) -> web.Response:
 
 
 async def _saved_plan(request: web.Request) -> web.Response:
-    payload = await read_plan(request.app[DATABASE], request.app[DISCOVERY].policy,
-                              request.match_info["plan_id"], request.app[CLOCK].now())
+    database = request.app[DATABASE]
+    policy = request.app[DISCOVERY].policy
+    now = request.app[CLOCK].now
+    raw_id = request.match_info["plan_id"]
+    headers = None
+    if request.query.get("for_pickup") == "true":
+        headers = {"Cache-Control": "no-store"}
+        try:
+            plan_id = UUID(raw_id)
+        except ValueError:
+            payload = None
+        else:
+            payload = await database.saved_plan(plan_id, now(), include_recipe_inputs=True)
+            if payload is not None:
+                if "_recipe_inputs" in payload or "recipe" in payload:
+                    try:
+                        payload = await request.app[RECIPE_PLANS].require_pickup(plan_id)
+                    except RecipeLibraryError as exc:
+                        return web.json_response({"message": str(exc), **exc.details}, status=exc.status, headers=headers)
+                    except CartRejected as exc:
+                        return web.json_response(exc.payload, status=exc.status, headers=headers)
+                    payload.pop("_recipe_inputs")
+                apply_plan_visibility(payload, policy, await database.settings_state(), now())
+    else:
+        payload = await read_plan(database, policy, raw_id, now())
     if payload is None:
-        return web.json_response({"error": "План не знайдено або він застарів"}, status=404)
+        return web.json_response({"error": "План не знайдено або він застарів"}, status=404, headers=headers)
     await request.app[CART].add_plan_states(payload)
-    return web.json_response(payload)
+    return web.json_response(payload, headers=headers)
 
 
 async def _image(request: web.Request) -> web.Response:
@@ -710,6 +736,14 @@ def create_app(
     def live_recipe_settings() -> RecipeSearchSettings:
         return recipe_settings() if recipe_settings is not None else app[RECIPE_POLICIES].current.search
 
+    commands = app[RECIPE_COMMANDS] = RecipeCommands(clock, lambda: live_recipe_settings().enabled,
+                                                    journal=data_dir / "recipe-command-journal.sqlite3")
+
+    async def stop_commands(_: web.Application) -> None:
+        commands.stop()
+
+    app.on_shutdown.append(stop_commands)
+
     def configure(
         app: web.Application, transport: Transport, browser: BrowserTransport | None, recipe_transport: Transport,
     ) -> None:
@@ -746,6 +780,7 @@ def create_app(
             previous = recipes.current.search
             if recipes.publish(settings, policy) and recipes.current.search != previous:
                 recipe_search.settings_changed()
+                commands.settings_changed()
                 hosts = {profile.source.host for profile in recipes.current.search.profiles}
                 for profile in previous.profiles:
                     if profile.source.host not in hosts:
@@ -799,7 +834,7 @@ def create_app(
                                  matching=app[MATCHING], recipe_settings=live_recipe_settings,
                                  recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock,
                                  images=app[IMAGES], listex=Listex(app[HTTP], clock), cart_api=app[CART],
-                                 recipe_plans=app[RECIPE_PLANS])
+                                 recipe_plans=app[RECIPE_PLANS], recipe_commands=commands)
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:
@@ -829,6 +864,8 @@ def create_app(
         web.post("/api/watchlist", _add_watch),
         web.post("/api/watchlist/{id}/reject", _reject_watch_match),
         web.post("/api/shopping", _shopping),
+        web.post("/api/recipes/commands/claim", commands.claim),
+        web.post("/api/recipes/commands/{id}/result", commands.result),
         web.get("/api/receipts", _list_receipts),
         web.post("/api/receipts", _import_receipt),
         web.delete("/api/watchlist/{id}", _delete_watch),

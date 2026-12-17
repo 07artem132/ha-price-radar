@@ -236,8 +236,24 @@ class AddonClient:
     async def async_plan(self, items: list[dict], criteria: dict) -> dict:
         return await self._request("POST", "/api/plan", payload={"items": items, "criteria": criteria}, timeout=60)
 
-    async def async_saved_plan(self, plan_id: str) -> dict:
-        return await self._request("GET", f"/api/plan/{plan_id}")
+    async def async_saved_plan(self, plan_id: str, *, for_pickup: bool = False) -> dict:
+        params = {"for_pickup": "true"} if for_pickup else None
+        return await self._request("GET", f"/api/plan/{plan_id}", params=params)
+
+    async def async_claim_recipe_command(self, session: str, targets: dict, *, close: bool = False) -> dict | None:
+        payload = {"session": session, "targets": targets}
+        if close:
+            payload["close"] = True
+        result = await self._request("POST", "/api/recipes/commands/claim", payload=payload, timeout=2 if close else 10)
+        if not isinstance(result, dict) or "command" not in result:
+            raise AddonError("invalid_recipe_claim")
+        return result["command"]
+
+    async def async_report_recipe_command(self, command_id: str, session: str, row: str, status: str) -> None:
+        result = await self._request("POST", f"/api/recipes/commands/{command_id}/result",
+                                     payload={"session": session, "row": row, "status": status})
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise AddonError("invalid_recipe_ack")
 
     async def async_view_cart(self, chain: str) -> dict:
         return await self._request("GET", f"/api/cart/{chain}", timeout=60, result_statuses=(409, 501))

@@ -15,7 +15,7 @@ from price_radar.app.recipe_search import BUILTIN_RECIPE_PROFILES, SHUBA, Recipe
 from price_radar.app.recipe_urls import RecipeURLPolicy, RecipeURLSource, validate_recipe_url
 from price_radar.app.server import (
     ACCOUNTS, CART, DATABASE, DISCOVERY, HTTP, LOGIN_MANAGER, MATCHING, RECIPE_NETWORK,
-    RECIPE_PLANS, RECIPE_POLICIES, RECIPE_SEARCH,
+    RECIPE_COMMANDS, RECIPE_PLANS, RECIPE_POLICIES, RECIPE_SEARCH,
 )
 
 ROOT = "https://shuba.life"
@@ -45,7 +45,8 @@ async def recipe_panel(open_client, postgres_dsn, tmp_path, clock):
                                                   allowed_peer="127.0.0.1", recipe_search=api.app[RECIPE_SEARCH],
                                                   recipe_policies=api.app[RECIPE_POLICIES], discovery=api.app[DISCOVERY],
                                                   matching=api.app[MATCHING], clock=clock, cart_api=api.app[CART],
-                                                  recipe_plans=api.app[RECIPE_PLANS])))
+                                                  recipe_plans=api.app[RECIPE_PLANS],
+                                                  recipe_commands=api.app[RECIPE_COMMANDS])))
         await panel.start_server()
         panels.append(panel)
         return api, panel, browser

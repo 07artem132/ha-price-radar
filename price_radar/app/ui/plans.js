@@ -57,6 +57,7 @@ const planView = (() => {
       }
       content.append(element("h4", "Не підібрано"), missing);
     }
+    if (payload.recipe) content.append(createRecipeTodo("pickup", {plan_id: planId}));
     return heading;
   }
 

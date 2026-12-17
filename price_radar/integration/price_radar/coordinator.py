@@ -12,14 +12,15 @@ from homeassistant.util import dt as dt_util
 
 from .client import AddonClient, AddonError
 from .const import (
-    CONF_PICKUP_TODO_ENTITY, CONF_POLL_INTERVAL, CONF_TODO_ENTITY, DEFAULT_POLL_MINUTES, DEFAULT_SETTINGS,
-    DISCOVERY_OPTIONS, NAME, PRICE_LABEL,
+    CONF_POLL_INTERVAL, CONF_TODO_ENTITY, DEFAULT_POLL_MINUTES, DEFAULT_SETTINGS, DISCOVERY_OPTIONS, NAME, PRICE_LABEL,
 )
 from .media import card_path, chart_path
 from .notifications import RadarNotifications
+from .recipe_commands import RecipeCommandConsumer
 from .repairs import RadarRepairs
 from .shopping import ShoppingSync
 from .target_delivery import PriceTargetDelivery
+from .todo_writer import TodoWriter
 
 _LOGGER = logging.getLogger(__name__)
 RETRY_INTERVALS = tuple(timedelta(minutes=minutes) for minutes in (2, 5, 10, 15))
@@ -62,6 +63,8 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         self.repairs = repairs
         self._notifications = notifications
         self._target_delivery = PriceTargetDelivery(hass, entry, client, notifications)
+        self.todo_writer = TodoWriter(hass, entry)
+        self.recipe_commands = RecipeCommandConsumer(hass, entry, client, self.todo_writer)
         self._shopping = None
         self._todo_entity = None
         self._stop_shopping = None
@@ -89,7 +92,6 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
     @callback
     def _set_shopping(self, options: dict) -> None:
         entity = options.get(CONF_TODO_ENTITY)
-        self.pickup_todo_entity = options.get(CONF_PICKUP_TODO_ENTITY, entity)
         if entity == self._todo_entity:
             return
         self._async_stop_shopping()
@@ -106,6 +108,7 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
     async def async_options_changed(self, _hass: HomeAssistant, entry: ConfigEntry) -> None:
         options = entry.options
         old_entity = self._todo_entity
+        self.todo_writer.async_options_changed()
         self._set_shopping(options)
         self._notifications.apply_options(options)
         normal = timedelta(minutes=options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_MINUTES))

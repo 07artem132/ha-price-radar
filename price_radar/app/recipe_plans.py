@@ -5,7 +5,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .accounts.adapters import CartMode, CartRejected
 from .clock import Clock
@@ -139,6 +139,13 @@ class RecipePlans:
         guard = {**calculation.plan_revision(), "catalogs": _CATALOGS, "offers": evidence}
         await self._database.save_plan(plan_id, {**payload, "_recipe_inputs": guard}, now)
         return payload
+
+    async def require_pickup(self, plan_id: UUID) -> dict:
+        plan = await self._database.saved_plan(plan_id, self._clock.now(), include_recipe_inputs=True)
+        if plan is None or "_recipe_inputs" not in plan:
+            raise RecipeLibraryError(404, "Збережений план рецепта недоступний. Створіть новий план.")
+        await self._validate_revision(plan)
+        return plan
 
     async def _validate_revision(self, plan: dict) -> None:
         now = self._clock.now
