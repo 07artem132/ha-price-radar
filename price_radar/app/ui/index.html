@@ -369,7 +369,11 @@
               <label for="priority-experience">Власний досвід: <output for="priority-experience">25</output></label>
               <input id="priority-experience" type="range" min="0" max="100" value="25">
             </fieldset>
-            <p class="product-meta">Порівнюємо лише завантажені варіанти одного типу й фасування. Ваги й записи належать профілю браузера, не акаунту Home Assistant. На спільному пристрої використовуйте окремі профілі браузера.</p>
+            <p class="product-meta">Порівнюємо лише завантажені варіанти одного типу й фасування. Ваги та записи зберігаються в базі Цінового радара окремо для вашого акаунта Home Assistant.</p>
+            <div id="product-legacy-priorities" hidden>
+              <p class="product-meta">У браузері є старі дані без власника. Переносьте лише свої. Наявні записи акаунта мають перевагу. Після перенесення старі копії буде видалено з браузера.</p>
+              <button id="product-import-priorities" type="button">Перенести до мого акаунта</button>
+            </div>
             <p id="product-priority-status" class="product-meta" role="status"></p>
           </details>
           <p id="product-status" role="status"></p>

@@ -45,6 +45,7 @@ PREFIX = "/api/hassio_ingress/panel-test"
 SETTINGS = "/config/integrations/integration/price_radar"
 PRODUCTS = "/products"
 PRODUCT_SEARCH = PRODUCTS + "/search"
+PRIORITIES = PRODUCTS + "/priorities"
 BOOKMARKS = PRODUCTS + "/bookmarks"
 CART = PRODUCTS + "/cart"
 MILK = "молоко"
@@ -63,6 +64,7 @@ class Ingress:
         self.held_searches = {}
         self.search_queries = []
         self.login_closed = asyncio.Event()
+        self.user_id = "a" * 32
 
     @asynccontextmanager
     async def hold_search(self, query):
@@ -90,6 +92,8 @@ class Ingress:
         self.requests.append((request.method, f"/{path}"))
         url = self.upstream.make_url(f"/{path}").with_query(request.query)
         headers = {"X-Ingress-Path": f"/api/hassio_ingress/{request.match_info['panel']}"}
+        if self.user_id:
+            headers["X-Remote-User-Id"] = self.user_id
         for name in ("Content-Type", "Sec-Fetch-Site", "Origin"):
             if name in request.headers:
                 headers[name] = request.headers[name]
@@ -519,7 +523,7 @@ async def test_products_start_with_only_ready_routes_and_fit_viewport(open_panel
         collected = list(catalog.transport.requests)
         await open_products(page, ingress, 1)
         assert ingress.requests.count(("GET", PRODUCTS)) == 1
-        assert all(method == "GET" and (path in {"/", PRODUCTS, CART} or path.startswith(PRODUCTS + "/photo/")
+        assert all(method == "GET" and (path in {"/", PRODUCTS, CART, PRIORITIES} or path.startswith(PRODUCTS + "/photo/")
                                         or path.endswith((".js", ".css")))
                    for method, path in ingress.requests)
         assert (PRODUCTS, 200, "no-store") in ingress.responses
@@ -1106,7 +1110,7 @@ async def test_brand_cards_keep_each_store_price_and_fetch_visible_photo_on_requ
         }""")
 
 
-async def test_product_priorities_rank_known_variants_and_restore_local_choices(open_panel, postgres_dsn, clock):
+async def test_product_priorities_rank_known_variants_and_restore_ha_choices(open_panel, postgres_dsn, clock):
     catalog = Catalogue()
     async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
         stores = await select_search_stores(api, clock, catalog, ["metro"])
@@ -1174,13 +1178,16 @@ async def test_product_priorities_rank_known_variants_and_restore_local_choices(
             await page.js("() => document.querySelector('.product-family').scrollIntoView()")
             await page.capture("ranking", 320, 720, slice_="priorities")
         assert await page.js("() => document.documentElement.scrollWidth === innerWidth")
-        assert all(method == "GET" for method, _ in ingress.requests)
+        assert all(method == "GET" or (method, path) == ("POST", PRIORITIES) for method, path in ingress.requests)
         await page.choose("#product-order", "default", "Порядок товарів")
         await order("Долина", "Левада", "Ферма")
         await page.choose("#product-order", "priorities", "Порядок товарів")
         await order("Левада", "Долина", "Ферма")
 
-        await page.call("goto", url=str(ingress.url))
+        await page.until("document.querySelector('#product-priority-status').textContent.includes('Збережено')")
+        assert not await page.js("() => Object.keys(localStorage).some(k => k.startsWith('price-radar:priorities:'))")
+        other = ingress.url.with_path(PREFIX + "-other/")
+        await page.call("goto", url=str(other))
         await page.until("document.getElementById('product-priorities')?.open === false")
         await order("Левада", "Долина", "Ферма")
         await page.click(".product-variant h3 button", "Долина")
@@ -1195,14 +1202,48 @@ async def test_product_priorities_rank_known_variants_and_restore_local_choices(
         await weight("composition", 0)
         await page.until("document.querySelector('#product-priority-status').textContent.includes('Усі ваги')")
 
-        other = ingress.url.with_path(PREFIX + "-other/")
-        await page.call("goto", url=str(other))
-        await page.until("document.baseURI.includes('/panel-test-other/')")
-        await page.shown(".product-variant")
+        await page.until("document.querySelector('#product-priority-status').textContent.includes('Збережено')")
+        ingress.user_id = "b" * 32
+        await page.call("goto", url=str(ingress.url))
+        await page.until("document.baseURI.endsWith('/panel-test/')")
+        await order("Долина", "Левада", "Ферма", timeout=8)
         assert await page.js("() => document.getElementById('product-order').value") == "default"
         await page.click(".product-variant h3 button", "Долина")
         await page.click("#product-personal summary")
         assert await page.js("() => document.getElementById('product-ingredients').value") == ""
+
+
+async def test_product_priorities_import_only_after_consent(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        await collect(api, clock, catalog)
+        await open_products(page, ingress, 1)
+        other = ingress.url.with_path(PREFIX + "-other/")
+        await page.js("""path => localStorage.setItem(`price-radar:priorities:v1:${path}:profile`,
+            JSON.stringify({order: 'priorities', weights: {price: 73, composition: 0, public: 0, experience: 0}}))""",
+                      other.path)
+        await page.call("goto", url=str(other))
+        await page.until("document.baseURI.endsWith('/panel-test-other/') && "
+                         "document.getElementById('product-legacy-priorities')?.hidden === false", timeout=8)
+        await page.click("#product-priorities summary")
+        await page.shown("#product-import-priorities")
+        assert await page.js("() => document.getElementById('product-order').value") == "default"
+        ingress.user_id = None
+        await page.click("#product-import-priorities")
+        await page.until("document.querySelector('#product-priority-status').textContent.includes('Не вдалося')")
+        assert await page.js("() => Object.keys(localStorage).some(k => k.startsWith('price-radar:priorities:'))")
+        ingress.user_id = "a" * 32
+        await page.click("#product-import-priorities")
+        await page.until("document.getElementById('priority-price').value === '73'")
+        assert not await page.js("() => Object.keys(localStorage).some(k => k.startsWith('price-radar:priorities:'))")
+        await page.call("goto", url=str(ingress.url))
+        await page.until("document.baseURI.endsWith('/panel-test/') && "
+                         "document.getElementById('priority-price')?.value === '73'", timeout=8)
+        ingress.user_id = None
+        await page.call("goto", url=str(other))
+        await page.until("document.getElementById('product-order')?.disabled", timeout=8)
+        await page.shown("#product-list li")
+        assert await page.js("() => document.getElementById('product-order').value") == "default"
 
 
 async def test_listex_rating_only_after_click_and_only_for_that_pack(open_panel, postgres_dsn, clock):

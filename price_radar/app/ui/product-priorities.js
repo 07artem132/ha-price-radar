@@ -1,41 +1,42 @@
 const productPriorities = (() => {
   const criteria = ["price", "composition", "public", "experience"];
 
-  function storage(getStorage, scope) {
-    const prefix = `price-radar:priorities:v1:${scope}:`;
+  const endpoint = new URL("products/priorities", document.baseURI);
 
-    function read(key) {
-      try {
-        return JSON.parse(getStorage().getItem(prefix + key));
-      } catch {
-        return null;
-      }
+  async function load() {
+    const response = await fetch(endpoint, { cache: "no-store" });
+    if (!response.ok) throw new Error(response.status);
+    return response.json();
+  }
+
+  async function save(scope, change) {
+    const response = await fetch(endpoint, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope, ...change }),
+    });
+    if (!response.ok) throw new Error(response.status);
+  }
+
+  function legacyKeys() {
+    const prefix = `price-radar:priorities:v1:${new URL(document.baseURI).pathname}:`;
+    try {
+      return Object.keys(localStorage).filter(key => key === prefix + "profile" || key.startsWith(prefix + "variant:"));
+    } catch {
+      return [];
     }
+  }
 
-    function write(key, value) {
-      try {
-        const backend = getStorage();
-        if (value == null) backend.removeItem(prefix + key);
-        else backend.setItem(prefix + key, JSON.stringify(value));
-        return true;
-      } catch {
-        return false;
-      }
+  async function importLegacy(scope) {
+    const originals = new Map(legacyKeys().map(key => [key, localStorage.getItem(key)]));
+    const data = { profile: null, entries: {} };
+    for (const [key, raw] of originals) {
+      if (key.endsWith(":profile")) data.profile = JSON.parse(raw);
+      else data.entries[key.split(":variant:").pop()] = JSON.parse(raw);
     }
-
-    return {
-      profile() {
-        const saved = read("profile");
-        const weights = Object.fromEntries(criteria.map(id => {
-          const value = saved?.weights?.[id];
-          return [id, Number.isInteger(value) && value >= 0 && value <= 100 ? value : 25];
-        }));
-        return { order: saved?.order === "priorities" ? "priorities" : "default", weights };
-      },
-      saveProfile: profile => write("profile", profile),
-      entry: key => read(`variant:${key}`),
-      saveEntry: (key, entry) => write(`variant:${key}`, entry),
-    };
+    await save(scope, { import: data });
+    for (const [key, raw] of originals) {
+      if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
+    }
   }
 
   function priceEvidence(offers) {
@@ -116,5 +117,5 @@ const productPriorities = (() => {
     };
   }
 
-  return { criteria, storage, rank };
+  return { criteria, load, save, legacyKeys, importLegacy, rank };
 })();
