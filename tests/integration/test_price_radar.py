@@ -1376,6 +1376,27 @@ async def test_promotion_evidence_switch_refreshes_without_reloading(hass, addon
     assert addon.polls > polls
 
 
+async def test_conditional_explanations_switch_is_live_and_can_inherit(hass, addon):
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["global"]["conditional_explanations_enabled"] = {"value": False, "source": "default"}
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    coordinator = entry.runtime_data
+
+    async def form():
+        groups = await open_options(hass, "settings")
+        pickup = await select_step(hass, groups, next_step_id="pickup_plan")
+        return await select_step(hass, pickup, next_step_id="conditional_explanations_enabled")
+
+    saved = await select_step(hass, await form(), conditional_explanations_enabled=True, inherit=False)
+    assert saved["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"conditional_explanations_enabled": True}
+    inherited = await select_step(hass, await form(), inherit=True)
+    assert inherited["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {"conditional_explanations_enabled": None}
+    assert entry.runtime_data is coordinator
+
+
 async def test_pickup_plan_and_candidate_policy_show_values_and_save(hass, addon):
     hass.config.language = "uk"
     addon.policy = golden("settings-policy")["policy"]
@@ -2401,7 +2422,9 @@ async def test_assistant_reads_live_addon_and_signs_chart(
         assert not (await call_tool(api, "get_deals", verdict="fake")).data["deals"]
         great, = (await call_tool(api, "get_deals", verdict="great")).data["deals"]
         assert great["evaluation"]["reasons"] == deal["evaluation"]["reasons"]
-        pickup, = (await call_tool(api, "plan_pickup", items=[item], mode="cheapest", max_stores=1)).data["stores"]
+        planned = (await call_tool(api, "plan_pickup", items=[item], mode="cheapest", max_stores=1)).data
+        assert planned["plan_id"] == plan_id and "План покупок" in planned["plan_panel_hint"]
+        pickup, = planned["stores"]
         assert pickup["store"]["site"] == "https://metro.zakaz.ua"
         assert pickup["items"][0]["product_url"] == offer["url"]
         assert pickup["items"][0]["sum"] == "79.90"

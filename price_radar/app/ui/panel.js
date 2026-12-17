@@ -1179,6 +1179,7 @@ const sections = new Map([
   ["products", document.getElementById("product-section")],
   ["recipes", recipeSection],
   ["accounts", accountSection],
+  ["plans", document.getElementById("plan-section")],
   ["packages", document.getElementById("package-section")],
   ["recipe-settings", recipeSettingsSection],
 ]);
@@ -1206,6 +1207,7 @@ function remember(entry, trigger = document.activeElement) {
 
 function leave(route) {
   if (route === "products" || showProducts.hidden) products.leave();
+  if (route === "plans") planView.leave();
   if (route === "packages") packageHistory.leave();
   if (route === "accounts") {
     accountsRequest?.abort();
@@ -1260,6 +1262,8 @@ async function renderRoute(entry, { restore = false, initial = false, focus } = 
     void refresh();
   } else if (entry.route === "recipes") {
     void loadRecipeSources();
+  } else if (entry.route === "plans") {
+    planView.enter();
   } else if (entry.route === "packages") {
     packageHistory.enter();
   } else if (!recipeSettingsSaving) {
@@ -1317,6 +1321,7 @@ window.addEventListener("popstate", event => {
 showProducts.addEventListener("click", () => navigate("products"));
 showRecipes.addEventListener("click", () => navigate("recipes"));
 showAccounts.addEventListener("click", () => navigate("accounts", { trigger: showMore }));
+document.getElementById("show-plans").addEventListener("click", () => navigate("plans", { trigger: showMore }));
 document.getElementById("show-packages").addEventListener("click", () => navigate("packages", { trigger: showMore }));
 showMore.addEventListener("click", () => setMore(moreOptions.hidden));
 document.addEventListener("pointerdown", event => {

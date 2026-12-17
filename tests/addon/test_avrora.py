@@ -67,6 +67,7 @@ async def test_card_and_daily_availability_use_separate_requests(clock):
     offer, = await run(provider.search(by_id[LOCAL], "гречана", 20))
     assert (offer.product_key, offer.store_id, offer.scope_id) == (KEY, LOCAL, "*")
     assert (offer.price, offer.old_price, offer.conditional_offer) == (46, 56, "від 2 шт")
+    assert offer.public_quantity.text == "від 2 шт" and offer.public_quantity.terms == ()
     assert offer.stock == "unknown"
     assert (offer.sale_kind, offer.size_value, offer.size_unit, offer.pack_count) == ("packaged", 350, "g", None)
     assert offer.url.endswith("/konservi-hapay-kasha-grechana-z-kurkoyu-ovochami-doy-pak-350-g/")

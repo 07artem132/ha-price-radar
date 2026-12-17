@@ -300,7 +300,13 @@
         "title": "Pickup plan",
         "menu_options": {"plan_mode": "Mode", "plan_max_stores": "Maximum stores", "plan_max_distance_km": "Maximum distance",
                          "plan_store_penalty_uah": "Per-store penalty", "plan_deals_premium_pct": "Deals premium",
-                         "plan_max_overbuy_ratio": "Overbuy multiplier", "settings": "Back to settings groups"}
+                         "plan_max_overbuy_ratio": "Overbuy multiplier", "conditional_explanations_enabled": "Quantity offer explanations",
+                         "settings": "Back to settings groups"}
+      },
+      "conditional_explanations_enabled": {
+        "title": "Quantity offer explanations",
+        "description": "Current: {current} ({source}). Shows information in saved plans without changing their contents, prices or cart.",
+        "data": {"conditional_explanations_enabled": "Show explanations", "inherit": "Use the add-on default"}
       },
       "plan_mode": {
         "title": "Default plan mode",

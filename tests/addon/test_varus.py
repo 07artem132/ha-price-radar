@@ -134,10 +134,15 @@ async def test_varus_refresh_offer_obeys_kyiv_dates_and_keeps_conditional_price_
     clock.advance(timedelta(days=1))
     offer = await run_with_clock(provider.fetch_offer(STORE, "24779"), clock)
     assert (offer.price, offer.old_price, offer.conditional_offer) == (Decimal("30.9"), None, None)
-    price.pop("promo_price_to_date")
+    assert offer.public_quantity is None
+    price["promo_price_to_date"] = "2026-12-23"
     responses[product_route("24779")] = replay_json(200, products)
     offer = await run_with_clock(provider.fetch_offer(STORE, "24779"), clock)
     assert (offer.price, offer.old_price, offer.conditional_offer) == (Decimal("30.9"), None, "від 5 шт — 0.10 ₴")
+    term, = offer.public_quantity.terms
+    assert (term.kind, term.unit, term.threshold, term.until.isoformat()) == (
+        "threshold", "piece", 5, "2026-12-24T00:00:00+02:00",
+    )
     assert await run_with_clock(provider.fetch_offer(STORE, "1"), clock) is None
     price["price"] = "invalid"
     responses[product_route("24779")] = replay_json(200, products)
