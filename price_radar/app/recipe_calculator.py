@@ -3,7 +3,6 @@
 import asyncio
 import re
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
@@ -16,11 +15,12 @@ from .discovery import Discovery
 from .matching import Matching
 from .plan_inputs import prepare_plan_inputs
 from .planning import PlanCriteria
-from .recipe_costing import BasketNeed, DishPortions, PantryStock, cents, costing_payload, group_demands, optimizer_inputs
+from .recipe_costing import BasketNeed, DishPortions, cents, costing_payload, group_demands, optimizer_inputs
 from .recipe_inputs import RecipeInputs, RecipeNeed
 from .recipe_library import RecipeLibraryError
 from .recipe_measures import UNIT_ALIASES
 from .recipe_optimizer import RecipeBudget, RecipeComparisons, RecipeSelection, optimize_recipes
+from .recipe_pantry import RecipePantry
 from .recipe_search import RecipeSearch
 from .recipe_settings import RecipePolicies, RecipePolicy
 
@@ -134,16 +134,6 @@ def _recipe_revision(rows: list[dict]) -> tuple:
 
 
 @dataclass(frozen=True, slots=True)
-class PantrySnapshot:
-    revision: object = None
-    entries: tuple[PantryStock, ...] = ()
-
-
-async def _empty_pantry() -> PantrySnapshot:
-    return PantrySnapshot()
-
-
-@dataclass(frozen=True, slots=True)
 class _Context:
     generation: int
     policy: RecipePolicy
@@ -151,7 +141,7 @@ class _Context:
     criteria: PlanCriteria
     chains: tuple[str, ...]
     recipe_revision: tuple
-    pantry_revision: object
+    pantry_revision: int | None
     queries: tuple[str, ...]
 
 
@@ -166,8 +156,7 @@ class RecipeCalculation:
 
 class RecipeCalculator:
     def __init__(self, *, database: Database, discovery: Discovery, matching: Matching, clock: Clock,
-                 search: RecipeSearch, policies: RecipePolicies,
-                 pantry: Callable[[], Awaitable[PantrySnapshot]] = _empty_pantry,
+                 search: RecipeSearch, policies: RecipePolicies, pantry: RecipePantry,
                  budget: RecipeBudget = RecipeBudget()):
         self._database = database
         self._discovery = discovery
@@ -180,16 +169,12 @@ class RecipeCalculator:
         self._versions: OrderedDict[str, RecipeCalculation] = OrderedDict()
         self._optimizer_slot = asyncio.Lock()
 
-    async def _pantry_snapshot(self, policy: RecipePolicy) -> PantrySnapshot:
-        return await self._pantry() if policy.pantry_enabled else PantrySnapshot()
-
     async def _current(self, snapshot: RecipeInputs, context: _Context) -> bool:
         rows = await self._search.library.get_many(tuple(row[0] for row in context.recipe_revision))
-        pantry = await self._pantry_snapshot(context.policy)
         return (context.policy is self._policies.current and _recipe_revision(rows) == context.recipe_revision
-                and pantry.revision == context.pantry_revision
                 and await self._database.recipe_input_revision((), (), ()) == context.settings_revision
                 and await snapshot.matches_source(self._database, self._clock, revision=context)
+                and (context.pantry_revision is None or await self._pantry.revision() == context.pantry_revision)
                 and context.policy is self._policies.current)
 
     async def calculate(self, data: dict, generation: int) -> RecipeCalculation:
@@ -203,11 +188,12 @@ class RecipeCalculator:
             valid = {row["id"] for row in recipe["ingredients"]}
             if not (portion.have | portion.need) <= valid or (portion.base_servings is not None and recipe["servings"]):
                 raise _invalid()
-        pantry = await self._pantry_snapshot(policy)
+        pantry = await self._pantry.snapshot() if policy.pantry_enabled else None
         # Запити не залежать від порцій, вибору «вже є» чи того, чи відома міра.
         queries = tuple(sorted({q for recipe in recipes for row in recipe["ingredients"]
                                 if (q := row["correspondence"]["query"])} | {row.query for row in basket}))
-        context = _Context(generation, policy, settings_revision, criteria, chains, _recipe_revision(recipes), pantry.revision, queries)
+        context = _Context(generation, policy, settings_revision, criteria, chains, _recipe_revision(recipes),
+                           pantry.revision if pantry else None, queries)
         if version is not None:
             previous = self._versions.get(version)
             if (previous is None or previous._context != context or previous._context.policy is not policy
@@ -219,7 +205,7 @@ class RecipeCalculator:
                                                matching=self._matching, clock=self._clock,
                                                recipes=tuple(RecipeNeed(query, query) for query in queries),
                                                recipe_chains=chains, recipe_revision=context)
-        groups = group_demands(recipes, portions, basket, policy, pantry.entries)
+        groups = group_demands(recipes, portions, basket, policy, pantry.entries if pantry else ())
         # Кандидати збиралися один раз за запитом; групи різних мір не ділять попит, але ділять запас SKU.
         by_query = {}
         for group in groups:
