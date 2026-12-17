@@ -34,12 +34,12 @@ async def create(client, payload):
         return await response.json()
 
 
-async def configured(open_client, postgres_dsn, clock, **kwargs):
+async def configured(open_client, postgres_dsn, clock, *, chains=("metro", "megamarket"), **kwargs):
     catalog = Catalogue()
     client = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",), **kwargs)
     async with asyncio.timeout(12):
         await client.app[DATABASE].wait_ready()
-    await catalog.settings(client, chains=["metro", "megamarket"])
+    await catalog.settings(client, chains=list(chains))
     await wait_for_scan(client, timeout=15)
     watch = await catalog.watch(client, clock)
     return catalog, client, watch["id"]
@@ -155,11 +155,8 @@ async def test_unit_target_distinguishes_empty_scope_and_stale_unscanned_store(o
 
 
 async def test_price_target_rejects_scan_started_before_threshold_edit(open_client, postgres_dsn, clock):
-    catalog, client, watch_id = await configured(open_client, postgres_dsn, clock)
+    catalog, client, watch_id = await configured(open_client, postgres_dsn, clock, chains=("metro",))
     last = await wait_for_scan(client, timeout=15)
-    clock.advance(timedelta(seconds=5))
-    await catalog.settings(client, chains=["metro"])
-    last = await wait_for_scan(client, last, clock=clock, timeout=15)
     target = await create(client, unit_target(watch_id))
     await policy(client, **{SETTING: True})
     catalog.offer(METRO, price=70800, weight=1000)
