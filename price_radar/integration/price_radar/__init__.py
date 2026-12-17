@@ -19,6 +19,7 @@ from .media_view import MediaView
 from .notifications import RadarNotifications, notification_store
 from .repairs import RadarRepairs
 from .services import async_register_services
+from .target_delivery import target_delivery_store
 
 PLATFORMS = [Platform.SENSOR]
 _CARD_PATH = "/price_radar_static/price-radar-card.js"
@@ -71,3 +72,4 @@ async def async_unload_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> bo
 async def async_remove_entry(hass: HomeAssistant, entry: RadarConfigEntry) -> None:
     await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.database").async_remove()
     await notification_store(hass, entry.entry_id).async_remove()
+    await target_delivery_store(hass, entry.entry_id).async_remove()
