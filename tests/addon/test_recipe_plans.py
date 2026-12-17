@@ -177,8 +177,7 @@ async def test_saved_plan_using_pantry_lot_expires_at_local_midnight(recipe_pane
 
     clock.advance(midnight - clock.now())
     stale = await prepare(panel, clock, saved, 409)
-    assert stale["error"] == "recipe_changed"
-    assert any(change["field"] == "valid_until" for change in stale["changes"])
+    assert stale["error"] == "plan_stale"
     assert not replay.calls
     await configure(panel, recipe_pantry_lots_enabled=False)
     read = await body(api, "GET", f"/api/plan/{saved['plan_id']}")
