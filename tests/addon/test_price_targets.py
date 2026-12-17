@@ -156,8 +156,10 @@ async def test_unit_target_distinguishes_empty_scope_and_stale_unscanned_store(o
 
 async def test_price_target_rejects_scan_started_before_threshold_edit(open_client, postgres_dsn, clock):
     catalog, client, watch_id = await configured(open_client, postgres_dsn, clock)
-    await catalog.settings(client, chains=["metro"])
     last = await wait_for_scan(client, timeout=15)
+    clock.advance(timedelta(seconds=5))
+    await catalog.settings(client, chains=["metro"])
+    last = await wait_for_scan(client, last, clock=clock, timeout=15)
     target = await create(client, unit_target(watch_id))
     await policy(client, **{SETTING: True})
     catalog.offer(METRO, price=70800, weight=1000)
@@ -215,7 +217,7 @@ async def test_price_target_upgrade_preserves_watch_and_no_definitions(open_clie
     old = tmp_path / "migrations"
     old.mkdir()
     for migration in MIGRATIONS.glob("*.sql"):
-        if "_price_target" not in migration.name:
+        if int(migration.name.split("_", 1)[0]) < 26:
             shutil.copyfile(migration, old / migration.name)
     catalog, client, watch_id = await configured(open_client, postgres_dsn, clock, migrations=old)
     await client.close()
