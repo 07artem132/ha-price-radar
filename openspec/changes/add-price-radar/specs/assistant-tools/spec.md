@@ -17,7 +17,7 @@ API SHALL містити інструменти з `annotations.read_only=True`,
 - `compare_prices(query | product_key)` — той самий товар або потреба в усіх магазинах поруч, відсортовані за ціною за одиницю (`GET /api/compare`);
 - `check_availability(product_keys[])` — `stock` і `stock_qty` кожного товару в кожному магазині поруч (`POST /api/availability`, з запитом наявності, де вона невідома);
 - `get_deals(verdict?)` — поточні вигідні пропозиції й фейки з причинами (`GET /api/deals`);
-- `get_price_history(product_key, store_id?, days?)` — історія цін у ціновій області з `price_scope`, звичною ціною (`ref_price`), `min_price_90d` і `pre_promo_min` (`GET /api/history`);
+- `get_price_history(product_key, store_id?, days?)` — історія цін у ціновій області з `price_scope`, звичною ціною (`ref_price`), `min_price_90d` і `pre_promo_min` (`GET /api/history`); `days` — від 14 днів (типово 90) або `all`, з тим самим періодом у підписаному посиланні на графік;
 - `get_watchlist()` — товари під наглядом з джерелами й частотою покупок;
 - `plan_pickup(items[], mode?, max_stores?, max_distance_km?)` — план закупівлі з `pickup-planning` (`items[]`: `query` або `product_key`, `amount`, `unit`); без побічних дій, крім збереження плану.
 Результати SHALL бути JSON (`ToolResult.data`) з цінами в гривнях з двома знаками й назвами магазинів з адресами, без координат дому. Кожен товар у результатах SHALL мати `image_url` (публічне фото мережі) і `product_url`; `get_price_history` і `get_deals` SHALL додавати `chart_url` — абсолютну адресу графіка через HA (`get_url` з перевагою зовнішньої адреси, підпис `async_sign_path` на 24 год), щоб асистент міг показати фото й графік.

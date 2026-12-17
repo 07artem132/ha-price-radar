@@ -6,8 +6,9 @@ from decimal import Decimal
 from price_radar.app.providers.base import Offer
 from price_radar.app.server import DATABASE, DISCOVERY
 
-from test_price_collection import Catalogue, METRO, OTHER, request, wait_for_scan
+from test_price_collection import Catalogue, METRO, OTHER, request, scan, wait_for_scan
 from test_product_panel import PREFIX, ingress, products, ready
+from test_retention import patch
 from test_silpo_account_prices import PRODUCT_KEY, prices  # noqa: F401
 from test_storage import DatabaseProxy
 from test_store_discovery import drive
@@ -47,7 +48,10 @@ async def test_bookmarks_concurrent_save_store_change_and_restart(open_client, p
 
     api = await start()
     await drive(clock, catalog.settings(api, store_overrides={"metro": METRO}))
-    await wait_for_scan(api, timeout=15)
+    last = await wait_for_scan(api, timeout=15)
+    limit = {"history_retention_days": 180}
+    await patch(api, limit, confirmation=limit)
+    await scan(api, clock, last)
     database = api.app[DATABASE]
     now = clock.now()
     sku = Offer("metro", METRO, "store", "saved-sku", "Тестова крупа", Decimal("22.50"),

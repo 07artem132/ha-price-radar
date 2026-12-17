@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
@@ -253,7 +253,8 @@ class AddonClient:
     async def async_availability(self, product_keys: list[str]) -> dict:
         return await self._request("POST", "/api/availability", payload={"product_keys": product_keys}, timeout=60)
 
-    async def async_history(self, product_key: str, *, store_id: str | None = None, days: int | None = None) -> dict:
+    async def async_history(self, product_key: str, *, store_id: str | None = None,
+                            days: int | Literal["all"] | None = None) -> dict:
         params = {"product_key": product_key}
         if store_id is not None:
             params["store_id"] = store_id

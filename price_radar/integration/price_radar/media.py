@@ -1,6 +1,7 @@
 """Шляхи до медіа й підписи для сповіщень та асистента."""
 
 from datetime import timedelta
+from typing import Literal
 from urllib.parse import quote, urlencode
 
 from homeassistant.components.http.auth import SIGN_QUERY_PARAM, async_sign_path
@@ -20,7 +21,7 @@ def addon_media_request(kind: str, ref: str) -> tuple[str, str]:
     return template.format(quote(ref, safe="")), content_type
 
 
-def chart_path(product_key: str, store_id: str | None = None, *, days: int | None = None) -> str:
+def chart_path(product_key: str, store_id: str | None = None, *, days: int | Literal["all"] | None = None) -> str:
     path = f"{MEDIA_ROOT}/chart/{quote(product_key, safe='')}"
     query = {}
     if store_id is not None:

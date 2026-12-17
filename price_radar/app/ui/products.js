@@ -914,18 +914,45 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     svg.classList.add("product-history-chart");
     svg.setAttribute("viewBox", "0 0 320 120");
     svg.setAttribute("aria-hidden", "true");
-    let low = Infinity;
-    let high = -Infinity;
-    for (const { price } of points) {
-      low = Math.min(low, price);
-      high = Math.max(high, price);
-    }
     const start = Date.parse(from);
     const span = Math.max(dayMs, Date.parse(to) - start);
-    let previous;
+    const columns = 304;
+    const selected = [];
+    let low = Infinity;
+    let high = -Infinity;
+    let column = -1;
+    let first, last, minimum, maximum;
+    function flush() {
+      if (first) {
+        const ordered = [...new Set([first, last, minimum, maximum])].sort((a, b) => a.at - b.at);
+        selected.push(...ordered);
+      }
+    }
     for (const { day, price } of points) {
+      low = Math.min(low, price);
+      high = Math.max(high, price);
       const at = Date.parse(day);
-      const x = 8 + (at - start) * 304 / span;
+      const x = (at - start) * columns / span;
+      if (span <= columns * dayMs) {
+        selected.push({ at, x, price });
+        continue;
+      }
+      const point = { at, x, price };
+      const bucket = Math.floor(x);
+      if (bucket === column) {
+        last = point;
+        if (price < minimum.price) minimum = point;
+        if (price > maximum.price) maximum = point;
+      } else {
+        flush();
+        column = bucket;
+        first = last = minimum = maximum = point;
+      }
+    }
+    flush();
+    let previous;
+    for (const { at, x: offset, price } of selected) {
+      const x = 8 + offset;
       const y = high === low ? 60 : 112 - (price - low) * 104 / (high - low);
       if (previous && at - previous.at === dayMs) {
         const line = document.createElementNS(svg.namespaceURI, "line");
@@ -955,7 +982,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     const to = Date.parse(data.to_day);
     const span = (to - from) / dayMs + 1;
     const coverage = paragraph(`${dayFormat.format(from)} — ${dayFormat.format(to)} · ${data.store_name} · ${scopes[data.price_scope]}.`);
-    const retention = paragraph(`Зберігання: до ${data.retained_days} днів. Джерело: локальні спостереження публічної ціни упаковки.`);
+    const limit = data.retained_days == null ? "без обмеження строку" : `до ${data.retained_days} днів`;
+    const retention = paragraph(`Зберігання: ${limit}. Джерело: локальні спостереження публічної ціни упаковки.`);
     if (!data.points.length) {
       return [coverage, retention, paragraph("За цей період немає спостережень; ціну не можна відновити.")];
     }
@@ -966,7 +994,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     }
     const table = document.createElement("table");
     table.className = "product-history-table";
-    table.createCaption().textContent = `Спостереження за ${data.days} днів`;
+    table.createCaption().textContent = data.days === "all" ? "Спостереження за весь час" : `Спостереження за ${data.days} днів`;
     const header = table.createTHead().insertRow();
     for (const label of ["Дата", "Ціна упаковки"]) {
       const cell = document.createElement("th");
@@ -975,15 +1003,50 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       header.append(cell);
     }
     const body = table.createTBody();
-    for (const { day, price } of data.points) {
-      const row = body.insertRow();
-      const time = document.createElement("time");
-      time.dateTime = day;
-      time.textContent = dayFormat.format(Date.parse(day));
-      row.insertCell().append(time);
-      row.insertCell().textContent = currency.format(price);
+    const pageSize = 90;
+    const total = data.points.length;
+    const renderPage = (start, end) => {
+      body.replaceChildren();
+      for (let i = start; i < end; i++) {
+        const { day, price } = data.points[i];
+        const row = body.insertRow();
+        const time = document.createElement("time");
+        time.dateTime = day;
+        time.textContent = dayFormat.format(Date.parse(day));
+        row.insertCell().append(time);
+        row.insertCell().textContent = currency.format(price);
+      }
+    };
+    const result = [...intro, historyChart(data), table];
+    renderPage(0, Math.min(total, pageSize));
+    if (total > pageSize) {
+      let start = 0;
+      const controls = document.createElement("div");
+      controls.setAttribute("role", "group");
+      controls.setAttribute("aria-label", "Сторінки історії цін");
+      const range = paragraph(`1–${pageSize} з ${total}`);
+      range.setAttribute("role", "status");
+      const previous = document.createElement("button");
+      previous.type = "button";
+      previous.textContent = "Попередня сторінка";
+      previous.disabled = true;
+      const next = document.createElement("button");
+      next.type = "button";
+      next.textContent = "Наступна сторінка";
+      function changePage(direction) {
+        start += direction * pageSize;
+        const end = Math.min(total, start + pageSize);
+        renderPage(start, end);
+        range.textContent = `${start + 1}–${end} з ${total}`;
+        previous.disabled = start === 0;
+        next.disabled = end === total;
+      }
+      previous.addEventListener("click", () => changePage(-1));
+      next.addEventListener("click", () => changePage(1));
+      controls.append(range, previous, next);
+      result.push(controls);
     }
-    return [...intro, historyChart(data), table];
+    return result;
   }
 
   function detailActions(offer) {
@@ -1049,6 +1112,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
         const days = document.createElement("select");
         days.id = "product-history-days";
         for (const n of [14, 30, 90]) days.add(new Option(`${n} днів`, n));
+        days.add(new Option("Уся історія", "all"));
         field.append("Період", days);
         body.prepend(field);
         days.addEventListener("change", () => read(days.value));

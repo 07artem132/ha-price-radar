@@ -399,7 +399,8 @@ async def test_product_details_history_and_explicit_compare_at_320px(open_panel,
         now = clock.now()
         offer = Offer("metro", METRO, "store", catalog.ean, "Гречка для порівняння", Decimal(85),
                       "https://example.invalid/product", "in_stock", now, ean=catalog.ean)
-        for days, price in ((20, 105), (5, 90), (2, 95), (0, 85)):
+        for days, price in ((1_100, 123), *((day, 100) for day in range(40, 130)),
+                            (20, 105), (5, 90), (2, 95), (0, 85)):
             seen = now - timedelta(days=days)
             await db.record_observation(replace(offer, price=Decimal(price), seen_at=seen), seen)
         baseline = len(catalog.transport.requests)
@@ -424,6 +425,18 @@ async def test_product_details_history_and_explicit_compare_at_320px(open_panel,
         await page.choose("#product-history-days", "30", "Період")
         await page.until("document.querySelectorAll('#product-history tbody tr').length === 4")
         assert await page.js("() => document.querySelector('#product-history table').innerText.includes('105,00')")
+        await page.choose("#product-history-days", "all", "Період")
+        await page.until("document.querySelectorAll('#product-history tbody tr').length === 90")
+        assert await page.js("""() => {
+            const section = document.querySelector('#product-history');
+            return section.querySelector('table').innerText.includes('123,00') &&
+              section.innerText.includes('без обмеження строку');
+        }""")
+        await page.click("#product-history button", "Наступна сторінка")
+        await page.until("document.querySelectorAll('#product-history tbody tr').length === 5")
+        assert await page.js("() => document.querySelector('#product-history table').innerText.includes('85,00')")
+        await page.click("#product-history button", "Попередня сторінка")
+        await page.until("document.querySelector('#product-history table').innerText.includes('123,00')")
         assert catalog.transport.requests[baseline:] == []
 
         await page.click("#product-compare-button", "Порівняти в магазинах")

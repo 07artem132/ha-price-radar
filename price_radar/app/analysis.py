@@ -13,6 +13,7 @@ from .purchases import PurchaseStats, regular_interval
 
 DEFAULT_MIN_REAL_DISCOUNT = 15
 REFERENCE_DAYS = 90
+SUMMARY_HISTORY_DAYS = REFERENCE_DAYS + 1  # 90 днів до сьогодні й поточний день.
 PRE_PROMO_DAYS = 30
 SALE_FREQUENCY_DAYS = 60
 _PROMOTION_WARNINGS = ("inflated_old_price", "price_hike_before_promo", "always_on_sale", "overstated_discount")
@@ -99,6 +100,15 @@ def _promotion_evidence(offer: Offer, history: Sequence[PricePoint], today: date
     if "overstated_discount" in flags:
         evidence["discount"] = {"claimed_pct": float(claimed), "real_pct": float(real)}
     return evidence
+
+
+def history_read_days(days: int | None) -> int | None:
+    return None if days is None else max(days, SUMMARY_HISTORY_DAYS)
+
+
+def history_window_start(today: date, days: int | None) -> date:
+    """Початок вікна включно; без обмеження враховуються всі дати."""
+    return date.min if days is None else date.fromordinal(max(1, today.toordinal() - days + 1))
 
 
 def history_summary(history: Sequence[PricePoint], today: date) -> dict[str, Decimal | None]:

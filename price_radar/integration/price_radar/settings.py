@@ -3,11 +3,12 @@
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from .const import (
     CONF_NOTIFY_REPEAT_DAYS, CONF_NOTIFY_TARGET, CONF_POLL_INTERVAL, CONF_QUIET_HOURS, CONF_RECIPE_SENSOR,
-    DEFAULT_NOTIFY_REPEAT_DAYS, DEFAULT_POLL_MINUTES, DEFAULT_QUIET_HOURS, MAX_HISTORY_DAYS,
+    DEFAULT_NOTIFY_REPEAT_DAYS, DEFAULT_POLL_MINUTES, DEFAULT_QUIET_HOURS,
 )
 
 # Не приймаємо рядки з невідомих ключів відповіді навіть як назви мереж.
@@ -17,7 +18,8 @@ CHAINS = frozenset({
     "tavriav", "torba", "ultramarket", "varus", "vostorg", "winetime", "zaraz",
 })
 SOURCES = ("default", "addon", "ha_global", "ha_chain")
-RETENTION_LIMITS = {"history_retention_days": (90, MAX_HISTORY_DAYS), "deal_retention_days": (1, 90),
+HISTORY_RETENTION = "history_retention_days"
+RETENTION_LIMITS = {HISTORY_RETENTION: (90, date.max.toordinal()), "deal_retention_days": (1, 90),
                     "plan_retention_days": (1, 30)}
 RECIPE_INTEGER_LIMITS = {
     "recipe_robots_ttl_hours": (1, 24),
@@ -37,6 +39,11 @@ _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]")
 def _number(lo: int, hi: int, *, integral: bool = False) -> Callable[[Any], bool]:
     return lambda value: (type(value) in (int, float) and lo <= value <= hi
                           and (not integral or int(value) == value))
+
+
+def _retention(key: str, lo: int, hi: int) -> Callable[[Any], bool]:
+    days = _number(lo, hi, integral=True)
+    return lambda value: (key == HISTORY_RETENTION and value == "unlimited") or days(value)
 
 
 def _quiet_hours(value: Any) -> bool:
@@ -109,7 +116,7 @@ ADDON_FIELDS = {
     "plan_deals_premium_pct": AddonField("plan_deals_premium_pct", _number(0, 100)),
     "plan_max_overbuy_ratio": AddonField("plan_max_overbuy_ratio", _number(1, 5)),
     "conditional_explanations_enabled": AddonField("conditional_explanations_enabled", _boolean),
-    **{key: AddonField("retention", _number(lo, hi, integral=True)) for key, (lo, hi) in RETENTION_LIMITS.items()},
+    **{key: AddonField("retention", _retention(key, lo, hi)) for key, (lo, hi) in RETENTION_LIMITS.items()},
     "package_history_enabled": AddonField("package_history", _boolean),
     **RECIPE_POLICY_FIELDS,
 }

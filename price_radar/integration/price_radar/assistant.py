@@ -2,6 +2,8 @@
 
 import json
 from collections.abc import Awaitable, Callable
+from datetime import date
+from typing import Literal
 from uuid import UUID
 
 import probatio as p
@@ -12,7 +14,7 @@ from homeassistant.helpers.network import NoURLAvailableError
 from homeassistant.util import dt as dt_util
 
 from .client import AddonError, AddonResponseError
-from .const import DOMAIN, LEGACY_HISTORY_DAYS, MAX_HISTORY_DAYS, NAME
+from .const import DOMAIN, LEGACY_HISTORY_DAYS, LEGACY_MAX_HISTORY_DAYS, NAME
 from .coordinator import RadarCoordinator
 from .media import async_assistant_media_url, chart_path
 from .todo_writer import TodoOutcome, TodoRow, pickup_rows
@@ -176,9 +178,11 @@ class RadarAPI(llm.API):
                   {p.Required("product_keys"): p.All([_PRODUCT_KEY], p.Length(min=1))}, self._availability),
             _Tool("get_deals", "Показати вигідні пропозиції й накручені знижки з причинами.",
                   {p.Optional("verdict"): p.Any(*_VERDICTS)}, self._deals),
-            _Tool("get_price_history", "Показати історію, звичну ціну й мінімум за 90 днів для товару.",
+            _Tool("get_price_history", "Показати історію товару: days — кількість днів (типово 90) або all "
+                  "для всієї збереженої історії. Звична ціна й мінімум рахуються за 90 днів.",
                   {p.Required("product_key"): _PRODUCT_KEY, p.Optional("store_id"): _TEXT,
-                   p.Optional("days"): p.All(int, p.Range(min=1, max=MAX_HISTORY_DAYS))}, self._history),
+                   p.Optional("days"): p.Any("all", p.All(int, p.Range(min=1, max=date.max.toordinal())))},
+                  self._history),
             _Tool("get_watchlist", "Показати стеження, їхні джерела й частоту покупок.", {}, self._watchlist),
             _Tool("plan_pickup", "Розрахувати і зберегти план самовивозу, не змінюючи списків чи кошика.",
                   {p.Required("items"): p.All([{
@@ -250,7 +254,7 @@ class RadarAPI(llm.API):
             return {**row, "store_name": store["name"], "store_address": store["address"]}
         return row
 
-    def _chart(self, product_key: str, store_id: str | None, days: int | None = None) -> str | None:
+    def _chart(self, product_key: str, store_id: str | None, days: int | Literal["all"] | None = None) -> str | None:
         try:
             return async_assistant_media_url(self.hass, chart_path(product_key, store_id, days=days))
         except NoURLAvailableError:
@@ -281,11 +285,12 @@ class RadarAPI(llm.API):
             for bucket in ("deals", "fakes")
         }
 
-    async def _history(self, product_key: str, store_id: str | None = None, days: int | None = None) -> dict:
+    async def _history(self, product_key: str, store_id: str | None = None, days: int | Literal["all"] = 90) -> dict:
         try:
             result = await self._client.async_history(product_key, store_id=store_id, days=days)
         except AddonResponseError as error:
-            if error.status != 400 or days is None or days <= LEGACY_HISTORY_DAYS:
+            if (error.status != 400 or days == "all"
+                    or not LEGACY_HISTORY_DAYS < days <= LEGACY_MAX_HISTORY_DAYS):
                 raise
             days = LEGACY_HISTORY_DAYS
             result = await self._client.async_history(product_key, store_id=store_id, days=days)
@@ -296,7 +301,7 @@ class RadarAPI(llm.API):
         if store_id is None and (data := self._coordinator.data):
             store_id = next((key for network, key in data.stores if network == chain), None)
         result = self._store({**result, "chain": chain, "store_id": store_id})
-        return {**result, "chart_url": self._chart(product_key, scope_store, max(14, days) if days else None)}
+        return {**result, "chart_url": self._chart(product_key, scope_store, "all" if days == "all" else max(14, days))}
 
     async def _watchlist(self) -> dict:
         watches = await self._client.async_watchlist()
