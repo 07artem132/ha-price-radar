@@ -376,7 +376,7 @@ class Matching:
             for offer in offers:
                 scope = offer.product_key, offer.scope_id
                 if scope not in histories:
-                    histories[scope] = await self._db.history(*scope, today)
+                    histories[scope] = await self._db.history(*scope, today, public_only=True)
                 result = evaluate(offer, histories[scope], today=today, min_real_discount=thresholds[offer.chain],
                                   peers=offers, chain_names=self._names, purchase=purchase,
                                   show_promotion_evidence=show_promotion_evidence)

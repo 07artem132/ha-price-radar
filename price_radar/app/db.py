@@ -15,12 +15,11 @@ from uuid import UUID, uuid4
 
 import asyncpg
 
-from .analysis import PricePoint, history_window_start
+from .analysis import PricePoint
 from .clock import KYIV, Clock
-from .history import storage as history_storage
-from .history.storage import HISTORY_DAYS_SQL as _HISTORY_DAYS_SQL
+from .history import retention as history_retention, storage as history_storage
+from .history.retention import retained_sql
 from .history.storage import PACKAGE_HISTORY_SQL as _PACKAGE_HISTORY_SQL
-from .history.storage import history_start_sql as _history_start_sql
 from .http import HostPause
 from .local_cart import (
     CartEdit, CartMutation, CartNeed, CartSearchEvidence, CartSku, CartSkuRequest, CartSnapshot, require_cart_quantity,
@@ -38,7 +37,7 @@ from .quantity_offers import PublicQuantityOffer
 from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
 from .receipts import AccountItem, AccountReceipt, Receipt, ReceiptItem, checkbox_receipt_id
 from .settings import (
-    DEAL_RETENTION, HISTORY_RETENTION, PLAN_RETENTION, PRODUCTS_ENABLED,
+    DEAL_RETENTION, PLAN_RETENTION, PRODUCTS_ENABLED,
     InvalidSettings, PolicyField, PolicyRegistry,
 )
 from .target_evaluation import References, TargetResult, advance, candidate_payload, cell_specs, current_evaluation
@@ -800,6 +799,7 @@ class Database:
                 {_CART_OFFER_JOINS}
                 LEFT JOIN {_OFFER_CARD_JOIN}
                 WHERE ref.gone_at IS NULL
+                FOR KEY SHARE OF p
                 """, *((value,) for value in location), now, change.chain, change.store_id, change.product_key)
             if local is None:
                 raise InvalidSettings("invalid_cart_product")
@@ -896,7 +896,7 @@ class Database:
         async with self._connection() as connection:
             return await connection.fetchval("""
                 WITH product AS (
-                    SELECT product_key, title FROM products WHERE product_key = $1
+                    SELECT product_key, title FROM products WHERE product_key = $1 FOR KEY SHARE
                 ), saved AS (
                     INSERT INTO product_bookmarks (product_key, saved_at, title_snapshot)
                     SELECT product_key, $2, title FROM product
@@ -1045,17 +1045,19 @@ class Database:
         """Атомарно записати картки, пропозиції та денні точки публічної сторінки стеження."""
         if not offers:
             return
+        # Порядок Unicode збігається з COLLATE "C" для ключів у базі UTF-8.
         ordered = sorted(offers, key=lambda offer: offer.product_key) if len(offers) > 1 else offers
         async with self._connection() as connection, connection.transaction():
             package = await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
             await connection.executemany(_PRODUCT_UPSERT, (_product_values(offer, now, complete=True)
                                                            for offer in ordered))
             await connection.executemany(_OFFER_UPSERT, (_offer_values(offer, now, origin="public") for offer in ordered))
-            conflicts = await history_storage.write_page(
+            result = await history_storage.write_page(
                 connection, (history_storage.watch_observation(offer, now, package=package) for offer in offers),
+                retention_day=self._clock.today(),
             )
-        if conflicts:
-            LOGGER.warning("Конфлікт добових цін: %d точок, попередні пакети збережено.", len(conflicts))
+        if result.conflicts:
+            LOGGER.warning("Конфлікт добових цін: %d точок, попередні пакети збережено.", len(result.conflicts))
 
     async def record_observation(self, offer: Offer, now: datetime, *, from_mcp: bool = False) -> Offer:
         if not from_mcp:
@@ -1087,9 +1089,9 @@ class Database:
                 retained["conditional_offer"] = offer.conditional_offer or public["conditional_offer"]
                 retained["promotion_ends_at"] = offer.promotion_ends_at or public["promotion_ends_at"]
                 offer = replace(offer, **retained)
-            conflicts = await history_storage.write_page(connection, (point,))
-        if conflicts:
-            LOGGER.warning("Конфлікт добових цін: %d точок, попередні пакети збережено.", len(conflicts))
+            result = await history_storage.write_page(connection, (point,), retention_day=self._clock.today())
+        if result.conflicts:
+            LOGGER.warning("Конфлікт добових цін: %d точок, попередні пакети збережено.", len(result.conflicts))
         return offer
 
     async def record_personal_offer(self, chain: str, key: str, offer: PersonalOffer,
@@ -1195,7 +1197,7 @@ class Database:
 
     async def history_retention_days(self) -> int | None:
         async with self._connection() as connection:
-            return await connection.fetchval(f"SELECT {_HISTORY_DAYS_SQL}")
+            return await connection.fetchval(f"SELECT {history_retention.HISTORY_DAYS_SQL}")
 
     async def package_history_enabled(self) -> bool:
         async with self._connection() as connection:
@@ -1209,8 +1211,8 @@ class Database:
                         SELECT jsonb_build_object('id', scope_id, 'label',
                             CASE WHEN scope_id = '*' THEN 'Мережа в цілому' ELSE COALESCE(s.name, scope_id) END)
                         FROM (
-                            SELECT DISTINCT scope_id FROM prices
-                            WHERE product_key = p.product_key AND day >= {_history_start_sql("$1")} AND day <= $1
+                            SELECT DISTINCT h.scope_id FROM prices h
+                            WHERE h.product_key = p.product_key AND {retained_sql("$1", row="h")} AND h.day <= $1
                         ) scopes
                         LEFT JOIN stores s ON s.chain = p.chain AND s.store_id = scope_id
                         ORDER BY scope_id
@@ -1230,8 +1232,8 @@ class Database:
     ) -> list[asyncpg.Record]:
         return await connection.fetch(f"""
             WITH history AS (
-                SELECT product_key, day, price, package FROM prices
-                WHERE product_key = $1 AND scope_id = $2 AND day >= {_history_start_sql("$3")} AND day <= $3
+                SELECT product_key, day, price, package FROM prices h
+                WHERE product_key = $1 AND scope_id = $2 AND {retained_sql("$3", row="h")} AND day <= $3
             ), families AS (
                 SELECT DISTINCT package->>'family' AS family FROM history WHERE package->>'family' IS NOT NULL
             ), matching_gtins AS (
@@ -1239,7 +1241,7 @@ class Database:
                 FROM families JOIN prices ON prices.package->>'family' = families.family
                 JOIN products p ON p.product_key = prices.product_key
                 WHERE scope_id = $2 AND p.chain = split_part($1, ':', 1)
-                  AND day >= {_history_start_sql("$3")} AND day <= $3
+                  AND {retained_sql("$3", row="prices")} AND day <= $3
             )
             SELECT * FROM history
             UNION ALL
@@ -1247,7 +1249,7 @@ class Database:
             FROM matching_gtins JOIN prices ON prices.package->>'gtin' = matching_gtins.gtin
             JOIN products p ON p.product_key = prices.product_key
             WHERE scope_id = $2 AND prices.product_key <> $1 AND p.chain = split_part($1, ':', 1)
-              AND day >= {_history_start_sql("$3")} AND day <= $3
+              AND {retained_sql("$3", row="prices")} AND day <= $3
             ORDER BY day, product_key
             """, key, scope, today,
         )
@@ -2121,26 +2123,21 @@ class Database:
                 return timedelta(days=registry.resolve(field.key, policy["values"], discovery)["value"])
 
             today = now.astimezone(KYIV).date()
-            limit = registry.resolve(HISTORY_RETENTION.key, policy["values"], discovery)["value"]
-            retention = limit if type(limit) is int else None
-            if retention is not None and (start := history_window_start(today, retention)) > date.min:
-                await history_storage.prune_before(connection, start)
             await connection.execute("DELETE FROM account_request_limits WHERE day < $1", today)
             await connection.execute("DELETE FROM personal_offers WHERE fetched_at < $1 OR valid_until <= $2",
                                      now - PERSONAL_AGE, now)
             await connection.execute("DELETE FROM deal_snapshots WHERE last_seen < $1", now - age(DEAL_RETENTION))
             await connection.execute("DELETE FROM plans WHERE created_at <= $1", now - age(PLAN_RETENTION))
-            product_days = _STALE_PRODUCT_DAYS if retention is None else retention
-            if product_days < now.date().toordinal():
-                # Видалення товару каскадно видаляє ціни, які ще можуть підлягати зберіганню.
-                await connection.execute("""
-                    DELETE FROM products p WHERE last_seen < $1
-                      AND NOT EXISTS (SELECT FROM watches w WHERE w.product_key = p.product_key)
-                      AND NOT EXISTS (SELECT FROM watch_products wp WHERE wp.product_key = p.product_key)
-                      AND NOT EXISTS (SELECT FROM prices h WHERE h.product_key = p.product_key)
-                    """, now - timedelta(days=product_days),
-                )
             return activate and DEAL_RETENTION.key in current["pending_retention"]["shortenings"]
+
+    async def prune_history_batch(
+        self, now: datetime, *, batch_size: int = 256, stale_product_days: int = _STALE_PRODUCT_DAYS,
+    ) -> tuple[int, int]:
+        """Один фоновий пакет поза сканом: повертає кількість видалених цін і товарів."""
+        async with self._connection() as connection:
+            return await history_retention.prune_batch(
+                connection, now, batch_size=batch_size, stale_product_days=stale_product_days,
+            )
 
     async def active_host_pauses(self) -> dict[str, HostPause]:
         async with self._connection() as connection:

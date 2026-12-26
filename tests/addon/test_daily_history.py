@@ -7,7 +7,7 @@ from decimal import Decimal
 import pytest
 
 from price_radar.app.history.contract import QuantityTier
-from price_radar.app.history.storage import write_page
+from price_radar.app.history.storage import WriteResult, write_page
 from price_radar.app.http import ReplayTransport
 from price_radar.app.providers.base import Offer
 from price_radar.app.server import DATABASE
@@ -22,9 +22,9 @@ async def _open(open_client, dsn, clock, **kwargs):
     return await open_client(dsn, transport=ReplayTransport({}), **kwargs)
 
 
-async def _write(db, *points):
+async def _write(db, clock, *points):
     async with db.acquire() as connection, connection.transaction():
-        return await write_page(connection, points)
+        return await write_page(connection, points, retention_day=clock.today())
 
 
 async def _history(client, point):
@@ -91,18 +91,18 @@ async def test_daily_points_keep_complete_winner_and_distinct_scopes(open_client
         ("catalog", "watch_mcp", "watch_public_tie", "catalog_conflict")
     )
     for point in ((mcp, catalog) if reverse else (catalog, mcp)):
-        assert await _write(db, point) == ()
-    assert await _write(db, _price(lviv), catalog) == ()
+        assert await _write(db, clock, point) == WriteResult()
+    assert await _write(db, clock, _price(lviv), catalog) == WriteResult()
     history = await _history(client, kyiv)
     assert [point["day"] for point in history] == [kyiv["day"], seen.date().isoformat()]
     assert history[0] == _expected(kyiv, unit_price=116.94)
     assert await _history(client, lviv) == [_expected(lviv, unit_price=119.44)]
-    assert await _write(db, conflict) == (catalog.key,)
+    assert await _write(db, clock, conflict) == WriteResult(conflicts=(catalog.key,))
     assert await _history(client, kyiv) == history
     assert await _current_offers(db, live.product_key) == [before]
 
     # Той самий момент із часовим зсувом: усі поля публічного стеження перемагають.
-    assert await _write(db, tie, mcp, catalog) == ()
+    assert await _write(db, clock, tie, mcp, catalog) == WriteResult()
     assert await _history(client, kyiv) == [
         _expected(sample["observations"]["watch_public_tie"], unit_price=129.41, catalog_seen=True), history[1],
     ]
@@ -126,7 +126,9 @@ async def test_concurrent_pages_merge_absent_keys_with_wholesale_quantity_terms(
     other = replace(other, facts=replace(other.facts, price=tiers[0].price, quantity_terms=tiers))
 
     # Обидві транзакції одночасно зачіпають два ще відсутні ключі в протилежному порядку.
-    assert await asyncio.gather(_write(db, catalog, other), _write(db, other, watch)) == [(), ()]
+    assert await asyncio.gather(_write(db, clock, catalog, other), _write(db, clock, other, watch)) == [
+        WriteResult(), WriteResult(),
+    ]
     assert await _history(client, kyiv) == [
         _expected(sample["observations"]["watch_public_tie"], unit_price=129.41, catalog_seen=True),
     ]
