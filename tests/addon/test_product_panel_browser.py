@@ -432,6 +432,25 @@ async def test_storage_reserve_survives_reopening_the_panel_at_320px(open_panel,
                     document.documentElement.scrollWidth <= innerWidth;
             }""")
         await page.capture("quota", 320, 720, slice_="catalog")
+
+
+async def test_coverage_periods_distinguish_unknown_days_from_missed_nights(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        await collect(api, clock, catalog)
+        before = list(catalog.transport.requests)
+        await open_products(page, ingress, 1)
+        await page.click("#catalog-admin > summary")
+        await page.until("!document.querySelector('#catalog-storage fieldset').disabled")
+        await page.click("#catalog-coverage > summary")
+        await page.until("document.querySelector('#catalog-coverage-note').innerText.includes('розкладу — 6')")
+        await page.choose("#catalog-coverage-days", "30", "Період")
+        await page.until("document.querySelector('#catalog-coverage-note').innerText.includes('розкладу — 29')")
+        assert await page.js("() => document.querySelector('#catalog-coverage-note').innerText.includes('без запуску — 0')")
+        assert await page.js("() => document.documentElement.scrollWidth <= innerWidth")
+        assert catalog.transport.requests == before
+        await page.js("() => document.getElementById('catalog-coverage').scrollIntoView({block: 'start'})")
+        await page.capture("coverage", 320, 720, slice_="catalog")
         assert catalog.transport.requests == before
 
 

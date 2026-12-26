@@ -15,6 +15,7 @@ from ..http import catalog_attempt_budget
 from ..online.service import OnlineBudgetDenied, OnlineService
 from ..providers.atb_selection import select_atb_catalog
 from ..providers.base import ProviderError, Store
+from .calendar import Calendar
 from .capacity import HostLimit, Root, Target, plan_window, record_target, storage_gate
 from .pages import IncompletePage
 from .publication import read_publication
@@ -51,6 +52,7 @@ class CatalogWorker:
         self._check_online_at = None
         self.scanning, self.scheduled = scanning, scheduled
         self.runs = Runs(db, discovery.policy, clock)
+        self.calendar = Calendar()
         self._changed = asyncio.Event()
         self._request: asyncio.Task | None = None
         self._diagnostics: dict[str, str] = {}
@@ -84,9 +86,16 @@ class CatalogWorker:
     async def run(self):
         while True:
             await self.db.wait_ready()
+            if self._changed.is_set():
+                self.calendar.invalidate()
             self._changed.clear()
             try:
-                if self.db.schema_version < 43 or not self._enabled or self.scanning():
+                if self.db.schema_version < 45 or self.scanning():
+                    await self._changed.wait()
+                    continue
+                if not self._enabled:
+                    async with self.db.acquire() as conn:
+                        await self.calendar.observe(conn, self.clock.now(), None, (), {})
                     await self._changed.wait()
                     continue
                 delay = await self._dispatch()
@@ -101,15 +110,19 @@ class CatalogWorker:
                 _LOG.error('Запис каталогу зупинено: PostgreSQL %s', error.sqlstate)
                 await self._wait(self.clock.now() + _RECHECK)
 
+    def _route(self, chain, selection):
+        route = _ROUTES.get(self.discovery.registry[chain].catalog)
+        if chain == 'atb' and not select_atb_catalog(selection.policy, scope=selection.scope).roots:
+            return None
+        return route
+
     async def _candidates(self, stores, selection):
         windows = self.runs.windows
         result = []
         for store in stores:
             chain = store.chain
-            route = _ROUTES.get(self.discovery.registry[chain].catalog)
+            route = self._route(chain, selection)
             if not route or not selection.value('catalog_enabled', chain):
-                continue
-            if chain == 'atb' and not select_atb_catalog(selection.policy, scope=selection.scope).roots:
                 continue
             host, limit = route
             state = await windows.state(chain, host)
@@ -129,13 +142,17 @@ class CatalogWorker:
         deadline = now + _RECHECK
         async with self.db.acquire() as conn, conn.transaction(isolation='repeatable_read', readonly=True):
             selection = await self.runs.selection(conn)
-            if selection.scope.empty or not (selection.value('catalog_enabled') or any(
-                v['catalog_enabled']['value'] for v in selection.policy['chains'].values()
-            )):
-                return deadline
         if self._yields(selection):
             return min(deadline, self.scheduled() or deadline)
-        stores = await self.discovery.selected_stores(refresh=False)
+        stores = await self.discovery.selected_stores(refresh=False) if not selection.scope.empty else ()
+        if self._changed.is_set():
+            return None
+        routes = {s.chain: route[0] for s in stores if (route := self._route(s.chain, selection))}
+        async with self.db.acquire() as conn:
+            if not await self.calendar.observe(conn, now, selection, stores, routes):
+                return deadline
+        if selection.scope.empty:
+            return deadline
         candidates = await self._candidates(stores, selection)
         self._diagnostics.clear()
         active = []
@@ -164,6 +181,7 @@ class CatalogWorker:
             return deadline
         async with self.db.acquire() as conn:
             if reason := await storage_gate(conn):
+                await self.calendar.blocked(conn, reason)
                 self._diagnostics.update((c.store.chain, reason) for c in active)
                 return deadline
         for c in active:
@@ -248,15 +266,15 @@ class CatalogWorker:
                             pages = await conn.fetchval('SELECT count(*) FROM catalog_pages WHERE run_id=$1 AND root=$2',
                                                         row['id'], current['root'])
                             roots = [Root(current['root_total'], c.limit, pages)]
-                revision = int(selection.scope_hash[:15], 16)
+                revision = self.calendar.version(c.key)
                 first = not row or not row['pages']
                 targets.append(Target(c.key, c.host, b.starts_at, b.ends_at, revision, roots,
                                       last_complete=c.publication['published_at'] if c.publication else None,
-                                      mode='sample' if chain == 'atb' else 'full',
+                                      mode='sample' if chain == 'atb' or selection.scope.restricted else 'full',
                                       overhead_attempts=(3 if first else 2) if chain == 'atb' else int(zakaz and first),
                                       attempt_limit=b.chain_remaining))
             plan = await plan_window(conn, window_start=start, window_end=end, now=now,
-                                     schedule_revision=selection.policy['revision'], targets=targets,
+                                     schedule_revision=self.calendar.revision, targets=targets,
                                      remaining_attempts=sum(h.remaining_attempts for h in hosts.values()), host_limits=hosts)
         for c in active:
             forecast = plan.targets.get(c.key)
@@ -305,7 +323,7 @@ class CatalogWorker:
             ''', day, candidate.store.chain)
             status = 'missed' if row['state'] == 'incomplete' else row['state']
             await record_target(conn, start, candidate.key, attempts=attempts, pages=row['pages'], status=status,
-                                reason=row['reason'], schedule_revision=selection.policy['revision'],
+                                reason=row['reason'], schedule_revision=self.calendar.revision,
                                 fresh=row['accepted'] if status == 'complete' else 0, now=self.clock.now())
 
     async def _fetch(self, store, work, limit):
@@ -331,7 +349,7 @@ class CatalogWorker:
             return await chain.provider.catalog_page(store, work.row['cursor'], limit, **params)
 
     async def health(self):
-        if self.db.schema_version < 43:
+        if self.db.schema_version < 45:
             return {'chains': {}}
         # health не чекає discovery._lock, поки мережа відповідає на зміну магазину.
         settings = await self.db.discovery_settings()

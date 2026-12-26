@@ -318,6 +318,8 @@ async def _record_schedule(conn: asyncpg.Connection, window: ScheduleWindow) -> 
         VALUES ($1, $2, $3, $4) ON CONFLICT (window_start, schedule_revision) DO UPDATE
         SET targets_known = catalog_capacity_windows.targets_known OR excluded.targets_known,
             window_end = least(catalog_capacity_windows.window_end, excluded.window_end)
+        WHERE (excluded.targets_known AND NOT catalog_capacity_windows.targets_known)
+           OR excluded.window_end < catalog_capacity_windows.window_end
     """, start, revision, window.window_end, window.targets is not None)
     rows = []
     for target in window.targets or ():
