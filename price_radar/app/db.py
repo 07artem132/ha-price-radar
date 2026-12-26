@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 import asyncpg
 
 from .analysis import PricePoint
+from .catalog_registry import seed_catalog_registry, validate_collection_keys
 from .clock import KYIV, Clock
 from .history import reader as history_reader, retention as history_retention, storage as history_storage
 from .history.reader import PriceClass, ScopeKey
@@ -272,9 +273,11 @@ class Database:
                     if version == 1:
                         await connection.execute(f"CREATE SCHEMA IF NOT EXISTS {self._quoted_schema}")
                     await connection.execute(path.read_text(encoding="utf-8"))
+                    applied_at = self._clock.now()
+                    if path.name == "0038_catalog_registry.sql":
+                        await seed_catalog_registry(connection, applied_at)
                     await connection.execute(
-                        "INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)",
-                        version, self._clock.now(),
+                        "INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)", version, applied_at,
                     )
                 self.schema_version = version
         return True
@@ -663,6 +666,8 @@ class Database:
         *, stores_changed: bool, policy: dict | None = None, previous_policy: dict | None = None,
     ) -> None:
         async with self._connection() as connection, connection.transaction():
+            if policy is not None:
+                await validate_collection_keys(connection, policy["values"], previous_policy["values"])
             await self._lock_price_targets(connection)
             if policy is not None:
                 await self._save_policy(connection, policy, previous_policy)

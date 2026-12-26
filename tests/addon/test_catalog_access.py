@@ -60,6 +60,9 @@ async def test_admin_changes_and_reset_require_live_confirmation(open_client, po
         assert (await panel.post(REGISTRY, headers=MEMBER, json=draft)).status == 403
         assert json.loads(roles.request_data[-1]) == {'user_id': MEMBER['X-Remote-User-Id'], 'scope': 'admin'}
         replies[ROLE] = HttpResponse(204, b'', {})
+        active = await (await panel.get(REGISTRY + '/active', headers=ADMIN)).json()
+        draft['categories'] = [*active['categories'],
+                               {'key': 'pet_accessories', 'title': 'Аксесуари', 'parent': 'pets'}]
         assert (await panel.post(REGISTRY, headers=ADMIN, json=draft)).status == 200
         assert (await panel.post(REGISTRY, headers=ADMIN, json=draft)).status == 409
         registry = await (await panel.get(REGISTRY, headers=ADMIN)).json()
