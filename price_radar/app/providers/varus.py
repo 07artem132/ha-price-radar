@@ -17,12 +17,15 @@ from ..http import HostBlocked, HostPaused, HttpClient, HttpResponse
 from ..normalize import gtin13, normalize
 from ..quantity_offers import PublicQuantityOffer, QuantityTerm
 from .base import Coordinates, Offer, ProviderError, Stock, Store
+from .catalog import CatalogPage, CatalogSkip
 
 _SITE = "https://varus.ua/"
 _CATALOG = _SITE + "api/catalog/vue_storefront_catalog_2/"
 _MULTISEARCH = "https://api.multisearch.io/"
 _CONFIG = re.compile(rb'"multisearch"\s*:\s*(\{[^{}]*\})')
 _MAX_PRODUCTS = 40
+_MAX_CATALOG_PAGE = 2500
+_PRODUCT_FIELDS = "id,sku,name,url_path,brand_data.name,barCode,fv_image_timestamp"
 _FORMAT_ERRORS = (AttributeError, KeyError, TypeError, ValueError, InvalidOperation, OverflowError)
 
 
@@ -139,21 +142,27 @@ def _image(row: dict) -> str | None:
     return f"{source}?t={stamp}"
 
 
-def _offer(store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime) -> Offer:
+def _offer(
+    store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime, *, catalog: bool = False,
+) -> Offer:
     regular = _amount(local["price"])
     special, promo_from, promo_until = _active_price(local, "special_price", today)
     qty = _amount(local["qty"]) if local.get("qty") is not None else None
     in_stock = local.get("in_stock")
     if in_stock is not None and type(in_stock) is not bool:
         raise ValueError
-    stock: Stock = "out_of_stock" if in_stock is False or qty == 0 else (
-        "running_out" if qty is not None and 1 <= qty <= 2 else "in_stock"
-    )
+    if catalog and qty is None and in_stock is None:
+        stock: Stock = "unknown"
+    else:
+        stock = "out_of_stock" if in_stock is False or qty == 0 else (
+            "running_out" if qty is not None and 1 <= qty <= 2 else "in_stock"
+        )
     title, path = _text(row["name"]), _text(row["url_path"])
     weighted = "вагов" in title.casefold()
     condition = _conditional(local, today, now, weighted, in_stock is True or qty is not None and qty > 0)
-    item = normalize(title, special if special is not None else regular,
-                     old_price=regular if special is not None else None, weighted=weighted)
+    # У каталозі нуль замість звичайної ціни не є перекресленою ціною.
+    old_price = regular if special is not None and (regular or not catalog) else None
+    item = normalize(title, special if special is not None else regular, old_price=old_price, weighted=weighted)
     return Offer(
         chain=store.chain, store_id=store.store_id, price_scope="store", product_id=product_id,
         title=title, url=_SITE + quote(path.lstrip("/")), image=_image(row),
@@ -168,6 +177,26 @@ def _offer(store: Store, product_id: str, row: dict, local: dict, today: date, n
     )
 
 
+def _catalog_offer(store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime) -> Offer | CatalogSkip:
+    regular = local.get("price")
+    if regular is None:
+        return CatalogSkip(product_id, None, "no_price")
+    try:
+        offer = _offer(store, product_id, row, local, today, now, catalog=True)
+    except _FORMAT_ERRORS:
+        # Якщо рядок не нормалізувався, відрізняємо нечислову ціну від пошкоджених метаданих.
+        try:
+            _amount(regular)
+            if (special := local.get("special_price")) is not None:
+                _amount(special)
+        except (InvalidOperation, ValueError):
+            return CatalogSkip(product_id, None, "invalid_price")
+        return CatalogSkip(product_id, None, "invalid_row")
+    if offer.price == 0:
+        return CatalogSkip(product_id, None, "no_price")
+    return offer
+
+
 class VarusProvider:
     def __init__(self, http: HttpClient, clock: Clock) -> None:
         self._http = http
@@ -175,22 +204,87 @@ class VarusProvider:
         self._config_lock = asyncio.Lock()
         self._config: tuple[str, str] | None = None
 
-    async def _get(self, url: str, *, params=None) -> HttpResponse:
+    async def _get(self, url: str, *, params=None, catalog: bool = False) -> HttpResponse:
         try:
-            return await self._http.request("GET", url, params=params)
+            return await self._http.request(
+                "GET", url, params=params, browser_fallback=not catalog, single_attempt=catalog,
+            )
         except HostBlocked as exc:
             raise ProviderError("blocked", until=exc.until) from exc
         except (ClientError, OSError) as exc:
             raise ProviderError("unavailable") from exc
 
-    async def _catalog(self, index: str, *, complete: bool = False, **params) -> list[dict]:
+    async def _catalog_response(self, index: str, *, catalog: bool = False, **params) -> HttpResponse:
         try:
-            response = await self._get(f"{_CATALOG}{index}/_search", params=params)
+            response = await self._get(f"{_CATALOG}{index}/_search", params=params, catalog=catalog)
         except HostPaused as exc:
             raise ProviderError("paused", until=exc.until) from exc
         if response.status != 200:
             raise ProviderError("unavailable")
-        return _hits(response, complete=complete)
+        return response
+
+    async def _catalog(self, index: str, *, complete: bool = False, **params) -> list[dict]:
+        return _hits(await self._catalog_response(index, **params), complete=complete)
+
+    async def catalog_page(self, store: Store, cursor: str | None, limit: int) -> CatalogPage:
+        try:
+            store_id = _id(store.store_id)
+            if store.chain != "varus" or limit <= 0:
+                raise ValueError
+            last_id = seen = 0
+            expected_total = None
+            if cursor is not None:
+                branch, boundary, count, total = cursor.split(":")
+                last_id, seen, expected_total = (int(_id(value)) for value in (boundary, count, total))
+                if branch != store_id or not seen < expected_total:
+                    raise ValueError
+        except _FORMAT_ERRORS as exc:
+            raise ProviderError("format_changed") from exc
+
+        field = f"sqpp_data_{store_id}"
+        query = f"_exists_:{field}"
+        if last_id:
+            query += f" AND id:>{last_id}"
+        limit = min(limit, _MAX_CATALOG_PAGE)
+        response = await self._catalog_response(
+            "product_v2", catalog=True, q=query, sort="id:asc", size=limit, track_total_hits="true",
+            _source_include=f"{_PRODUCT_FIELDS},{field}",
+        )
+        offers: list[Offer] = []
+        skipped: list[CatalogSkip] = []
+        now = self._clock.now()
+        today = now.astimezone(KYIV).date()
+        try:
+            data = response.json()
+            hits = data["hits"]
+            rows, total = hits["hits"], hits["total"]
+            remaining = total["value"]
+            # `hits.total` стосується поточного фільтра, отже після id-межі це залишок.
+            if (data.get("timed_out", False) is not False or data.get("terminated_early", False) is not False
+                    or data.get("_shards", {}).get("failed", 0) != 0
+                    or total["relation"] != "eq" or type(remaining) is not int or remaining <= 0
+                    or (expected_total is not None and seen + remaining != expected_total)
+                    or not isinstance(rows, list) or len(rows) != min(limit, remaining)):
+                raise ValueError
+            for hit in rows:
+                row = hit["_source"]
+                product_id = _id(row["id"])
+                current_id = int(product_id)
+                local = row[field]
+                if current_id <= last_id or not isinstance(local, dict):
+                    raise ValueError
+                last_id = current_id
+                result = _catalog_offer(store, product_id, row, local, today, now)
+                if isinstance(result, CatalogSkip):
+                    skipped.append(result)
+                else:
+                    offers.append(result)
+        except _FORMAT_ERRORS as exc:
+            raise ProviderError("format_changed") from exc
+
+        total_rows = seen + remaining
+        next_cursor = f"{store_id}:{last_id}:{seen + len(rows)}:{total_rows}" if len(rows) < remaining else None
+        return CatalogPage(store.chain, store_id, tuple(offers), tuple(skipped), total_rows, next_cursor)
 
     async def _search_config(self, rejected: tuple[str, str] | None = None) -> tuple[str, str]:
         async with self._config_lock:
@@ -275,7 +369,7 @@ class VarusProvider:
         field = f"sqpp_data_{_id(store.store_id)}"
         rows = await self._catalog(
             "product_v2", q=f"id:({' OR '.join(ids)})", size=len(ids),
-            _source_include=f"id,sku,name,url_path,brand_data.name,barCode,fv_image_timestamp,{field}",
+            _source_include=f"{_PRODUCT_FIELDS},{field}",
         )
         offers = {}
         today, now = self._clock.today(), self._clock.now()
