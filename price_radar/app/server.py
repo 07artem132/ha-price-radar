@@ -127,12 +127,14 @@ async def _scheduler_context(app: web.Application):
 async def _health(request: web.Request) -> web.Response:
     database = request.app[DATABASE]
     pauses, browser_hosts = {}, {}
+    catalog = {"chains": {}}
     last_scan = None
     if await database.check_ready():
         with suppress(DatabaseUnavailable):
             pauses = await database.active_host_pauses()
             browser_hosts = await database.browser_hosts()
             last_scan = await database.last_scan()
+            catalog = await request.app[SCHEDULER].catalog.health()
     browser = request.app.get(BROWSER)
     provider_errors = request.app[DISCOVERY].errors
     for chain, diagnostics in request.app[SCHEDULER].price_diagnostics.items():
@@ -150,6 +152,7 @@ async def _health(request: web.Request) -> web.Response:
         "schema_version": database.schema_version,
         "history_storage": "postgresql" if database.state == "ok" else None,
         "last_scan": last_scan,
+        "catalog": catalog,
         "providers": provider_errors,
         "host_pauses": {host: {"until": pause.until.isoformat(), "step": pause.step}
                         for host, pause in pauses.items()},
@@ -832,9 +835,9 @@ def create_app(
                 engine_browser = browser
                 if use_fallback:
                     engine_browser = BrowserTransport(engine, data_dir / "abkit-profile")
+                session = await stack.enter_async_context(ClientSession(timeout=ClientTimeout(total=10),
+                                                                        cookie_jar=DummyCookieJar()))
                 if transport is None:
-                    session = await stack.enter_async_context(ClientSession(timeout=ClientTimeout(total=10),
-                                                                            cookie_jar=DummyCookieJar()))
                     recipe_session = await stack.enter_async_context(public_https_session())
                     configure(app, AiohttpTransport(session), engine_browser, AiohttpTransport(recipe_session))
                 if panel_port is not None:

@@ -6,6 +6,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal, Protocol
 
+from ..catalog.food_contracts import FoodEvidence
 from ..normalize import SaleKind
 from ..personal_offers import PersonalOffer
 from ..quantity_offers import PublicQuantityOffer
@@ -86,6 +87,7 @@ class Offer:
     review: ReviewAggregate | None = None
     promo_from: date | None = None
     promo_until: date | None = None
+    food_evidence: tuple[FoodEvidence, ...] = ()
 
     @property
     def product_key(self) -> str:

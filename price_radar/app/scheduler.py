@@ -15,6 +15,9 @@ from .accounts.silpo_prices import overlay_price
 from .accounts.store import AccountStore
 from .accounts.sync import AccountSync, can_use_account
 from .analysis import Evaluation, best_offer
+from .catalog.capacity import measure_storage
+from .catalog.publication import prune_snapshots
+from .catalog.worker import CatalogWorker
 from .clock import KYIV, Clock
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
@@ -68,11 +71,15 @@ class Scheduler:
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._follow_up = False
+        self.catalog = CatalogWorker(database, discovery, clock, scanning=lambda: self.running,
+                                     scheduled=lambda: min(next_runs(clock.now(), self._times).values(), default=None))
 
     def apply_settings(self, discovery: dict, policy: dict, *, initial: bool = False) -> None:
         registry = self._discovery.policy
         enabled = (discovery["chains"] or registry.chains) if discovery else ()
         values = policy.get("values", {})
+        self.catalog.configure(any(registry.resolve("catalog_enabled", values, discovery, chain)["value"]
+                                   for chain in enabled))
         schedules = {chain: tuple(map(time.fromisoformat,
                                       registry.resolve("scan_times", values, discovery, chain)["value"]))
                      for chain in enabled}
@@ -93,6 +100,7 @@ class Scheduler:
             self._follow_up |= follow_up
             return False
         await self._lock.acquire()
+        self.catalog.wake()
         self._task = asyncio.create_task(self._scan_locked(manual=True))
         return True
 
@@ -107,6 +115,7 @@ class Scheduler:
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self._run_scans())
             tasks.create_task(self._run_prune())
+            tasks.create_task(self.catalog.run())
 
     async def _run_scans(self) -> None:
         while True:
@@ -133,6 +142,7 @@ class Scheduler:
                     runs[chain] = next_run(now, self._times[chain])
                 if not self.running:
                     await self._lock.acquire()
+                    self.catalog.wake()
                     self._task = asyncio.create_task(self._scan_locked(manual=False))
             if not runs:
                 await self._changed.wait()
@@ -162,6 +172,14 @@ class Scheduler:
                         if max(deleted) < 256:
                             break
                         await asyncio.sleep(0)
+                if self._db.schema_version >= 42:
+                    async with self._db.acquire() as conn:
+                        await measure_storage(conn, now=now)
+                    while not self.running:
+                        async with self._db.acquire() as conn:
+                            if not await prune_snapshots(conn):
+                                break
+                        await asyncio.sleep(0)
             except DatabaseUnavailable:
                 continue
             midnight = next_run(now, (time.min,))
@@ -188,6 +206,7 @@ class Scheduler:
                 manual, self._follow_up = self._follow_up, False
         finally:
             self._lock.release()
+            self.catalog.wake()
 
     async def _scan_once(self, chains: set[str] | None) -> set[str] | None:
         started = perf_counter()

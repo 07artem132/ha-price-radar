@@ -1,0 +1,264 @@
+import asyncio
+from datetime import timedelta
+
+import pytest
+
+from price_radar.app.http import HttpResponse, ReplayTransport
+from price_radar.app.server import DATABASE, SCHEDULER
+from test_catalog_access import ADMIN, ROLE, SETTINGS, _panel
+from test_price_collection import wait_for_scan
+from test_providers import replay_json
+from test_silpo import BRANCHES, LOCAL, OTHER, catalog, catalog_ready, control, fixture
+from test_store_discovery import CENTER, body, drive, health, open_ready
+
+
+def route(branch=LOCAL, offset=0):
+    return 'GET', f'{BRANCHES}/{branch}/products?mustHavePromotion=false&limit=100&offset={offset}'
+
+
+def product(sku, category='med-4922', **values):
+    return {**fixture('catalog-last')['items'][0], 'externalProductId': sku, 'sectionSlug': category, **values}
+
+
+def page(*rows, offset=0, total=None):
+    return replay_json(200, {'items': rows, 'limit': 100, 'offset': offset,
+                             'total': len(rows) if total is None else total})
+
+
+async def setup(open_client, postgres_dsn, clock, tmp_path, responses, *, panel_port=None):
+    replies = {**catalog(), control(LOCAL): catalog_ready(LOCAL), control(OTHER): catalog_ready(OTHER), **responses}
+    transport = ReplayTransport(replies)
+    api = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
+                           panel_port=panel_port)
+    result = await drive(clock, body(api, 'POST', '/api/settings', json={**CENTER, 'chains': ['silpo']}))
+    assert result['stores'][0]['store_id'] == LOCAL
+    await wait_for_scan(api, clock=clock, timeout=15)
+    async with _panel(api, clock, tmp_path, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
+        storage = '/products/catalog/storage'
+        before = await body(panel, 'GET', storage, headers=ADMIN)
+        assert before['reason'] == 'storage_unknown'
+        confirmed = await body(panel, 'POST', storage, headers=ADMIN, json={
+            'revision': before['revision'], 'quota_bytes': 1 << 40, 'reserve_bytes': 1 << 25,
+        })
+        assert confirmed['reason'] is None
+    return api, transport, replies
+
+
+async def settings(api, **values):
+    policy = (await body(api, 'GET', '/api/settings'))['policy']
+    return await body(api, 'POST', '/api/settings', json={'policy': {
+        'schema_version': policy['schema_version'], 'revision': policy['revision'], 'values': values,
+    }})
+
+
+async def choose(api, clock, directory, included, excluded=()):
+    async with _panel(api, clock, directory, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
+        current = await body(panel, 'GET', SETTINGS, headers=ADMIN)
+        await body(panel, 'POST', SETTINGS, headers=ADMIN, json={
+            **current, 'collection_mode': 'selected', 'included_categories': included,
+            'excluded_categories': list(excluded),
+        })
+
+
+async def enable(api, **values):
+    await settings(api, catalog_window=['07:00', '11:00'], catalog_enabled=True, **values)
+
+
+async def until(api, clock, pred):
+    async with asyncio.timeout(20):
+        while True:
+            entry = (await health(api))['catalog']['chains']['silpo']
+            if pred(entry):
+                return entry
+            await asyncio.sleep(0.02)
+            clock.advance(timedelta(milliseconds=250))
+
+
+async def rows(api, sql):
+    async with api.app[DATABASE].acquire() as conn:
+        return [tuple(row) for row in await conn.fetch(sql)]
+
+
+async def test_mixed_page_respects_manual_scope_before_any_product_write(open_client, postgres_dsn, clock, tmp_path):
+    mixed = page(product(41), product(42, 'maslo-4980'), product(43, 'grechka-4872'),
+                 product(44, None), product(45, price=None))
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): mixed})
+    await choose(api, clock, tmp_path, ['pantry'], ['buckwheat'])
+    assert (await health(api))['catalog']['chains']['silpo']['state'] == 'disabled'
+    await enable(api)
+    status = await until(api, clock, lambda state: state['state'] == 'incomplete')
+    assert {k: status[k] for k in ('received', 'accepted', 'excluded', 'unselected', 'unclassified', 'missing')} == {
+        'received': 5, 'accepted': 1, 'excluded': 1, 'unselected': 1, 'unclassified': 1, 'missing': 1,
+    }
+    assert status['last_complete'] is None and status['coverage'] == 'selected'
+    assert await rows(api, 'SELECT product_key FROM products') == [('silpo:41',)]
+    assert await rows(api, 'SELECT product_key FROM catalog_cards') == [('silpo:41',)]
+    assert await rows(api, 'SELECT product_key, scope_id, price, watch_seen, catalog_seen, winner_source FROM prices') == [
+        ('silpo:41', LOCAL, 199, False, True, 'catalog'),
+    ]
+    assert await rows(api, 'SELECT product_key, stock FROM catalog_snapshot') == [('silpo:41', 'out_of_stock')]
+    assert await rows(api, 'SELECT product_key FROM offers') == []
+    assert await body(api, 'GET', '/api/watchlist') == []
+    assert sum('mustHavePromotion' in str(call) for call in transport.requests) == 1
+
+
+async def test_empty_selection_stops_network_and_resume_keeps_previous_prices(open_client, postgres_dsn, clock, tmp_path):
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): page(product(71))})
+    await choose(api, clock, tmp_path, ['honey'], ['pantry'])
+    await enable(api)
+    await until(api, clock, lambda item: item.get('reason') == 'empty_scope')
+    assert not any('mustHavePromotion' in str(call) for call in transport.requests)
+    assert not await rows(api, 'SELECT id FROM catalog_runs')
+    await choose(api, clock, tmp_path, ['pantry'])
+    status = await until(api, clock, lambda item: item['state'] == 'complete')
+    assert status['last_complete'] and status['accepted'] == 1
+    await choose(api, clock, tmp_path, [])
+    await until(api, clock, lambda item: item.get('reason') == 'empty_scope')
+    assert await rows(api, 'SELECT product_key FROM prices') == [('silpo:71',)]
+    assert sum('mustHavePromotion' in str(call) for call in transport.requests) == 1
+
+
+@pytest.mark.parametrize('bad', ['store', 'cycle', 'total'])
+async def test_partial_route_never_replaces_snapshot_or_writes_bad_page(open_client, postgres_dsn, clock, tmp_path, bad):
+    start = page(*(product(i) for i in range(1, 101)), total=101)
+    last = page(product(2 if bad == 'cycle' else 101, branchId=OTHER if bad == 'store' else LOCAL),
+                offset=100, total=102 if bad == 'total' else 101)
+    api, _, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): start, route(offset=100): last})
+    await enable(api)
+    status = await until(api, clock, lambda item: item['state'] == 'incomplete')
+    assert (status['pages'], status['accepted'], status['last_complete']) == (1, 100, None)
+    assert await rows(api, 'SELECT count(*) FROM prices') == [(100,)]
+    assert await rows(api, 'SELECT count(*) FROM catalog_pages') == [(1,)]
+
+
+async def test_last_paid_page_commits_and_does_not_repeat_after_restart(open_client, postgres_dsn, clock, tmp_path):
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): page(product(101))})
+    await enable(api, catalog_host_budget=1)
+    status = await until(api, clock, lambda item: item['state'] == 'complete')
+    assert status['remaining'] == 0 and status['accepted'] == 1
+    await api.close()
+    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',))
+    current = await until(restarted, clock, lambda item: item['state'] == 'complete')
+    assert current['last_complete'] == status['last_complete'] and current['remaining'] == 0
+    assert sum('mustHavePromotion' in str(call) for call in transport.requests) == 1
+    assert await rows(restarted, 'SELECT count(*) FROM catalog_runs') == [(1,)]
+
+
+async def test_restart_after_page_commit_resumes_at_first_uncommitted_offset(open_client, postgres_dsn, clock, tmp_path):
+    blocked = asyncio.get_running_loop().create_future()
+    start = page(*(product(i) for i in range(1, 101)), total=101)
+    api, transport, replies = await setup(open_client, postgres_dsn, clock, tmp_path,
+                                          {route(): start, route(offset=100): blocked})
+    await enable(api, catalog_host_budget=3)
+    await until(api, clock, lambda state: route(offset=100) in transport.requests and state['pages'] == 1)
+    assert await rows(api, 'SELECT count(*) FROM catalog_publications') == [(0,)]
+    await api.close()
+    assert blocked.cancelled()
+    replies[route(offset=100)] = page(product(101), offset=100, total=101)
+    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',))
+    status = await until(restarted, clock, lambda entry: entry['state'] == 'complete')
+    assert (status['pages'], status['accepted'], status['remaining']) == (2, 101, 0)
+    assert transport.requests.count(route()) == 1 and transport.requests.count(route(offset=100)) == 2
+    assert await rows(restarted, 'SELECT count(*) FROM prices') == [(101,)]
+    assert await rows(restarted, 'SELECT count(*) FROM catalog_publications') == [(1,)]
+
+
+@pytest.mark.parametrize('trigger', ['manual', 'scheduled', 'disabled', 'selection'])
+async def test_inflight_page_yields_and_cannot_write_to_a_changed_scope(
+    open_client, postgres_dsn, clock, tmp_path, trigger,
+):
+    blocked = asyncio.get_running_loop().create_future()
+    api, transport, replies = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): blocked})
+    last_scan = (await health(api))['last_scan']
+    await enable(api, scan_times=['08:05'], catalog_host_budget=2)
+    await until(api, clock, lambda entry: route() in transport.requests)
+    replies[route()] = page(product(302), product(303, 'maslo-4980'))
+    if trigger == 'manual':
+        assert (await body(api, 'POST', '/api/scan'))['started']
+    elif trigger == 'scheduled':
+        clock.advance(timedelta(minutes=5))
+    elif trigger == 'disabled':
+        await settings(api, catalog_enabled=False)
+        await until(api, clock, lambda entry: entry['state'] == 'disabled')
+        assert await rows(api, 'SELECT count(*) FROM prices') == [(0,)]
+        await enable(api, catalog_host_budget=2)
+    else:
+        await choose(api, clock, tmp_path, ['honey'])
+    status = await until(api, clock, lambda entry: entry['state'] == 'complete')
+    assert blocked.cancelled() and transport.requests.count(route()) == 2
+    assert status['remaining'] == 0 and status['pages'] == 1
+    if trigger in {'manual', 'scheduled'}:
+        assert (await health(api))['last_scan'] != last_scan
+    expected = [('silpo:302',)] if trigger == 'selection' else [('silpo:302',), ('silpo:303',)]
+    assert await rows(api, 'SELECT product_key FROM prices ORDER BY product_key') == expected
+
+
+@pytest.mark.parametrize('change', ['lease', 'window', 'budget'])
+async def test_obsolete_paid_response_is_not_published_after_handoff(
+    open_client, postgres_dsn, clock, tmp_path, change,
+):
+    blocked = asyncio.get_running_loop().create_future()
+    api, transport, replies = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): blocked})
+    await enable(api, catalog_host_budget=2)
+    await until(api, clock, lambda entry: route() in transport.requests)
+    replies[route()] = page(product(552))
+    if change == 'lease':
+        worker = api.app[SCHEDULER].catalog
+        store, = await worker.discovery.selected_stores(refresh=False)
+        async with api.app[DATABASE].acquire() as conn:
+            selection = await worker.runs.selection(conn)
+        replacement = await worker.runs.acquire(store, clock.today(), selection)
+        assert replacement.row['pages'] == 0
+        blocked.set_result(page(product(551)))
+    else:
+        if change == 'budget':
+            await settings(api, catalog_host_budget=1)
+            expected = 'host_budget_exhausted'
+        else:
+            await settings(api, catalog_window=['09:00', '11:00'])
+            expected = 'outside_window'
+        await until(api, clock, lambda entry: entry['reason'] == expected)
+        assert not await rows(api, 'SELECT product_key FROM prices')
+        assert transport.requests.count(route()) == 1
+        if change == 'budget':
+            await settings(api, catalog_host_budget=2)
+        else:
+            clock.advance(timedelta(hours=1))
+    status = await until(api, clock, lambda entry: entry['state'] == 'complete')
+    assert status['remaining'] == 0 and status['pages'] == 1
+    assert transport.requests.count(route()) == 2
+    assert await rows(api, 'SELECT product_key FROM prices') == [('silpo:552',)]
+    assert await rows(api, 'SELECT count(*) FROM catalog_publications') == [(1,)]
+
+
+async def test_host_pause_preserves_last_complete_and_budget_across_restart(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    api, transport, replies = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): page(product(61))})
+    await enable(api, catalog_host_budget=2)
+    published = await until(api, clock, lambda entry: entry['state'] == 'complete')
+    replies[route()] = HttpResponse(403, b'', {})
+    clock.advance(timedelta(days=1))
+    paused = await until(api, clock, lambda entry: entry['reason'] == 'paused')
+    assert paused['last_complete'] == published['last_complete'] and paused['pages'] == 0
+    assert paused['remaining'] == 1 and transport.requests.count(route()) == 2
+    await api.close()
+    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',))
+    clock.advance(timedelta(seconds=30))
+    resumed = await until(restarted, clock, lambda entry: entry['state'] == 'paused')
+    assert (resumed['last_complete'], resumed['remaining']) == (published['last_complete'], 1)
+    assert transport.requests.count(route()) == 2
+    assert await rows(restarted, 'SELECT product_key FROM prices') == [('silpo:61',)]
+
+
+async def test_duplicate_filtered_sku_cannot_prove_completeness(open_client, postgres_dsn, clock, tmp_path):
+    first = page(product(1, 'maslo-4980'), *(product(i) for i in range(2, 101)), total=102)
+    last = page(product(1, 'maslo-4980'), product(102), offset=100, total=102)
+    api, _, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): first, route(offset=100): last})
+    await choose(api, clock, tmp_path, ['honey'])
+    await enable(api)
+    report = await until(api, clock, lambda state: state['state'] == 'incomplete')
+    assert report['reason'] == 'duplicate_sku' and report['last_complete'] is None
+    assert report['pages'] == 1 and report['accepted'] == 99 and report['unselected'] == 1
+    assert await rows(api, 'SELECT count(*) FROM catalog_page_fingerprints') == [(0,)]
+    assert await rows(api, "SELECT product_key FROM products WHERE product_id IN ('1', '102')") == []
