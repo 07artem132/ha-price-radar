@@ -136,11 +136,13 @@ async def test_watch_omits_account_fallback_and_card_data(prices, clock, tmp_pat
             PRODUCT_KEY, LOCAL, 58.90,
         )
 
+        public = watch["offer"]
         prices.provider(503)
         prices.mcp.items = [prices.mcp.matching(basePrice=58.90, available=True)]
         await prices.scan()
         watch, = (await panel_request(panel))["watches"]
-        assert watch["offer"] is None  # Та сама ціна не робить акаунтне спостереження публічним.
+        # MCP не оновлює час, наявність або ціну вже підтвердженої публічної пропозиції.
+        assert watch["offer"] == public
 
 
 async def test_watch_sources_are_shared_without_purchase_or_scan(open_client, postgres_dsn, clock, tmp_path):
