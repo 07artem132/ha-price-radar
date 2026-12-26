@@ -51,9 +51,15 @@ async def test_page_rollback_and_replay_preserve_daily_store_histories(open_clie
     day = clock.today().isoformat()
     history = await read_history(original)
     assert history["title"] == changed.title
-    assert history["points"] == [{"day": day, "price": 38.5, "old_price": 48.5}]
-    assert (await read_history(other))["points"] == [{"day": day, "price": 51.0, "old_price": None}]
-    assert (await read_history(new))["points"] == [{"day": day, "price": 60.0, "old_price": None}]
+    assert history["points"] == before["points"]  # однаковий ранг: лишається перший пакет
+    for offer, price in ((other, 51.0), (new, 60.0)):
+        point, = (await read_history(offer))["points"]
+        assert (point["day"], point["price"], point["old_price"], point["winner_source"]) == (day, price, None, "watch")
+
+    later = now + timedelta(seconds=1)
+    await db.record_observation_page((changed,), later)
+    point, = (await read_history(original))["points"]
+    assert (point["day"], point["price"], point["old_price"], point["seen_at"]) == (day, 38.5, 48.5, later.isoformat())
 
 
 def offer_at(clock, chain="metro", store=METRO, scope="store"):
