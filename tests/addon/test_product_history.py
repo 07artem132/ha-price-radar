@@ -140,7 +140,7 @@ async def test_active_retention_keeps_inclusive_boundary_and_empty_window(
     db = api.app[DATABASE]
     offer = offer_at(clock)
     for offset in offsets:
-        seen = clock.now() - timedelta(days=offset)
+        seen = offer.seen_at - timedelta(days=offset)
         await db.record_observation(replace(offer, seen_at=seen), seen)
     # A normal scan activates the confirmed change before the panel reads the window.
     limits = {"history_retention_days": 90}
@@ -162,7 +162,13 @@ async def test_active_retention_keeps_inclusive_boundary_and_empty_window(
         assert all_history["points"] == points
         assert all_history["from_day"] == (points[0]["day"] if points else today.isoformat())
     params = {"product_key": offer.product_key, "store_id": METRO, "days": "all"}
-    assert (await request(api, "GET", "/api/history", params=params))["points"] == points
+    history = (await request(api, "GET", "/api/history", params=params))["points"]
+    assert history == [
+        {**point, "seen_at": (offer.seen_at - timedelta(days=89)).isoformat(), "from_mcp": False,
+         "winner_source": "watch", "watch_seen": True, "catalog_seen": False, "conditional_offer": None,
+         "unit_price_unit": None, "public_quantity": None, "quantity_terms": []}
+        for point in points
+    ]
     chart_path = f"/api/chart/{offer.product_key}.png"
     chart_params = {"store_id": METRO, "days": "all"}
     if points:

@@ -111,8 +111,10 @@ async def known_products(
     for index, offer in enumerate(batch):
         discount = discounts.get(offer.product_key)
         if not verdicts or discount is not None and discount["verdict"] in verdicts:
-            offers.append(offer_row(offer, names[offer.chain, offer.store_id], discount,
-                                    grouped=True, review=reviews.get(index)))
+            payload = offer_row(offer, names[offer.chain, offer.store_id], discount, grouped=True, review=reviews.get(index))
+            payload["card_version"] = rows[index]["card_version"]
+            payload["package_version"] = rows[index]["package_version"]
+            offers.append(payload)
         if len(offers) == _PAGE_SIZE or index + 1 == len(batch):
             if index + 1 < len(rows):
                 next_cursor = _encode_cursor(selection, rows[index])

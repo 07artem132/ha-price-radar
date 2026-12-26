@@ -119,14 +119,19 @@ async def test_search_watch_scans_and_scoped_history(open_client, postgres_dsn, 
     catalog.offer(METRO, price=9000, available_for_cart=False)
     last = await scan(client, clock, last)
     result = await history()
-    assert result == {"product_key": key, "price_scope": "store", "scope_id": METRO,
-                      "title": catalog.product["title"], "url": catalog.product["web_url"],
-                      "image": catalog.product["img"]["s350x350"],
-                      "points": [{"day": "2025-01-20", "price": 90, "old_price": None}],
-                      "ref_price": None, "min_price_90d": None, "pre_promo_min": None}
+    point, = result["points"]
+    assert {**result, "points": [{key: point[key] for key in ("day", "price", "old_price")}]} == {
+        "product_key": key, "price_scope": "store", "scope_id": METRO,
+        "title": catalog.product["title"], "url": catalog.product["web_url"],
+        "image": catalog.product["img"]["s350x350"],
+        "points": [{"day": "2025-01-20", "price": 90, "old_price": None}],
+        "ref_price": None, "min_price_90d": None, "pre_promo_min": None,
+    }
     active, = await request(client, "GET", "/api/watchlist")
     assert (active["best"]["price"], active["best"]["stock"]) == (90, "out_of_stock")
     last_seen = active["best"]["last_seen"]
+    assert (point["seen_at"], point["from_mcp"], point["winner_source"],
+            point["watch_seen"], point["catalog_seen"]) == (last_seen, False, "watch", True, False)
 
     clock.advance(timedelta(hours=16, minutes=30))  # 00:30 за Києвом, ще 20 січня за UTC.
     catalog.offer(METRO, status=404)
@@ -306,9 +311,12 @@ async def test_package_history_preserves_the_winning_observation(open_client, po
     clock.advance(timedelta(days=1))
     await wait_for_scan(client, last, clock=clock)
     assert all("package" not in point for point in await points())
+    without_package = (await points())[-1]
+    assert (without_package["day"], without_package["price"], without_package["old_price"]) == (
+        clock.today().isoformat(), 45, None,
+    )
     await enable(True)
-    assert await points() == [legacy, original, larger, smaller,
-                              {"day": clock.today().isoformat(), "price": 45, "old_price": None, "package": None}]
+    assert await points() == [legacy, original, larger, smaller, {**without_package, "package": None}]
 
 
 async def test_package_and_price_follow_public_precedence_at_kyiv_midnight(open_client, postgres_dsn, clock):
