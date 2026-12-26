@@ -42,8 +42,8 @@ from .plan_view import apply_plan_visibility, read_plan
 from .planning import PlanCriteria, PlanItem, plan
 from .price_targets import PriceTargetsApi
 from .product_history import parse_history_days, stream_history
-from .providers import create_registry
 from .providers.base import ProviderError, Stock, Store
+from .providers.registry import create_registry
 from .purchases import Habit, purchase_stats
 from .receipts import checkbox_receipt_url, parse_receipt
 from .recipe_commands import RecipeCommands

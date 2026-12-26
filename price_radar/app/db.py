@@ -17,13 +17,17 @@ import asyncpg
 
 from .analysis import PricePoint, history_window_start
 from .clock import KYIV, Clock
+from .history import storage as history_storage
+from .history.storage import HISTORY_DAYS_SQL as _HISTORY_DAYS_SQL
+from .history.storage import PACKAGE_HISTORY_SQL as _PACKAGE_HISTORY_SQL
+from .history.storage import history_start_sql as _history_start_sql
 from .http import HostPause
 from .local_cart import (
     CartEdit, CartMutation, CartNeed, CartSearchEvidence, CartSku, CartSkuRequest, CartSnapshot, require_cart_quantity,
 )
 from .media import is_provider_cdn
 from .needs import NeedQuery
-from .package_history import observation_package, package_view
+from .package_history import package_view
 from .personal_offers import PERSONAL_AGE, PersonalOffer, PersonalOffers
 from .price_targets import (
     MAX_TARGETS, PRICE_TARGETS_KEY, InvalidPriceTarget, comparable, target_issues, target_items, target_payload,
@@ -34,7 +38,7 @@ from .quantity_offers import PublicQuantityOffer
 from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
 from .receipts import AccountItem, AccountReceipt, Receipt, ReceiptItem, checkbox_receipt_id
 from .settings import (
-    DEAL_RETENTION, HISTORY_RETENTION, PACKAGE_HISTORY, PLAN_RETENTION, PRODUCTS_ENABLED,
+    DEAL_RETENTION, HISTORY_RETENTION, PLAN_RETENTION, PRODUCTS_ENABLED,
     InvalidSettings, PolicyField, PolicyRegistry,
 )
 from .target_evaluation import References, TargetResult, advance, candidate_payload, cell_specs, current_evaluation
@@ -56,22 +60,8 @@ def _retention_days_sql(field: PolicyField) -> str:
 
 _ANALYSIS_HISTORY_DAYS = 180
 _STALE_PRODUCT_DAYS = 180
-_HISTORY_DAYS_SQL = (
-    f"(SELECT NULLIF(value, '\"{HISTORY_RETENTION.default}\"'::jsonb)::int "
-    f"FROM settings WHERE key = 'policy.{HISTORY_RETENTION.key}')"
-)
-
-
-def _history_start_sql(day: str) -> str:
-    # За відсутності строку (NULL) LEAST обирає найранішу дату Python.
-    return f"{day}::date - LEAST({_HISTORY_DAYS_SQL} - 1, {day}::date - DATE '0001-01-01')"
-
-
 _DEAL_DAYS_SQL = _retention_days_sql(DEAL_RETENTION)
 _PLAN_DAYS_SQL = _retention_days_sql(PLAN_RETENTION)
-_PACKAGE_HISTORY_SQL = (
-    f"COALESCE((SELECT value::boolean FROM settings WHERE key = 'policy.{PACKAGE_HISTORY.key}'), false)"
-)
 
 _PANEL_STORES = "unnest($1::text[], $2::text[], $3::text[]) AS s(chain, store_id, price_scope)"
 _PANEL_CATEGORY = "NULLIF(btrim(p.category), '')"
@@ -207,6 +197,33 @@ def _product_values(offer: Offer, now: datetime, *, complete: bool) -> tuple:
             offer.image if is_provider_cdn(offer.image) else None, offer.category, now, complete,
             review.mean if review is not None else None, review.count if review is not None else None,
             _review_variant(offer, title_norm) if review is not None else None, offer.seen_at)
+
+
+_OFFER_UPSERT = """
+    INSERT INTO offers (
+        product_key, store_id, price, old_price, unit_price, unit_price_unit,
+        stock, stock_qty, conditional_offer, seen_at, weighted, promotion_ends_at, card_price,
+        sale_kind, pack_count, public_quantity
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+    ON CONFLICT (product_key, store_id) DO UPDATE SET price = EXCLUDED.price,
+        old_price = EXCLUDED.old_price, unit_price = EXCLUDED.unit_price,
+        unit_price_unit = EXCLUDED.unit_price_unit, stock = EXCLUDED.stock,
+        stock_qty = EXCLUDED.stock_qty, conditional_offer = EXCLUDED.conditional_offer,
+        seen_at = EXCLUDED.seen_at, weighted = EXCLUDED.weighted,
+        promotion_ends_at = EXCLUDED.promotion_ends_at, card_price = EXCLUDED.card_price,
+        sale_kind = EXCLUDED.sale_kind, pack_count = EXCLUDED.pack_count,
+        public_quantity = EXCLUDED.public_quantity, not_found_since = NULL
+    WHERE offers.seen_at <= EXCLUDED.seen_at
+      AND (offers.not_found_since IS NULL OR offers.not_found_since <= EXCLUDED.seen_at)
+"""
+
+
+def _offer_values(offer: Offer, now: datetime) -> tuple:
+    quantity = offer.public_quantity
+    return (offer.product_key, offer.store_id, offer.price, offer.old_price, offer.unit_price,
+            offer.unit_price_unit, offer.stock, offer.stock_qty, offer.conditional_offer, now, offer.weighted,
+            offer.promotion_ends_at, offer.card_price, offer.sale_kind, offer.pack_count,
+            quantity.to_record() if quantity is not None else None)
 
 
 class Database:
@@ -921,21 +938,10 @@ class Database:
     async def panel_price_history(
         self, scopes: Collection[tuple[str, str]], now: datetime, today: date,
     ) -> dict[tuple[str, str], list[PricePoint]]:
+        if not scopes:
+            return {}
         async with self._connection() as connection:
-            rows = await connection.fetch(f"""
-                SELECT h.product_key, h.scope_id, h.day, h.price, h.old_price
-                FROM unnest($1::text[], $2::text[]) AS s(product_key, scope_id)
-                JOIN prices h USING (product_key, scope_id)
-                WHERE NOT h.from_mcp AND h.day >= GREATEST($5::date, {_history_start_sql("$3")})
-                  AND h.day < $3 AND h.seen_at <= $4
-                ORDER BY h.day
-                """, *zip(*scopes), today, now, history_window_start(today, _ANALYSIS_HISTORY_DAYS))
-        histories = defaultdict(list)
-        for row in rows:
-            histories[row["product_key"], row["scope_id"]].append(
-                {"day": row["day"], "price": row["price"], "old_price": row["old_price"]}
-            )
-        return histories
+            return await history_storage.read_public_batch(connection, scopes, today, _ANALYSIS_HISTORY_DAYS, now)
 
     async def panel_offer_peers(
         self, locations: Sequence[tuple[str, str, PriceScope]], now: datetime,
@@ -1024,63 +1030,46 @@ class Database:
             async with self._connection() as connection:
                 await connection.executemany(_PRODUCT_UPSERT, (_product_values(o, o.seen_at, complete=False) for o in offers))
 
-    async def record_observation(self, offer: Offer, now: datetime, *, from_mcp: bool = False) -> Offer:
-        scope_id = offer.scope_id
-        day = now.astimezone(KYIV).date()
+    async def record_observation_page(self, offers: Sequence[Offer], now: datetime) -> None:
+        """Атомарно записати картки, пропозиції та денні точки публічної сторінки стеження."""
+        if not offers:
+            return
+        ordered = sorted(offers, key=lambda offer: offer.product_key) if len(offers) > 1 else offers
         async with self._connection() as connection, connection.transaction():
-            package = (observation_package(offer, from_mcp)
-                       if await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}") else None)
-            if from_mcp:
-                offer = replace(offer, public_quantity=None, review=None)
-                public = await connection.fetchrow("""
-                    SELECT p.price, p.old_price, o.unit_price, o.unit_price_unit, o.weighted, o.sale_kind, o.pack_count,
-                           o.stock, o.stock_qty, o.conditional_offer, o.promotion_ends_at, o.public_quantity
-                    FROM prices p JOIN offers o ON o.product_key = p.product_key AND o.store_id = $4
-                    WHERE p.product_key = $1 AND p.scope_id = $2 AND p.day = $3 AND NOT p.from_mcp
-                    """, offer.product_key, scope_id, day, offer.store_id)
-                if public is not None:
-                    offer = replace(
-                        offer, price=public["price"], old_price=public["old_price"], unit_price=public["unit_price"],
-                        unit_price_unit=public["unit_price_unit"], weighted=public["weighted"],
-                        sale_kind=public["sale_kind"], pack_count=public["pack_count"],
-                        stock=public["stock"] if offer.stock == "unknown" else offer.stock, stock_qty=public["stock_qty"],
-                        conditional_offer=offer.conditional_offer or public["conditional_offer"],
-                        promotion_ends_at=offer.promotion_ends_at or public["promotion_ends_at"],
-                        public_quantity=PublicQuantityOffer.from_record(public["public_quantity"]),
-                    )
-            else:
-                await connection.execute(_PRODUCT_UPSERT, *_product_values(offer, now, complete=True))
-            await connection.execute("""
-                INSERT INTO offers (
-                    product_key, store_id, price, old_price, unit_price, unit_price_unit,
-                    stock, stock_qty, conditional_offer, seen_at, weighted, promotion_ends_at, card_price,
-                    sale_kind, pack_count, public_quantity
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-                ON CONFLICT (product_key, store_id) DO UPDATE SET price = EXCLUDED.price,
-                    old_price = EXCLUDED.old_price, unit_price = EXCLUDED.unit_price,
-                    unit_price_unit = EXCLUDED.unit_price_unit, stock = EXCLUDED.stock,
-                    stock_qty = EXCLUDED.stock_qty, conditional_offer = EXCLUDED.conditional_offer,
-                    seen_at = EXCLUDED.seen_at, weighted = EXCLUDED.weighted,
-                    promotion_ends_at = EXCLUDED.promotion_ends_at, card_price = EXCLUDED.card_price,
-                    sale_kind = EXCLUDED.sale_kind, pack_count = EXCLUDED.pack_count,
-                    public_quantity = EXCLUDED.public_quantity, not_found_since = NULL
-                WHERE offers.seen_at <= EXCLUDED.seen_at
-                  AND (offers.not_found_since IS NULL OR offers.not_found_since <= EXCLUDED.seen_at)
-                """, offer.product_key, offer.store_id, offer.price, offer.old_price, offer.unit_price,
-                offer.unit_price_unit, offer.stock, offer.stock_qty, offer.conditional_offer, now, offer.weighted,
-                offer.promotion_ends_at, offer.card_price, offer.sale_kind, offer.pack_count,
-                offer.public_quantity.to_record() if offer.public_quantity is not None else None,
+            package = await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
+            await connection.executemany(_PRODUCT_UPSERT, (_product_values(offer, now, complete=True)
+                                                           for offer in ordered))
+            await connection.executemany(_OFFER_UPSERT, (_offer_values(offer, now) for offer in ordered))
+            await history_storage.write_page(
+                connection, (history_storage.watch_observation(offer, now, package=package) for offer in offers),
             )
-            await connection.execute(f"""
-                INSERT INTO prices (product_key, scope_id, day, price, old_price, seen_at, from_mcp, package)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN {_PACKAGE_HISTORY_SQL} THEN $8::jsonb END)
-                ON CONFLICT (product_key, scope_id, day) DO UPDATE SET
-                    price = EXCLUDED.price, old_price = EXCLUDED.old_price, seen_at = EXCLUDED.seen_at,
-                    from_mcp = EXCLUDED.from_mcp, package = EXCLUDED.package
-                WHERE (prices.from_mcp AND NOT EXCLUDED.from_mcp)
-                   OR (prices.from_mcp = EXCLUDED.from_mcp AND prices.seen_at <= EXCLUDED.seen_at)
-                """, offer.product_key, scope_id, day, offer.price, offer.old_price, now, from_mcp, package,
-            )
+
+    async def record_observation(self, offer: Offer, now: datetime, *, from_mcp: bool = False) -> Offer:
+        if not from_mcp:
+            await self.record_observation_page((offer,), now)
+            return offer
+        async with self._connection() as connection, connection.transaction():
+            package = await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
+            point = history_storage.watch_observation(offer, now, from_mcp=True, package=package)
+            offer = replace(offer, public_quantity=None, review=None)
+            public = await connection.fetchrow("""
+                SELECT p.price, p.old_price, o.unit_price, o.unit_price_unit, o.weighted, o.sale_kind, o.pack_count,
+                       o.stock, o.stock_qty, o.conditional_offer, o.promotion_ends_at, o.public_quantity
+                FROM prices p JOIN offers o ON o.product_key = p.product_key AND o.store_id = $4
+                WHERE p.product_key = $1 AND p.scope_id = $2 AND p.day = $3 AND NOT p.from_mcp
+                """, *point.key, offer.store_id)
+            if public is not None:
+                offer = replace(
+                    offer, price=public["price"], old_price=public["old_price"], unit_price=public["unit_price"],
+                    unit_price_unit=public["unit_price_unit"], weighted=public["weighted"],
+                    sale_kind=public["sale_kind"], pack_count=public["pack_count"],
+                    stock=public["stock"] if offer.stock == "unknown" else offer.stock, stock_qty=public["stock_qty"],
+                    conditional_offer=offer.conditional_offer or public["conditional_offer"],
+                    promotion_ends_at=offer.promotion_ends_at or public["promotion_ends_at"],
+                    public_quantity=PublicQuantityOffer.from_record(public["public_quantity"]),
+                )
+            await connection.execute(_OFFER_UPSERT, *_offer_values(offer, now))
+            await history_storage.write_page(connection, (point,))
         return offer
 
     async def record_personal_offer(self, chain: str, key: str, offer: PersonalOffer,
@@ -1157,18 +1146,10 @@ class Database:
         self, product_key: str, scope_id: str, today: date, days: int | None, *,
         include_package: bool, public_only: bool, now: datetime | None,
     ) -> tuple[str, tuple]:
-        package = f", CASE WHEN {_PACKAGE_HISTORY_SQL} THEN package END AS package" if include_package else ""
         cutoff = (now if now is not None else self._clock.now()) if public_only else None
         retention_day = cutoff.astimezone(KYIV).date() if cutoff is not None else self._clock.today()
-        public_filter = "AND NOT from_mcp AND seen_at <= $6" if public_only else ""
-        params = (product_key, scope_id, history_window_start(today, days), retention_day, today)
-        return f"""
-            SELECT day, price, old_price{package} FROM prices
-            WHERE product_key = $1 AND scope_id = $2
-              AND day >= GREATEST($3::date, {_history_start_sql("$4")}) AND day <= $5
-              {public_filter}
-            ORDER BY day
-            """, params + (cutoff,) if public_only else params
+        return history_storage.history_query(product_key, scope_id, today, days, retention_day=retention_day,
+                                             include_package=include_package, public_as_of=cutoff)
 
     async def history(self, product_key: str, scope_id: str, today: date, days: int | None = _ANALYSIS_HISTORY_DAYS, *,
                       include_package: bool = False, public_only: bool = False,
@@ -1184,6 +1165,7 @@ class Database:
         self, product_key: str, scope_id: str, today: date, days: int | None, *,
         include_package: bool = False, public_only: bool = False, now: datetime | None = None,
     ) -> AsyncIterator[AsyncIterator[PricePoint]]:
+        """Потік тієї самої вибірки, що й history, без завантаження всієї історії в пам'ять."""
         sql, params = self._history_query(product_key, scope_id, today, days, include_package=include_package,
                                           public_only=public_only, now=now)
         async with self._connection() as connection, connection.transaction(readonly=True):
@@ -2115,7 +2097,7 @@ class Database:
             limit = registry.resolve(HISTORY_RETENTION.key, policy["values"], discovery)["value"]
             retention = limit if type(limit) is int else None
             if retention is not None and (start := history_window_start(today, retention)) > date.min:
-                await connection.execute("DELETE FROM prices WHERE day < $1", start)
+                await history_storage.prune_before(connection, start)
             await connection.execute("DELETE FROM account_request_limits WHERE day < $1", today)
             await connection.execute("DELETE FROM personal_offers WHERE fetched_at < $1 OR valid_until <= $2",
                                      now - PERSONAL_AGE, now)
