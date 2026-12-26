@@ -11,6 +11,25 @@
       "cheapest": "Найдешевший", "deals_first": "Спочатку вигідні", "unlimited": "Без обмеження"
     }},
     "account_sync_mode": {"options": {"inherit": "Успадковувати", "interval": "Задати інтервал", "off": "Вимкнено"}},
+    "catalog_field": {"options": {
+      "catalog_enabled": "Збір каталогу", "catalog_analysis_enabled": "Аналіз акцій каталогу",
+      "catalog_show_enabled": "Показ результатів каталогу", "catalog_window": "Нічне вікно",
+      "catalog_request_interval_seconds": "Пауза між запитами, с (від 1)",
+      "catalog_host_budget": "Бюджет спроб на хост за ніч (від 1)",
+      "catalog_zakaz_host_budget": "Спільний бюджет спроб ZAKAZ за ніч (від 1)",
+      "catalog_scan_buffer_seconds": "Запас до планового скану, с (0–86 399)",
+      "catalog_retention_days": "Строк історії каталогу, днів (0 — безстроково; або від 91)",
+      "catalog_compression_enabled": "Стискати історію каталогу",
+      "catalog_compression_after_days": "Вік даних для стиснення, днів (від 1)",
+      "catalog_publication_hours": "Свіжість публікації, год (1–36)",
+      "catalog_sensor_limit": "Записи каталогу в атрибутах сенсора (0–20)"
+    }},
+    "catalog_refusal": {"options": {
+      "catalog_window_outside_global": "Нічне вікно мережі має повністю вкладатися у спільне.",
+      "catalog_interval_faster_than_global": "Пауза для мережі не може бути коротшою за спільну.",
+      "catalog_budget_exceeds_host": "Бюджет мережі не може перевищувати нічний бюджет її хоста.",
+      "unconfirmed_retention": "Add-on не підтвердив указаного скорочення строку. Відкрийте форму знову."
+    }},
     "recipe_value": {"options": {
       "on": "Увімкнено", "off": "Вимкнено",
       "checkout": "Сума на касі", "unit_with_pantry": "Вартість за одиницю з урахуванням комори",
@@ -131,10 +150,33 @@
       "settings": {
         "title": "Налаштування Цінового радара",
         "menu_options": {"scanning": "Сканування", "discounts": "Аналіз знижок", "pickup_plan": "План самовивозу",
-                         "notifications": "Сповіщення", "retention": "Зберігання", "account_settings": "Акаунти",
+                         "notifications": "Сповіщення", "retention": "Зберігання", "catalog": "Каталог", "account_settings": "Акаунти",
                          "recipes": "Рецепти", "products_enabled": "Панель товарів", "price_targets_enabled": "Цілі ціни",
                          "reset_settings": "Скинути до типових",
                          "settings_back": "До головного меню"}
+      },
+      "catalog": {
+        "title": "Каталог",
+        "menu_options": {"catalog_global": "Спільні параметри", "catalog_chain": "Параметри мережі",
+                         "catalog_scope": "Фоновий збір цін", "settings": "До налаштувань"}
+      },
+      "catalog_global": {"title": "Спільні параметри каталогу", "data": {"field": "Параметр"}},
+      "catalog_chain": {"title": "Вибрати мережу", "data": {"chain": "Мережа"}},
+      "catalog_chain_field": {"title": "Параметри каталогу для мережі", "data": {"field": "Параметр"}},
+      "catalog_scope": {
+        "title": "Фоновий збір цін",
+        "description": "[Відкрити панель Цінового радара]({panel_url}) → **Товари → Фоновий збір цін**. Лише адміністратор Home Assistant може переглянути наслідки, змінити або скинути вибір груп. Вибір груп не вмикає збір каталогу."
+      },
+      "catalog_edit": {
+        "title": "Змінити параметр каталогу",
+        "description": "**{field}** · мережа: {chain}\n\nЧинне значення: {current} ({source}). «Успадковувати» прибирає власне значення: для мережі діє спільне, для спільного параметра — типове.\n\n{refusal}",
+        "data": {"inherit": "Успадковувати", "value": "Значення", "window_start": "Початок, ГГ:ХХ", "window_end": "Кінець, ГГ:ХХ"},
+        "data_description": {"window_start": "За київським часом.", "window_end": "За київським часом; можна перейти через північ."}
+      },
+      "catalog_retention_confirm": {
+        "title": "Підтвердити скорочення строку каталогу",
+        "description": "**Строк історії каталогу: {current} → {target} днів.**\n\nНова межа діє одразу. Дані каталогу за цією межею буде остаточно видалено; їх не можна відновити. Історія стежень не зміниться. Залиште підтвердження вимкненим, щоб повернутися без збереження.",
+        "data": {"confirm": "Підтверджую остаточне видалення"}
       },
       "recipes": {
         "title": "Рецепти",
@@ -415,6 +457,9 @@
       "todo_unsupported_features": "не підтримує створення пунктів з описом",
       "invalid_retention_days": "Введіть ціле число в межах, зазначених для цього поля.",
       "invalid_recipe_value": "Введіть значення зазначеного типу в межах поля.",
+      "invalid_catalog_window": "Введіть дві різні межі у форматі ГГ:ХХ.",
+      "invalid_catalog_retention": "Введіть 0 (безстроково) або ціле число днів від 91 до 3 652 059.",
+      "catalog_rejected": "Add-on відхилив зміну. Причину наведено в описі форми.",
       "invalid_policy_value": "Введіть значення в зазначених межах. Для кількості днів, кандидатів і магазинів потрібне ціле число.",
       "invalid_notify_repeat_days": "Введіть ціле число від 1 до 30.",
       "invalid_account_sync_days": "Введіть ціле число від 1 до 30.",
@@ -425,6 +470,8 @@
       "reset_local_stale": "Add-on підтвердив скидання, але налаштування Home Assistant змінилися. Перегляньте їх знову.",
       "reset_addon_done": "Скидання підтверджено",
       "reset_addon_ready": "Поточний попередній перегляд",
+      "reset_requires_ingress": "Скидання містить захищені налаштування каталогу й потребує підтвердження адміністратора через ingress.",
+      "reset_open_panel": "[Відкрийте панель Цінового радара]({panel_url}), щоб підтвердити скидання add-on. Потім знову відкрийте цю форму, щоб скинути решту налаштувань Home Assistant.",
       "reset_addon_unknown": "Скидання не підтверджено; налаштування Home Assistant не змінено",
       "reset_hidden": "- Інші параметри політики (значення не показано)"
     },
