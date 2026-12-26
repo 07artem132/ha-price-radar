@@ -1,9 +1,8 @@
-"""Кеш графіків між сканами і дисковий кеш карток пропозицій."""
+"""Графіки з чинної історії та дисковий кеш карток пропозицій."""
 
 import asyncio
 import logging
 import os
-from collections import OrderedDict
 from collections.abc import AsyncIterator
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -17,7 +16,6 @@ from .db import Database
 from .media import ImageCache
 from .render import CHART_COLUMNS, render_card, render_chart
 
-CHART_LIMIT = 128
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -79,31 +77,15 @@ class RenderCache:
         self._database = database
         self._clock = clock
         self._render_lock = Lock()
-        self._chart_lock = asyncio.Lock()
         self._card_locks = tuple(asyncio.Lock() for _ in range(16))
-        self._chart_version: tuple[date, str | None, int | None] | None = None
-        self._charts: OrderedDict[tuple[str, str, int | None], bytes] = OrderedDict()
 
     async def chart(self, product_key: str, scope_id: str, days: int | None) -> bytes | None:
-        key = (product_key, scope_id, days)
-        async with self._chart_lock:
-            today = self._clock.today()
-            version = (today, *await self._database.chart_generation())
-            if version != self._chart_version:
-                self._charts.clear()
-                self._chart_version = version
-            if key in self._charts:
-                self._charts.move_to_end(key)
-                return self._charts[key]
-            async with self._database.iter_history(product_key, scope_id, today, history_read_days(days)) as history:
-                span, observed_days, points, recent = await _chart_points(history, today, days)
-            if not points:
-                return None
-            body = await asyncio.to_thread(self._draw_chart, points, recent, today, span, observed_days)
-            self._charts[key] = body
-            if len(self._charts) > CHART_LIMIT:
-                self._charts.popitem(last=False)
-            return body
+        today = self._clock.today()
+        async with self._database.iter_history(product_key, scope_id, today, history_read_days(days)) as history:
+            span, observed_days, points, recent = await _chart_points(history, today, days)
+        if not points:
+            return None
+        return await asyncio.to_thread(self._draw_chart, points, recent, today, span, observed_days)
 
     def _draw_chart(
         self, points: list[PricePoint], recent: list[PricePoint], today: date, days: int, observed_days: int,
@@ -127,13 +109,15 @@ class RenderCache:
             offer = deal["offer"]
             scope_id = "*" if offer["price_scope"] == "chain" else offer["store_id"]
             observed = datetime.fromisoformat(offer["seen_at"]).astimezone(KYIV).date()
-            history = await self._database.history(offer["product_key"], scope_id, observed, 90)
+            scope = offer["product_key"], scope_id
+            histories = await self._database.history_batch((scope,), observed, 90, completed_only=True)
             old = offer["old_price"]
             point: PricePoint = {"day": observed, "price": Decimal(str(offer["price"])),
                                  "old_price": Decimal(str(old)) if old is not None else None}
-            # Пізніший скан того самого дня міг перезаписати щоденну ціну.
-            if history and history[-1]["day"] == observed:
-                history[-1] = point
+            # За день пропозиції використовуємо її знімок, а не пізнішу денну ціну.
+            history = histories.get(scope)
+            if history is None:
+                history = [point]
             else:
                 history.append(point)
             source = offer.get("image")

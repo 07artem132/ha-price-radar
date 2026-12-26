@@ -17,8 +17,8 @@ import asyncpg
 
 from .analysis import PricePoint
 from .clock import KYIV, Clock
-from .history import retention as history_retention, storage as history_storage
-from .history.retention import retained_sql
+from .history import reader as history_reader, retention as history_retention, storage as history_storage
+from .history.reader import PriceClass, ScopeKey
 from .history.storage import PACKAGE_HISTORY_SQL as _PACKAGE_HISTORY_SQL
 from .http import HostPause
 from .local_cart import (
@@ -951,13 +951,17 @@ class Database:
                 WHERE p.product_key = ANY($5::text[]) AND ref.gone_at IS NULL AND {_PANEL_AVAILABLE}
                 """, *zip(*locations), now, keys)
 
-    async def panel_price_history(
-        self, scopes: Collection[tuple[str, str]], now: datetime, today: date,
-    ) -> dict[tuple[str, str], list[PricePoint]]:
+    async def history_batch(
+        self, scopes: Collection[ScopeKey], today: date, days: int | None = _ANALYSIS_HISTORY_DAYS, *,
+        public_as_of: datetime | None = None, completed_only: bool = False, price_class: PriceClass | None = None,
+    ) -> dict[ScopeKey, list[PricePoint]]:
         if not scopes:
             return {}
+        retention_day = public_as_of.astimezone(KYIV).date() if public_as_of is not None else self._clock.today()
         async with self._connection() as connection:
-            return await history_storage.read_public_batch(connection, scopes, today, _ANALYSIS_HISTORY_DAYS, now)
+            return await history_reader.read_batch(connection, scopes, today, days, retention_day=retention_day,
+                                                   public_as_of=public_as_of, completed_only=completed_only,
+                                                   price_class=price_class)
 
     async def panel_offer_peers(
         self, locations: Sequence[tuple[str, str, PriceScope]], now: datetime,
@@ -1179,40 +1183,22 @@ class Database:
                 """, product_key, store_id, now,
             )
 
-    def _history_query(
-        self, product_key: str, scope_id: str, today: date, days: int | None, *,
-        include_package: bool, public_only: bool, now: datetime | None, include_facts: bool = False,
-    ) -> tuple[str, tuple]:
-        cutoff = (now if now is not None else self._clock.now()) if public_only else None
-        retention_day = cutoff.astimezone(KYIV).date() if cutoff is not None else self._clock.today()
-        return history_storage.history_query(product_key, scope_id, today, days, retention_day=retention_day,
-                                             include_package=include_package, public_as_of=cutoff,
-                                             include_facts=include_facts)
-
-    async def history(self, product_key: str, scope_id: str, today: date, days: int | None = _ANALYSIS_HISTORY_DAYS, *,
-                      include_package: bool = False, public_only: bool = False,
-                      now: datetime | None = None) -> list[PricePoint]:
-        sql, params = self._history_query(product_key, scope_id, today, days, include_package=include_package,
-                                          public_only=public_only, now=now)
-        async with self._connection() as connection:
-            rows = await connection.fetch(sql, *params)
-        return [dict(row) for row in rows]
-
     @asynccontextmanager
     async def iter_history(
         self, product_key: str, scope_id: str, today: date, days: int | None, *,
-        include_package: bool = False, public_only: bool = False, now: datetime | None = None,
-        include_facts: bool = False,
+        include_package: bool = False, public_as_of: datetime | None = None, include_facts: bool = False,
+        price_class: PriceClass | None = None,
     ) -> AsyncIterator[AsyncIterator[PricePoint]]:
-        """Потік денної історії; include_facts додає поля D2 до старої проєкції."""
-        sql, params = self._history_query(product_key, scope_id, today, days, include_package=include_package,
-                                          public_only=public_only, now=now, include_facts=include_facts)
+        retention_day = public_as_of.astimezone(KYIV).date() if public_as_of is not None else self._clock.today()
         async with self._connection() as connection, connection.transaction(readonly=True):
-            yield (dict(row) async for row in connection.cursor(sql, *params))
+            yield history_reader.iter_scope(connection, (product_key, scope_id), today, days,
+                                            retention_day=retention_day, public_as_of=public_as_of,
+                                            include_package=include_package, include_facts=include_facts,
+                                            price_class=price_class)
 
-    async def history_retention_days(self) -> int | None:
+    async def history_retention_days(self, scope: ScopeKey, now: datetime, today: date) -> int | None:
         async with self._connection() as connection:
-            return await connection.fetchval(f"SELECT {history_retention.HISTORY_DAYS_SQL}")
+            return await history_reader.scope_retention_days(connection, scope, now, today)
 
     async def package_history_enabled(self) -> bool:
         async with self._connection() as connection:
@@ -1220,61 +1206,15 @@ class Database:
 
     async def package_watches(self, product_key: str | None = None) -> list[dict]:
         async with self._connection() as connection:
-            rows = await connection.fetch(f"""
-                SELECT p.product_key, p.title,
-                    ARRAY(
-                        SELECT jsonb_build_object('id', scope_id, 'label',
-                            CASE WHEN scope_id = '*' THEN 'Мережа в цілому' ELSE COALESCE(s.name, scope_id) END)
-                        FROM (
-                            SELECT DISTINCT h.scope_id FROM prices h
-                            WHERE h.product_key = p.product_key AND {retained_sql("$1", row="h")} AND h.day <= $1
-                        ) scopes
-                        LEFT JOIN stores s ON s.chain = p.chain AND s.store_id = scope_id
-                        ORDER BY scope_id
-                    ) AS scopes
-                FROM products p WHERE ($2::text IS NULL OR p.product_key = $2) AND EXISTS (
-                    SELECT FROM watch_products wp JOIN watches w ON w.id = wp.watch_id
-                    WHERE wp.product_key = p.product_key AND wp.role <> 'excluded' AND NOT w.dismissed
-                      AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
-                )
-                ORDER BY p.title, p.product_key
-                """, self._clock.today(), product_key,
-            )
+            rows = await history_reader.package_watches(connection, product_key, self._clock.today())
         return [dict(row) for row in rows]
-
-    async def _package_rows(
-        self, connection: asyncpg.Connection, key: str, scope: str, today: date,
-    ) -> list[asyncpg.Record]:
-        return await connection.fetch(f"""
-            WITH history AS (
-                SELECT product_key, day, price, package FROM prices h
-                WHERE product_key = $1 AND scope_id = $2 AND {retained_sql("$3", row="h")} AND day <= $3
-            ), families AS (
-                SELECT DISTINCT package->>'family' AS family FROM history WHERE package->>'family' IS NOT NULL
-            ), matching_gtins AS (
-                SELECT DISTINCT prices.package->>'gtin' AS gtin
-                FROM families JOIN prices ON prices.package->>'family' = families.family
-                JOIN products p ON p.product_key = prices.product_key
-                WHERE scope_id = $2 AND p.chain = split_part($1, ':', 1)
-                  AND {retained_sql("$3", row="prices")} AND day <= $3
-            )
-            SELECT * FROM history
-            UNION ALL
-            SELECT prices.product_key, day, price, package
-            FROM matching_gtins JOIN prices ON prices.package->>'gtin' = matching_gtins.gtin
-            JOIN products p ON p.product_key = prices.product_key
-            WHERE scope_id = $2 AND prices.product_key <> $1 AND p.chain = split_part($1, ':', 1)
-              AND {retained_sql("$3", row="prices")} AND day <= $3
-            ORDER BY day, product_key
-            """, key, scope, today,
-        )
 
     async def package_details(self, key: str, scope: str) -> dict | None:
         chain = key.partition(":")[0]
         async with self._connection() as connection, connection.transaction(isolation="repeatable_read", readonly=True):
             if not await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}"):
                 return None
-            rows = await self._package_rows(connection, key, scope, self._clock.today())
+            rows = await history_reader.read_package_rows(connection, key, scope, self._clock.today())
             decisions = {(row["before_gtin"], row["after_gtin"], row["evidence"]): row["decision"]
                          for row in await connection.fetch("""
                 SELECT before_gtin, after_gtin, evidence, decision FROM package_decisions
@@ -1286,7 +1226,7 @@ class Database:
                                   decision: str) -> bool:
         chain = key.partition(":")[0]
         async with self._connection() as connection, connection.transaction():
-            rows = await self._package_rows(connection, key, scope, self._clock.today())
+            rows = await history_reader.read_package_rows(connection, key, scope, self._clock.today())
             if not any((pair["before_gtin"], pair["after_gtin"], pair["evidence"]) == (before, after, evidence)
                        for pair in package_view(key, rows, {})["candidates"]):
                 return False
@@ -2007,14 +1947,6 @@ class Database:
     async def last_scan(self) -> str | None:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT value FROM settings WHERE key = 'last_scan'")
-
-    async def chart_generation(self) -> tuple[str | None, int | None]:
-        async with self._connection() as connection:
-            row = await connection.fetchrow("""
-                SELECT (SELECT value FROM settings WHERE key = 'last_scan') AS scan,
-                       (SELECT value FROM settings WHERE key = 'policy_revision') AS revision
-                """)
-        return row["scan"], row["revision"]
 
     async def deal_retention_days(self) -> int:
         async with self._connection() as connection:

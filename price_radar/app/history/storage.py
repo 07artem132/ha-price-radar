@@ -9,7 +9,6 @@ from decimal import Decimal
 
 from asyncpg import Connection
 
-from ..analysis import PricePoint, history_window_start
 from ..package_history import observation_package
 from ..providers.base import Offer
 from ..settings import PACKAGE_HISTORY
@@ -49,11 +48,15 @@ def _daily_point(row) -> DailyPoint:
     def decimal(value):
         return Decimal(value) if value is not None else None
 
-    quantity = row["public_quantity"]
+    def document(field):
+        value = row[field]
+        return json.loads(value) if isinstance(value, str) else value
+
+    quantity = document("public_quantity")
     facts = DailyFacts(
         price=row["price"], old_price=row["old_price"], seen_at=row["seen_at"], from_mcp=row["from_mcp"],
         winner_source=row["winner_source"], conditional_offer=row["conditional_offer"],
-        unit_price_unit=row["unit_price_unit"], package=row["package"],
+        unit_price_unit=row["unit_price_unit"], package=document("package"),
         public_quantity=None if quantity is None else DailyQuantityOffer(quantity["text"], tuple(
             DailyQuantityTerm(term["kind"], term["unit"], decimal(term["threshold"]), term["max_bundles"])
             for term in quantity["terms"]
@@ -61,7 +64,7 @@ def _daily_point(row) -> DailyPoint:
         quantity_terms=tuple(QuantityTier(
             minimum=Decimal(tier["minimum"]), maximum=decimal(tier["maximum"]), step=Decimal(tier["step"]),
             unit=tier["unit"], pack_size=Decimal(tier["pack_size"]), price=Decimal(tier["price"]), mode=tier["mode"],
-        ) for tier in row["quantity_terms"]),
+        ) for tier in document("quantity_terms")),
     )
     return DailyPoint(row["product_key"], row["scope_id"], facts, row["watch_seen"], row["catalog_seen"])
 
@@ -149,50 +152,6 @@ async def write_page(
             SELECT product_key, scope_id, day, {_DAILY_COLUMNS} FROM classified WHERE retained AND changed
             ON CONFLICT (product_key, scope_id, day) DO UPDATE SET {assignments}
         )
-        SELECT product_key, scope_id, day FROM classified WHERE NOT retained
-        ORDER BY product_key COLLATE "C", scope_id COLLATE "C", day
+        SELECT product_key, scope_id, day FROM classified WHERE NOT retained ORDER BY product_key, scope_id, day
         """, *zip(*records, strict=True), retention_day)
     return WriteResult(tuple(sorted(conflicts)), tuple(tuple(row) for row in expired))
-
-
-def history_query(
-    product_key: str, scope_id: str, today: date, days: int | None, *, retention_day: date,
-    include_package: bool, public_as_of: datetime | None, include_facts: bool = False,
-) -> tuple[str, tuple]:
-    package = f", CASE WHEN {PACKAGE_HISTORY_SQL} THEN package END AS package" if include_package else ""
-    facts = (", seen_at, from_mcp, winner_source, watch_seen, catalog_seen, conditional_offer, unit_price_unit,"
-             " public_quantity, quantity_terms") if include_facts else ""
-    public_filter = "AND NOT from_mcp AND winner_source <> 'unknown' AND seen_at <= $6" if public_as_of is not None else ""
-    params = (product_key, scope_id, history_window_start(today, days), retention_day, today)
-    return f"""
-        SELECT day, price, old_price{package}{facts} FROM prices h
-        WHERE product_key = $1 AND scope_id = $2
-          AND day >= $3 AND day <= $5
-          AND {retained_sql('$4', row='h')}
-          {public_filter}
-        ORDER BY day
-        """, params + (public_as_of,) if public_as_of is not None else params
-
-
-async def read_public_batch(
-    connection: Connection, scopes: Iterable[tuple[str, str]], today: date, days: int, now: datetime,
-) -> dict[tuple[str, str], list[PricePoint]]:
-    """Читати попередні публічні дні для аналізу однією вибіркою без повторів області."""
-    keys = set(scopes)
-    if not keys:
-        return {}
-    rows = await connection.fetch(f"""
-        SELECT h.product_key, h.scope_id, h.day, h.price, h.old_price
-        FROM unnest($1::text[], $2::text[]) AS s(product_key, scope_id)
-        JOIN prices h USING (product_key, scope_id)
-        WHERE NOT h.from_mcp AND h.winner_source <> 'unknown'
-          AND h.day >= $5 AND h.day < $3 AND h.seen_at <= $4
-          AND {retained_sql('$3', row='h')}
-        ORDER BY h.day
-        """, *zip(*keys, strict=True), today, now, history_window_start(today, days))
-    histories = defaultdict(list)
-    for row in rows:
-        histories[row["product_key"], row["scope_id"]].append(
-            {"day": row["day"], "price": row["price"], "old_price": row["old_price"]}
-        )
-    return histories
