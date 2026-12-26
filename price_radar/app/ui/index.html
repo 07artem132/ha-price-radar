@@ -279,6 +279,12 @@
     #plan-id { box-sizing: border-box; width: min(100%, 26rem); }
     #plan-result { overflow-wrap: anywhere; }
     .plan-conditions { margin-block: .4rem; }
+    .public-catalog :is(.header-more, #show-saved, #show-recipes, #show-cart, #product-search, .product-photo-option) {
+      display: none;
+    }
+    #catalog-admin fieldset { margin-block: .75rem; min-width: 0; }
+    #catalog-admin label { display: block; }
+    #catalog-admin :is(input[type="text"], textarea) { box-sizing: border-box; width: min(100%, 42rem); font: inherit; }
   </style>
   <script src="packages.js" defer></script>
   <script src="product-priorities.js" defer></script>
@@ -287,6 +293,7 @@
   <script src="targets.js" defer></script>
   <script src="plans.js" defer></script>
   <script src="panel.js" defer></script>
+  <script src="catalog.js" defer></script>
 </head>
 <body>
   <a id="skip-panel" href="#panel-main">До вмісту</a>
@@ -316,6 +323,37 @@
     <section id="product-section" aria-labelledby="product-heading">
       <h2 id="product-heading" tabindex="-1">Товари</h2>
       <p class="product-coverage" id="product-coverage">Відомі пропозиції у вибраних магазинах · Не повний каталог</p>
+      <details id="catalog-admin" hidden>
+        <summary>Адміністрування каталогу</summary>
+        <p id="catalog-admin-status" role="status"></p>
+        <form>
+          <fieldset disabled>
+            <legend>Не збирати</legend>
+            <label>Стабільні ключі категорій (по одному в рядку)
+              <textarea name="categories" rows="3" spellcheck="false"></textarea>
+            </label>
+            <button type="submit">Зберегти правило</button>
+          </fieldset>
+        </form>
+        <form>
+          <fieldset disabled>
+            <legend>Чернетка довідника категорій</legend>
+            <label>Категорії (JSON: key, title, parent)
+              <textarea name="categories" rows="6" spellcheck="false" required></textarea>
+            </label>
+            <label>Причина зміни <input type="text" name="reason" maxlength="500" required></label>
+            <button type="submit">Зберегти чернетку</button>
+          </fieldset>
+        </form>
+        <form>
+          <fieldset disabled>
+            <legend>Скидання загальних налаштувань add-on</legend>
+            <p id="catalog-reset-summary"></p>
+            <label><input name="confirm" type="checkbox" required> Підтверджую скидання</label>
+            <button type="submit">Скинути налаштування</button>
+          </fieldset>
+        </form>
+      </details>
       <div class="product-layout">
         <div id="product-results">
           <form id="product-search" autocomplete="off">

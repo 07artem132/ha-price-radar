@@ -146,6 +146,12 @@ class AddonClient:
                     pass
         raise AddonError("invalid_recipe_suggestion_summary")
 
+    async def async_catalog(self, filters: dict[str, str]) -> dict:
+        data = await self._request("GET", "/api/catalog", params=filters)
+        if not isinstance(data, dict) or data.get("schema_version") != 1 or type(data.get("enabled")) is not bool:
+            raise AddonError("invalid_catalog")
+        return data
+
     async def async_chains(self) -> list[dict]:
         return await self._request("GET", "/api/chains")
 
@@ -222,7 +228,7 @@ class AddonClient:
         try:
             await self._request("POST", "/api/settings", payload={"policy": section}, timeout=60)
         except AddonResponseError as error:
-            if error.status in (400, 404, 405, 409):
+            if error.status in (400, 403, 404, 405, 409):
                 raise
         except AddonError:
             # Відповідь могла загубитися після запису; не повторюємо POST.

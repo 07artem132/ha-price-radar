@@ -129,16 +129,16 @@ class Discovery:
         for chain in chains:
             self._errors.pop(chain, None)
 
-    async def effective_settings(self) -> dict:
+    async def effective_settings(self, *, include_admin: bool = False) -> dict:
         discovery, policy = await self._db.settings_state()
-        return self.policy.response(policy, discovery)
+        return self.policy.response(policy, discovery, include_admin=include_admin)
 
     async def prune(self, *, activate: bool = False) -> bool:
         # Скорочення і запис політики мають той самий порядок навіть під час скану.
         async with self._lock:
             return await self._db.prune(self._clock.now(), self.policy, activate=activate)
 
-    async def update(self, update: object, *, initialize: bool = False) -> tuple[dict, bool, bool]:
+    async def update(self, update: object, *, initialize: bool = False, is_admin: bool = False) -> tuple[dict, bool, bool]:
         if not isinstance(update, dict):
             raise InvalidSettings("invalid_settings")
         async with self._lock:
@@ -163,7 +163,7 @@ class Discovery:
                     raise InvalidSettings(str(error)) from error
             if not versioned and legacy_policy:
                 section = {"schema_version": SCHEMA_VERSION, "revision": current_policy["revision"], "values": {}}
-            policy = (self.policy.patch(current_policy, section, legacy=legacy_policy)
+            policy = (self.policy.patch(current_policy, section, legacy=legacy_policy, is_admin=is_admin)
                       if versioned or legacy_policy else current_policy)
             policy_update = policy if policy != current_policy else None
             if (initialize and previous and not update) or (versioned and not _DISCOVERY_KEYS.intersection(update)):
@@ -174,7 +174,7 @@ class Discovery:
                         await self.on_settings_changed(previous, policy)
                 result = {"stores": [], "missing": []}
                 if versioned:
-                    result["policy"] = self.policy.response(policy, previous)
+                    result["policy"] = self.policy.response(policy, previous, include_admin=is_admin)
                 if initialize:
                     result["settings_schema_version"] = SCHEMA_VERSION
                 return result, False, False
@@ -212,7 +212,7 @@ class Discovery:
             if self.on_settings_changed and (changed or policy_update is not None):
                 await self.on_settings_changed(settings, policy)
             if versioned:
-                result["policy"] = self.policy.response(policy, settings)
+                result["policy"] = self.policy.response(policy, settings, include_admin=is_admin)
             if initialize:
                 result["settings_schema_version"] = SCHEMA_VERSION
             return result, not previous, changed or stores_changed
