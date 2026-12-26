@@ -15,7 +15,9 @@ from ..clock import Clock
 from ..geo import distance_km
 from ..http import HostBlocked, HostPaused, HttpClient
 from ..normalize import normalize
+from .atb_catalog import CatalogNavigation, CategoryCursor
 from .base import Coordinates, Offer, ProviderError, Stock, Store
+from .catalog import CatalogPage, CatalogSkip
 
 _ROOT = "https://www.atbmarket.com/"
 _ONLINE_SHOP = "101332"
@@ -39,8 +41,9 @@ class _Card:
 
 
 class _Page(HTMLParser):
-    def __init__(self, html: str) -> None:
+    def __init__(self, html: str, nav: CatalogNavigation | None = None) -> None:
         super().__init__()
+        self.nav = nav
         self.meta: dict[str, str] = {}
         self.options: dict[str, tuple[str, str]] = {}
         self.cards: list[_Card] = []
@@ -56,6 +59,8 @@ class _Page(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attr = dict(attrs)
         classes = (attr.get("class") or "").split()
+        if self.nav is not None:
+            self.nav.start(tag, attr, classes)
         if tag == "meta" and attr.get("name") in ("csrf-param", "csrf-token"):
             self.meta[attr["name"]] = attr.get("content") or ""
         elif tag == "form" and "header-search" in classes:
@@ -92,10 +97,14 @@ class _Page(HTMLParser):
                 self._capture = (tag, "unit", "", "", [])
 
     def handle_data(self, data):
+        if self.nav is not None:
+            self.nav.text(data)
         if self._capture is not None:
             self._capture[-1].append(data)
 
     def handle_endtag(self, tag):
+        if self.nav is not None:
+            self.nav.end(tag)
         if self._capture is not None and self._capture[0] == tag:
             _, kind, key, coord, parts = self._capture
             value = " ".join("".join(parts).split())
@@ -190,9 +199,9 @@ class AtbProvider:
         except ValueError as exc:
             raise ProviderError("format_changed") from exc
 
-    async def _page(self, path, **kwargs):
+    async def _page(self, path, *, nav: CatalogNavigation | None = None, **kwargs):
         response = await self._request("GET", path, **kwargs)
-        return _Page(response.body.decode("utf-8", errors="replace"))
+        return _Page(response.body.decode("utf-8", errors="replace"), nav)
 
     async def _home(self, jar):
         home = await self._page("", cookies=jar)
@@ -239,10 +248,60 @@ class AtbProvider:
         self._sessions[store.store_id] = self._clock.now() + _SESSION_TTL, jar
         return jar
 
+    async def _session(self, store: Store) -> CookieJar:
+        cached = self._sessions.get(store.store_id)
+        return cached[1] if cached and cached[0] > self._clock.now() else await self._pickup(store)
+
+    async def _pickup_page(self, store: Store, jar: CookieJar, path: str, nav: CatalogNavigation) -> _Page:
+        page = await self._page(path, cookies=jar, nav=nav)
+        if page.store != store.store_id or not page.shelf:
+            self._sessions.pop(store.store_id, None)
+            raise ProviderError("format_changed")
+        return page
+
+    async def catalog_page(self, store: Store, cursor: str | None, limit: int, *,
+                           excluded_roots: frozenset[str] = frozenset()) -> CatalogPage:
+        """Одна сторінка списку. Ширину задає АТБ; обрізати відповідь до limit не можна."""
+        if (store.chain != "atb" or store.pickup_mode != "shelf" or not store.store_id.isascii()
+                or not store.store_id.isdecimal() or limit < 1):
+            raise ProviderError("format_changed")
+        state = CategoryCursor.decode(cursor, store.store_id, excluded_roots) if cursor is not None else None
+        async with self._catalog_lock:
+            jar = await self._session(store)
+            if state is None:
+                menu = CatalogNavigation()
+                await self._pickup_page(store, jar, "", menu)
+                state = menu.first(excluded_roots)
+            nav = CatalogNavigation()
+            page = await self._pickup_page(store, jar, state.path, nav)
+            shops = {card.product.get("data-shopid") or "" for card in page.cards}
+            if (len(shops) != 1 or not (shop := shops.pop()).isascii() or not shop.isdecimal()
+                    or shop == _ONLINE_SHOP or (state.shop and state.shop != shop)):
+                self._sessions.pop(store.store_id, None)
+                raise ProviderError("format_changed")
+
+        if len(page.cards) > limit:
+            raise ProviderError("format_changed")
+        total, following = nav.advance(state, store.store_id, shop, len(page.cards), excluded_roots)
+        offers, skipped, seen = [], [], set()
+        now = self._clock.now()
+        for card in page.cards:
+            code = card.product.get("data-productid") or ""
+            if not code.isascii() or not code.isdecimal() or code in seen:
+                raise ProviderError("format_changed")
+            seen.add(code)
+            try:
+                offers.append(_offer(card, store, now))
+            except ProviderError:
+                reason = "no_price" if not card.price else "invalid_price" if _money(card.price) is None else "invalid_row"
+                skipped.append(CatalogSkip(code, card.product.get("data-category") or None, reason))
+        return CatalogPage("atb", store.store_id, tuple(offers), tuple(skipped), None,
+                           following.encode(store.store_id, excluded_roots) if following else None,
+                           state.root, total, following is None or following.root != state.root)
+
     async def search(self, store: Store, query: str, limit: int) -> list[Offer]:
         async with self._catalog_lock:
-            cached = self._sessions.get(store.store_id)
-            jar = cached[1] if cached and cached[0] > self._clock.now() else await self._pickup(store)
+            jar = await self._session(store)
             for attempt in range(2):
                 page = await self._page("sch", params={"query": query}, cookies=jar)
                 shops = {card.product.get("data-shopid") for card in page.cards}

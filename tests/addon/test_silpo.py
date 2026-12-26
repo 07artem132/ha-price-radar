@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 import pytest
 
 from price_radar.app.http import HttpClient, MemoryPauseStore, ReplayTransport
-from price_radar.app.providers import create_registry
+from price_radar.app.providers.registry import create_registry
 from price_radar.app.providers.base import ProviderError
 from price_radar.app.server import DATABASE
 
