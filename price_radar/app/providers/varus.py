@@ -93,20 +93,23 @@ def _amount(value: object) -> Decimal:
     return amount
 
 
-def _active_price(row: dict, kind: str, today: date) -> Decimal | None:
+def _active_price(row: dict, kind: str, today: date) -> tuple[Decimal | None, date | None, date | None]:
     value = row.get(kind)
     if value is None or not (price := _amount(value)):
-        return None
-    start, end = row.get(f"{kind}_from_date"), row.get(f"{kind}_to_date")
-    if (start and today < date.fromisoformat(start)) or (end and today > date.fromisoformat(end)):
-        return None
-    return price
+        return None, None, None
+    start = date.fromisoformat(raw_start) if (raw_start := row.get(f"{kind}_from_date")) else None
+    if start is not None and today < start:
+        return None, None, None
+    end = date.fromisoformat(raw_end) if (raw_end := row.get(f"{kind}_to_date")) else None
+    if end is not None and today > end:
+        return None, None, None
+    return price, start, end
 
 
 def _conditional(row: dict, today: date, now: datetime, weighted: bool, confirmed: bool) -> PublicQuantityOffer | None:
     labels, terms = [], []
     for kind in ("promo_price", "wholesale_price"):
-        price = _active_price(row, kind, today)
+        price, _, end = _active_price(row, kind, today)
         threshold = row.get(f"{kind}_threshold")
         if price is None or threshold is None or not (quantity := _amount(threshold)):
             continue
@@ -116,8 +119,8 @@ def _conditional(row: dict, today: date, now: datetime, weighted: bool, confirme
             labels.append(label)
         if confirmed and (weighted or quantity == quantity.to_integral_value()):
             until = now + timedelta(hours=24)
-            if end := row.get(f"{kind}_to_date"):
-                until = min(until, datetime.combine(date.fromisoformat(end) + timedelta(days=1), time.min, KYIV))
+            if end is not None:
+                until = min(until, datetime.combine(end + timedelta(days=1), time.min, KYIV))
             terms.append(QuantityTerm("threshold", "kg" if weighted else "piece", until, threshold=quantity))
     return PublicQuantityOffer("; ".join(labels), tuple(terms)) if labels else None
 
@@ -138,7 +141,7 @@ def _image(row: dict) -> str | None:
 
 def _offer(store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime) -> Offer:
     regular = _amount(local["price"])
-    special = _active_price(local, "special_price", today)
+    special, promo_from, promo_until = _active_price(local, "special_price", today)
     qty = _amount(local["qty"]) if local.get("qty") is not None else None
     in_stock = local.get("in_stock")
     if in_stock is not None and type(in_stock) is not bool:
@@ -160,6 +163,8 @@ def _offer(store: Store, product_id: str, row: dict, local: dict, today: date, n
         ean=gtin13(row.get("barCode") or ""), conditional_offer=condition.text if condition else None, seen_at=now,
         public_quantity=condition,
         weighted=weighted, sale_kind=item.sale_kind, pack_count=item.pack_count,
+        promo_from=promo_from if item.old_price is not None else None,
+        promo_until=promo_until if item.old_price is not None else None,
     )
 
 

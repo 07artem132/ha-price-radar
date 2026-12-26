@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal, Protocol
 
@@ -84,6 +84,8 @@ class Offer:
     regular_price: bool = False
     public_quantity: PublicQuantityOffer | None = None
     review: ReviewAggregate | None = None
+    promo_from: date | None = None
+    promo_until: date | None = None
 
     @property
     def product_key(self) -> str:

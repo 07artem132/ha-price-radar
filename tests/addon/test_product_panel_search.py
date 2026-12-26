@@ -116,6 +116,7 @@ async def test_search_distinguishes_empty_unknown_stock_and_exhausted_retries(op
             "stock": "unknown", "sale_kind": "packaged",
             "seen_at": seen_at.isoformat(), "valid_until": (seen_at + timedelta(days=1)).isoformat(),
             "category": "grechka-4872", "discount": None,
+            "promo_from": None, "promo_until": None,
             "brand": milk["brandTitle"],
             "family_title": "Тестове молоко · 900 г",
             "review": None,

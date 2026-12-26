@@ -18,6 +18,7 @@ BOOKMARKS = "/products/bookmarks"
 OFFER_FIELDS = {
     "chain", "store_id", "store_name", "product_key", "title", "price", "price_scope", "stock", "sale_kind",
     "size_value", "size_unit", "unit_price", "unit_price_unit", "seen_at", "valid_until", "category", "discount",
+    "promo_from", "promo_until",
 }
 
 
@@ -56,13 +57,15 @@ async def test_watch_prices_and_mutations_share_ha_state(open_client, postgres_d
         assert catalog.transport.requests == attempts
         assert await wait_for_scan(api) == last
 
-        catalog.offer(METRO, price=12345, title=product["title"])
+        catalog.offer(METRO, price=12345, title=product["title"],
+                      discount={"status": True, "old_price": 15000, "due_date": "2025-01-23"})
         last = await drive(clock, scan(api, clock, last))
         tracked, needed = (await panel_request(panel))["watches"]
         offer = tracked["offer"]
         key = product["product_key"]
         assert offer.keys() == OFFER_FIELDS
         assert (offer["product_key"], offer["store_id"], offer["price"]) == (key, METRO, 123.45)
+        assert (offer["promo_from"], offer["promo_until"]) == (None, "2025-01-23")
         assert needed["offer"] == offer
         assert needed["alternatives"] == [{"product_key": key, "title": offer["title"]}]
 

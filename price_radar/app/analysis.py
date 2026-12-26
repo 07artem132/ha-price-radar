@@ -210,6 +210,8 @@ def evaluate(offer: Offer, history: Sequence[PricePoint], *, today: date,
     if peer_median is not None:
         name = (chain_names or {}).get(cheaper.chain, cheaper.chain) if cheaper is not None else None
         reasons += comparison_reasons(offer, cheaper, name, peer_median, peer_saving)
+    if offer.promo_until is not None:
+        reasons += (f"акція до {offer.promo_until:%d.%m}",)
     evidence = None
     if show_promotion_evidence and any(flag in flags for flag in _PROMOTION_WARNINGS):
         evidence = _promotion_evidence(offer, history, today, start, recent, before, before_max, earlier,

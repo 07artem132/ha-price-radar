@@ -489,7 +489,8 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert {point["price"] for point in history["points"]} == {100}
     assert history["ref_price"] == history["min_price_90d"] == 100
 
-    catalog.offer(METRO, price=7990)
+    promotion = {"status": True, "old_price": 10000, "due_date": "2025-02-23"}
+    catalog.offer(METRO, price=7990, discount=promotion)
     clock.advance(timedelta(days=1))
     await request(client, "POST", "/api/scan")
     last = await wait_for_scan(client, last, clock=clock)
@@ -502,7 +503,9 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert deal["evaluation"]["history_days"] == 14
     assert deal["evaluation"]["ref_price"] == 100
     assert deal["offer"]["price"] == 79.90
+    assert (deal["offer"]["promo_from"], deal["offer"]["promo_until"]) == (None, "2025-02-23")
     assert "онлайн-ціна 79.90 ₴" in deal["message"]
+    assert deal["message"].count("акція до 23.02") == 1
     assert deal["chain_name"] == "МЕТРО"
     assert deal["message"].endswith(deal["offer"]["url"])
     await catalog.settings(client, chains=["metro", "megamarket"])
@@ -521,7 +524,7 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     last = await wait_for_scan(client, last, clock=clock)
     assert catalog.transport.requests == [search]
     assert await request(client, "GET", "/api/deals") == snapshot
-    catalog.offer(METRO, price=7990)
+    catalog.offer(METRO, price=7990, discount=promotion)
     card_path = f"/api/deals/{quote(deal['id'], safe='')}/card.png"
     missing = {"error": "Пропозицію не знайдено"}
     assert await request(client, "GET", "/api/deals/unknown/card.png", status=404) == missing
@@ -541,18 +544,20 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert await request(client, "GET", "/api/deals") == empty
     await catalog.settings(client, min_real_discount=15)
 
-    catalog.offer(METRO, price=7990, available_for_cart=False)
+    catalog.offer(METRO, price=7990, discount=promotion, available_for_cart=False)
     last = await scan(client, clock, last)
     assert await request(client, "GET", "/api/deals") == empty
-    catalog.offer(METRO, price=7990)
+    catalog.offer(METRO, price=7990, discount=promotion)
     last = await scan(client, clock, last)
-    assert [item["id"] for item in (await request(client, "GET", "/api/deals"))["deals"]] == [deal["id"]]
+    restored, = (await request(client, "GET", "/api/deals"))["deals"]
+    assert restored["id"] == deal["id"]
+    assert (restored["offer"]["promo_from"], restored["offer"]["promo_until"]) == (None, "2025-02-23")
     catalog.offer(METRO, status=404)
     last = await scan(client, clock, last)
     assert await request(client, "GET", "/api/deals") == empty
     assert await read_png(client, card_path, (800, 420)) == card
 
-    catalog.offer(METRO, price=9500, discount={"status": True, "old_price": 15000})
+    catalog.offer(METRO, price=9500, discount={"status": True, "old_price": 15000, "due_date": "2025-02-23"})
     last = await scan(client, clock, last)
     snapshot = await request(client, "GET", "/api/deals")
     assert snapshot["deals"] == []
@@ -560,6 +565,8 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert fake["evaluation"]["verdict"] == "fake"
     assert fake["evaluation"]["real_pct"] == 5
     assert "inflated_old_price" in fake["evaluation"]["flags"]
+    assert (fake["offer"]["promo_from"], fake["offer"]["promo_until"]) == (None, "2025-02-23")
+    assert fake["message"].count("акція до 23.02") == 1
     await read_png(client, f"/api/deals/{quote(fake['id'], safe='')}/card.png", (800, 420))
     await client.close()
     for saved in (tmp_path / "cards").glob("*.png"):
