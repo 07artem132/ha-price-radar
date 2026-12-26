@@ -17,7 +17,6 @@ if (!document.body.classList.contains("public-catalog")) {
   const open = new Set();
   let busy = false;
   let settings, registry, reset, included, excluded, previewRequest;
-  catalogAdmin.hidden = false;
 
   async function request(name, data, signal) {
     const response = await fetch(new URL(`products/catalog/${name}`, document.baseURI), {
