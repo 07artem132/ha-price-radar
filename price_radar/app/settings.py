@@ -47,6 +47,7 @@ class PolicyField:
     discovery_overrides: str | None = None
     effective_value: Callable[[Any], Any] = lambda value: value
     count: Callable[[Any], int] | None = None
+    admin_only: bool = False
 
     @property
     def overrides(self) -> str:
@@ -65,7 +66,7 @@ def _discount(value: object) -> float:
     return value
 
 
-def _bounded(key: str, lower: int, upper: int, *, integer: bool = False, unlimited: bool = False):
+def _bounded(key: str, lower: int, upper: int | float, *, integer: bool = False, unlimited: bool = False):
     def parse(value: object):
         if unlimited and value == "unlimited":
             return value
@@ -154,7 +155,7 @@ CONDITIONAL_EXPLANATIONS = PolicyField(
 _UNLIMITED = "unlimited"
 
 
-def _retention(key: str, default: int | str, minimum: int, maximum: int) -> PolicyField:
+def _retention(key: str, default: int | str, minimum: int, maximum: int, *, immediate: bool = False) -> PolicyField:
     def parse(value: object) -> int | str:
         if default == _UNLIMITED and value == _UNLIMITED:
             return _UNLIMITED
@@ -162,7 +163,8 @@ def _retention(key: str, default: int | str, minimum: int, maximum: int) -> Poli
             raise ValueError("invalid_retention_days")
         return value
 
-    return PolicyField(key, "retention", parse, default, "confirmed_shortening", public=True, resettable=True)
+    apply = "confirmed_immediate" if immediate else "confirmed_shortening"
+    return PolicyField(key, "retention", parse, default, apply, public=True, resettable=True)
 
 
 def _shortens_retention(target: int | str, active: int | str) -> bool:
@@ -172,7 +174,9 @@ def _shortens_retention(target: int | str, active: int | str) -> bool:
 HISTORY_RETENTION = _retention("history_retention_days", _UNLIMITED, 90, date.max.toordinal())
 DEAL_RETENTION = _retention("deal_retention_days", 30, 1, 90)
 PLAN_RETENTION = _retention("plan_retention_days", 7, 1, 30)
-RETENTION_FIELDS = (HISTORY_RETENTION, DEAL_RETENTION, PLAN_RETENTION)
+CATALOG_RETENTION = _retention("catalog_retention_days", _UNLIMITED, 91, date.max.toordinal(), immediate=True)
+RETENTION_FIELDS = (HISTORY_RETENTION, DEAL_RETENTION, PLAN_RETENTION, CATALOG_RETENTION)
+_CONFIRMED_RETENTION = ("confirmed_shortening", "confirmed_immediate")
 
 NEED_MATCH_INTERVAL_DAYS = PolicyField("need_match_interval_days", "scanning",
                                       _bounded("need_match_interval_days", 7, 30, integer=True), 7,
@@ -214,6 +218,87 @@ PRICE_TARGETS_ENABLED = PolicyField("price_targets_enabled", "price_targets", _p
                                     "immediate", public=True, resettable=True)
 
 
+def _catalog_category_keys(value: object) -> list[str]:
+    if (not isinstance(value, list)
+            or any(not isinstance(key, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key) for key in value)
+            or len(set(value)) != len(value)):
+        raise ValueError("invalid_catalog_category_keys")
+    return sorted(value)
+
+
+def _catalog_collection_mode(value: object) -> str:
+    if value not in ("all", "selected"):
+        raise ValueError("invalid_catalog_collection_mode")
+    return value
+
+
+CATALOG_EXCLUSIONS = PolicyField("catalog_excluded_categories", "catalog", _catalog_category_keys, (),
+                                 "immediate", public=False, resettable=True, admin_only=True, effective_value=list)
+CATALOG_COLLECTION_MODE = PolicyField("catalog_collection_mode", "catalog", _catalog_collection_mode, "all",
+                                      "immediate", public=False, resettable=True, admin_only=True)
+CATALOG_INCLUSIONS = PolicyField("catalog_included_categories", "catalog", _catalog_category_keys, (),
+                                 "immediate", public=False, resettable=True, admin_only=True, effective_value=list)
+CATALOG_POLICY_FIELDS = (CATALOG_EXCLUSIONS, CATALOG_COLLECTION_MODE, CATALOG_INCLUSIONS)
+
+
+def _catalog_window(value: object) -> list[str]:
+    if (not isinstance(value, list) or len(value) != 2 or value[0] == value[1]
+            or any(not isinstance(time, str) or not _TIMES.fullmatch(time) for time in value)):
+        raise ValueError("invalid_catalog_window")
+    return value
+
+
+def _catalog_interval(value: object) -> int | float:
+    if type(value) not in (int, float) or not 1 <= value < float("inf"):
+        raise ValueError("invalid_catalog_request_interval_seconds")
+    return value
+
+
+def _catalog_switch(key: str, default: bool, apply: str, *, per_chain: bool = False) -> PolicyField:
+    def parse(value: object) -> bool:
+        if type(value) is not bool:
+            raise ValueError(f"invalid_{key}")
+        return value
+
+    return PolicyField(key, "catalog", parse, default, apply, public=True, resettable=True, per_chain=per_chain)
+
+
+def _window_contains(parent: Sequence[str], child: Sequence[str]) -> bool:
+    def minutes(time: str) -> int:
+        return int(time[:2]) * 60 + int(time[3:])
+
+    start, end = map(minutes, parent)
+    child_start, child_end = map(minutes, child)
+    return (child_start - start) % 1440 + (child_end - child_start) % 1440 <= (end - start) % 1440
+
+
+_CATALOG_WINDOW = PolicyField("catalog_window", "catalog", _catalog_window, ("01:00", "06:00"),
+                              "next_page", public=True, resettable=True, per_chain=True, effective_value=tuple)
+_CATALOG_INTERVAL = PolicyField("catalog_request_interval_seconds", "catalog", _catalog_interval, 1,
+                                "next_page", public=True, resettable=True, per_chain=True)
+_CATALOG_BUDGET = PolicyField("catalog_host_budget", "catalog",
+                              _bounded("catalog_host_budget", 1, float("inf"), integer=True),
+                              900, "next_page", public=True, resettable=True, per_chain=True)
+_ZAKAZ_BUDGET = PolicyField("catalog_zakaz_host_budget", "catalog",
+                            _bounded("catalog_zakaz_host_budget", 1, float("inf"), integer=True),
+                            3600, "next_page", public=True, resettable=True)
+_CATALOG_SETTINGS = (
+    _catalog_switch("catalog_enabled", False, "next_page", per_chain=True),
+    _catalog_switch("catalog_analysis_enabled", True, "next_evaluation", per_chain=True),
+    _catalog_switch("catalog_show_enabled", True, "next_request", per_chain=True),
+    _CATALOG_WINDOW, _CATALOG_INTERVAL, _CATALOG_BUDGET, _ZAKAZ_BUDGET,
+    _catalog_switch("catalog_compression_enabled", True, "next_maintenance"),
+    *(PolicyField(key, "catalog", _bounded(key, lower, upper, integer=True), default, apply,
+                  public=True, resettable=True)
+      for key, lower, upper, default, apply in (
+          ("catalog_scan_buffer_seconds", 0, 86399, 60, "next_page"),
+          ("catalog_compression_after_days", 1, date.max.toordinal(), 14, "next_maintenance"),
+          ("catalog_publication_hours", 1, 36, 36, "next_request"),
+          ("catalog_sensor_limit", 0, 20, 20, "next_request"),
+      )),
+)
+
+
 class PolicyRegistry:
     """Приймає поля від можливостей при створенні застосунку; власник — add-on."""
 
@@ -222,9 +307,10 @@ class PolicyRegistry:
                                                   NEED_MATCH_INTERVAL_DAYS,
                                                   NEED_CANDIDATE_LIMIT, *PLAN_FIELDS, CONDITIONAL_EXPLANATIONS,
                                                   *DISCOVERY_FIELDS,
-                                                  PRICE_TARGETS_ENABLED, *RETENTION_FIELDS), *,
-                 extra_fields: Sequence[PolicyField] = ()) -> None:
+                                                  PRICE_TARGETS_ENABLED, *RETENTION_FIELDS, *_CATALOG_SETTINGS), *,
+                 extra_fields: Sequence[PolicyField] = (), zakaz_chains: Collection[str] = ()) -> None:
         self.chains = chains
+        self._zakaz_chains = zakaz_chains
         self.addon_values = addon_values
         fields = (*fields, *extra_fields)
         self.fields = {field.key: field for field in fields}
@@ -234,7 +320,7 @@ class PolicyRegistry:
         if (len(self.fields) != len(fields) or len(self._writable) != len(writable)
                 or any(self.fields.get(key, field) is not field for key, field in writable)):
             raise ValueError("Повторний ключ політики налаштувань")
-        if any(field.apply == "confirmed_shortening" and not any(field is item for item in RETENTION_FIELDS)
+        if any(field.apply in _CONFIRMED_RETENTION and not any(field is item for item in RETENTION_FIELDS)
                for field in fields):
             raise ValueError("Підтверджені скорочення підтримує лише вбудована політика зберігання")
 
@@ -243,7 +329,8 @@ class PolicyRegistry:
         return {key: None for key, field in self._writable.items() if field.resettable
                 and queued.get(key, values.get(key)) is not None}
 
-    def patch(self, current: dict, section: object, *, legacy: Mapping[str, Any] | None = None) -> dict:
+    def patch(self, current: dict, section: object, *, legacy: Mapping[str, Any] | None = None,
+              is_admin: bool = False) -> dict:
         required = {"schema_version", "revision", "values"}
         allowed = required | {"confirm_retention", "reset"}
         if not isinstance(section, dict) or not required <= section.keys() <= allowed:
@@ -272,6 +359,8 @@ class PolicyRegistry:
             field = self._writable.get(key)
             if field is None:
                 raise InvalidSettings("unknown_policy_field", field=key)
+            if field.admin_only and not is_admin:
+                raise InvalidSettings("admin_required", field=key, status=403)
             try:
                 if value is None:
                     if not field.resettable:
@@ -287,18 +376,23 @@ class PolicyRegistry:
                     values[key] = {slug: field.parse(item) for slug, item in value.items()}
             except ValueError as error:
                 raise InvalidSettings(str(error), field=key) from error
-            if field.apply == "confirmed_shortening":
+            if field.apply in _CONFIRMED_RETENTION:
                 target = self.resolve(key, values, {})["value"]
-                if _shortens_retention(target, self.resolve(key, previous, {})["value"]):
-                    shortenings[key] = confirmed[key] = target
-                    queued[key] = value
-                    if key in previous:
-                        values[key] = previous[key]
+                shortens = _shortens_retention(target, self.resolve(key, previous, {})["value"])
+                if shortens:
+                    shortenings[key] = target
+                if field.apply == "confirmed_shortening":
+                    if shortens:
+                        confirmed[key] = target
+                        queued[key] = value
+                        if key in previous:
+                            values[key] = previous[key]
+                        else:
+                            values.pop(key)
                     else:
-                        values.pop(key)
-                else:
-                    queued.pop(key, None)
-                    confirmed.pop(key, None)
+                        queued.pop(key, None)
+                        confirmed.pop(key, None)
+        self._validate_catalog_overrides(values)
         confirmation = section.get("confirm_retention", {})
         if (not isinstance(confirmation, dict) or any(type(days) is not int for days in confirmation.values())
                 or confirmation != shortenings):
@@ -308,6 +402,24 @@ class PolicyRegistry:
         if values == previous and pending == current.get("pending_retention"):
             return current
         return {"revision": revision + 1, "values": values, "pending_retention": pending}
+
+    def _validate_catalog_overrides(self, values: dict) -> None:
+        if overrides := values.get(_CATALOG_WINDOW.overrides):
+            window = self.resolve(_CATALOG_WINDOW.key, values, {})["value"]
+            if any(not _window_contains(window, subwindow) for subwindow in overrides.values()):
+                raise InvalidSettings("catalog_window_outside_global", field=_CATALOG_WINDOW.overrides)
+        if overrides := values.get(_CATALOG_INTERVAL.overrides):
+            interval = self.resolve(_CATALOG_INTERVAL.key, values, {})["value"]
+            if any(entry < interval for entry in overrides.values()):
+                raise InvalidSettings("catalog_interval_faster_than_global", field=_CATALOG_INTERVAL.overrides)
+        if overrides := values.get(_CATALOG_BUDGET.overrides):
+            for chain, budget in overrides.items():
+                key = self._catalog_budget_key(chain)
+                if budget > self.resolve(key, values, {})["value"]:
+                    raise InvalidSettings("catalog_budget_exceeds_host", field=_CATALOG_BUDGET.overrides)
+
+    def _catalog_budget_key(self, chain: str) -> str:
+        return _ZAKAZ_BUDGET.key if chain in self._zakaz_chains else _CATALOG_BUDGET.key
 
     def activate_retention(self, current: dict) -> dict:
         if (pending := current.get("pending_retention")) is None:
@@ -328,36 +440,40 @@ class PolicyRegistry:
             overrides = values.get(override_key, {})
             if chain in overrides:
                 return {"value": field.effective_value(overrides[chain]), "source": "ha_chain"}
+            if field is _CATALOG_BUDGET:
+                key = self._catalog_budget_key(chain)
+                field = self.fields[key]
         if key in values:
             return {"value": field.effective_value(values[key]), "source": "ha_global"}
         if field.key in self.addon_values:
             return {"value": self.addon_values[field.key], "source": "addon"}
         return {"value": field.default, "source": "default"}
 
-    def _reset_preview(self, values: dict, pending: dict | None, discovery: dict) -> dict:
+    def _reset_preview(self, values: dict, pending: dict | None, discovery: dict, *, include_admin: bool) -> dict:
         keys = self._reset_keys(values, pending)
         target = {key: value for key, value in values.items() if key not in keys} if keys else values
         global_changes, chains, shortenings = {}, {}, {}
-        private = False
+        private = admin_required = False
         for key in keys:
             field = self._writable[key]
-            if not field.public:
+            admin_required |= field.admin_only
+            if not (field.public or include_admin and field.admin_only):
                 private = True
                 continue
             if key == field.key:
                 projected = self.resolve(key, target, discovery)
                 global_changes[key] = projected
-                if (field.apply == "confirmed_shortening"
+                if (field.apply in _CONFIRMED_RETENTION
                         and _shortens_retention(projected["value"], self.resolve(key, values, discovery)["value"])):
                     shortenings[key] = projected["value"]
             else:
                 for slug in values[key]:
                     chains.setdefault(slug, {})[field.key] = self.resolve(field.key, target, discovery, slug)
         return {"changed": bool(keys), "private": private, "global": global_changes, "chains": chains,
-                "shortenings": shortenings}
+                "shortenings": shortenings, **({"admin_required": True} if admin_required else {})}
 
-    def response(self, policy: dict, discovery: dict) -> dict:
-        fields = [field for field in self.fields.values() if field.public]
+    def response(self, policy: dict, discovery: dict, *, include_admin: bool = False) -> dict:
+        fields = [field for field in self.fields.values() if field.public or include_admin and field.admin_only]
         values = policy.get("values", {})
         pending = policy.get("pending_retention")
         public_pending = None
@@ -376,9 +492,10 @@ class PolicyRegistry:
             "schema_version": SCHEMA_VERSION, "revision": policy.get("revision", 0),
             **({"recipe_private": recipe_counts} if recipe_counts else {}),
             "pending_retention": public_pending,
-            "reset": self._reset_preview(values, pending, discovery),
+            "reset": self._reset_preview(values, pending, discovery, include_admin=include_admin),
             "values": {key: value for key, value in values.items()
-                       if (field := self._writable.get(key)) is not None and field.public},
+                       if (field := self._writable.get(key)) is not None
+                       and (field.public or include_admin and field.admin_only)},
             "global": {field.key: self.resolve(field.key, values, discovery) for field in fields},
             "chains": {slug: {field.key: self.resolve(field.key, values, discovery, slug)
                               for field in fields if field.per_chain and field.supports(slug)}
