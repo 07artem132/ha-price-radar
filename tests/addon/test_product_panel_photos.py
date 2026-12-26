@@ -270,6 +270,25 @@ async def test_product_photo_bounds_network_bytes_and_decoded_pixels(photo_panel
     assert catalog.transport.requests.count(ROUTE) == 2
 
 
+async def test_photo_grants_stay_with_the_card_after_package_change(photo_panel, clock):
+    api, panel, catalog = photo_panel
+    original = await photo_path(panel)
+    other = CDN + "/another-pack.png"
+    catalog.responses["GET", other] = png("green")
+    clock.advance(timedelta(seconds=1))
+    await api.app[DATABASE].record_observation(
+        Offer("metro", METRO, "store", "local", "Тестовий товар 500 г", Decimal("19.99"),
+              "https://example.invalid/synthetic", "in_stock", clock.now(), image=other,
+              size_value=Decimal(500), size_unit="g"), clock.now(),
+    )
+    current = await photo_path(panel)
+    before = len(catalog.transport.requests)
+    first = await drive(clock, photo(panel, original, method="POST", status=200))
+    second = await drive(clock, photo(panel, current, method="POST", status=200))
+    assert first != second
+    assert catalog.transport.requests[before:] == [ROUTE, ("GET", other)]
+
+
 async def test_untrusted_replacement_does_not_erase_a_trusted_photo(photo_panel, clock):
     api, panel, catalog = photo_panel
     path = await photo_path(panel)
