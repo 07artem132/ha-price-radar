@@ -1,0 +1,59 @@
+{
+  "metro": {
+    "first": {
+      "count": 687,
+      "count_available": 530,
+      "categories": [{"id": "special-offers-metro", "count": 687}],
+      "results": [{
+        "ean": "04337125018303",
+        "title": "Metro Chef Cherry Tomato Plum 500g",
+        "price": 19900,
+        "currency": "uah",
+        "category_id": "special-offers-metro",
+        "parent_category_id": "special-offers-metro",
+        "unit": "pcs",
+        "weight": 500.0,
+        "discount": {"status": true, "old_price": 22900},
+        "in_stock": true,
+        "available_for_cart": true,
+        "verbose_stock": "running_out",
+        "web_url": "https://metro.zakaz.ua/en/products/pomidor-metro-shef-500g--04337125018303/"
+      }]
+    },
+    "last": {
+      "count": 687,
+      "count_available": 530,
+      "categories": [{"id": "special-offers-metro", "count": 687}],
+      "results": [{
+        "ean": "09421907867083",
+        "title": "Heaphy Moutere Chardonnay White Dry Wine 13.9% 0.75l",
+        "price": 69900,
+        "currency": "uah",
+        "category_id": "special-offers-metro",
+        "parent_category_id": "special-offers-metro",
+        "discount": {"status": true, "old_price": 141501},
+        "in_stock": false,
+        "available_for_cart": false,
+        "verbose_stock": "not_in_stock",
+        "web_url": "https://metro.zakaz.ua/en/products/vino-750ml--09421907867083/"
+      }]
+    }
+  },
+  "biotus": {
+    "first_and_last": {
+      "count": 40,
+      "count_available": 6,
+      "categories": [{"id": "face-and-body-cosmetics-biotus", "count": 40}],
+      "results": [{
+        "ean": "00765704122013",
+        "title": "Herbs Etc. Mouth Tonic 29.5ml",
+        "price": 86800,
+        "discount": {"status": false, "old_price": 86800},
+        "in_stock": true,
+        "available_for_cart": true,
+        "verbose_stock": "in_stock",
+        "web_url": "https://biotus.zakaz.ua/en/products/biologichno-aktivna-dobavka-kherbs-etts-29-5ml-ssha--00765704122013/"
+      }]
+    }
+  }
+}
