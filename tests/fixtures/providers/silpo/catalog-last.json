@@ -1,0 +1,21 @@
+{
+  "limit": 2,
+  "offset": 15710,
+  "total": 15711,
+  "items": [
+    {
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+      "externalProductId": 1019589,
+      "title": "Соус Лавка Традицій Max Hot Honey Light медовий",
+      "slug": "sous-lavka-tradytsii-max-hot-honey-light-medovyi-1019589",
+      "price": 199,
+      "oldPrice": null,
+      "stock": 0,
+      "weighted": false,
+      "ratio": "шт",
+      "displayRatio": "300г",
+      "sectionSlug": "med-4922",
+      "specialPrices": []
+    }
+  ]
+}
