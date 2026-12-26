@@ -66,9 +66,13 @@ _PLAN_DAYS_SQL = _retention_days_sql(PLAN_RETENTION)
 _PANEL_STORES = "unnest($1::text[], $2::text[], $3::text[]) AS s(chain, store_id, price_scope)"
 _OFFER_CARD_JOIN = "catalog_cards card ON (card.product_key, card.content_hash) = (o.product_key, o.card_hash)"
 _PANEL_CATEGORY = "NULLIF(btrim(card.category), '')"
+_PANEL_IMAGE = """COALESCE(card.image, CASE WHEN card.title = p.title
+    AND (card.ean IS NULL OR p.ean IS NULL OR card.ean = p.ean)
+    AND (card.size_value IS NULL OR p.size_value IS NULL OR (card.size_value, card.size_unit) = (p.size_value, p.size_unit))
+    THEN p.image END)"""
 _PANEL_OFFER_COLUMNS = f"""
     p.chain, o.store_id, p.product_key, p.product_id, card.ean, card.title, card.brand, o.price, o.old_price,
-    o.promo_from, o.promo_until, card.size_value, card.size_unit, card.image, {_PANEL_CATEGORY} AS category,
+    o.promo_from, o.promo_until, card.size_value, card.size_unit, {_PANEL_IMAGE} AS image, {_PANEL_CATEGORY} AS category,
     o.unit_price, o.unit_price_unit, s.price_scope, o.stock, o.seen_at, o.promotion_ends_at, o.sale_kind,
     o.weighted, o.pack_count, card.content_hash AS card_version, card.package_hash AS package_version
 """
@@ -167,7 +171,12 @@ _PRODUCT_UPSERT = f"""
         title = EXCLUDED.title, title_norm = EXCLUDED.title_norm, norm_version = EXCLUDED.norm_version,
         brand = EXCLUDED.brand, ean = CASE WHEN $13 THEN EXCLUDED.ean ELSE COALESCE(EXCLUDED.ean, products.ean) END,
         size_value = EXCLUDED.size_value,
-        size_unit = EXCLUDED.size_unit, url = EXCLUDED.url, image = COALESCE(EXCLUDED.image, products.image),
+        size_unit = EXCLUDED.size_unit, url = EXCLUDED.url,
+        image = COALESCE(EXCLUDED.image, CASE WHEN products.title_norm = EXCLUDED.title_norm
+            AND (EXCLUDED.ean IS NULL OR products.ean IS NULL OR products.ean = EXCLUDED.ean)
+            AND (EXCLUDED.size_value IS NULL OR products.size_value IS NULL OR
+                 (products.size_value, products.size_unit) = (EXCLUDED.size_value, EXCLUDED.size_unit))
+            THEN products.image END),
         category = EXCLUDED.category, last_seen = EXCLUDED.last_seen,
         review_mean = CASE WHEN {_NEWER_REVIEW} THEN EXCLUDED.review_mean ELSE products.review_mean END,
         review_count = CASE WHEN {_NEWER_REVIEW} THEN EXCLUDED.review_count ELSE products.review_count END,
@@ -1000,11 +1009,17 @@ class Database:
                    OR ({_PANEL_AVAILABLE} AND o.unit_price IS NOT NULL AND card.ean IS NOT DISTINCT FROM p.ean)
                 """, *zip(*locations), now, *zip(*identities), search_keys)
 
-    async def product_panel_image(self, chain: str, product_key: str) -> str | None:
+    async def product_panel_image(self, chain: str, product_key: str, card_hash: str | None) -> str | None:
         async with self._connection() as connection:
-            source = await connection.fetchval("""
-                SELECT image FROM products WHERE product_key = $1 AND chain = $2
-                """, product_key, chain)
+            if card_hash is None:
+                source = await connection.fetchval("""
+                    SELECT image FROM products WHERE product_key = $1 AND chain = $2
+                    """, product_key, chain)
+            else:
+                source = await connection.fetchval(f"""
+                    SELECT {_PANEL_IMAGE} FROM catalog_cards card JOIN products p USING (product_key)
+                    WHERE (p.chain, card.product_key, card.content_hash) = ($1, $2, $3)
+                    """, chain, product_key, card_hash)
         return source if is_provider_cdn(source) else None
 
     async def product_panel_photo_keys(self, product_keys: Sequence[str]) -> set[str]:
