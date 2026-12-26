@@ -16,6 +16,8 @@ from uuid import UUID, uuid4
 import asyncpg
 
 from .analysis import PricePoint
+from .catalog.food_store import pin_food_registry, remember_offer_features
+from .catalog.taxonomy import category_for
 from .catalog_registry import seed_catalog_registry, validate_collection_keys
 from .clock import KYIV, Clock
 from .history import reader as history_reader, retention as history_retention, storage as history_storage
@@ -1071,15 +1073,30 @@ class Database:
             return
         # Порядок Unicode збігається з COLLATE "C" для ключів у базі UTF-8.
         ordered = sorted(offers, key=lambda offer: offer.product_key) if len(offers) > 1 else offers
+        classified = any(category_for(offer.chain, offer.category) is not None for offer in ordered)
         async with self._connection() as connection, connection.transaction():
+            # Однаковий із нічним записом порядок: реєстр → продукти → ціни → проєкція.
+            registry = await pin_food_registry(connection) if classified else None
             package = await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
             await connection.executemany(_PRODUCT_UPSERT, (_product_values(offer, now, complete=True)
                                                            for offer in ordered))
-            await connection.executemany(_OFFER_UPSERT, (_offer_values(offer, now, origin="public") for offer in ordered))
+            offer_values = (_offer_values(offer, now, origin="public") for offer in ordered)
+            if registry is None:
+                await connection.executemany(_OFFER_UPSERT, offer_values)
+            else:
+                accepted = await connection.fetchmany(
+                    _OFFER_UPSERT + " RETURNING product_key, card_hash, $30::integer AS position",
+                    ((*values, position) for position, values in enumerate(offer_values)),
+                )
             result = await history_storage.write_page(
                 connection, (history_storage.watch_observation(offer, now, package=package) for offer in offers),
                 retention_day=self._clock.today(),
             )
+            if registry is not None:
+                await remember_offer_features(
+                    connection, ((row["product_key"], row["card_hash"], ordered[row["position"]]) for row in accepted),
+                    observed_at=now, registry=registry,
+                )
         if result.conflicts:
             LOGGER.warning("Конфлікт добових цін: %d точок, попередні пакети збережено.", len(result.conflicts))
 
