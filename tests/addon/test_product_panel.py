@@ -82,6 +82,7 @@ async def test_products_read_only_coverage_and_partial_scan(open_client, postgre
             "store_name": next(store["name"] for store in data["stores"] if store["chain"] == "metro"),
             "stock": "running_out", "sale_kind": "packaged", "seen_at": best["last_seen"],
             "valid_until": (datetime.fromisoformat(best["last_seen"]) + timedelta(days=1)).isoformat(),
+            "promo_from": None, "promo_until": None,
             "category": catalog.product.get("category"),
             "brand": catalog.product.get("brand"),
             "family_title": "Metro Chef Buckwheat · 1000 г",
