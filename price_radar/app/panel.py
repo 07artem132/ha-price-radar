@@ -20,6 +20,7 @@ from .accounts.cart import CartApi
 from .accounts.flows import LoginNeedsLogout, LoginResult
 from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
+from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_scope, scope_patch
 from .catalog_access import CatalogAccess
 from .catalog_registry import registry_draft, save_registry_draft
 from .clock import Clock
@@ -54,7 +55,7 @@ from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInput
 from .recipe_settings import RecipePolicies
 from .recipe_suggestions import RecipeSuggestions
 from .recipe_todo import pickup_rows, shopping_rows
-from .settings import CATALOG_POLICY_FIELDS, PRODUCTS_ENABLED, SCHEMA_VERSION, InvalidSettings
+from .settings import PRODUCTS_ENABLED, SCHEMA_VERSION, InvalidSettings
 from .target_panel import add_target_routes
 from .watchlist import Watchlist
 
@@ -68,8 +69,7 @@ _RECIPES_PATH = "/recipes"
 _PRODUCTS_PATH = "/products"
 _WATCHES_PATH = f"{_PRODUCTS_PATH}/watches"
 _CATALOG_PATH = f"{_PRODUCTS_PATH}/catalog"
-_CATALOG_PATHS = frozenset(_CATALOG_PATH + "/" + name for name in ("registry", "settings", "reset"))
-_CATALOG_SETTINGS = {field.key.removeprefix("catalog_"): field.key for field in CATALOG_POLICY_FIELDS}
+_CATALOG_PATHS = frozenset(_CATALOG_PATH + "/" + name for name in ("registry", "settings", "scope", "reset"))
 _PUBLIC_PANEL_GET = frozenset({
     "/", "/panel.js", "/packages.js", "/products.js", "/product-priorities.js", "/cart.js", "/targets.js",
     "/plans.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
@@ -296,7 +296,9 @@ def create_panel(
         owner = await catalog_access.require(request, admin=True)
         operation = request.path.rsplit("/", 1)[1]
         try:
-            if operation == "registry":
+            if operation == "scope":
+                result = await preview_scope(database, discovery, data)
+            elif operation == "registry":
                 result = (await save_registry_draft(database, data, owner, clock.now()) if data is not None
                           else await registry_draft(database))
             elif operation == "reset":
@@ -316,16 +318,10 @@ def create_panel(
                 if data is None:
                     policy = await discovery.effective_settings(include_admin=True)
                 else:
-                    keys = data.keys() - {"revision"}
-                    if "revision" not in data or not keys or not keys <= _CATALOG_SETTINGS.keys():
-                        raise web.HTTPBadRequest()
-                    updated, _, _ = await discovery.update({"policy": {
-                        "schema_version": SCHEMA_VERSION, "revision": data["revision"],
-                        "values": {_CATALOG_SETTINGS[key]: data[key] for key in keys},
-                    }}, is_admin=True)
+                    updated, _, _ = await discovery.update({"policy": scope_patch(data)}, is_admin=True)
                     policy = updated["policy"]
                 result = {"revision": policy["revision"], **{
-                    name: policy["global"][key]["value"] for name, key in _CATALOG_SETTINGS.items()
+                    name: policy["global"][key]["value"] for name, key in CATALOG_SETTINGS.items()
                 }}
         except InvalidSettings as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
@@ -1014,6 +1010,7 @@ def create_panel(
         web.post(f"{_CATALOG_PATH}/registry", catalog_admin),
         web.get(f"{_CATALOG_PATH}/settings", catalog_admin),
         web.post(f"{_CATALOG_PATH}/settings", catalog_admin),
+        web.post(f"{_CATALOG_PATH}/scope", catalog_admin),
         web.get(f"{_CATALOG_PATH}/reset", catalog_admin),
         web.post(f"{_CATALOG_PATH}/reset", catalog_admin),
         web.get(f"{_PRODUCTS_PATH}/cart", product_cart),

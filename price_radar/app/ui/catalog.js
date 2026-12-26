@@ -3,14 +3,25 @@
 const catalogAdmin = document.getElementById("catalog-admin");
 if (!document.body.classList.contains("public-catalog")) {
   const forms = Array.from(catalogAdmin.querySelectorAll("form"));
+  const [settingsForm, registryForm, resetForm] = forms;
   const status = document.getElementById("catalog-admin-status");
   const resetSummary = document.getElementById("catalog-reset-summary");
+  const search = document.getElementById("scope-search");
+  const tree = document.getElementById("scope-tree");
+  const summary = document.getElementById("scope-summary");
+  const save = document.getElementById("scope-save");
+  const revert = document.getElementById("scope-revert");
+  const saveStatus = document.getElementById("scope-save-status");
+  const mode = settingsForm.elements.mode;
+  const rows = new Map();
+  const open = new Set();
   let busy = false;
+  let settings, registry, reset, included, excluded, previewRequest;
   catalogAdmin.hidden = false;
 
-  async function request(name, data) {
+  async function request(name, data, signal) {
     const response = await fetch(new URL(`products/catalog/${name}`, document.baseURI), {
-      cache: "no-store",
+      signal, cache: "no-store",
       ...(data === undefined ? {} : {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
       }),
@@ -27,14 +38,12 @@ if (!document.body.classList.contains("public-catalog")) {
     })[error.cause] ?? "Не вдалося підтвердити дію. Закрийте й знову відкрийте цей розділ.";
   }
 
-  let settings, registry, reset;
-  const [settingsForm, registryForm, resetForm] = forms;
   function showReset() {
     const shortenings = Object.values(reset.shortenings);
     resetSummary.textContent = reset.changed
       ? (shortenings.length
           ? `Історію буде скорочено до ${Math.min(...shortenings)} днів. Усі змінені параметри add-on буде скинуто.`
-          : "Буде скинуто всі змінені параметри add-on, зокрема «Не збирати».")
+          : "Буде скинуто всі змінені параметри add-on, зокрема вибір категорій і винятки.")
       : "Немає змінених параметрів для скидання.";
     resetForm.elements.confirm.checked = false;
     resetForm.elements.confirm.disabled = !reset.changed;
@@ -57,25 +66,198 @@ if (!document.body.classList.contains("public-catalog")) {
     }
   }
 
+  function filterTree() {
+    const query = search.value.trim().toLocaleLowerCase("uk");
+    const matches = new Set();
+    if (query) {
+      for (const row of rows.values()) {
+        if (!row.title.toLocaleLowerCase("uk").includes(query)) continue;
+        for (let item = row; item; item = rows.get(item.parent)) matches.add(item.key);
+        const descendants = [...row.children];
+        for (const child of descendants) {
+          matches.add(child.key);
+          descendants.push(...rows.get(child.key).children);
+        }
+      }
+    }
+    for (const row of rows.values()) {
+      const parent = rows.get(row.parent);
+      const expanded = open.has(row.key);
+      row.node.hidden = query ? !matches.has(row.key) : !!parent && (parent.node.hidden || !open.has(row.parent));
+      if (row.toggle) {
+        row.toggle.setAttribute("aria-expanded", String(query ? row.children.some(child => matches.has(child.key)) : expanded));
+      }
+    }
+    document.getElementById("scope-none").hidden = !query || !!matches.size;
+  }
+
+  function buildTree(categories) {
+    rows.clear();
+    tree.replaceChildren();
+    const groups = new Map();
+    for (const item of categories) {
+      if (!groups.has(item.parent)) groups.set(item.parent, []);
+      groups.get(item.parent).push(item);
+    }
+    function append(category, depth) {
+      const { key, title } = category;
+      const children = groups.get(key) ?? [];
+      const node = document.createElement("div");
+      node.className = "scope-node";
+      node.style.setProperty("--depth", depth);
+      const label = document.createElement("div");
+      const toggle = children.length ? document.createElement("button") : null;
+      if (toggle) {
+        toggle.type = "button";
+        toggle.textContent = title;
+        toggle.addEventListener("click", () => {
+          if (search.value.trim()) {
+            search.value = "";
+            for (let item = category; item; item = rows.get(item.parent)) open.add(item.key);
+          } else if (open.has(key)) open.delete(key);
+          else open.add(key);
+          filterTree();
+        });
+        label.append(toggle);
+      } else {
+        const name = document.createElement("label");
+        name.htmlFor = `scope-${key}`;
+        name.textContent = title;
+        label.append(name);
+      }
+      const state = document.createElement("small");
+      state.id = `scope-state-${key}`;
+      label.append(state);
+      const control = document.createElement("select");
+      control.id = `scope-${key}`;
+      control.setAttribute("aria-label", title);
+      control.setAttribute("aria-describedby", state.id);
+      control.add(new Option(category.parent ? "Як у групі" : "Типово", "inherit"));
+      control.add(new Option("Збирати", "include"));
+      control.add(new Option("Не збирати", "exclude"));
+      control.addEventListener("change", () => {
+        if (mode.value === "selected") {
+          if (control.value === "include") included.add(key);
+          else included.delete(key);
+        }
+        if (control.value === "exclude") excluded.add(key);
+        else excluded.delete(key);
+        void preview();
+      });
+      node.append(label, control);
+      tree.append(node);
+      rows.set(key, { ...category, children, node, toggle, control, state });
+      for (const child of children) append(child, depth + 1);
+    }
+    for (const category of groups.get(null) ?? []) append(category, 0);
+    filterTree();
+  }
+
+  function updateControls() {
+    const selected = mode.value === "selected";
+    for (const [key, { control }] of rows) {
+      control.options[1].hidden = control.options[1].disabled = !selected;
+      control.value = excluded.has(key) ? "exclude" : selected && included.has(key) ? "include" : "inherit";
+    }
+  }
+
+  function showImpact(view) {
+    const labels = { accepted: "Збиратиметься", excluded: "Виключено", unselected: "Поза вибором", unclassified: "Частково" };
+    for (const item of view.categories) {
+      const row = rows.get(item.key);
+      row.node.dataset.outcome = item.outcome;
+      row.state.textContent = item.outcome === "excluded" && !excluded.has(item.key)
+        ? "Виключено з батьківською групою" : labels[item.outcome];
+    }
+    const names = keys => Array.from(keys, key => rows.get(key)?.title ?? key).join(", ");
+    summary.textContent = view.empty ? "Збір не запускатиметься: немає дозволених категорій."
+      : mode.value === "selected" ? "Лише вибрані категорії" : excluded.size ? "Усі категорії, крім винятків" : "Усі категорії";
+    document.getElementById("scope-includes").textContent = mode.value === "selected" && included.size
+      ? `Вибрано: ${names(included)}.` : "";
+    document.getElementById("scope-excludes").textContent = excluded.size ? `Не збирати: ${names(excluded)}.` : "";
+    document.getElementById("scope-chains").textContent = view.chains.length
+      ? `Вибрані мережі: ${view.chains.join(", ")}.` : "Магазини ще не вибрано.";
+    document.getElementById("scope-limit").textContent = view.restricted && !view.empty
+      ? "Нерозпізнані товари пропускатимуться. Деякі магазини повертають змішані списки — їх потрібно прочитати повністю." : "";
+    const watches = document.getElementById("scope-watches");
+    watches.hidden = !view.watches.length;
+    watches.querySelector("ul").replaceChildren(...view.watches.map(title => {
+      const item = document.createElement("li");
+      item.textContent = title;
+      return item;
+    }));
+  }
+
+  function draft() {
+    return { revision: settings.revision, collection_mode: mode.value,
+      included_categories: [...included].sort(), excluded_categories: [...excluded].sort() };
+  }
+
+  async function preview({ initial = false } = {}) {
+    previewRequest?.abort();
+    const controller = previewRequest = new AbortController();
+    const data = draft();
+    const dirty = data.collection_mode !== settings.collection_mode ||
+      data.included_categories.join(",") !== settings.included_categories.join(",") ||
+      data.excluded_categories.join(",") !== settings.excluded_categories.join(",");
+    save.disabled = true;
+    revert.disabled = !dirty;
+    saveStatus.textContent = "";
+    status.textContent = "";
+    summary.textContent = "Перевіряємо вибір…";
+    updateControls();
+    try {
+      const view = await request("scope", data, controller.signal);
+      if (controller !== previewRequest) return;
+      if (initial || !rows.size) {
+        buildTree(view.categories);
+        updateControls();
+      }
+      showImpact(view);
+      save.disabled = !dirty;
+    } catch (error) {
+      if (controller !== previewRequest) return;
+      summary.textContent = "Обсяг збору не підтверджено.";
+      report(error);
+    }
+  }
+
+  function restore(initial = false) {
+    mode.value = settings.collection_mode;
+    included = new Set(settings.included_categories);
+    excluded = new Set(settings.excluded_categories);
+    return preview({ initial });
+  }
+
   async function load() {
+    previewRequest?.abort();
+    settings = registry = reset = undefined;
+    save.disabled = revert.disabled = true;
+    document.getElementById("scope-watches").hidden = true;
+    document.querySelector("#scope-watches ul").replaceChildren();
     [settings, registry, reset] = await Promise.all([request("settings"), request("registry"), request("reset")]);
-    settingsForm.elements.categories.value = settings.excluded_categories.join("\n");
     registryForm.elements.categories.value = JSON.stringify(registry.categories, null, 2);
     showReset();
-    status.textContent = "";
+    await restore(true);
   }
 
   catalogAdmin.addEventListener("toggle", () => {
     if (catalogAdmin.open) void perform(load);
   });
+  search.addEventListener("input", filterTree);
+  search.addEventListener("keydown", event => { if (event.key === "Enter") event.preventDefault(); });
+  for (const input of mode) input.addEventListener("change", () => void preview());
+  revert.addEventListener("click", () => void restore());
   settingsForm.addEventListener("submit", (event) => {
     event.preventDefault();
+    if (save.disabled) return;
     void perform(async () => {
-      const excluded_categories = settingsForm.elements.categories.value.split(/\s+/).filter(Boolean);
-      settings = await request("settings", { revision: settings.revision, excluded_categories: excluded_categories.length ? excluded_categories : null });
+      settings = await request("settings", draft());
+      save.disabled = revert.disabled = true;
+      saveStatus.textContent = "Вибір збережено в Home Assistant.";
+      status.textContent = "";
       reset = await request("reset");
       showReset();
-      status.textContent = "Правило «Не збирати» збережено.";
     });
   });
   registryForm.addEventListener("submit", (event) => {
