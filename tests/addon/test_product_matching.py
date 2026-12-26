@@ -1,7 +1,10 @@
 from datetime import timedelta
+from decimal import Decimal
 from urllib.parse import urlencode
 
 from price_radar.app.http import HttpResponse, ReplayTransport
+from price_radar.app.reference.storage import ReferencePoint, write_page
+from price_radar.app.server import DATABASE
 from test_atb import FIXTURES as ATB_FIXTURES, replay as atb_replay, search_url as atb_search_url
 from test_price_collection import fixture as zakaz_fixture
 from test_price_collection import request, scan, wait_for_scan
@@ -78,13 +81,16 @@ async def test_compare_and_scan_only_share_verified_products(open_client, postgr
     last = await scan(client, clock, last)
     assert (await body(client, "GET", "/api/deals"))["deals"] == []
     assert (await body(client, "GET", "/api/watchlist"))[0]["best"]["product_key"] == SILPO_KEY
+    # Останній скан тієї ж доби може оновити час факту до відхилення збігу.
+    before_rejection = await body(client, "GET", "/api/history", params={"product_key": NOVUS_KEY})
+    assert [(p["day"], p["price"]) for p in before_rejection["points"]] == [(history["points"][0]["day"], 80)]
 
     await request(client, "POST", f"/api/watchlist/{watch['id']}/reject",
                   json={"product_key": NOVUS_KEY}, status=204)
     clock.advance(timedelta(days=7))
     await drive(clock, wait_for_scan(client, last))
     retained = await body(client, "GET", "/api/history", params={"product_key": NOVUS_KEY})
-    assert retained["points"] == history["points"]
+    assert retained["points"] == before_rejection["points"]
     watched, = await body(client, "GET", "/api/watchlist")
     assert watched["best"]["product_key"] == SILPO_KEY
     assert watched["matches"] == []
@@ -142,9 +148,30 @@ async def test_atb_without_ean_matches_compatible_packs_and_changes_verdict(open
     assert same["evaluation"]["verdict"] == "normal"
     assert "cheaper_elsewhere" in same["evaluation"]["flags"]
 
-    await body(client, "POST", "/api/watchlist", json={"product_key": SILPO_KEY})
+    watch = await body(client, "POST", "/api/watchlist", json={"product_key": SILPO_KEY})
     assert await body(client, "POST", "/api/scan") == {"started": True}
     await wait_for_scan(client, last, clock=clock)
     watched, = await body(client, "GET", "/api/watchlist")
     assert watched["best"]["product_key"] == "atb:97606"
     assert watched["best"]["stock"] == "in_stock"
+
+    # Переходимо до стеження АТБ: GTIN може позичатися лише від чинного відповідника Сільпо.
+    await request(client, "DELETE", f"/api/watchlist/{watch['id']}", status=204)
+    watch = await body(client, "POST", "/api/watchlist", json={"product_key": "atb:97606"})
+    db = client.app[DATABASE]
+    await db.sync_watch_matches()
+    evaluations = [row["evaluation"] for row in await compared()]
+    async with db.acquire() as conn:
+        result = await write_page(conn, (ReferencePoint(
+            "pereplata", "atb", GTIN, "city:kyiv", "unknown", clock.today(), Decimal("12.34"),
+            region="Київ", source_url=f"https://pereplata.com.ua/ai/ean/{GTIN}?city=kyiv", fetched_at=clock.now(),
+        ),))
+        assert result.written == 1
+    params = {"product_key": "atb:97606"}
+    history = await body(client, "GET", "/api/history", params=params)
+    series, = history["reference"]
+    assert (series["chain"], series["via_match"], series["points"][0]["price"]) == ("atb", True, 12.34)
+    assert [row["evaluation"] for row in await compared()] == evaluations
+    await request(client, "POST", f"/api/watchlist/{watch['id']}/reject",
+                  json={"product_key": SILPO_KEY}, status=204)
+    assert await body(client, "GET", "/api/history", params=params) == {**history, "reference": []}
