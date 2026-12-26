@@ -71,6 +71,7 @@ jobs:
         env:
           PRICE_RADAR_TEST_DSN: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
           PRICE_RADAR_TEST_OLD_DSN: postgresql://postgres@127.0.0.1:${{ job.services.postgres-old.ports[5432] }}/postgres
+          PRICE_RADAR_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
       - run: python -m compileall -q price_radar
 
   ci-ok:

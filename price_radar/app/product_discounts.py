@@ -108,8 +108,8 @@ async def panel_discounts(
     if not eligible:
         return {}
     today = now.astimezone(KYIV).date()
-    histories = await database.panel_price_history({(offer.product_key, offer.scope_id) for offer in eligible},
-                                                  now, today)
+    histories = await database.history_batch({(offer.product_key, offer.scope_id) for offer in eligible}, today,
+                                             public_as_of=now, completed_only=True)
     peers = defaultdict(dict)
     comparable = [offer for offer in eligible if offer.unit_price is not None and offer.unit_price_unit is not None]
     if comparable and len(locations) > 1:
