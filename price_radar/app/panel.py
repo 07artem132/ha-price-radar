@@ -24,6 +24,7 @@ from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_sc
 from .catalog.food_panel import food_routes, is_food_path
 from .catalog.storage_admin import storage_settings
 from .catalog_access import CatalogAccess
+from .online.checkout import add_basket_route
 from .online.panel import PUBLIC_ONLINE_PATH, SELECTION_PATH, add_online_routes
 from .online.service import OnlineService
 from .catalog_registry import (
@@ -88,7 +89,7 @@ _CATALOG_PATHS = frozenset({
 _PUBLIC_PANEL_GET = frozenset({
     "/", "/panel.js", "/packages.js", "/products.js", "/product-priorities.js", "/cart.js", "/targets.js",
     "/plans.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
-    PUBLIC_ONLINE_PATH,
+    "/online-catalog.js", "/online-basket.js", PUBLIC_ONLINE_PATH,
 })
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
 RECIPE_CALCULATOR = web.AppKey("recipe_calculator", RecipeCalculator)
@@ -196,6 +197,12 @@ def create_panel(
 
     async def catalog_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "catalog.js")
+
+    async def online_catalog_javascript(_: web.Request) -> web.FileResponse:
+        return web.FileResponse(_UI / "online-catalog.js")
+
+    async def online_basket_javascript(_: web.Request) -> web.FileResponse:
+        return web.FileResponse(_UI / "online-basket.js")
 
     async def cart_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "cart.js")
@@ -1050,6 +1057,8 @@ def create_panel(
         web.get("/targets.js", targets_javascript),
         web.get("/plans.js", plans_javascript),
         web.get("/catalog.js", catalog_javascript),
+        web.get("/online-catalog.js", online_catalog_javascript),
+        web.get("/online-basket.js", online_basket_javascript),
         web.get("/api/plans/{plan_id}", saved_plan),
         web.get(_PRODUCTS_PATH, products),
         web.post(f"{_PRODUCTS_PATH}/search", products_search),
@@ -1119,4 +1128,7 @@ def create_panel(
         add_online_routes(app, online_service, catalog_access)
     if discovery is not None and clock is not None:
         add_target_routes(app, database, discovery, clock)
+        if online_service is not None:
+            add_basket_route(app, database, discovery, clock, online_service,
+                             check_ingress=check_product_ingress, product_search=product_search)
     return app

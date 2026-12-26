@@ -1,0 +1,366 @@
+"use strict";
+
+(() => {
+  const byId = id => document.getElementById(id);
+  const portal = byId("online-catalog");
+  const editor = byId("online-selection");
+  const filter = byId("online-source-filter");
+  const offers = byId("online-offers");
+  const sources = byId("online-sources");
+  const status = byId("online-list-status");
+  const more = byId("online-next");
+  const selectionStatus = byId("online-selection-status");
+  const reload = byId("online-selection-reload");
+  const targets = byId("online-targets");
+  const form = byId("online-target-form");
+  const fields = byId("online-target-fields");
+  const { source, zone, kind, key, category } = form.elements;
+  const save = byId("online-selection-save");
+  const reset = byId("online-selection-reset");
+  const url = "products/catalog/online";
+  const kinds = { product: "Товар", listing: "Оголошення", category: "Категорія" };
+  const units = { piece: "шт.", pack: "уп.", kg: "кг", l: "л" };
+  const states = { fresh: "Актуальна", stale: "Застаріла", unavailable: "Недоступна", closed: "Оголошення закрито",
+    observed: "Позиції зі зрізу підтверджено", partial: "Часткова вибірка", not_seen: "Не знайдено у вибірці",
+    unknown_availability: "Наявність не підтверджена", format_changed: "Формат джерела змінився", unsupported: "Не підтримується" };
+  const reasons = {
+    public_card_http_403_and_no_confirmed_public_feed: "Публічна картка відповіла HTTP 403; підтвердженого публічного фіду немає.",
+    partner_api_only_own_ads_and_public_collection_permission_unconfirmed: "Партнерський API доступний лише для власних оголошень; дозвіл на публічний збір не підтверджено.",
+    confirmation_expired: "Строк підтвердження минув.", listing_gone: "Джерело підтвердило закриття оголошення.",
+    out_of_stock: "Немає в наявності.", availability_not_confirmed: "Джерело не підтвердило наявність.",
+    identity_conflict: "Ідентичність пропозиції потребує уточнення.", collection_scope: "Обмежено політикою категорій.",
+    unclassified_category: "Частину категорій не вдалося визначити.", incomplete_source_evidence: "Покриття вибірки не підтверджено повністю.",
+    not_in_selected_slice: "Позиція поза видимим зрізом джерела.", source_format_changed: "Формат джерела змінився.",
+    source_unavailable: "Джерело недоступне.", unsupported_online_target: "Такий ключ або тип джерело не підтримує.",
+    host_paused: "Запити до джерела призупинено.", host_budget: "Вичерпано бюджет запитів.",
+    timeout: "Джерело не відповіло вчасно.", transport_error: "Не вдалося зв’язатися з джерелом.",
+    daily_facts_conflict: "Спостереження цього дня суперечать одне одному.",
+    invalid_online_target: "Перевірте зону, ключ та тип цілі.", duplicate_online_target: "Така ціль уже є.",
+    online_target_limit: "Не можна зберегти більше ніж 100 цілей.",
+  };
+  const money = new Intl.NumberFormat("uk-UA", { style: "currency", currency: "UAH" });
+  const date = new Intl.DateTimeFormat("uk-UA", { dateStyle: "medium", timeStyle: "short", timeZone: "Europe/Kiev" });
+  let request, cursor, settings, draft, expiryTimer, busy = false, conflict = false;
+  const activePrices = new Map();
+  let metadata = new Map();
+  editor.hidden = document.body.classList.contains("public-catalog");
+
+  function node(tag, text) {
+    const item = document.createElement(tag);
+    item.textContent = text;
+    return item;
+  }
+  function explain(code) {
+    if (!code) return "";
+    if (reasons[code]) return reasons[code];
+    if (/^http_\d{3}$/.test(code)) return `Джерело відповіло HTTP ${code.slice(5)}.`;
+    if (code.includes("budget")) return "Вичерпано бюджет запитів.";
+    return "Джерело не підтвердило результат збору.";
+  }
+  function title(sourceId) { return metadata.get(sourceId)?.title ?? sourceId; }
+  async function json(path, { signal, body } = {}) {
+    const response = await fetch(new URL(path, document.baseURI), {
+      signal, cache: "no-store",
+      ...(body ? { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+    });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw Object.assign(new Error("online catalog"), { status: response.status, code: problem.error });
+    }
+    return response.json();
+  }
+
+  function readSources(rows) {
+    metadata = new Map(rows.map(row => [row.source, row]));
+    const selected = filter.value;
+    filter.replaceChildren(new Option("Усі джерела", ""), ...rows.map(row => new Option(row.title, row.source)));
+    if (metadata.has(selected)) filter.value = selected;
+    sources.replaceChildren(...rows.map(row => {
+      const item = node("li", "");
+      item.dataset.source = row.source;
+      item.append(node("h3", row.title), node("p", row.supported
+        ? row.full_supported ? "Підтверджені повний та вибірковий режими." : "Вибірковий збір · повний обхід не підтверджено."
+        : `Немає публічного читача. ${explain(row.reason)}`));
+      if (row.last_attempt) {
+        const { status: outcome, reason, finished_at: finished } = row.last_attempt;
+        item.append(node("p", ["Остання спроба", states[outcome] ?? "Результат не підтверджено",
+          finished && date.format(new Date(finished)), explain(reason)].filter(Boolean).join(" · ")));
+      }
+      return item;
+    }));
+  }
+
+  function offerRow(offer) {
+    const item = node("li", "");
+    item.dataset.state = offer.state;
+    item.append(node("h3", offer.title), node("p", `${title(offer.source)} · Продавець: ${offer.seller_id}`));
+    const facts = [offer.condition === "new" ? "Новий товар" : offer.condition === "used" ? "Вживаний товар" : "Стан не підтверджено",
+      offer.complete === true ? "Комплект підтверджено" : "Повний комплект не підтверджено"];
+    if (offer.package_count != null && offer.package_count > 1) facts.push(`В упаковці: ${offer.package_count}`);
+    const fresh = offer.state === "fresh" && offer.available && offer.price_kop != null;
+    if (fresh) facts.push(offer.stock_qty == null ? "Кількість у наявності невідома" : `Залишок: ${offer.stock_qty}`);
+    item.append(node("p", facts.join(" · ")));
+    const minimumLabel = tiers => {
+      const tier = tiers?.[0];
+      return tier && Number(tier.minimum) > 1 ? ` (від ${tier.minimum} ${units[tier.unit] ?? ""})` : "";
+    };
+    item.append(node("p", fresh ? `Поточна ціна товару${minimumLabel(offer.quantity_terms)}: ${money.format(offer.price_kop / 100)}`
+      : [states[offer.state], explain(offer.reason)].filter(Boolean).join(" · ")));
+    function showTerms(tiers, label) {
+      const terms = node("details", "");
+      terms.append(node("summary", label));
+      for (const tier of tiers) {
+        const unit = units[tier.unit] ?? tier.unit;
+        const billing = tier.mode === "all" ? "для всієї партії" : "лише для одиниць у цьому діапазоні";
+        const packing = Number(tier.pack_size) === 1 ? "за продажну одиницю" : `за упаковку (${tier.pack_size} ${unit})`;
+        terms.append(node("p", [`Від ${tier.minimum}${tier.maximum != null ? ` до ${tier.maximum}` : ""} ${unit}`,
+          `Крок: ${tier.step} ${unit}`, `${money.format(Number(tier.price))} ${packing}`, billing].join(" · ")));
+      }
+      item.append(terms);
+    }
+    if (fresh && offer.quantity_terms.length) showTerms(offer.quantity_terms, "Підтверджені умови для кількості");
+    if (offer.archive_price_kop != null) {
+      item.append(node("p", `Архівна ціна (${offer.archive_day})${minimumLabel(offer.archive_quantity_terms)}: ${money.format(offer.archive_price_kop / 100)}`));
+      if (offer.archive_quantity_terms?.length) showTerms(offer.archive_quantity_terms, "Архівні умови для кількості");
+    }
+    if (offer.observed_at) item.append(node("p", `Перевірено: ${date.format(new Date(offer.observed_at))}`));
+    if (offer.zones?.length) item.append(node("p", `Зона збору: ${offer.zones.join(", ")}`));
+    if (offer.category) item.append(node("p", `Категорія: ${offer.category}`));
+    return item;
+  }
+
+  function expirePrices() {
+    clearTimeout(expiryTimer);
+    let next = Infinity;
+    const now = performance.now();
+    for (const [row, { offer, expiration }] of activePrices) {
+      if (expiration > now) {
+        next = Math.min(next, expiration);
+        continue;
+      }
+      row.replaceWith(offerRow({ ...offer, available: false, state: "stale", reason: "confirmation_expired" }));
+      activePrices.delete(row);
+    }
+    if (Number.isFinite(next)) expiryTimer = setTimeout(expirePrices, Math.ceil(next - now));
+  }
+
+  async function loadOffers(after) {
+    request?.abort();
+    const current = request = new AbortController();
+    const query = new URLSearchParams({ limit: "50" });
+    if (filter.value) query.set("source", filter.value);
+    if (after) query.set("after", after);
+    else {
+      cursor = null;
+      clearTimeout(expiryTimer);
+      activePrices.clear();
+      offers.replaceChildren();
+    }
+    more.disabled = true;
+    offers.setAttribute("aria-busy", "true");
+    status.textContent = "Завантажуємо опубліковану вибірку…";
+    try {
+      const data = await json(`${url}?${query}`, { signal: current.signal });
+      if (current.signal.aborted) return;
+      readSources(data.sources);
+      const checked = Date.parse(data.checked_at);
+      const now = performance.now();
+      const added = data.offers.map(offer => {
+        const row = offerRow(offer);
+        const remaining = Date.parse(offer.expires_at) - checked;
+        if (offer.available && Number.isFinite(remaining)) activePrices.set(row, { offer, expiration: now + remaining });
+        return row;
+      });
+      offers.append(...added);
+      expirePrices();
+      if (after && added.length && document.activeElement === more) {
+        added[0].tabIndex = -1;
+        added[0].focus();
+      }
+      cursor = data.next;
+      status.textContent = [offers.children.length ? `Показано пропозицій: ${offers.children.length}.`
+        : "Для цього вибору немає опублікованих пропозицій.",
+      data.enabled === false ? "Фоновий збір вимкнено." : ""].filter(Boolean).join(" ");
+    } catch {
+      if (!current.signal.aborted) status.textContent = "Не вдалося завантажити вибірку. Спробуйте ще раз.";
+    } finally {
+      if (request === current) {
+        request = undefined;
+        more.hidden = !cursor;
+        more.disabled = false;
+        offers.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  function publicKey(value, categoryKey = false) {
+    if (source.value === "prom" || !value.includes(":")) return value;
+    const match = source.value === "maudau"
+      ? /^https:\/\/maudau\.com\.ua\/product\/([a-z0-9-]+)\/?(?:[?#].*)?$/.exec(value)
+      : (categoryKey || kind.value === "category") && /^https:\/\/epicentrk\.ua\/ua\/shop\/([a-z0-9-]+(?:\/fs\/[a-z0-9-]+)?)\/?(?:[?#].*)?$/.exec(value);
+    return match ? match[1] : "";
+  }
+  function targetValue({ source, zone, kind, key, category }) {
+    return category == null ? { source, zone, kind, key } : { source, zone, kind, key, category };
+  }
+  const sameTarget = (a, b) => JSON.stringify(targetValue(a)) === JSON.stringify(targetValue(b));
+  function updateControls() {
+    const dirty = settings && (settings.targets.length !== draft.length || settings.targets.some((item, i) => !sameTarget(item, draft[i])));
+    fields.disabled = busy || conflict || !settings || !source.options.length;
+    save.disabled = busy || conflict || !dirty;
+    reset.disabled = busy || !dirty;
+    reload.disabled = busy;
+    for (const button of targets.querySelectorAll("button")) button.disabled = busy || conflict;
+  }
+  function updateKinds() {
+    const previous = kind.value;
+    const kindsForSource = settings?.sources.find(row => row.source === source.value)?.kinds ?? [];
+    kind.replaceChildren(...kindsForSource.map(value => new Option(kinds[value], value)));
+    if (kindsForSource.includes(previous)) kind.value = previous;
+    const needsCategory = source.value === "epicentr_online" && kind.value !== "category";
+    byId("online-target-category").hidden = category.disabled = !needsCategory;
+    category.required = needsCategory;
+    byId("online-target-hint").textContent = ({
+      epicentr_online: needsCategory ? "Вкажіть код пропозиції та посилання на її категорію в Епіцентрі." : "Вставте посилання на категорію Епіцентру або її код.",
+      maudau: "Вставте посилання на товар MAUDAU або частину адреси після /product/.",
+      prom: kind.value === "category" ? "Вкажіть канонічне HTTPS-посилання на категорію магазину на Prom." : "Вкажіть канонічне HTTPS-посилання на товар на Prom.",
+    })[source.value] ?? "";
+  }
+  function counters(row) {
+    return [`Запитів: ${row.requests}`, `Оглянуто: ${row.inspected}`, `Прийнято: ${row.accepted}`, `Виключено: ${row.excluded}`,
+      `Поза вибором: ${row.unselected}`, `Без категорії: ${row.unclassified}`, `Не з’ясовано: ${row.unresolved}`].join(" · ");
+  }
+  function renderTargets() {
+    targets.replaceChildren(...draft.map((target, index) => {
+      const row = node("li", "");
+      row.className = "online-target-row";
+      const name = `${title(target.source)} · ${kinds[target.kind]} · ${target.key}`;
+      row.append(node("h3", name), node("p", `Зона збору: ${target.zone}${target.category ? ` · Категорія джерела: ${target.category}` : ""}`));
+      const latest = target.latest;
+      row.append(node("p", latest
+        ? [states[latest.status] ?? "Спостереження записано", latest.window_day, explain(latest.reason)].filter(Boolean).join(" · ")
+        : settings.targets.some(item => sameTarget(item, target)) ? "Ще немає результатів для цього вибору." : "Ціль ще не збережена."));
+      if (latest) row.append(node("p", counters(latest)));
+      const remove = node("button", "Вилучити ціль");
+      remove.type = "button";
+      remove.setAttribute("aria-label", `Вилучити ціль: ${name}, ${target.zone}`);
+      remove.addEventListener("click", () => {
+        draft.splice(index, 1);
+        renderTargets();
+        (targets.querySelectorAll("button")[index] ?? source).focus();
+        selectionStatus.textContent = "Ціль вилучено з чернетки. Збережіть зміни.";
+      });
+      row.append(remove);
+      return row;
+    }));
+    if (settings.freshness?.length) {
+      const summary = node("li", "");
+      summary.append(node("h3", "Актуальність опублікованої вибірки"));
+      for (const row of settings.freshness) {
+        summary.append(node("p", `${title(row.source)} · Актуальних: ${row.fresh} · Застарілих: ${row.stale} · Недоступних: ${row.unavailable} · Закритих: ${row.closed}.`));
+      }
+      targets.append(summary);
+    }
+    const coverage = settings.coverage ?? [];
+    for (const days of [7, 30]) {
+      const report = node("li", "");
+      report.append(node("h3", `Покриття за ${days} днів`));
+      const rows = coverage.filter(row => row.days === days);
+      for (const row of rows) report.append(node("p", `${title(row.source)} · Вибірковий режим · ${states[row.status] ?? "Спостереження записано"} · цілей з результатом: ${row.completed_runs}. ${counters(row)} ${explain(row.reason)}`));
+      if (!rows.length) report.append(node("p", "Немає результатів вибіркового збору."));
+      report.append(node("p", "Повних онлайн-обходів не підтверджено."));
+      targets.append(report);
+    }
+    updateControls();
+  }
+  async function readSelection(body) {
+    if (busy) return;
+    busy = true;
+    updateControls();
+    selectionStatus.textContent = body ? "Зберігаємо вибір…" : "Читаємо вибір Home Assistant…";
+    try {
+      settings = await json(`${url}/selection`, { body });
+      draft = [...settings.targets];
+      conflict = false;
+      reload.hidden = true;
+      const previous = source.value;
+      const supported = settings.sources.filter(row => row.supported && row.modes.includes("selection"));
+      source.replaceChildren(...supported.map(row => new Option(row.title, row.source)));
+      if (supported.some(row => row.source === previous)) source.value = previous;
+      updateKinds();
+      renderTargets();
+      selectionStatus.textContent = [body ? "Цілі збережено в Home Assistant." : settings.targets.length ? "Завантажено збережені цілі." : "Цілей ще немає.",
+        settings.enabled ? "" : "Фоновий збір вимкнено; вибір не запускає обхід."].filter(Boolean).join(" ");
+      if (body) void loadOffers();
+    } catch (error) {
+      if (error.status === 409) conflict = true;
+      reload.hidden = body ? !conflict : false;
+      selectionStatus.textContent = error.status === 403 ? "Home Assistant не підтвердив права адміністратора. Зміни не збережено."
+        : error.status === 409 ? "Вибір уже змінився. Щоб відкинути чернетку, завантажте актуальний вибір."
+        : error.status === 400 ? explain(error.code || "invalid_online_target") : "Дані не підтверджено. Спробуйте ще раз.";
+    } finally {
+      busy = false;
+      updateControls();
+    }
+  }
+
+  function syncPortal() {
+    if (portal.open) {
+      if (!request) void loadOffers();
+    } else {
+      request?.abort();
+      request = undefined;
+      clearTimeout(expiryTimer);
+      activePrices.clear();
+    }
+  }
+  portal.addEventListener("toggle", syncPortal);
+  // Нативний <details> можна розгорнути ще до виконання defer-скрипту.
+  if (portal.open) syncPortal();
+  function refresh() {
+    if (portal.open) void loadOffers();
+    if (portal.open && editor.open && save.disabled && !conflict) void readSelection();
+  }
+  byId("online-refresh").addEventListener("click", refresh);
+  filter.addEventListener("change", () => void loadOffers());
+  more.addEventListener("click", () => void loadOffers(cursor));
+  window.addEventListener("focus", () => { if (portal.open && portal.getClientRects().length) void loadOffers(); });
+  document.addEventListener("catalog-scope-changed", refresh);
+  function syncEditor() {
+    if (editor.open && !busy && (!settings || save.disabled && !conflict)) void readSelection();
+  }
+  editor.addEventListener("toggle", syncEditor);
+  if (editor.open) syncEditor();
+  reload.addEventListener("click", () => void readSelection());
+  source.addEventListener("change", updateKinds);
+  kind.addEventListener("change", updateKinds);
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const target = targetValue({ source: source.value, zone: zone.value.trim(), kind: kind.value, key: publicKey(key.value.trim()),
+      category: category.disabled ? undefined : publicKey(category.value.trim(), true) });
+    if (!target.key || (category.required && !target.category)) {
+      selectionStatus.textContent = "Перевірте адресу або код і потрібну категорію вибраного магазину.";
+      return;
+    }
+    if (draft.some(item => sameTarget(item, target))) {
+      selectionStatus.textContent = reasons.duplicate_online_target;
+      return;
+    }
+    if (draft.length >= 100) {
+      selectionStatus.textContent = reasons.online_target_limit;
+      return;
+    }
+    draft.push(target);
+    renderTargets();
+    key.value = "";
+    key.focus();
+    selectionStatus.textContent = "Ціль додано до чернетки. Збережіть зміни.";
+  });
+  save.addEventListener("click", () => void readSelection({ revision: settings.revision, targets: draft.map(targetValue) }));
+  reset.addEventListener("click", () => {
+    draft = [...settings.targets];
+    renderTargets();
+    (conflict ? reload : source).focus();
+    selectionStatus.textContent = conflict ? "Чернетку скасовано. Завантажте актуальний вибір." : "Незбережені зміни скасовано.";
+  });
+})();

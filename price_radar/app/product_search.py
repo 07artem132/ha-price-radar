@@ -101,24 +101,45 @@ class ProductSearch:
                 self._snapshots.popitem(last=False)
         return result
 
-    def cart_evidence(self, item: CartSkuRequest, selection: Locations, now: datetime) -> CartSearchEvidence | None:
-        """Доказ тільки для того SKU й магазину, які повернув явний пошук."""
+    @staticmethod
+    def _basket_matches(snapshot: _SearchSnapshot, item: CartSkuRequest):
+        return (offer for offer in snapshot.offers
+                if (offer.chain, offer.store_id, offer.product_key) == (item.chain, item.store_id, item.product_key))
+
+    def basket_offer(self, item: CartSkuRequest, selection: Locations, now: datetime) -> Offer | None:
+        """Точний SKU з явного пошуку; новіший суперечливий результат відкликає доказ."""
         self._prune(now)
         snapshot = self._snapshots.get(item.search_token) if item.search_token is not None else None
         if snapshot is None or snapshot.expires_at <= now or snapshot.selection != selection:
             return None
-        matches = (
-            offer for offer in snapshot.offers
-            if (offer.chain, offer.store_id, offer.product_key) == (item.chain, item.store_id, item.product_key)
-        )
+        matches = self._basket_matches(snapshot, item)
         offer = next(matches, None)
-        if offer is None or next(matches, None) is not None or offer.stock not in ("in_stock", "running_out"):
+        if offer is None or next(matches, None) is not None:
             return None
-        unit = _CART_UNIT.get(offer.sale_kind)
-        expires_at = min(snapshot.expires_at, price_valid_until(offer))
-        if unit is None or not offer.seen_at <= now < expires_at:
+        for current in reversed(self._snapshots.values()):
+            if current is snapshot:
+                break
+            if current.selection != selection:
+                continue
+            matches = self._basket_matches(current, item)
+            newer = next(matches, None)
+            if newer is not None and newer.seen_at >= offer.seen_at:
+                if next(matches, None) is not None:
+                    return None
+                offer = newer
+                break
+        if (offer.stock not in ("in_stock", "running_out") or offer.sale_kind not in _CART_UNIT
+                or not offer.seen_at <= now < price_valid_until(offer)):
             return None
-        return CartSearchEvidence(offer.title, unit, offer.seen_at, expires_at)
+        return offer
+
+    def cart_evidence(self, item: CartSkuRequest, selection: Locations, now: datetime) -> CartSearchEvidence | None:
+        offer = self.basket_offer(item, selection, now)
+        if offer is None:
+            return None
+        snapshot = self._snapshots[item.search_token]
+        return CartSearchEvidence(offer.title, _CART_UNIT[offer.sale_kind], offer.seen_at,
+                                  min(snapshot.expires_at, price_valid_until(offer)))
 
     def review_offer(
         self, token: str, selection: Locations, source: Store, key: str, group: str, now: datetime,
