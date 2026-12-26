@@ -397,6 +397,43 @@ async def open_products(page, ingress, count):
     await page.until(f"document.querySelectorAll('#product-list li').length === {count}")
 
 
+async def test_storage_reserve_survives_reopening_the_panel_at_320px(open_panel, postgres_dsn, clock):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
+        await collect(api, clock, catalog)
+        before = list(catalog.transport.requests)
+        for first in (True, False):
+            if not first:
+                # ABKit підтверджує goto ще до заміни документа. Не натискаємо на стару панель.
+                await page.call("goto", url="about:blank")
+                await page.until("document.URL === 'about:blank'")
+            await open_products(page, ingress, 1)
+            await page.click("#catalog-admin > summary")
+            await page.until("document.querySelector('#catalog-admin').open")
+            await page.until("""!document.querySelector('#catalog-storage fieldset').disabled ||
+                /не вдалося|перевірте|хтось|не підтвердив/i.test(document.querySelector('#catalog-admin-status').innerText)""",
+                timeout=10)
+            assert not await page.js("() => document.querySelector('#catalog-storage fieldset').disabled"), (
+                first, [r for r in ingress.responses if '/catalog/' in r[0]],
+            )
+            await page.click("#catalog-storage > summary")
+            await page.shown("#catalog-storage input[name=quota]")
+            if first:
+                await page.until("document.querySelector('#catalog-storage-note').innerText.includes('до підтвердження')")
+                for name, value in (("quota", "1048576"), ("reserve", "32")):
+                    await page.click(f"#catalog-storage input[name={name}]")
+                    await page.call("input", events=[{"type": "text", "text": value}])
+                await page.click("#catalog-storage button[type=submit]")
+            await page.until("document.querySelector('#catalog-storage-note').innerText.includes('Запас підтверджено')")
+            assert await page.js("""() => {
+                const form = document.querySelector('#catalog-storage form');
+                return form.elements.quota.value === '1048576' && form.elements.reserve.value === '32' &&
+                    document.documentElement.scrollWidth <= innerWidth;
+            }""")
+        await page.capture("quota", 320, 720, slice_="catalog")
+        assert catalog.transport.requests == before
+
+
 async def test_product_details_history_and_explicit_compare_at_320px(open_panel, postgres_dsn, clock):
     catalog = Catalogue()
     catalog.offer(METRO, price=8500, verbose_stock="in_stock")
