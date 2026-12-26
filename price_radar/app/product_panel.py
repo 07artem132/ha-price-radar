@@ -60,6 +60,8 @@ async def saved_products(database: Database, discovery: Discovery, clock: Clock)
             offer = local_offer(row)
             public = offer_row(offer, names[offer.chain, offer.store_id], None)
             public.pop("_has_photo")
+            public["card_version"] = row["card_version"]
+            public["package_version"] = row["package_version"]
             offers.append(public)
         bookmarks.append({
             "product_key": row["bookmark_key"], "title": row["bookmark_title"],
