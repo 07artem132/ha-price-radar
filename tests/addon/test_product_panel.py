@@ -24,11 +24,11 @@ PATH = "/products"
 PREFIX = {"X-Ingress-Path": "/api/hassio_ingress/example"}
 
 
-def ingress(api, clock, tmp_path, *, peer="127.0.0.1"):
+def ingress(api, clock, tmp_path, *, peer="127.0.0.1", catalog_access=None):
     accounts = api.app[ACCOUNTS]
     panel = create_panel(LoginManager(BrowserEngine(tmp_path, api.session), accounts, clock, tmp_path),
                          accounts, api.app[DATABASE], allowed_peer=peer, discovery=api.app[DISCOVERY], clock=clock,
-                         matching=api.app[MATCHING])
+                         matching=api.app[MATCHING], catalog_access=catalog_access)
     return TestClient(TestServer(panel))
 
 

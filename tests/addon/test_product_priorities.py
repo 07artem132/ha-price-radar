@@ -1,3 +1,6 @@
+from price_radar.app.catalog_access import CatalogAccess
+from price_radar.app.http import HttpResponse, ReplayTransport
+
 from test_product_panel import PREFIX, ingress, ready
 
 PATH = '/products/priorities'
@@ -11,7 +14,9 @@ async def test_personal_profiles(open_client, postgres_dsn, clock, tmp_path):
     await ready(api)
     alice = {**PREFIX, 'X-Remote-User-Id': 'a' * 32}
     bob = {**PREFIX, 'X-Remote-User-Id': 'b' * 32}
-    async with ingress(api, clock, tmp_path) as panel:
+    roles = ReplayTransport({("POST", "http://supervisor/core/api/price_radar/catalog/access"): HttpResponse(204, b"", {})})
+    catalog_access = CatalogAccess(roles, "test-supervisor-token")
+    async with ingress(api, clock, tmp_path, catalog_access=catalog_access) as panel:
         async def read(headers=alice, status=200):
             async with panel.get(PATH, headers=headers) as response:
                 assert response.status == status
@@ -49,6 +54,6 @@ async def test_personal_profiles(open_client, postgres_dsn, clock, tmp_path):
         separate = await read(bob)
         assert separate['profile'] is None and separate['entries'] == {}
         await save({'key': KEY, 'entry': None})
-    async with ingress(api, clock, tmp_path) as restarted:
+    async with ingress(api, clock, tmp_path, catalog_access=catalog_access) as restarted:
         async with restarted.get(PATH, headers=alice) as response:
             assert await response.json() == {'scope': scope, 'profile': PROFILE, 'entries': {other: ENTRY}}

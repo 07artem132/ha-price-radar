@@ -297,8 +297,10 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         try:
             await self._client.async_reset_policy(self._reset_policy)
         except AddonError as error:
-            stale = isinstance(error, AddonResponseError) and error.status == 409
-            return await self._reset_form("stale_settings" if stale else "cannot_confirm_settings")
+            status = error.status if isinstance(error, AddonResponseError) else None
+            return await self._reset_form({403: "reset_requires_ingress", 409: "stale_settings"}.get(
+                status, "cannot_confirm_settings",
+            ))
         if self._reset_local_options() != self._reset_local:
             return await self._reset_form("reset_local_stale", addon_confirmed=True)
         if not self._reset_local:
@@ -319,7 +321,10 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
                     and type(forecast.get("private")) is bool
                     and all(isinstance(forecast.get(key), dict) for key in ("global", "chains", "shortenings"))
                     and pending_days(forecast["shortenings"]) == forecast["shortenings"]):
-                self._reset_policy = policy
+                if forecast.get("admin_required") is True:
+                    error = "reset_requires_ingress"
+                else:
+                    self._reset_policy = policy
             else:
                 error = "unsupported_settings"
 
@@ -402,7 +407,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             description_placeholders={
                 "local_changes": "\n".join(local_changes) or "—",
                 "addon_changes": "\n".join(addon_changes) or "—",
-                "addon_state": strings[f"{base}{addon_state}"],
+                "addon_state": (strings[f"{base}reset_open_panel"].format(panel_url=f"{account_panel_url(self.config_entry)}/")
+                                if error == "reset_requires_ingress" else strings[f"{base}{addon_state}"]),
                 "reductions": "\n".join(reductions) or "—",
                 "pending": "\n".join(queued) or "—",
             },
