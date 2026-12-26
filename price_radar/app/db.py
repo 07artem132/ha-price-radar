@@ -77,7 +77,7 @@ _PANEL_STORES = "unnest($1::text[], $2::text[], $3::text[]) AS s(chain, store_id
 _PANEL_CATEGORY = "NULLIF(btrim(p.category), '')"
 _PANEL_OFFER_COLUMNS = f"""
     p.chain, o.store_id, p.product_key, p.product_id, p.ean, p.title, p.brand, o.price, o.old_price,
-    p.size_value, p.size_unit, p.image, {_PANEL_CATEGORY} AS category,
+    o.promo_from, o.promo_until, p.size_value, p.size_unit, p.image, {_PANEL_CATEGORY} AS category,
     o.unit_price, o.unit_price_unit, s.price_scope, o.stock, o.seen_at, o.promotion_ends_at, o.sale_kind,
     o.weighted, o.pack_count
 """
@@ -1031,10 +1031,11 @@ class Database:
             package = (observation_package(offer, from_mcp)
                        if await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}") else None)
             if from_mcp:
-                offer = replace(offer, public_quantity=None, review=None)
+                offer = replace(offer, public_quantity=None, review=None, promo_from=None, promo_until=None)
                 public = await connection.fetchrow("""
                     SELECT p.price, p.old_price, o.unit_price, o.unit_price_unit, o.weighted, o.sale_kind, o.pack_count,
-                           o.stock, o.stock_qty, o.conditional_offer, o.promotion_ends_at, o.public_quantity
+                           o.stock, o.stock_qty, o.conditional_offer, o.promotion_ends_at, o.public_quantity,
+                           o.promo_from, o.promo_until
                     FROM prices p JOIN offers o ON o.product_key = p.product_key AND o.store_id = $4
                     WHERE p.product_key = $1 AND p.scope_id = $2 AND p.day = $3 AND NOT p.from_mcp
                     """, offer.product_key, scope_id, day, offer.store_id)
@@ -1047,6 +1048,7 @@ class Database:
                         conditional_offer=offer.conditional_offer or public["conditional_offer"],
                         promotion_ends_at=offer.promotion_ends_at or public["promotion_ends_at"],
                         public_quantity=PublicQuantityOffer.from_record(public["public_quantity"]),
+                        promo_from=public["promo_from"], promo_until=public["promo_until"],
                     )
             else:
                 await connection.execute(_PRODUCT_UPSERT, *_product_values(offer, now, complete=True))
@@ -1054,8 +1056,8 @@ class Database:
                 INSERT INTO offers (
                     product_key, store_id, price, old_price, unit_price, unit_price_unit,
                     stock, stock_qty, conditional_offer, seen_at, weighted, promotion_ends_at, card_price,
-                    sale_kind, pack_count, public_quantity
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                    sale_kind, pack_count, public_quantity, promo_from, promo_until
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
                 ON CONFLICT (product_key, store_id) DO UPDATE SET price = EXCLUDED.price,
                     old_price = EXCLUDED.old_price, unit_price = EXCLUDED.unit_price,
                     unit_price_unit = EXCLUDED.unit_price_unit, stock = EXCLUDED.stock,
@@ -1063,13 +1065,15 @@ class Database:
                     seen_at = EXCLUDED.seen_at, weighted = EXCLUDED.weighted,
                     promotion_ends_at = EXCLUDED.promotion_ends_at, card_price = EXCLUDED.card_price,
                     sale_kind = EXCLUDED.sale_kind, pack_count = EXCLUDED.pack_count,
-                    public_quantity = EXCLUDED.public_quantity, not_found_since = NULL
+                    public_quantity = EXCLUDED.public_quantity, promo_from = EXCLUDED.promo_from,
+                    promo_until = EXCLUDED.promo_until, not_found_since = NULL
                 WHERE offers.seen_at <= EXCLUDED.seen_at
                   AND (offers.not_found_since IS NULL OR offers.not_found_since <= EXCLUDED.seen_at)
                 """, offer.product_key, offer.store_id, offer.price, offer.old_price, offer.unit_price,
                 offer.unit_price_unit, offer.stock, offer.stock_qty, offer.conditional_offer, now, offer.weighted,
                 offer.promotion_ends_at, offer.card_price, offer.sale_kind, offer.pack_count,
                 offer.public_quantity.to_record() if offer.public_quantity is not None else None,
+                offer.promo_from, offer.promo_until,
             )
             await connection.execute(f"""
                 INSERT INTO prices (product_key, scope_id, day, price, old_price, seen_at, from_mcp, package)
@@ -1755,6 +1759,7 @@ class Database:
                     p.chain, p.product_id, p.brand, p.size_value, p.size_unit, p.ean, p.url, p.image, p.category,
                     o.store_id, o.price, o.old_price, o.unit_price, o.unit_price_unit, o.stock, o.stock_qty,
                     o.conditional_offer, o.seen_at, o.not_found_since, o.promotion_ends_at, o.card_price,
+                    o.promo_from, o.promo_until,
                     winners.payload AS winners,
                     ARRAY(
                         SELECT jsonb_build_object('product_key', cp.product_key, 'title', cp.title, 'brand', cp.brand,
@@ -1910,7 +1915,7 @@ class Database:
                        CASE WHEN o.store_id = s.store_id THEN o.stock ELSE 'unknown' END AS stock,
                        CASE WHEN o.store_id = s.store_id THEN o.stock_qty END AS stock_qty,
                        o.conditional_offer, o.seen_at, o.weighted, o.promotion_ends_at, o.card_price,
-                       o.sale_kind, o.pack_count,
+                       o.sale_kind, o.pack_count, o.promo_from, o.promo_until,
                        CASE WHEN o.store_id = s.store_id THEN o.public_quantity END AS public_quantity
                 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) s(chain, store_id, price_scope, pickup_mode)
                 JOIN products p ON p.chain = s.chain

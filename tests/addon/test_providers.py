@@ -77,6 +77,25 @@ async def run_with_clock(operation, clock):
             await asyncio.gather(pending, return_exceptions=True)
 
 
+async def test_zakaz_only_exposes_due_date_with_a_promotional_price(clock):
+    catalog = json.loads((FIXTURES / "catalog.json").read_text(encoding="utf-8"))
+    row = json.loads((FIXTURES / "product-promotion.json").read_text(encoding="utf-8"))
+    route = ("GET", f"{ROOT}48246415/products/{row['ean']}/")
+    responses = {("GET", ROOT): replay_json(200, catalog), route: replay_json(200, {"product": row})}
+    provider = ZakazProvider(HttpClient(ReplayTransport(responses), clock, MemoryPauseStore()), clock)
+    stores = await provider.stores((50.4501, 30.5234), "Київ")
+    store = next(store for store in stores if store.store_id == "48246415")
+    offer = await run_with_clock(provider.fetch_offer(store, row["ean"]), clock)
+    assert offer.old_price == Decimal("49.80")
+    assert offer.promo_from is None
+    assert offer.promo_until.isoformat() == "2026-12-29"
+
+    row["discount"]["old_price"] = None
+    responses[route] = replay_json(200, {"product": row})
+    offer = await run_with_clock(provider.fetch_offer(store, row["ean"]), clock)
+    assert offer.old_price is offer.promo_from is offer.promo_until is None
+
+
 async def test_fetch_offer_uses_recorded_product_envelope(clock):
     catalog = json.loads((FIXTURES / "catalog.json").read_text(encoding="utf-8"))
     detail = json.loads((FIXTURES / "product.json").read_text(encoding="utf-8"))

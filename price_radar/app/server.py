@@ -362,6 +362,8 @@ async def _watchlist(request: web.Request) -> web.Response:
                 best = watch[slot] = json_fields(watch[slot])
                 best["price_scope"] = discovery.registry[best["chain"]].price_scope
                 best["last_seen"] = best["seen_at"]
+                best.setdefault("promo_from", None)
+                best.setdefault("promo_until", None)
                 offers.append(best)
     await _personalize(database, offers)
     return web.json_response(rows)
@@ -679,7 +681,10 @@ async def _deals(request: web.Request) -> web.Response:
     for entry in entries:
         if not evidence:
             entry["evaluation"].pop("promotion_evidence", None)
-        rows = personalize_payload(entry["offer"], personal)
+        offer = entry["offer"]
+        offer.setdefault("promo_from", None)
+        offer.setdefault("promo_until", None)
+        rows = personalize_payload(offer, personal)
         if rows:
             parts = entry["message_parts"]
             parts[1:1] = personal_message_parts(rows)

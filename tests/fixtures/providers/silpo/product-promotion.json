@@ -1,0 +1,26 @@
+{
+  "externalProductId": 32550,
+  "slug": "lymon-32550",
+  "title": "Лимон",
+  "price": 77.82,
+  "oldPrice": 94.9,
+  "stock": 48.8,
+  "ratio": "кг",
+  "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+  "promotionsDetails": [
+    {
+      "id": "only_online",
+      "name": "Тільки Онлайн",
+      "iconPath": "https://content.silpo.ua/hermes/MediaBubbles/Activities/82846_site.svg",
+      "type": "promo",
+      "classActivity": 9,
+      "description": "Акція «Тільки Онлайн» діє лише для онлайн замовлень на сайті silpo.ua або в застосунку «Сільпо». Розмір знижки та вартість товару вказані на сторінці товару можуть змінюватися в залежності від адреси доставки. Кількість акційного товару обмежена.",
+      "bgColor": null,
+      "fontColor": null,
+      "startAt": "2026-12-24T00:00:00+00:00",
+      "stopAt": "2026-12-31T00:00:00+00:00",
+      "start": "2026-12-24T00:00:00+0000",
+      "stop": "2026-12-31T00:00:00+0000"
+    }
+  ]
+}

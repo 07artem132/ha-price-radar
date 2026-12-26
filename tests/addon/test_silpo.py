@@ -1,5 +1,5 @@
 import json
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlencode
@@ -116,6 +116,47 @@ async def test_details_keep_zero_stock_and_product_media(silpo, clock):
     assert (await run_with_clock(provider.fetch_offer(store, "861132"), clock)).unit_price == 399
 
 
+async def test_silpo_promotion_requires_matching_price_and_converts_exclusive_kyiv_end(silpo, clock):
+    provider, store, responses = silpo
+    row = fixture("product-promotion")
+    route = detail_route(LOCAL, row["externalProductId"])
+
+    # У записі є кампанія, але немає її ціни: самі дати не доводять зв'язок.
+    responses[route] = replay_json(200, row)
+    offer = await run_with_clock(provider.fetch_offer(store, str(row["externalProductId"])), clock)
+    assert offer.promo_from is offer.promo_until is None
+
+    [observed] = row["promotionsDetails"]
+    matching = {**observed, "price": row["price"], "stopAt": "2026-12-24T22:00:00Z"}
+    row["promotionsDetails"] = [{**observed, "price": 1}, matching]
+    responses[route] = replay_json(200, row)
+    offer = await run_with_clock(provider.fetch_offer(store, str(row["externalProductId"])), clock)
+    assert (offer.promo_from, offer.promo_until) == (date(2026, 12, 24), date(2026, 12, 24))
+
+    row["oldPrice"] = None
+    responses[route] = replay_json(200, row)
+    offer = await run_with_clock(provider.fetch_offer(store, str(row["externalProductId"])), clock)
+    assert offer.promo_from is offer.promo_until is None
+
+
+@pytest.mark.parametrize(("campaigns", "expected"), [
+    ([{"startAt": "2026-03-28T22:00:00Z", "stopAt": "2026-03-29T21:00:00Z"}],
+     (date(2026, 3, 29), date(2026, 3, 29))),
+    ([{"stopAt": "2026-12-24T22:00:00Z"}], (None, date(2026, 12, 24))),
+    ([{"startAt": "2026-12-24T00:00:00Z"}], (date(2026, 12, 24), None)),
+    ([{"startAt": "2026-12-24T00:00:00", "stopAt": "невідома дата"}], (None, None)),
+    ([{"stopAt": "2026-12-24T22:00:00Z"}, {"stopAt": "2026-12-25T22:00:00Z"}], (None, None)),
+], ids=["kyiv-dst", "only-end", "only-start", "invalid-dates", "ambiguous-campaign"])
+async def test_silpo_reads_only_confirmed_promotion_bounds(silpo, clock, campaigns, expected):
+    provider, store, responses = silpo
+    row = fixture("product-promotion")
+    row["promotionsDetails"] = [{"price": row["price"], **campaign} for campaign in campaigns]
+    responses[detail_route(LOCAL, row["externalProductId"])] = replay_json(200, row)
+    offer = await run_with_clock(provider.fetch_offer(store, str(row["externalProductId"])), clock)
+    assert (offer.price, offer.old_price) == (Decimal("77.82"), Decimal("94.90"))
+    assert (offer.promo_from, offer.promo_until) == expected
+
+
 async def test_buckwheat_photo_and_gtin_use_the_selected_branch(silpo, clock):
     provider, _, responses = silpo
     responses[detail_route(OTHER, 961183)] = replay_json(200, fixture("product-other"))
@@ -202,6 +243,45 @@ async def test_selection_skips_empty_silpo_catalog(open_client, postgres_dsn, cl
     assert store["store_id"] == OTHER
     assert store["address"] == "пл. Спортивна, 1А"
     assert store["distance_km"] < 5
+
+
+async def test_first_scan_does_not_backfill_declared_promotional_dates(open_client, postgres_dsn, clock):
+    clock.advance(datetime(2026, 12, 24, 6, tzinfo=UTC) - clock.now())
+    row = fixture("product-promotion")
+    [campaign] = row["promotionsDetails"]
+    campaign.update(price=row["price"], startAt="2026-12-14T00:00:00Z")
+    route = detail_route(LOCAL, row["externalProductId"])
+    responses = {
+        **catalog(), control(LOCAL): catalog_ready(LOCAL), control(OTHER): catalog_ready(OTHER),
+        search_route(LOCAL, "лимон", 20): replay_json(200, {"items": [row]}), route: replay_json(200, row),
+    }
+    client = await open_ready(open_client, postgres_dsn, ReplayTransport(responses), scan_times=("01:00",))
+    await drive(clock, body(client, "POST", "/api/settings", json={**CENTER, "chains": ["silpo"]}))
+    last = await wait_for_scan(client)
+    clock.advance(timedelta(seconds=1))
+    found = await body(client, "GET", "/api/search?q=лимон&chain=silpo&limit=20")
+    offer, = found["offers"]
+    assert (offer["promo_from"], offer["promo_until"]) == ("2026-12-14", "2026-12-30")
+    key = offer["product_key"]
+    await body(client, "POST", "/api/watchlist", json={"kind": "product", "product_key": key})
+    last = await scan(client, clock, last)
+    watch, = await body(client, "GET", "/api/watchlist")
+    assert (watch["best"]["promo_from"], watch["best"]["promo_until"]) == ("2026-12-14", "2026-12-30")
+    history = await body(client, "GET", "/api/history", params={"product_key": key})
+    point, = history["points"]
+    assert (point["day"], point["price"]) == ("2026-12-24", 77.82)
+    assert not {"promo_from", "promo_until"} & point.keys()
+
+    last = await scan(client, clock, last)
+    watch, = await body(client, "GET", "/api/watchlist")
+    assert (watch["best"]["promo_from"], watch["best"]["promo_until"]) == ("2026-12-14", "2026-12-30")
+    repeated = await body(client, "GET", "/api/history", params={"product_key": key})
+    assert repeated["points"] == [point]
+
+    responses[route] = replay_json(200, {**row, "oldPrice": None})
+    await scan(client, clock, last)
+    watch, = await body(client, "GET", "/api/watchlist")
+    assert watch["best"]["promo_from"] is watch["best"]["promo_until"] is None
 
 
 async def test_scans_keep_zero_stock_price_and_do_not_reselect_after_one_empty_catalog(open_client, postgres_dsn, clock):

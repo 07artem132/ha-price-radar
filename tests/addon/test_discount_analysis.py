@@ -68,6 +68,23 @@ def test_evaluate_own_history(runs, price, old, threshold, verdict, ref, real, c
     assert float(result.score) == pytest.approx(score, abs=.000001)
 
 
+@pytest.mark.parametrize(("price", "verdict"), [(80, "great"), (95, "fake")])
+def test_promo_until_is_explained_without_changing_the_evaluation(price, verdict):
+    public = replace(OFFER, price=Decimal(price), old_price=Decimal(150))
+    with_end = replace(public, promo_until=date(2025, 7, 23))
+    points = history((60, 100, None))
+    baseline = evaluate(public, points, today=TODAY)
+    result = evaluate(with_end, points, today=TODAY)
+    assert result.verdict == verdict
+    assert replace(result, reasons=baseline.reasons) == baseline
+    assert result.reasons == (*baseline.reasons, "акція до 23.07")
+
+    store = Store("metro", "42", "METRO", "Київ", 50.4501, 30.5234)
+    text, parts = messages(with_end, result, store, chain_name="METRO", distance_km=1)
+    assert text.count("акція до 23.07") == 1
+    assert "".join(part["text"] for part in parts).count("акція до 23.07") == 1
+
+
 def test_personal_card_price_is_shown_without_changing_the_evaluation():
     public = replace(OFFER, price=Decimal("49.90"))
     with_card = replace(public, personal=(PersonalOffer("card", Decimal("45.90"), True, "з карткою"),))

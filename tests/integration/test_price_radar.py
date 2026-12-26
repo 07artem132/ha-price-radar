@@ -697,6 +697,26 @@ async def open_options(hass, step):
     return await select_step(hass, menu, next_step_id=step)
 
 
+async def test_watch_sensor_reports_public_promo_until(hass, addon):
+    watch = addon.watches[0]
+    best = watch["best"]
+    watch["best"] = {**best, "promo_until": "2026-12-23", "promotion_ends_at": "2026-12-22T15:00:00Z"}
+    _, watch_id = await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    assert hass.states.get(watch_id).attributes["promo_until"] == "2026-12-23"
+
+    private_only = {**best, "promotion_ends_at": "2026-12-22T15:00:00Z"}
+    addon.watches = [{**watch, "best": private_only}]
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(watch_id).attributes["promo_until"] is None
+
+    addon.watches = [{**watch, "best": None}]
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(watch_id).attributes["promo_until"] is None
+
+
 async def test_receipt_options_show_items_and_refresh_purchase_attributes(hass, addon):
     addon.watches[0] = {**addon.watches[0], "best": None, "purchase": None}
     _, watch_id = await install(hass)
