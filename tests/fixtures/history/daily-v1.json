@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "archive_rows": [
+    {"format": "price-radar-archive", "version": 1, "schema_version": 27, "exported_at": "2026-12-20T08:00:00+00:00"},
+    {"type": "product", "product_key": "silpo:milk-001", "chain": "silpo", "product_id": "milk-001", "ean": "4820000195461", "title": "Молоко 850 г", "size_value": "850", "size_unit": "g", "last_seen": "2026-12-20T07:00:00+00:00"},
+    {"type": "price", "product_key": "silpo:milk-001", "scope_id": "kyiv-01", "day": "2026-12-15", "watch_seen": true, "catalog_seen": true, "price": "105.25", "old_price": "125.00", "seen_at": "2026-12-14T22:00:00.123456+00:00", "from_mcp": false, "winner_source": "catalog", "conditional_offer": "2+1", "unit_price_unit": "kg",
+      "public_quantity": {"text": "2+1", "terms": [{"kind": "two_plus_one", "unit": "piece", "threshold": null, "max_bundles": 1}]},
+      "package": {"gtin": "4820000195461", "size_value": "900", "size_unit": "g", "pack_count": 1, "promotion": "yes", "source": "public", "store_id": "kyiv-01"}},
+    {"type": "price", "product_key": "silpo:milk-001", "scope_id": "lviv-02", "day": "2026-12-15", "watch_seen": false, "catalog_seen": true, "price": "107.50", "old_price": null, "seen_at": "2026-12-15T00:50:00+00:00", "from_mcp": false, "winner_source": "catalog", "conditional_offer": null, "unit_price_unit": "kg", "public_quantity": null,
+      "package": {"gtin": "4820000195461", "size_value": "900", "size_unit": "g", "pack_count": 1, "promotion": "no", "source": "public", "store_id": "lviv-02"}},
+    {"type": "reference", "source": "file:synthetic", "chain": "silpo", "gtin": "4820000195461", "source_scope": "city:kyiv", "price_kind": "average", "day": "2026-12-15", "price": "99.90", "old_price": null, "promo": "unknown", "region": "Київ", "fetched_at": "2026-12-19T09:00:00+00:00"}
+  ],
+  "observations": {
+    "catalog": {"type": "price", "product_key": "silpo:milk-001", "scope_id": "kyiv-01", "day": "2026-12-15", "watch_seen": false, "catalog_seen": true, "price": "105.25", "old_price": "125.00", "seen_at": "2026-12-14T22:00:00.123456+00:00", "from_mcp": false, "winner_source": "catalog", "conditional_offer": "2+1", "unit_price_unit": "kg",
+      "public_quantity": {"text": "2+1", "terms": [{"kind": "two_plus_one", "unit": "piece", "threshold": null, "max_bundles": 1}]},
+      "package": {"gtin": "4820000195461", "size_value": "900", "size_unit": "g", "pack_count": 1, "promotion": "yes", "source": "public", "store_id": "kyiv-01"}},
+    "watch_mcp": {"type": "price", "product_key": "silpo:milk-001", "scope_id": "kyiv-01", "day": "2026-12-15", "watch_seen": true, "catalog_seen": false, "price": "100.00", "old_price": null, "seen_at": "2026-12-15T00:10:00+00:00", "from_mcp": true, "winner_source": "watch", "conditional_offer": null, "unit_price_unit": null, "public_quantity": null, "package": null},
+    "watch_public_tie": {"type": "price", "product_key": "silpo:milk-001", "scope_id": "kyiv-01", "day": "2026-12-15", "watch_seen": true, "catalog_seen": false, "price": "110.00", "old_price": null, "seen_at": "2026-12-15T00:00:00.123456+02:00", "from_mcp": false, "winner_source": "watch", "conditional_offer": null, "unit_price_unit": "kg", "public_quantity": null,
+      "package": {"gtin": "4820000195461", "size_value": "850", "size_unit": "g", "pack_count": 1, "promotion": "no", "source": "public", "store_id": "kyiv-01"}},
+    "catalog_conflict": {"type": "price", "product_key": "silpo:milk-001", "scope_id": "kyiv-01", "day": "2026-12-15", "watch_seen": true, "catalog_seen": true, "price": "105.25", "old_price": "129.00", "seen_at": "2026-12-14T22:00:00.123456+00:00", "from_mcp": false, "winner_source": "catalog", "conditional_offer": "2+1", "unit_price_unit": "kg",
+      "public_quantity": {"text": "2+1", "terms": [{"kind": "two_plus_one", "unit": "piece", "threshold": null, "max_bundles": 1}]},
+      "package": {"gtin": "4820000195461", "size_value": "900", "size_unit": "g", "pack_count": 1, "promotion": "yes", "source": "public", "store_id": "kyiv-01"}}
+  },
+  "quantity_terms": [
+    {"minimum": "1", "maximum": "11", "step": "1", "unit": "piece", "pack_size": "1", "price": "95.00", "mode": "all"},
+    {"minimum": "12", "maximum": null, "step": "1", "unit": "piece", "pack_size": "1", "price": "80.00", "mode": "all"}
+  ],
+  "online_offers": [
+    {"source": "market", "ids": ["é", "001", null], "price": "110.15", "delivery": "70.00"},
+    {"source": "market", "ids": ["é", "a:b", "v"], "price": "108.05", "delivery": "101.00"},
+    {"source": "market", "ids": ["інший:продавець", "001", null], "price": "113.90", "delivery": "42.00"}
+  ],
+  "online_keys": [
+    {"ids": ["é", "001", null], "product_id": "v1.WyLDqSIsIjAwMSIsbnVsbF0"},
+    {"ids": ["é", "a:b", "v"], "product_id": "v1.WyLDqSIsImE6YiIsInYiXQ"},
+    {"ids": ["é", "001", "v"], "product_id": "v1.WyLDqSIsIjAwMSIsInYiXQ"},
+    {"ids": ["інший:продавець", "001", null], "product_id": "v1.WyLRltC90YjQuNC5OtC_0YDQvtC00LDQstC10YbRjCIsIjAwMSIsbnVsbF0"},
+    {"ids": ["e\u0301", "001", null], "product_id": "v1.WyJlzIEiLCIwMDEiLG51bGxd"},
+    {"ids": ["a:b", "c", "x|y"], "product_id": "v1.WyJhOmIiLCJjIiwieHx5Il0"},
+    {"ids": ["a", "b:c", "x|y"], "product_id": "v1.WyJhIiwiYjpjIiwieHx5Il0"},
+    {"ids": ["é", "1", null], "product_id": "v1.WyLDqSIsIjEiLG51bGxd"},
+    {"ids": ["é", "001", "null"], "product_id": "v1.WyLDqSIsIjAwMSIsIm51bGwiXQ"},
+    {"ids": ["a\"\\\n", " l:001 ", "\t/ñ"], "product_id": "v1.WyJhXCJcXFxuIiwiIGw6MDAxICIsIlx0L8OxIl0"}
+  ]
+}
