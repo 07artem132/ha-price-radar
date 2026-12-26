@@ -68,6 +68,7 @@ class FakeAddonClient:
         self.recipe_summary = {"minimum_uah": None, "expires_at": None}
         self.recipe_summary_error = None
         self.recipe_summary_calls = 0
+        self.catalog_filters = []
         self.watches = golden("watchlist")
         self.stores = golden("stores")
         self.deals = {"deals": [], "fakes": []}
@@ -134,6 +135,11 @@ class FakeAddonClient:
         if self.recipe_summary_error:
             raise self.recipe_summary_error
         return self.recipe_summary
+
+    async def async_catalog(self, filters):
+        self.catalog_filters.append(filters)
+        return {"schema_version": 1, "enabled": True, "coverage": "known",
+                "offers": [{"title": "Молоко", "chain": "silpo"}]}
 
     async def async_chains(self):
         return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"},

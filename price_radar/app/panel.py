@@ -20,6 +20,9 @@ from .accounts.cart import CartApi
 from .accounts.flows import LoginNeedsLogout, LoginResult
 from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
+from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_scope, scope_patch
+from .catalog_access import CatalogAccess
+from .catalog_registry import registry_draft, save_registry_draft
 from .clock import Clock
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
@@ -37,7 +40,7 @@ from .product_comparison import compare_panel_product
 from .product_discounts import store_locations
 from .product_external_reviews import review_variant, verified_review_gtin
 from .product_history import panel_product_history, parse_history_days
-from .product_panel import known_products, saved_products
+from .product_panel import read_catalog, saved_products
 from .product_photos import ProductPhotos
 from .product_priorities import read_priorities, save_priorities
 from .product_search import ProductSearch
@@ -52,7 +55,7 @@ from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchInput
 from .recipe_settings import RecipePolicies
 from .recipe_suggestions import RecipeSuggestions
 from .recipe_todo import pickup_rows, shopping_rows
-from .settings import PRODUCTS_ENABLED, InvalidSettings
+from .settings import PRODUCTS_ENABLED, SCHEMA_VERSION, InvalidSettings
 from .target_panel import add_target_routes
 from .watchlist import Watchlist
 
@@ -65,6 +68,12 @@ _LOGGER = logging.getLogger(__name__)
 _RECIPES_PATH = "/recipes"
 _PRODUCTS_PATH = "/products"
 _WATCHES_PATH = f"{_PRODUCTS_PATH}/watches"
+_CATALOG_PATH = f"{_PRODUCTS_PATH}/catalog"
+_CATALOG_PATHS = frozenset(_CATALOG_PATH + "/" + name for name in ("registry", "settings", "scope", "reset"))
+_PUBLIC_PANEL_GET = frozenset({
+    "/", "/panel.js", "/packages.js", "/products.js", "/product-priorities.js", "/cart.js", "/targets.js",
+    "/plans.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
+})
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
 RECIPE_CALCULATOR = web.AppKey("recipe_calculator", RecipeCalculator)
 
@@ -103,6 +112,7 @@ def create_panel(
     images: ImageCache | None = None, listex: Listex | None = None,
     cart_api: CartApi | None = None, recipe_plans: RecipePlans | None = None,
     recipe_commands: RecipeCommands | None = None, recipe_suggestions: RecipeSuggestions | None = None,
+    catalog_access: CatalogAccess | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
@@ -127,6 +137,12 @@ def create_panel(
             raise web.HTTPForbidden()
         if database.state != "ok" and (request.path.startswith("/api/") or _is_recipe_path(request.path)):
             raise web.HTTPServiceUnavailable()
+        path = request.path
+        if (catalog_access is not None and path != f"{_PRODUCTS_PATH}/priorities" and path not in _CATALOG_PATHS
+                and not (request.method in ("GET", "HEAD") and path in _PUBLIC_PANEL_GET)):
+            # Supervisor більше не обмежує всю панель адміністраторами.
+            # Старі API домогосподарства залишаються адміністративними.
+            await catalog_access.require(request, admin=True)
         try:
             return await handler(request)
         except DatabaseUnavailable:
@@ -136,9 +152,17 @@ def create_panel(
         prefix = request.headers.get("X-Ingress-Path", "")
         if not _PREFIX.fullmatch(prefix):
             raise web.HTTPBadRequest()
+        admin = True
+        if catalog_access is not None:
+            try:
+                await catalog_access.require(request, admin=True)
+            except web.HTTPForbidden:
+                admin = False
         html = (_UI / "index.html").read_text(encoding="utf-8")
-        return web.Response(text=html.replace('<base href="/">', f'<base href="{prefix.rstrip("/")}/">'),
-                            content_type="text/html", headers={"Cache-Control": "no-store"})
+        html = html.replace('<base href="/">', f'<base href="{prefix.rstrip("/")}/">')
+        if not admin:
+            html = html.replace('<body>', '<body class="public-catalog">', 1)
+        return web.Response(text=html, content_type="text/html", headers={"Cache-Control": "no-store"})
 
     async def javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "panel.js")
@@ -151,6 +175,9 @@ def create_panel(
 
     async def priorities_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "product-priorities.js")
+
+    async def catalog_javascript(_: web.Request) -> web.FileResponse:
+        return web.FileResponse(_UI / "catalog.js")
 
     async def cart_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "cart.js")
@@ -191,10 +218,7 @@ def create_panel(
         if discovery is None or clock is None:
             raise web.HTTPServiceUnavailable()
         try:
-            query = request.query
-            return await product_response(await known_products(database, discovery, clock, query.get("cursor"),
-                                                               chain=query.get("chain"), category=query.get("category"),
-                                                               deal=query.get("deal", "all")))
+            return await product_response(await read_catalog(database, discovery, clock, request.query))
         except InvalidSettings as exc:
             if exc.status == 409:
                 raise web.HTTPConflict(text="Вибрані магазини або фільтри змінилися. Оновіть список товарів.") from None
@@ -236,9 +260,9 @@ def create_panel(
 
     async def product_priorities(request: web.Request) -> web.Response:
         check_product_ingress(request)
-        owners = request.headers.getall("X-Remote-User-Id", [])
-        if len(owners) != 1 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", owners[0]):
+        if catalog_access is None:
             raise web.HTTPForbidden()
+        owner = await catalog_access.require(request)
         if discovery is None:
             raise web.HTTPServiceUnavailable()
         if request.query:
@@ -247,7 +271,6 @@ def create_panel(
             await require_products_enabled(discovery)
         except InvalidSettings as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
-        owner = owners[0]
         # A tab left open across a change of HA login must not write to the next user's profile.
         scope = sha256(f"priorities:{owner}".encode()).hexdigest()
         if request.method == "POST":
@@ -257,7 +280,52 @@ def create_panel(
             if not await save_priorities(database, owner, data):
                 raise web.HTTPBadRequest()
             return web.Response(status=204)
-        return web.json_response({"scope": scope, **await read_priorities(database, owner)})
+        return web.json_response({"scope": scope, **await read_priorities(database, owner)},
+                                 headers={"Cache-Control": "no-store"})
+
+    async def catalog_admin(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        if catalog_access is None:
+            raise web.HTTPForbidden()
+        if discovery is None or clock is None:
+            raise web.HTTPServiceUnavailable()
+        if request.query:
+            raise web.HTTPBadRequest()
+        data = (await json_object(request, "Некоректний запит каталогу", loads=_load_unique_json)
+                if request.method == "POST" else None)
+        owner = await catalog_access.require(request, admin=True)
+        operation = request.path.rsplit("/", 1)[1]
+        try:
+            if operation == "scope":
+                result = await preview_scope(database, discovery, data)
+            elif operation == "registry":
+                result = (await save_registry_draft(database, data, owner, clock.now()) if data is not None
+                          else await registry_draft(database))
+            elif operation == "reset":
+                if data is None:
+                    policy = await discovery.effective_settings(include_admin=True)
+                    result = {"revision": policy["revision"], **policy["reset"]}
+                else:
+                    if data.keys() != {"revision", "confirm_retention"}:
+                        raise web.HTTPBadRequest()
+                    updated, _, _ = await discovery.update({"policy": {
+                        "schema_version": SCHEMA_VERSION, "revision": data["revision"], "values": {}, "reset": True,
+                        "confirm_retention": data["confirm_retention"],
+                    }}, is_admin=True)
+                    policy = updated["policy"]
+                    result = {"revision": policy["revision"], **policy["reset"]}
+            else:
+                if data is None:
+                    policy = await discovery.effective_settings(include_admin=True)
+                else:
+                    updated, _, _ = await discovery.update({"policy": scope_patch(data)}, is_admin=True)
+                    policy = updated["policy"]
+                result = {"revision": policy["revision"], **{
+                    name: policy["global"][key]["value"] for name, key in CATALOG_SETTINGS.items()
+                }}
+        except InvalidSettings as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def product_cart(request: web.Request) -> web.Response:
         check_product_ingress(request)
@@ -925,6 +993,7 @@ def create_panel(
         web.get("/cart.js", cart_javascript),
         web.get("/targets.js", targets_javascript),
         web.get("/plans.js", plans_javascript),
+        web.get("/catalog.js", catalog_javascript),
         web.get("/api/plans/{plan_id}", saved_plan),
         web.get(_PRODUCTS_PATH, products),
         web.post(f"{_PRODUCTS_PATH}/search", products_search),
@@ -937,6 +1006,13 @@ def create_panel(
         web.delete(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.get(f"{_PRODUCTS_PATH}/priorities", product_priorities),
         web.post(f"{_PRODUCTS_PATH}/priorities", product_priorities),
+        web.get(f"{_CATALOG_PATH}/registry", catalog_admin),
+        web.post(f"{_CATALOG_PATH}/registry", catalog_admin),
+        web.get(f"{_CATALOG_PATH}/settings", catalog_admin),
+        web.post(f"{_CATALOG_PATH}/settings", catalog_admin),
+        web.post(f"{_CATALOG_PATH}/scope", catalog_admin),
+        web.get(f"{_CATALOG_PATH}/reset", catalog_admin),
+        web.post(f"{_CATALOG_PATH}/reset", catalog_admin),
         web.get(f"{_PRODUCTS_PATH}/cart", product_cart),
         web.post(f"{_PRODUCTS_PATH}/cart", product_cart),
         web.get(_WATCHES_PATH, product_watches),

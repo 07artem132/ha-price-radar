@@ -290,7 +290,25 @@ class PriceRadarCard extends HTMLElement {
     const card = node("ha-card");
     this._title = node("h2");
     this._content = node("div");
-    card.append(this._title, this._content);
+    const openCatalog = node("button", "Відкрити каталог");
+    openCatalog.type = "button";
+    const catalogStatus = node("span");
+    catalogStatus.setAttribute("role", "status");
+    openCatalog.addEventListener("click", async () => {
+      openCatalog.disabled = true;
+      catalogStatus.textContent = "";
+      try {
+        const { panel_url: url } = await this._hass.callApi("GET", "price_radar/catalog?projection=panel");
+        if (typeof url !== "string" || !/^\/app\/[a-zA-Z0-9_-]+$/.test(url)) throw new Error();
+        // Нативний маршрут HA створює ingress-сесію для поточного користувача.
+        window.location.assign(url);
+      } catch {
+        catalogStatus.textContent = " Не вдалося відкрити каталог Цінового радара";
+      } finally {
+        openCatalog.disabled = false;
+      }
+    });
+    card.append(this._title, openCatalog, catalogStatus, this._content);
     this.attachShadow({ mode: "open" }).append(node("style", STYLE), card);
   }
 

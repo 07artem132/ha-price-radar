@@ -7,7 +7,7 @@ import pytest
 from yarl import URL
 
 from price_radar.app.http import HttpClient, HttpResponse, MemoryPauseStore, ReplayTransport
-from price_radar.app.providers import create_registry
+from price_radar.app.providers.registry import create_registry
 from price_radar.app.providers.base import ProviderError, Store
 
 from test_providers import replay_json, run_with_clock
