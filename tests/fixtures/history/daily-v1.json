@@ -21,6 +21,10 @@
       "public_quantity": {"text": "2+1", "terms": [{"kind": "two_plus_one", "unit": "piece", "threshold": null, "max_bundles": 1}]},
       "package": {"gtin": "4820000195461", "size_value": "900", "size_unit": "g", "pack_count": 1, "promotion": "yes", "source": "public", "store_id": "kyiv-01"}}
   },
+  "quantity_terms": [
+    {"minimum": "1", "maximum": "11", "step": "1", "unit": "piece", "pack_size": "1", "price": "95.00", "mode": "all"},
+    {"minimum": "12", "maximum": null, "step": "1", "unit": "piece", "pack_size": "1", "price": "80.00", "mode": "all"}
+  ],
   "online_offers": [
     {"source": "market", "ids": ["é", "001", null], "price": "110.15", "delivery": "70.00"},
     {"source": "market", "ids": ["é", "a:b", "v"], "price": "108.05", "delivery": "101.00"},

@@ -13,6 +13,7 @@ from price_radar.app.history.contract import (
     DailyPoint,
     DailyQuantityOffer,
     DailyQuantityTerm,
+    QuantityTier,
     daily_is_retained,
     merge_daily,
     online_product_id,
@@ -189,6 +190,39 @@ def test_four_offers_of_one_card_keep_separate_histories(sample):
         ("market:v1.WyLDqSIsImE6YiIsInYiXQ", "*", local.day): Decimal("108.05"),
         ("market:v1.WyLRltC90YjQuNC5OtC_0YDQvtC00LDQstC10YbRjCIsIjAwMSIsbnVsbF0", "*", local.day): Decimal("113.90"),
     }
+
+
+def test_wholesale_threshold_changes_without_repricing_retail(sample):
+    tiers = tuple(QuantityTier(
+        minimum=Decimal(row["minimum"]), maximum=Decimal(row["maximum"]) if row["maximum"] else None,
+        step=Decimal(row["step"]), unit=row["unit"], pack_size=Decimal(row["pack_size"]),
+        price=Decimal(row["price"]), mode=row["mode"],
+    ) for row in sample["quantity_terms"])
+    facts = DailyFacts(price=Decimal("95"), old_price=None, seen_at=datetime(2026, 12, 15, 8, tzinfo=UTC),
+                       from_mcp=False, winner_source="catalog", quantity_terms=tiers)
+    point = DailyPoint("market:" + sample["online_keys"][0]["product_id"], "*", facts, False, True)
+    revised = (replace(tiers[0], maximum=Decimal(19)), replace(tiers[1], minimum=Decimal(20)))
+    other = replace(point, facts=replace(facts, quantity_terms=revised))
+    for first, second in ((point, other), (other, point)):
+        result = merge_daily(first, second)
+        assert result.conflict and result.point == first
+    later = replace(other, facts=replace(other.facts, seen_at=facts.seen_at + timedelta(minutes=5)))
+    for first, second in ((point, later), (later, point)):
+        result = merge_daily(first, second)
+        assert not result.conflict and result.point == later
+    no_terms = replace(later, facts=replace(facts, seen_at=facts.seen_at + timedelta(hours=1), quantity_terms=()))
+    assert not merge_daily(later, no_terms).point.facts.quantity_terms
+    with pytest.raises(ValueError, match="invalid_quantity_tiers"):
+        replace(facts, quantity_terms=(revised[0], tiers[1]))
+
+
+def test_invalid_bulk_conditions_cannot_become_retail_prices():
+    tier = QuantityTier(minimum=Decimal(12), maximum=None, unit="piece", step=Decimal(1),
+                        pack_size=Decimal(1), price=Decimal(80), mode="all")
+    for change in ({"minimum": Decimal("1.5")}, {"step": Decimal(0)}, {"maximum": Decimal(11)},
+                   {"price": Decimal("NaN")}, {"pack_size": Decimal(-1)}, {"mode": "unknown"}):
+        with pytest.raises(ValueError, match="invalid_quantity_tier"):
+            replace(tier, **change)
 
 
 def test_online_key_does_not_fold_case_or_truncate_long_ids():

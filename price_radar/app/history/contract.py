@@ -40,6 +40,30 @@ class DailyQuantityOffer:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class QuantityTier:
+    """Межі включні. Ціна за продажну одиницю для всієї партії або лише цього діапазону."""
+
+    minimum: Decimal
+    maximum: Decimal | None
+    step: Decimal
+    unit: Unit
+    pack_size: Decimal
+    price: Decimal
+    mode: Literal["all", "incremental"]
+
+    def __post_init__(self) -> None:
+        if self.unit not in ("piece", "kg") or self.mode not in ("all", "incremental"):
+            raise ValueError("invalid_quantity_tier")
+        for value in (self.minimum, self.maximum, self.step, self.pack_size):
+            if value is not None and (not value.is_finite() or value <= 0 or
+                                      (self.unit == "piece" and value != value.to_integral_value())):
+                raise ValueError("invalid_quantity_tier")
+        if (not self.price.is_finite() or self.price <= 0 or
+                (self.maximum is not None and self.maximum < self.minimum)):
+            raise ValueError("invalid_quantity_tier")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class DailyFacts:
     """Неподільний пакет одного спостереження, без строків акції чи доставки."""
 
@@ -52,8 +76,18 @@ class DailyFacts:
     unit_price_unit: str | None = None
     package: PackageRecord | None = None
     public_quantity: DailyQuantityOffer | None = None
+    quantity_terms: tuple[QuantityTier, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.quantity_terms:
+            first = previous = self.quantity_terms[0]
+            if first.price != self.price:
+                raise ValueError("invalid_quantity_tiers")
+            for tier in self.quantity_terms[1:]:
+                if (previous.maximum is None or previous.maximum >= tier.minimum
+                        or tier.unit != first.unit or tier.pack_size != first.pack_size or tier.mode != first.mode):
+                    raise ValueError("invalid_quantity_tiers")
+                previous = tier
         if self.seen_at.utcoffset() is None:
             raise ValueError("daily_seen_at_requires_timezone")
         # Як timestamptz: порівнюємо моменти, зокрема однаковий місцевий час під час DST.
