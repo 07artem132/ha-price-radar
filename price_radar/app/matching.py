@@ -355,10 +355,9 @@ class Matching:
         await self._db.sync_watch_matches()
         if found:
             active = {key for _, key, _, _ in await self._db.active_watch_products()}
-            for key, (offer, store) in found.items():
-                if key in active:
-                    await self._db.record_observation(offer, self._clock.now())
-                    observed.append((offer, store))
+            page = [(offer, store) for key, (offer, store) in found.items() if key in active]
+            await self._db.record_observation_page([offer for offer, _ in page], self._clock.now())
+            observed.extend(page)
 
     def discount_thresholds(self, values: dict) -> dict[str, int | float]:
         return {chain: self._discovery.policy.resolve(MIN_REAL_DISCOUNT.key, values, {}, chain)["value"]
