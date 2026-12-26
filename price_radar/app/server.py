@@ -791,7 +791,8 @@ def create_app(
         cart.register_adapter("silpo", SilpoCart(mcp, clock, silpo.bonuses))
         policy = PolicyRegistry(registry.keys(), addon_values,
                                 extra_fields=(account_sync_field(sync.supports), *recipe_policy_fields(registry.keys()),
-                                              PRODUCTS_ENABLED, *CATALOG_POLICY_FIELDS, *policy_fields))
+                                              PRODUCTS_ENABLED, *CATALOG_POLICY_FIELDS, *policy_fields),
+                                zakaz_chains={slug for slug, chain in registry.items() if chain.catalog == "zakaz"})
         recipes = app[RECIPE_POLICIES] = RecipePolicies(policy)
         discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
         app[RECIPE_PLANS] = RecipePlans(database, discovery, clock, recipe_search)
