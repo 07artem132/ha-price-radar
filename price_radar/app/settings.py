@@ -47,6 +47,7 @@ class PolicyField:
     discovery_overrides: str | None = None
     effective_value: Callable[[Any], Any] = lambda value: value
     count: Callable[[Any], int] | None = None
+    admin_only: bool = False
 
     @property
     def overrides(self) -> str:
@@ -214,6 +215,29 @@ PRICE_TARGETS_ENABLED = PolicyField("price_targets_enabled", "price_targets", _p
                                     "immediate", public=True, resettable=True)
 
 
+def _catalog_category_keys(value: object) -> list[str]:
+    if (not isinstance(value, list)
+            or any(not isinstance(key, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key) for key in value)
+            or len(set(value)) != len(value)):
+        raise ValueError("invalid_catalog_category_keys")
+    return sorted(value)
+
+
+def _catalog_collection_mode(value: object) -> str:
+    if value not in ("all", "selected"):
+        raise ValueError("invalid_catalog_collection_mode")
+    return value
+
+
+CATALOG_EXCLUSIONS = PolicyField("catalog_excluded_categories", "catalog", _catalog_category_keys, (),
+                                 "immediate", public=False, resettable=True, admin_only=True, effective_value=list)
+CATALOG_COLLECTION_MODE = PolicyField("catalog_collection_mode", "catalog", _catalog_collection_mode, "all",
+                                      "immediate", public=False, resettable=True, admin_only=True)
+CATALOG_INCLUSIONS = PolicyField("catalog_included_categories", "catalog", _catalog_category_keys, (),
+                                 "immediate", public=False, resettable=True, admin_only=True, effective_value=list)
+CATALOG_POLICY_FIELDS = (CATALOG_EXCLUSIONS, CATALOG_COLLECTION_MODE, CATALOG_INCLUSIONS)
+
+
 class PolicyRegistry:
     """Приймає поля від можливостей при створенні застосунку; власник — add-on."""
 
@@ -243,7 +267,8 @@ class PolicyRegistry:
         return {key: None for key, field in self._writable.items() if field.resettable
                 and queued.get(key, values.get(key)) is not None}
 
-    def patch(self, current: dict, section: object, *, legacy: Mapping[str, Any] | None = None) -> dict:
+    def patch(self, current: dict, section: object, *, legacy: Mapping[str, Any] | None = None,
+              is_admin: bool = False) -> dict:
         required = {"schema_version", "revision", "values"}
         allowed = required | {"confirm_retention", "reset"}
         if not isinstance(section, dict) or not required <= section.keys() <= allowed:
@@ -272,6 +297,8 @@ class PolicyRegistry:
             field = self._writable.get(key)
             if field is None:
                 raise InvalidSettings("unknown_policy_field", field=key)
+            if field.admin_only and not is_admin:
+                raise InvalidSettings("admin_required", field=key, status=403)
             try:
                 if value is None:
                     if not field.resettable:
@@ -334,14 +361,15 @@ class PolicyRegistry:
             return {"value": self.addon_values[field.key], "source": "addon"}
         return {"value": field.default, "source": "default"}
 
-    def _reset_preview(self, values: dict, pending: dict | None, discovery: dict) -> dict:
+    def _reset_preview(self, values: dict, pending: dict | None, discovery: dict, *, include_admin: bool) -> dict:
         keys = self._reset_keys(values, pending)
         target = {key: value for key, value in values.items() if key not in keys} if keys else values
         global_changes, chains, shortenings = {}, {}, {}
-        private = False
+        private = admin_required = False
         for key in keys:
             field = self._writable[key]
-            if not field.public:
+            admin_required |= field.admin_only
+            if not (field.public or include_admin and field.admin_only):
                 private = True
                 continue
             if key == field.key:
@@ -354,10 +382,10 @@ class PolicyRegistry:
                 for slug in values[key]:
                     chains.setdefault(slug, {})[field.key] = self.resolve(field.key, target, discovery, slug)
         return {"changed": bool(keys), "private": private, "global": global_changes, "chains": chains,
-                "shortenings": shortenings}
+                "shortenings": shortenings, **({"admin_required": True} if admin_required else {})}
 
-    def response(self, policy: dict, discovery: dict) -> dict:
-        fields = [field for field in self.fields.values() if field.public]
+    def response(self, policy: dict, discovery: dict, *, include_admin: bool = False) -> dict:
+        fields = [field for field in self.fields.values() if field.public or include_admin and field.admin_only]
         values = policy.get("values", {})
         pending = policy.get("pending_retention")
         public_pending = None
@@ -376,9 +404,10 @@ class PolicyRegistry:
             "schema_version": SCHEMA_VERSION, "revision": policy.get("revision", 0),
             **({"recipe_private": recipe_counts} if recipe_counts else {}),
             "pending_retention": public_pending,
-            "reset": self._reset_preview(values, pending, discovery),
+            "reset": self._reset_preview(values, pending, discovery, include_admin=include_admin),
             "values": {key: value for key, value in values.items()
-                       if (field := self._writable.get(key)) is not None and field.public},
+                       if (field := self._writable.get(key)) is not None
+                       and (field.public or include_admin and field.admin_only)},
             "global": {field.key: self.resolve(field.key, values, discovery) for field in fields},
             "chains": {slug: {field.key: self.resolve(field.key, values, discovery, slug)
                               for field in fields if field.per_chain and field.supports(slug)}

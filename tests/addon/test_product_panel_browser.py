@@ -15,7 +15,8 @@ from aiohttp import ClientSession, WSMsgType, web
 from aiohttp.test_utils import TestServer
 
 from price_radar.app.browser import AbHost, BrowserCallError
-from price_radar.app.http import HttpResponse
+from price_radar.app.catalog_access import CatalogAccess
+from price_radar.app.http import HttpResponse, ReplayTransport
 from price_radar.app.listex import Listex
 from price_radar.app.matching import SEARCH_LIMIT
 from price_radar.app.panel import create_panel
@@ -276,10 +277,13 @@ async def open_panel(open_client, clock, abkit_host, tmp_path):
         app = api.app
         async with asyncio.timeout(15):
             await app[DATABASE].wait_ready()
+        roles = ReplayTransport({
+            ("POST", "http://supervisor/core/api/price_radar/catalog/access"): HttpResponse(204, b"", {}),
+        })
         panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], app[DATABASE], allowed_peer="127.0.0.1",
                              recipe_search=app[RECIPE_SEARCH], recipe_policies=app[RECIPE_POLICIES],
                              matching=app[MATCHING], discovery=app[DISCOVERY], clock=clock, images=app[IMAGES],
-                             listex=Listex(app[HTTP], clock))
+                             listex=Listex(app[HTTP], clock), catalog_access=CatalogAccess(roles, "test-supervisor-token"))
         ingress = Ingress()
         if hold_products:
             ingress.hold_products = asyncio.Event()
@@ -1128,7 +1132,8 @@ async def test_product_priorities_rank_known_variants_and_restore_ha_choices(ope
         titles = """[...document.querySelectorAll('.product-variant h3 button')].map(b => b.textContent)"""
 
         async def order(*brands, timeout=3):
-            await page.until(f"JSON.stringify({titles}) === JSON.stringify({list(brands)!r})", timeout=timeout)
+            await page.until(f"document.querySelector('#product-list:not([aria-busy=true])')?.getClientRects().length && "
+                             f"JSON.stringify({titles}) === JSON.stringify({list(brands)!r})", timeout=timeout)
 
         await page.call("goto", url=str(ingress.url))
         await order("Долина", "Левада", "Ферма", timeout=8)
@@ -1162,6 +1167,8 @@ async def test_product_priorities_rank_known_variants_and_restore_ha_choices(ope
             await page.click("#product-save-personal")
             await page.until("document.getElementById('product-personal-status').textContent.includes('Збережено')")
             await page.click("#product-back")
+            await page.until("document.querySelector('#product-details')?.hidden && "
+                             "document.querySelector('#product-list:not([aria-busy=true])')?.getClientRects().length")
 
         await record("Долина", "5", "1", "молоко, закваска")
         await record("Левада", "1", "5", "молоко")
@@ -1188,7 +1195,8 @@ async def test_product_priorities_rank_known_variants_and_restore_ha_choices(ope
         assert not await page.js("() => Object.keys(localStorage).some(k => k.startsWith('price-radar:priorities:'))")
         other = ingress.url.with_path(PREFIX + "-other/")
         await page.call("goto", url=str(other))
-        await page.until("document.getElementById('product-priorities')?.open === false")
+        await page.until("document.baseURI.endsWith('/panel-test-other/') && "
+                         "document.getElementById('product-priorities')?.open === false")
         await order("Левада", "Долина", "Ферма")
         await page.click(".product-variant h3 button", "Долина")
         await page.click("#product-personal summary")

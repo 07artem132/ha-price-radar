@@ -12,6 +12,7 @@ from homeassistant.loader import async_get_integration
 
 from .accounts import account_panel_url
 from .assistant import RadarAPI
+from .catalog_access import CatalogAccessView, CatalogView
 from .client import async_get_client
 from .const import DOMAIN, RESTART_NOTIFICATION
 from .coordinator import RadarCoordinator
@@ -29,6 +30,8 @@ type RadarConfigEntry = ConfigEntry[RadarCoordinator]
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async_register_services(hass)
     hass.http.register_view(MediaView(hass))
+    hass.http.register_view(CatalogView(hass))
+    hass.http.register_view(CatalogAccessView(hass))
     integration = await async_get_integration(hass, DOMAIN)
     card_file = integration.file_path / "frontend" / "price-radar-card.js"
     await hass.http.async_register_static_paths([StaticPathConfig(_CARD_PATH, str(card_file), True)])
