@@ -3,18 +3,19 @@
 import logging
 import re
 from collections.abc import Sequence
-from datetime import datetime, timedelta
-from decimal import Decimal
+from datetime import date, datetime, timedelta
+from decimal import Decimal, DecimalException
 from math import isfinite
 from urllib.parse import quote
 
 from aiohttp import ClientError
 
-from ..clock import Clock
+from ..clock import KYIV, Clock
 from ..http import HostBlocked, HostPaused, HttpClient
 from ..normalize import gtin13, normalize
 from ..quantity_offers import PublicQuantityOffer, QuantityTerm
 from .base import Coordinates, Offer, ProviderError, ReviewAggregate, Stock, Store
+from .catalog import CatalogPage, CatalogSkip
 
 LOGGER = logging.getLogger(__name__)
 _BRANCHES = "https://sf-ecom-api.silpo.ua/v1/uk/branches"
@@ -91,6 +92,35 @@ def _review(row: dict) -> ReviewAggregate | None:
     return None
 
 
+def _promotion_day(value: object) -> date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.astimezone(KYIV).date() if stamp.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _promotion_dates(details: object, price: Decimal) -> tuple[date | None, date | None]:
+    if not isinstance(details, list):
+        return None, None
+    matched = None
+    for campaign in details:
+        if not isinstance(campaign, dict):
+            continue
+        raw_price = campaign.get("price")
+        if type(raw_price) not in (int, float) or Decimal(str(raw_price)) != price:
+            continue
+        start = _promotion_day(campaign.get("startAt"))
+        stop = _promotion_day(campaign.get("stopAt"))
+        bounds = start, stop - timedelta(days=1) if stop and stop != date.min else None
+        if matched is not None and matched != bounds:
+            return None, None
+        matched = bounds
+    return matched if matched is not None else (None, None)
+
+
 def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     if row["branchId"] != store.store_id:
         raise ValueError
@@ -111,6 +141,9 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     ean = next((code for barcode in row.get("barcodes") or ()
                 if isinstance(barcode, str) and (code := gtin13(barcode)) is not None), None)
     condition = _conditional_offer(row, seen_at, pieces_available=not weighted and bool(stock_qty))
+    promo_from, promo_until = (
+        _promotion_dates(row.get("promotionsDetails"), price) if item.old_price is not None else (None, None)
+    )
     return Offer(
         chain="silpo", store_id=store.store_id, price_scope="store", product_id=str(product_id), title=title,
         price=item.price, old_price=item.old_price, brand=row.get("brandTitle"), ean=ean,
@@ -122,7 +155,7 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
         regular_price="oldPrice" in row and row["oldPrice"] is None,
         unit_price_unit=item.unit_price_unit, category=row.get("sectionSlug"),
         conditional_offer=condition.text if condition else None, public_quantity=condition,
-        review=_review(row),
+        review=_review(row), promo_from=promo_from, promo_until=promo_until,
         url=f"https://silpo.ua/product/{slug}",
         image=_image(row),
     )
@@ -137,9 +170,11 @@ class SilpoProvider:
         self._http = http
         self._clock = clock
 
-    async def _get(self, url: str, *, params=None, allow_not_found: bool = False):
+    async def _get(self, url: str, *, params=None, allow_not_found: bool = False, catalog: bool = False):
         try:
-            response = await self._http.request("GET", url, params=params)
+            response = await self._http.request(
+                "GET", url, params=params, browser_fallback=not catalog, single_attempt=catalog,
+            )
         except HostPaused as exc:
             raise ProviderError("paused", until=exc.until) from exc
         except HostBlocked as exc:
@@ -161,6 +196,65 @@ class SilpoProvider:
             return [store for row in rows if (store := _store(row)) is not None]
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ProviderError("format_changed") from exc
+
+    async def catalog_page(self, store: Store, cursor: str | None, limit: int) -> CatalogPage:
+        if store.chain != "silpo" or not store.store_id or store.store_id == _DEFAULT_BRANCH or limit <= 0:
+            raise ProviderError("format_changed")
+        offset = 0
+        expected_total = None
+        if cursor is not None:
+            try:
+                branch, raw_offset, raw_total = cursor.rsplit(":", 2)
+                offset, expected_total = int(raw_offset), int(raw_total)
+            except ValueError as exc:
+                raise ProviderError("format_changed") from exc
+            if branch != store.store_id or not 0 < offset < expected_total:
+                raise ProviderError("format_changed")
+
+        limit = min(limit, 100)
+        data = await self._get(_products(store), params={
+            "mustHavePromotion": "false", "limit": limit, "offset": offset,
+        }, catalog=True)
+        rows = _items(data)
+        received_limit, received_offset, total = data.get("limit"), data.get("offset"), data.get("total")
+        if (type(received_limit) is not int or received_limit != limit
+                or type(received_offset) is not int or received_offset != offset
+                or type(total) is not int or total <= offset
+                or (expected_total is not None and total != expected_total)
+                or len(rows) != min(limit, total - offset)):
+            # Навіть total=0 не доводить область: API підтверджує філію лише в рядках.
+            raise ProviderError("format_changed")
+
+        seen_at = self._clock.now()
+        offers: list[Offer] = []
+        skipped: list[CatalogSkip] = []
+        ids: set[int] = set()
+        for row in rows:
+            if not isinstance(row, dict) or row.get("branchId") != store.store_id:
+                raise ProviderError("format_changed")
+            sku = row.get("externalProductId")
+            if type(sku) is not int or sku <= 0 or sku in ids:
+                raise ProviderError("format_changed")
+            ids.add(sku)
+            category = row.get("sectionSlug")
+            price = row.get("price")
+            if price is None:
+                skipped.append(CatalogSkip(str(sku), category if isinstance(category, str) else None, "no_price"))
+            elif type(price) not in (int, float) or price <= 0 or (type(price) is float and not isfinite(price)):
+                skipped.append(CatalogSkip(str(sku), category if isinstance(category, str) else None,
+                                           "invalid_price"))
+            else:
+                try:
+                    if category is not None and not isinstance(category, str):
+                        raise ValueError
+                    offers.append(_offer(store, row, seen_at))
+                except (AttributeError, DecimalException, KeyError, TypeError, ValueError):
+                    skipped.append(CatalogSkip(str(sku), category if isinstance(category, str) else None,
+                                               "invalid_row"))
+
+        next_offset = offset + len(rows)
+        next_cursor = f"{store.store_id}:{next_offset}:{total}" if next_offset < total else None
+        return CatalogPage(store.chain, store.store_id, tuple(offers), tuple(skipped), total, next_cursor)
 
     async def catalog_ready(self, store: Store) -> bool:
         rows = _items(await self._get(_products(store), params={"search": _CONTROL, "limit": 1}))

@@ -355,10 +355,9 @@ class Matching:
         await self._db.sync_watch_matches()
         if found:
             active = {key for _, key, _, _ in await self._db.active_watch_products()}
-            for key, (offer, store) in found.items():
-                if key in active:
-                    await self._db.record_observation(offer, self._clock.now())
-                    observed.append((offer, store))
+            page = [(offer, store) for key, (offer, store) in found.items() if key in active]
+            await self._db.record_observation_page([offer for offer, _ in page], self._clock.now())
+            observed.extend(page)
 
     def discount_thresholds(self, values: dict) -> dict[str, int | float]:
         return {chain: self._discovery.policy.resolve(MIN_REAL_DISCOUNT.key, values, {}, chain)["value"]
@@ -369,16 +368,15 @@ class Matching:
                               show_promotion_evidence: bool = False
                               ) -> dict[int, list[tuple[Offer, Evaluation]]]:
         today = self._clock.today()
-        histories = {}
+        scopes = {(offer.product_key, offer.scope_id) for offers in groups.values() for offer in offers}
+        histories = await self._db.history_batch(scopes, today, public_as_of=self._clock.now(), completed_only=True)
         results = {}
         for group, offers in groups.items():
             purchase = purchases.get(group) if purchases is not None else None
             evaluated = []
             for offer in offers:
                 scope = offer.product_key, offer.scope_id
-                if scope not in histories:
-                    histories[scope] = await self._db.history(*scope, today)
-                result = evaluate(offer, histories[scope], today=today, min_real_discount=thresholds[offer.chain],
+                result = evaluate(offer, histories.get(scope, ()), today=today, min_real_discount=thresholds[offer.chain],
                                   peers=offers, chain_names=self._names, purchase=purchase,
                                   show_promotion_evidence=show_promotion_evidence)
                 evaluated.append((offer, result))

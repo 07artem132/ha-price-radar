@@ -3,6 +3,7 @@
 import json
 import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from hashlib import sha256
 from itertools import islice
@@ -59,12 +60,19 @@ async def saved_products(database: Database, discovery: Discovery, clock: Clock)
             offer = local_offer(row)
             public = offer_row(offer, names[offer.chain, offer.store_id], None)
             public.pop("_has_photo")
+            public["card_version"] = row["card_version"]
+            public["package_version"] = row["package_version"]
             offers.append(public)
         bookmarks.append({
             "product_key": row["bookmark_key"], "title": row["bookmark_title"],
             "saved_at": row["saved_at"].isoformat(), "offers": offers,
         })
     return {"observed_at": now.isoformat(), "bookmarks": bookmarks}
+
+
+async def read_catalog(database: Database, discovery: Discovery, clock: Clock, query: Mapping[str, str]) -> dict:
+    return await known_products(database, discovery, clock, query.get("cursor"), chain=query.get("chain"),
+                                category=query.get("category"), deal=query.get("deal", "all"))
 
 
 async def known_products(
@@ -111,8 +119,10 @@ async def known_products(
     for index, offer in enumerate(batch):
         discount = discounts.get(offer.product_key)
         if not verdicts or discount is not None and discount["verdict"] in verdicts:
-            offers.append(offer_row(offer, names[offer.chain, offer.store_id], discount,
-                                    grouped=True, review=reviews.get(index)))
+            payload = offer_row(offer, names[offer.chain, offer.store_id], discount, grouped=True, review=reviews.get(index))
+            payload["card_version"] = rows[index]["card_version"]
+            payload["package_version"] = rows[index]["package_version"]
+            offers.append(payload)
         if len(offers) == _PAGE_SIZE or index + 1 == len(batch):
             if index + 1 < len(rows):
                 next_cursor = _encode_cursor(selection, rows[index])

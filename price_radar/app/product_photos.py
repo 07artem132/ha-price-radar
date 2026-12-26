@@ -38,7 +38,7 @@ class ProductPhotos:
             has_photo = row.pop("_has_photo", False)
             if not (has_photo if saved is None else row["product_key"] in saved):
                 continue
-            scope = row["chain"], row["store_id"], row["product_key"], expires
+            scope = row["chain"], row["store_id"], row["product_key"], expires, row.get("card_version")
             encoded = urlsafe_b64encode(json.dumps(scope, separators=(",", ":")).encode()).decode().rstrip("=")
             if len(encoded) <= 384:
                 row["photo_token"] = f"{encoded}.{self._sign(encoded)}"
@@ -59,10 +59,10 @@ class ProductPhotos:
         if not hmac.compare_digest(signature, self._sign(encoded)):
             return None
         # Підпис звіряється до декодування. У гранті немає фрази пошуку чи адреси CDN.
-        chain, store_id, product_key, expires = json.loads(urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        chain, store_id, product_key, expires, card_hash = json.loads(urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
         if not await self._current(chain, store_id, expires):
             return None
-        source = await self._db.product_panel_image(chain, product_key)
+        source = await self._db.product_panel_image(chain, product_key, card_hash)
         if source is None:
             return None
         body = await self._images.product_photo(source, fetch=fetch)

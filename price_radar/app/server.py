@@ -26,6 +26,7 @@ from .accounts.sync import AccountSync
 from .accounts.vault import Vault
 from .analysis import history_read_days
 from .browser import BrowserEngine, BrowserTransport
+from .catalog_access import CatalogAccess
 from .clock import Clock
 from .db import MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery
@@ -42,8 +43,8 @@ from .plan_view import apply_plan_visibility, read_plan
 from .planning import PlanCriteria, PlanItem, plan
 from .price_targets import PriceTargetsApi
 from .product_history import parse_history_days, stream_history
-from .providers import create_registry
 from .providers.base import ProviderError, Stock, Store
+from .providers.registry import create_registry
 from .purchases import Habit, purchase_stats
 from .receipts import checkbox_receipt_url, parse_receipt
 from .recipe_commands import RecipeCommands
@@ -55,9 +56,10 @@ from .recipe_settings import RecipePolicies, recipe_policy_fields
 from .recipe_sitemap_jobs import SitemapJobs
 from .recipe_suggestions import RecipeSuggestions, SeasonalSnapshot
 from .render_cache import RenderCache
+from .product_panel import read_catalog
 from .scheduler import Scheduler
 from .settings import (
-    PLAN_FIELDS, PRODUCTS_ENABLED, PROMOTION_EVIDENCE, SCAN_TIMES,
+    CATALOG_POLICY_FIELDS, PLAN_FIELDS, PRODUCTS_ENABLED, PROMOTION_EVIDENCE, SCAN_TIMES,
     InvalidSettings, PolicyField, PolicyRegistry, account_sync_field,
 )
 from .watchlist import Watchlist
@@ -85,6 +87,7 @@ RECIPE_POLICIES = web.AppKey("recipe_policies", RecipePolicies)
 RECIPE_PLANS = web.AppKey("recipe_plans", RecipePlans)
 RECIPE_COMMANDS = web.AppKey("recipe_commands", RecipeCommands)
 RECIPE_SUGGESTIONS = web.AppKey("recipe_suggestions", RecipeSuggestions)
+CATALOG_ACCESS = web.AppKey("catalog_access", CatalogAccess)
 RECIPE_SEASONAL = web.AppKey("recipe_seasonal", SeasonalSnapshot)
 SITEMAP_JOBS = web.AppKey("sitemap_jobs", SitemapJobs)
 RENDERS = web.AppKey("renders", RenderCache)
@@ -145,6 +148,7 @@ async def _health(request: web.Request) -> web.Response:
         "database": database.state,
         "recipes_enabled": recipes_enabled,
         "schema_version": database.schema_version,
+        "history_storage": "postgresql" if database.state == "ok" else None,
         "last_scan": last_scan,
         "providers": provider_errors,
         "host_pauses": {host: {"until": pause.until.isoformat(), "step": pause.step}
@@ -178,6 +182,18 @@ async def _logout_account(request: web.Request) -> web.Response:
 async def _sync_account(request: web.Request) -> web.Response:
     result, status = await request.app[ACCOUNT_SYNC].start_manual(request.match_info["chain"])
     return web.json_response({"started": True} if status == 202 else {"error": result}, status=status)
+
+
+async def _catalog(request: web.Request) -> web.Response:
+    discovery = request.app[DISCOVERY]
+    try:
+        result = await read_catalog(request.app[DATABASE], discovery, request.app[CLOCK], request.query)
+    except InvalidSettings as exc:
+        return web.json_response({"error": str(exc)}, status=exc.status, headers={"Cache-Control": "no-store"})
+    result["schema_version"] = 1
+    for offer in result.get("offers", ()):
+        offer.pop("_has_photo", None)
+    return web.json_response(result, headers={"Cache-Control": "no-store"})
 
 
 async def _get_settings(request: web.Request) -> web.Response:
@@ -362,6 +378,8 @@ async def _watchlist(request: web.Request) -> web.Response:
                 best = watch[slot] = json_fields(watch[slot])
                 best["price_scope"] = discovery.registry[best["chain"]].price_scope
                 best["last_seen"] = best["seen_at"]
+                best.setdefault("promo_from", None)
+                best.setdefault("promo_until", None)
                 offers.append(best)
     await _personalize(database, offers)
     return web.json_response(rows)
@@ -511,7 +529,7 @@ async def _history(request: web.Request) -> web.StreamResponse:
     if product:
         metadata.update((key, product[key]) for key in ("title", "url", "image"))
     history = database.iter_history(product_key, scope_id, today, history_read_days(days),
-                                    include_package=include_package)
+                                    include_package=include_package, include_facts=True)
     return await stream_history(request, history, today, days, lambda _: metadata, include_package=include_package)
 
 
@@ -679,7 +697,10 @@ async def _deals(request: web.Request) -> web.Response:
     for entry in entries:
         if not evidence:
             entry["evaluation"].pop("promotion_evidence", None)
-        rows = personalize_payload(entry["offer"], personal)
+        offer = entry["offer"]
+        offer.setdefault("promo_from", None)
+        offer.setdefault("promo_until", None)
+        rows = personalize_payload(offer, personal)
         if rows:
             parts = entry["message_parts"]
             parts[1:1] = personal_message_parts(rows)
@@ -770,7 +791,8 @@ def create_app(
         cart.register_adapter("silpo", SilpoCart(mcp, clock, silpo.bonuses))
         policy = PolicyRegistry(registry.keys(), addon_values,
                                 extra_fields=(account_sync_field(sync.supports), *recipe_policy_fields(registry.keys()),
-                                              PRODUCTS_ENABLED, *policy_fields))
+                                              PRODUCTS_ENABLED, *CATALOG_POLICY_FIELDS, *policy_fields),
+                                zakaz_chains={slug for slug, chain in registry.items() if chain.catalog == "zakaz"})
         recipes = app[RECIPE_POLICIES] = RecipePolicies(policy)
         discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
         app[RECIPE_PLANS] = RecipePlans(database, discovery, clock, recipe_search)
@@ -816,6 +838,7 @@ def create_app(
                     recipe_session = await stack.enter_async_context(public_https_session())
                     configure(app, AiohttpTransport(session), engine_browser, AiohttpTransport(recipe_session))
                 if panel_port is not None:
+                    app[CATALOG_ACCESS] = CatalogAccess(AiohttpTransport(session), os.environ.get("SUPERVISOR_TOKEN", ""))
                     manager = app[LOGIN_MANAGER] = LoginManager(engine, app[ACCOUNTS], clock, data_dir)
                     manager.register_flow("silpo", lambda: SilpoLoginFlow(app[SILPO_OAUTH]))
                 try:
@@ -844,7 +867,7 @@ def create_app(
                                  recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock,
                                  images=app[IMAGES], listex=Listex(app[HTTP], clock), cart_api=app[CART],
                                  recipe_plans=app[RECIPE_PLANS], recipe_commands=commands,
-                                 recipe_suggestions=app[RECIPE_SUGGESTIONS])
+                                 recipe_suggestions=app[RECIPE_SUGGESTIONS], catalog_access=app[CATALOG_ACCESS])
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:
@@ -858,6 +881,7 @@ def create_app(
     app.add_routes([
         web.get("/health", _health),
         web.get("/api/chains", _chains),
+        web.get("/api/catalog", _catalog),
         web.get("/api/accounts", _accounts),
         web.delete("/api/accounts/{chain}", _logout_account),
         web.post("/api/accounts/{chain}/sync", _sync_account),

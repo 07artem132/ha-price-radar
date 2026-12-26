@@ -336,16 +336,21 @@ async def test_public_price_wins_and_enrichment_is_same_branch(prices, provider_
 
 async def test_same_day_mcp_fallback_does_not_overwrite_public_history(prices):
     await prices.connect()
-    prices.provider(price=58.90)
+    prices.provider(price=58.90, oldPrice=89.90, promotionsDetails=[
+        {"price": 58.90, "startAt": "2025-01-19T08:00:00Z", "stopAt": "2025-01-24T22:00:00Z"},
+    ])
     await prices.scan()
     assert await prices.history() == [58.90]
 
     prices.provider(503)
-    prices.mcp.items = [prices.mcp.matching(basePrice=63.99, available=True)]
+    private_end = "2025-01-25T21:59:00+00:00"
+    prices.mcp.items = [prices.mcp.matching(basePrice=63.99, available=True, promotionEndsAt=private_end)]
     await prices.scan()
     assert await prices.history() == [58.90]
     watch, = await body(prices.client, "GET", "/api/watchlist")
-    assert watch["best"]["price"] == 58.90
+    best = watch["best"]
+    assert (best["price"], best["promo_from"], best["promo_until"]) == (58.90, "2025-01-19", "2025-01-24")
+    assert best["promotion_ends_at"] == private_end
     assert (await prices.diagnostics())["price_divergences"] == 1
 
 

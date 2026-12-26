@@ -2,6 +2,7 @@ from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 
+import asyncpg
 import pytest
 
 from price_radar.app.http import ReplayTransport
@@ -18,6 +19,47 @@ from test_store_discovery import CENTER, drive
 
 PATH = "/products/history"
 METRO_NAME = "METRO Kyiv Troieschyna DRIVE"
+
+
+async def test_page_rollback_and_replay_preserve_daily_store_histories(open_client, postgres_dsn, clock, tmp_path):
+    api = await open_client(postgres_dsn, transport=Catalogue().transport, scan_times=("01:00",), data_dir=tmp_path)
+    await ready(api)
+    db = api.app[DATABASE]
+    original = offer_at(clock)
+    now = clock.now()
+    changed = replace(original, title="Нова назва крупи", price=Decimal("38.50"), old_price=Decimal("48.50"))
+    other = replace(changed, store_id=OTHER, price=Decimal("51"), old_price=None)
+    new = replace(original, product_id="next-sku", price=Decimal("60"))
+    invalid = replace(new, product_id="zz-invalid", unit_price_unit="invalid")
+
+    async def read_history(offer):
+        return await request(api, "GET", "/api/history", params={
+            "product_key": offer.product_key, "store_id": offer.store_id,
+        })
+
+    await db.record_observation(original, now)
+    before = await read_history(original)
+    with pytest.raises(asyncpg.CheckViolationError):
+        await db.record_observation_page((changed, other, new, invalid), now)
+    assert await read_history(original) == before
+    assert not (await read_history(other))["points"]
+    assert "title" not in await read_history(new)
+
+    page = original, changed, other, new
+    await db.record_observation_page(page, now)
+    await db.record_observation_page(page, now)
+    day = clock.today().isoformat()
+    history = await read_history(original)
+    assert history["title"] == changed.title
+    assert history["points"] == before["points"]  # однаковий ранг: лишається перший пакет
+    for offer, price in ((other, 51.0), (new, 60.0)):
+        point, = (await read_history(offer))["points"]
+        assert (point["day"], point["price"], point["old_price"], point["winner_source"]) == (day, price, None, "watch")
+
+    later = now + timedelta(seconds=1)
+    await db.record_observation_page((changed,), later)
+    point, = (await read_history(original))["points"]
+    assert (point["day"], point["price"], point["old_price"], point["seen_at"]) == (day, 38.5, 48.5, later.isoformat())
 
 
 def offer_at(clock, chain="metro", store=METRO, scope="store"):
@@ -140,7 +182,7 @@ async def test_active_retention_keeps_inclusive_boundary_and_empty_window(
     db = api.app[DATABASE]
     offer = offer_at(clock)
     for offset in offsets:
-        seen = clock.now() - timedelta(days=offset)
+        seen = offer.seen_at - timedelta(days=offset)
         await db.record_observation(replace(offer, seen_at=seen), seen)
     # A normal scan activates the confirmed change before the panel reads the window.
     limits = {"history_retention_days": 90}
@@ -162,7 +204,13 @@ async def test_active_retention_keeps_inclusive_boundary_and_empty_window(
         assert all_history["points"] == points
         assert all_history["from_day"] == (points[0]["day"] if points else today.isoformat())
     params = {"product_key": offer.product_key, "store_id": METRO, "days": "all"}
-    assert (await request(api, "GET", "/api/history", params=params))["points"] == points
+    history = (await request(api, "GET", "/api/history", params=params))["points"]
+    assert history == [
+        {**point, "seen_at": (offer.seen_at - timedelta(days=89)).isoformat(), "from_mcp": False,
+         "winner_source": "watch", "watch_seen": True, "catalog_seen": False, "conditional_offer": None,
+         "unit_price_unit": None, "public_quantity": None, "quantity_terms": []}
+        for point in points
+    ]
     chart_path = f"/api/chart/{offer.product_key}.png"
     chart_params = {"store_id": METRO, "days": "all"}
     if points:

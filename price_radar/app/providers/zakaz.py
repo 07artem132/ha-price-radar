@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from math import isfinite
 from urllib.parse import quote
@@ -82,11 +82,21 @@ def _image(row: dict) -> str | None:
                  if is_provider_cdn(source := images.get(key))), None)
 
 
+def _due_date(value: object) -> date | None:
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    return None
+
+
 def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     ean = _text(row["ean"])
     price = _money(row["price"])
     discount = row.get("discount") or {}
-    old_price = _money(discount["old_price"]) if discount.get("status") is True else None
+    old_amount = discount.get("old_price") if discount.get("status") is True else None
+    old_price = _money(old_amount) if old_amount is not None else None
     title = _text(row["title"])
     weight = row.get("weight")
     weighted = row.get("unit") == "kg"
@@ -101,6 +111,7 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
         conditional_offer=row.get("conditional_offer"), weighted=weighted,
         sale_kind=item.sale_kind, pack_count=item.pack_count, explicit_package=item.explicit_package,
         explicit_pack_count=item.explicit_pack_count, regular_price=discount.get("status") is False,
+        promo_until=_due_date(discount.get("due_date")) if item.old_price is not None else None,
     )
 
 
