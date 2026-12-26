@@ -147,8 +147,12 @@ async def test_account_offline_and_online_purchases_learn_without_changing_publi
     assert await body(public, "POST", "/api/scan") == {"started": True}
     await run(clock, wait_for_scan(public, initial_scan))
     history_params = {"product_key": key, "store_id": LOCAL}
-    points = [{"day": today.isoformat(), "price": 49.90, "old_price": None}]
-    assert (await body(public, "GET", "/api/history", params=history_params))["points"] == points
+    points = (await body(public, "GET", "/api/history", params=history_params))["points"]
+    point, = points
+    assert (point["day"], point["price"], point["old_price"]) == (today.isoformat(), 49.90, None)
+    assert (point["from_mcp"], point["winner_source"], point["watch_seen"], point["catalog_seen"]) == (
+        False, "watch", True, False,
+    )
     await public.close()
 
     kefir = "Кефір Яготинський 2,5% 900г"

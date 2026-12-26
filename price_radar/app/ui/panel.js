@@ -2894,6 +2894,7 @@ window.addEventListener("pagehide", () => {
   closeRecipePreview();
 });
 const panelMain = document.getElementById("panel-main");
+const publicCatalog = document.body.classList.contains("public-catalog");
 const showProducts = document.getElementById("show-products");
 const showSaved = document.getElementById("show-saved");
 const showCart = document.getElementById("show-cart");
@@ -2920,6 +2921,7 @@ const entries = new Map();
 let nextEntry = 0;
 let currentEntry;
 function setProductsEnabled(enabled) {
+  if (publicCatalog) return;
   const changed = showCart.hidden === enabled;
   showProducts.hidden = showSaved.hidden = showCart.hidden = !enabled;
   if (!enabled && productRoutes.has(currentEntry.route)) navigate("recipes", { replace: true });
@@ -3061,7 +3063,8 @@ async function renderRoute(entry, { restore = false, initial = false, focus, cal
 }
 
 function navigate(route, { detail, savedView, trigger, replace = false, initial = false, focus, calculateCart = false } = {}) {
-  if (productRoutes.has(route) && showProducts.hidden) route = "recipes";
+  if (publicCatalog) route = "products";
+  else if (productRoutes.has(route) && showProducts.hidden) route = "recipes";
   savedView = route === "saved" ? (savedView ?? "bookmarks") : undefined;
   if (!replace && currentEntry?.route === route && currentEntry.detail === detail && currentEntry.savedView === savedView) return;
   if (currentEntry && !replace) {

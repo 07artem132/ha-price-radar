@@ -69,11 +69,11 @@ async def panel_product_history(
     request: web.Request, database: Database, discovery: Discovery, clock: Clock, source: Store,
     product_key: str, days: int | None,
 ) -> web.StreamResponse:
-    retained_days = await database.history_retention_days()
     now = clock.now()
     today = now.astimezone(KYIV).date()
     price_scope = discovery.registry[source.chain].price_scope
     scope_id = source.store_id if price_scope == "store" else "*"
+    retained_days = await database.history_retention_days((product_key, scope_id), now, today)
 
     def metadata(first: PricePoint | None) -> dict:
         if days is None:
@@ -89,5 +89,5 @@ async def panel_product_history(
             "store_name": source.name,
         }
 
-    history = database.iter_history(product_key, scope_id, today, history_read_days(days), public_only=True, now=now)
+    history = database.iter_history(product_key, scope_id, today, history_read_days(days), public_as_of=now)
     return await stream_history(request, history, today, days, metadata, nested_summary=True)

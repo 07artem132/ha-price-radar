@@ -24,11 +24,11 @@ PATH = "/products"
 PREFIX = {"X-Ingress-Path": "/api/hassio_ingress/example"}
 
 
-def ingress(api, clock, tmp_path, *, peer="127.0.0.1"):
+def ingress(api, clock, tmp_path, *, peer="127.0.0.1", catalog_access=None):
     accounts = api.app[ACCOUNTS]
     panel = create_panel(LoginManager(BrowserEngine(tmp_path, api.session), accounts, clock, tmp_path),
                          accounts, api.app[DATABASE], allowed_peer=peer, discovery=api.app[DISCOVERY], clock=clock,
-                         matching=api.app[MATCHING])
+                         matching=api.app[MATCHING], catalog_access=catalog_access)
     return TestClient(TestServer(panel))
 
 
@@ -73,7 +73,8 @@ async def test_products_read_only_coverage_and_partial_scan(open_client, postgre
         offer, = data["offers"]
         discount = offer["discount"]
         assert discount["verdict"] == "normal" and discount["history_days"] == 0
-        assert {key: value for key, value in offer.items() if key not in {"discount", "group_key", "family_key"}} == {
+        assert {key: value for key, value in offer.items()
+                if key not in {"discount", "group_key", "family_key", "card_version", "package_version"}} == {
             "chain": "metro", "store_id": METRO, "product_key": watch["product_key"],
             "title": catalog.product["title"], "price": 123.45, "price_scope": "store",
             "size_value": best["size_value"], "size_unit": best["size_unit"],
@@ -81,6 +82,7 @@ async def test_products_read_only_coverage_and_partial_scan(open_client, postgre
             "store_name": next(store["name"] for store in data["stores"] if store["chain"] == "metro"),
             "stock": "running_out", "sale_kind": "packaged", "seen_at": best["last_seen"],
             "valid_until": (datetime.fromisoformat(best["last_seen"]) + timedelta(days=1)).isoformat(),
+            "promo_from": None, "promo_until": None,
             "category": catalog.product.get("category"),
             "brand": catalog.product.get("brand"),
             "family_title": "Metro Chef Buckwheat · 1000 г",
@@ -165,7 +167,13 @@ async def test_products_exclude_real_account_fallback(prices, clock, tmp_path):
         prices.mcp.items = [prices.mcp.matching(basePrice=58.90, available=True)]
         await prices.scan()
         assert await prices.history() == [58.90]
-        assert (await products(panel))["offers"] == []  # Навіть та сама ціна не підтверджує новий час.
+        # Та сама ціна з акаунта не подовжує строк раніше підтвердженої публічної пропозиції.
+        retained, = (await products(panel))["offers"]
+        assert (retained["price"], retained["seen_at"], retained["valid_until"]) == (
+            offer["price"], offer["seen_at"], offer["valid_until"],
+        )
+        clock.advance(datetime.fromisoformat(offer["valid_until"]) - clock.now())
+        assert (await products(panel))["offers"] == []
 
 
 async def test_products_chain_price_does_not_transfer_stock(open_client, postgres_dsn, clock, tmp_path):

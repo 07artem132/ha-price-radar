@@ -156,6 +156,12 @@ class Scheduler:
             try:
                 await self._discovery.prune()
                 await self._renders.prune_cards()
+                if self._db.schema_version >= 37:
+                    while not self.running:
+                        deleted = await self._db.prune_history_batch(now)
+                        if max(deleted) < 256:
+                            break
+                        await asyncio.sleep(0)
             except DatabaseUnavailable:
                 continue
             midnight = next_run(now, (time.min,))

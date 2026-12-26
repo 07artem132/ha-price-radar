@@ -4,6 +4,7 @@ from urllib.parse import quote
 
 from price_radar.app.clock import KYIV
 from price_radar.app.http import HttpResponse
+from price_radar.app.server import DATABASE
 from test_price_collection import Catalogue, METRO, read_png, request, scan, wait_for_scan
 from test_storage import expect_database
 from test_store_discovery import drive
@@ -41,10 +42,13 @@ async def test_history_reduction_waits_for_next_scan_and_deletes_points(open_cli
             "points"
         ]
 
-    old, = await history()
+    first, = await history()
     longer = {"history_retention_days": 400}
     await patch(client, longer, confirmation=longer)
     last = await scan(client, clock, last)
+    old, = await history()
+    assert old["day"] == first["day"] and old["price"] == first["price"]
+    assert old["seen_at"] > first["seen_at"]
     clock.advance(timedelta(days=190))
     last = await wait_for_scan(client, last, clock=clock)
     assert old in await history()
@@ -98,6 +102,7 @@ async def test_history_reduction_waits_for_next_scan_and_deletes_points(open_cli
     assert activated["global"]["history_retention_days"] == {"value": 180, "source": "ha_global"}
     remaining = await history(365)
     assert remaining and old not in remaining
+    await client.app[DATABASE].prune_history_batch(clock.now())
     reset = (await patch(client, {"history_retention_days": None}))["policy"]
     assert reset["global"]["history_retention_days"] == {"value": "unlimited", "source": "default"}
     assert await history() == remaining  # Збільшення не повертає фізично видалений рядок.
