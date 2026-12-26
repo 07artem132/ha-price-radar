@@ -15,7 +15,7 @@ from ..clock import Clock
 from ..geo import distance_km
 from ..http import HostBlocked, HostPaused, HttpClient
 from ..normalize import normalize
-from .atb_catalog import CatalogNavigation, CategoryCursor
+from .atb_catalog import PROVEN_ROOTS, CatalogNavigation, CategoryCursor
 from .base import Coordinates, Offer, ProviderError, Stock, Store
 from .catalog import CatalogPage, CatalogSkip
 
@@ -260,18 +260,19 @@ class AtbProvider:
         return page
 
     async def catalog_page(self, store: Store, cursor: str | None, limit: int, *,
-                           excluded_roots: frozenset[str] = frozenset()) -> CatalogPage:
-        """Одна сторінка списку. Ширину задає АТБ; обрізати відповідь до limit не можна."""
+                           selected_roots: frozenset[str] = frozenset()) -> CatalogPage:
+        """Сторінка явно дозволеної гілки. Сирі категорії та лічильники лишаються для D13."""
         if (store.chain != "atb" or store.pickup_mode != "shelf" or not store.store_id.isascii()
-                or not store.store_id.isdecimal() or limit < 1):
+                or not store.store_id.isdecimal() or limit < 1
+                or not selected_roots or not selected_roots <= PROVEN_ROOTS):
             raise ProviderError("format_changed")
-        state = CategoryCursor.decode(cursor, store.store_id, excluded_roots) if cursor is not None else None
+        state = CategoryCursor.decode(cursor, store.store_id, selected_roots) if cursor is not None else None
         async with self._catalog_lock:
             jar = await self._session(store)
             if state is None:
                 menu = CatalogNavigation()
                 await self._pickup_page(store, jar, "", menu)
-                state = menu.first(excluded_roots)
+                state = menu.first(selected_roots)
             nav = CatalogNavigation()
             page = await self._pickup_page(store, jar, state.path, nav)
             shops = {card.product.get("data-shopid") or "" for card in page.cards}
@@ -282,7 +283,7 @@ class AtbProvider:
 
         if len(page.cards) > limit:
             raise ProviderError("format_changed")
-        total, following = nav.advance(state, store.store_id, shop, len(page.cards), excluded_roots)
+        total, following = nav.advance(state, store.store_id, shop, len(page.cards), selected_roots)
         offers, skipped, seen = [], [], set()
         now = self._clock.now()
         for card in page.cards:
@@ -296,7 +297,7 @@ class AtbProvider:
                 reason = "no_price" if not card.price else "invalid_price" if _money(card.price) is None else "invalid_row"
                 skipped.append(CatalogSkip(code, card.product.get("data-category") or None, reason))
         return CatalogPage("atb", store.store_id, tuple(offers), tuple(skipped), None,
-                           following.encode(store.store_id, excluded_roots) if following else None,
+                           following.encode(store.store_id, selected_roots) if following else None,
                            state.root, total, following is None or following.root != state.root)
 
     async def search(self, store: Store, query: str, limit: int) -> list[Offer]:

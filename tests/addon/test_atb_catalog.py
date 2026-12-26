@@ -58,14 +58,14 @@ def middle(first, number):
     ) + result[end:]
 
 
-async def test_atb_pickup_roots_full_counts_restart_and_disabled_next(clock):
+async def test_atb_selected_roots_counts_restart_and_disabled_next(clock):
     first = fixture('first')
     roots = [SUSHI, PETS, MILK]
     provider, transport = replay(clock, roots, {route(SUSHI): fixture('single'), route(MILK): first,
         **{route(MILK, n): middle(first, n) for n in range(2, 9)}})
 
     async def fetch(cursor, source=provider):
-        return await run_with_clock(source.catalog_page(STORE, cursor, 100, excluded_roots=frozenset({PETS})), clock)
+        return await run_with_clock(source.catalog_page(STORE, cursor, 36, selected_roots=frozenset({MILK, SUSHI})), clock)
 
     single = await fetch(None)
     assert (single.chain, single.store_id, single.root, single.root_total, single.root_done) == (
@@ -87,16 +87,16 @@ async def test_atb_pickup_roots_full_counts_restart_and_disabled_next(clock):
     assert last.next_cursor is None and last.root_done and count + last.row_count == last.root_total == 291
     assert last.offers[-1].product_key == 'atb:174425'
     assert last.offers[-1].price == Decimal('47.40')
-    assert [request for request in transport.requests + after.requests if '/catalog/' in request[1]] == [
-        route(SUSHI), *(route(MILK, n) for n in range(1, 10))]
-    assert not any('/product/' in url or '/list-by-city' in url for _, url in transport.requests + after.requests)
+    session = [('GET', ROOT + '/'), ('POST', ROOT + '/site/setdelivery')]
+    assert transport.requests == [*session, ('GET', ROOT + '/'), route(SUSHI), *(route(MILK, n) for n in range(1, 9))]
+    assert after.requests == [*session, route(MILK, 9)]
 
 
 async def test_atb_unpriced_and_invalid_rows_still_count(clock):
     html = (fixture('single').replace('value="70.90"', 'value=""').replace('value="52.50"', 'value="0"')
             .replace('/product/imbir-', '/other/imbir-'))
     provider, _ = replay(clock, [SUSHI], {route(SUSHI): html})
-    page = await run_with_clock(provider.catalog_page(STORE, None, 36), clock)
+    page = await run_with_clock(provider.catalog_page(STORE, None, 36, selected_roots=frozenset({SUSHI})), clock)
     assert not page.offers and page.row_count == page.root_total == 3 and page.root_done
     assert [(s.product_id, s.reason) for s in page.skipped] == [
         ('128128', 'no_price'), ('197026', 'invalid_price'), ('74181', 'invalid_row')]
@@ -111,19 +111,20 @@ async def test_atb_unpriced_and_invalid_rows_still_count(clock):
     ('slider-arrow next"', 'slider-arrow next disabled"'), ('?page=2"', '?page=1"'),
     ('product-pagination__item active', 'product-pagination__item'),
     ('action="/catalog/molocni-produkti-ta-ajca"', 'action="/catalog/maso"'),
+    ('data-cat="585"', 'data-cat="415"'),
     ('</nav>', ''),
 ])
 async def test_atb_stops_on_unproven_scope_count_or_route(clock, before, after):
     provider, _ = replay(clock, [MILK], {route(MILK): fixture('first').replace(before, after)})
     with pytest.raises(ProviderError, match='format_changed'):
-        await run_with_clock(provider.catalog_page(STORE, None, 100), clock)
+        await run_with_clock(provider.catalog_page(STORE, None, 36, selected_roots=frozenset({MILK})), clock)
 
 
-@pytest.mark.parametrize('change', ['scope', 'menu', 'shop', 'number', 'total', 'cursor', 'exclusion'])
+@pytest.mark.parametrize('change', ['scope', 'menu', 'shop', 'number', 'total', 'cursor', 'allowlist'])
 async def test_atb_continuation_is_bound_to_the_previous_snapshot(clock, change):
     first = fixture('first')
     source, _ = replay(clock, [MILK], {route(MILK): first})
-    page = await run_with_clock(source.catalog_page(STORE, None, 100), clock)
+    page = await run_with_clock(source.catalog_page(STORE, None, 36, selected_roots=frozenset({MILK})), clock)
     second = middle(first, 2)
     if change == 'shop':
         second = second.replace('200381', '200382')
@@ -134,17 +135,32 @@ async def test_atb_continuation_is_bound_to_the_previous_snapshot(clock, change)
     source, transport = replay(clock, [MILK, SUSHI] if change == 'menu' else [MILK], {route(MILK, 2): second})
     store = replace(STORE, store_id='1292') if change == 'scope' else STORE
     cursor = '../product/1' if change == 'cursor' else page.next_cursor
-    excluded = frozenset({MILK}) if change == 'exclusion' else frozenset()
+    selected = frozenset({MILK, SUSHI}) if change == 'allowlist' else frozenset({MILK})
     with pytest.raises(ProviderError, match='format_changed'):
-        await run_with_clock(source.catalog_page(store, cursor, 100, excluded_roots=excluded), clock)
-    if change in ('scope', 'cursor', 'exclusion'):
+        await run_with_clock(source.catalog_page(store, cursor, 36, selected_roots=selected), clock)
+    if change in ('scope', 'cursor', 'allowlist'):
         assert not transport.requests
 
 
 async def test_atb_host_pause_stops_catalog_and_search(clock):
     provider, transport = replay(clock, [MILK], {route(MILK): HttpResponse(429, b'', {})})
     with pytest.raises(ProviderError, match='paused'):
-        await run_with_clock(provider.catalog_page(STORE, None, 100), clock)
+        await run_with_clock(provider.catalog_page(STORE, None, 36, selected_roots=frozenset({MILK})), clock)
     with pytest.raises(ProviderError, match='paused'):
         await run_with_clock(provider.search(STORE, 'молоко', 10), clock)
     assert transport.requests[-1] == route(MILK)
+
+
+@pytest.mark.parametrize('roots', [frozenset(), frozenset({PETS}), frozenset({MILK, 'economy'})])
+async def test_atb_rejects_empty_or_unproven_allowlist_without_requests(clock, roots):
+    provider, transport = replay(clock, [PETS, MILK, SUSHI], {})
+    with pytest.raises(ProviderError, match='format_changed'):
+        await run_with_clock(provider.catalog_page(STORE, None, 36, selected_roots=roots), clock)
+    assert not transport.requests
+
+
+async def test_atb_missing_selected_menu_entry_never_falls_back_to_other_root(clock):
+    provider, transport = replay(clock, [PETS, SUSHI], {route(SUSHI): fixture('single')})
+    with pytest.raises(ProviderError, match='format_changed'):
+        await run_with_clock(provider.catalog_page(STORE, None, 36, selected_roots=frozenset({SUSHI, MILK})), clock)
+    assert not any('/catalog/' in url for _, url in transport.requests)

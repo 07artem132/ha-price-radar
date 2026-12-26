@@ -3,7 +3,10 @@
 const catalogAdmin = document.getElementById("catalog-admin");
 if (!document.body.classList.contains("public-catalog")) {
   const forms = Array.from(catalogAdmin.querySelectorAll("form"));
-  const [settingsForm, registryForm, resetForm] = forms;
+  const [settingsForm, registryForm, resetForm, storageForm] = forms;
+  const storageNote = document.getElementById("catalog-storage-note");
+  const mib = 1024 * 1024;
+  let storage;
   const status = document.getElementById("catalog-admin-status");
   const resetSummary = document.getElementById("catalog-reset-summary");
   const search = document.getElementById("scope-search");
@@ -17,6 +20,7 @@ if (!document.body.classList.contains("public-catalog")) {
   const open = new Set();
   let busy = false;
   let settings, registry, reset, included, excluded, previewRequest;
+  catalogAdmin.hidden = false;
 
   async function request(name, data, signal) {
     const response = await fetch(new URL(`products/catalog/${name}`, document.baseURI), {
@@ -61,6 +65,7 @@ if (!document.body.classList.contains("public-catalog")) {
       settingsForm.querySelector("fieldset").disabled = !settings;
       registryForm.querySelector("fieldset").disabled = !registry;
       resetForm.querySelector("fieldset").disabled = !reset?.changed;
+      storageForm.querySelector("fieldset").disabled = !storage;
       busy = false;
     }
   }
@@ -228,13 +233,37 @@ if (!document.body.classList.contains("public-catalog")) {
     return preview({ initial });
   }
 
+  function showStorage() {
+    storageForm.elements.quota.value = storage.quota_bytes === null ? "" : storage.quota_bytes / mib;
+    storageForm.elements.reserve.value = storage.reserve_bytes === null ? "" : storage.reserve_bytes / mib;
+    const size = storage.database_bytes === null ? "Розмір невідомий." : `База займає ${Math.ceil(storage.database_bytes / mib)} МіБ.`;
+    const blocked = storage.reason === "storage_insufficient" ? "Збір призупинено: замало вільного місця."
+      : storage.reason ? "Збір призупинено до підтвердження доступного місця." : "Запас підтверджено.";
+    storageNote.textContent = `${size} ${blocked}`;
+  }
+
+  storageForm.addEventListener("submit", event => {
+    event.preventDefault();
+    void perform(async () => {
+      const { quota, reserve } = storageForm.elements;
+      storage = await request("storage", {
+        revision: storage.revision, quota_bytes: quota.valueAsNumber * mib, reserve_bytes: reserve.valueAsNumber * mib,
+      });
+      showStorage();
+      status.textContent = "Квоту та резерв збережено.";
+    });
+  });
+
   async function load() {
     previewRequest?.abort();
-    settings = registry = reset = undefined;
+    settings = registry = reset = storage = undefined;
     save.disabled = revert.disabled = true;
     document.getElementById("scope-watches").hidden = true;
     document.querySelector("#scope-watches ul").replaceChildren();
-    [settings, registry, reset] = await Promise.all([request("settings"), request("registry"), request("reset")]);
+    [settings, registry, reset, storage] = await Promise.all([
+      request("settings"), request("registry"), request("reset"), request("storage"),
+    ]);
+    showStorage();
     registryForm.elements.categories.value = JSON.stringify(registry.categories, null, 2);
     showReset();
     await restore(true);

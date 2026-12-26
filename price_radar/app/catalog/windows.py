@@ -191,6 +191,11 @@ class CatalogWindows:
         async with self._pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             return await self._evaluate(conn, chain, host)
 
+    async def permits_commit(self, conn: asyncpg.Connection, chain: str, day: date) -> bool:
+        """Нуль залишку після оплати сторінки не скасовує її запису."""
+        state = await self._evaluate(conn, chain, None)
+        return state.window_day == day and state.reason in (None, "chain_budget_exhausted")
+
     def charge_for(self, chain: str, window_day: date) -> Callable[[str], Awaitable[None]]:
         """Callback `catalog_attempt_budget`; один успішний виклик дозволяє одну відправку."""
         if window_day is None:
