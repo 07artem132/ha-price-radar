@@ -2,6 +2,7 @@ from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 
+import asyncpg
 import pytest
 
 from price_radar.app.http import ReplayTransport
@@ -18,6 +19,41 @@ from test_store_discovery import CENTER, drive
 
 PATH = "/products/history"
 METRO_NAME = "METRO Kyiv Troieschyna DRIVE"
+
+
+async def test_page_rollback_and_replay_preserve_daily_store_histories(open_client, postgres_dsn, clock, tmp_path):
+    api = await open_client(postgres_dsn, transport=Catalogue().transport, scan_times=("01:00",), data_dir=tmp_path)
+    await ready(api)
+    db = api.app[DATABASE]
+    original = offer_at(clock)
+    now = clock.now()
+    changed = replace(original, title="Нова назва крупи", price=Decimal("38.50"), old_price=Decimal("48.50"))
+    other = replace(changed, store_id=OTHER, price=Decimal("51"), old_price=None)
+    new = replace(original, product_id="next-sku", price=Decimal("60"))
+    invalid = replace(new, product_id="zz-invalid", unit_price_unit="invalid")
+
+    async def read_history(offer):
+        return await request(api, "GET", "/api/history", params={
+            "product_key": offer.product_key, "store_id": offer.store_id,
+        })
+
+    await db.record_observation(original, now)
+    before = await read_history(original)
+    with pytest.raises(asyncpg.CheckViolationError):
+        await db.record_observation_page((changed, other, new, invalid), now)
+    assert await read_history(original) == before
+    assert not (await read_history(other))["points"]
+    assert "title" not in await read_history(new)
+
+    page = original, changed, other, new
+    await db.record_observation_page(page, now)
+    await db.record_observation_page(page, now)
+    day = clock.today().isoformat()
+    history = await read_history(original)
+    assert history["title"] == changed.title
+    assert history["points"] == [{"day": day, "price": 38.5, "old_price": 48.5}]
+    assert (await read_history(other))["points"] == [{"day": day, "price": 51.0, "old_price": None}]
+    assert (await read_history(new))["points"] == [{"day": day, "price": 60.0, "old_price": None}]
 
 
 def offer_at(clock, chain="metro", store=METRO, scope="store"):

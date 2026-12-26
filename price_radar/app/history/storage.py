@@ -27,7 +27,6 @@ _DAILY_FIELDS = ("price", "old_price", "seen_at", "from_mcp", "winner_source", "
 _DAILY_COLUMNS = ", ".join(_DAILY_FIELDS)
 _KEY_ROWS = "unnest($1::text[], $2::text[], $3::date[]) AS keys(product_key, scope_id, day)"
 
-
 def history_start_sql(day: str) -> str:
     # За відсутності строку (NULL) LEAST обирає найранішу дату Python.
     return f"{day}::date - LEAST({HISTORY_DAYS_SQL} - 1, {day}::date - DATE '0001-01-01')"

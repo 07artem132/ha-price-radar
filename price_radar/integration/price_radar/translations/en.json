@@ -421,6 +421,8 @@
       "reset_local_stale": "The add-on confirmed the reset, but Home Assistant settings changed. Review them again.",
       "reset_addon_done": "Reset confirmed",
       "reset_addon_ready": "Current preview",
+      "reset_requires_ingress": "Reset includes protected catalog settings and requires administrator confirmation via ingress.",
+      "reset_open_panel": "[Open the Price Radar panel]({panel_url}) to confirm the add-on reset. Then open this form again to reset any remaining Home Assistant settings.",
       "reset_addon_unknown": "Reset not confirmed; Home Assistant settings are unchanged",
       "reset_hidden": "- Other policy settings (values not shown)"
     },

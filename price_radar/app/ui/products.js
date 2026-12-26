@@ -1,6 +1,7 @@
 "use strict";
 
 function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
+  const publicOnly = document.body.classList.contains("public-catalog");
   const byId = (id) => document.getElementById(id);
   const heading = byId("product-heading");
   const list = byId("product-list");
@@ -1184,9 +1185,9 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       } else button.addEventListener("click", () => { if (!pending) read(); });
       return cancel;
     }
-    const cancelCompare = action("compare", "Порівняти в магазинах", data => [comparisonRows(data.rows)]);
+    const cancelCompare = publicOnly ? null : action("compare", "Порівняти в магазинах", data => [comparisonRows(data.rows)]);
     const cancelHistory = action("history", "Історія ціни", historyRows);
-    releaseDetails = () => { cancelCompare(); cancelHistory(); };
+    releaseDetails = () => { cancelCompare?.(); cancelHistory(); };
     return container;
   }
 
@@ -1451,17 +1452,19 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     detailHeading.textContent = row?.offer.title ?? "Пропозиція більше не актуальна";
     detailContent.replaceChildren(...(row ? summary(row.offer) : [paragraph("Поверніться до списку, щоб переглянути актуальні пропозиції.")]));
     if (row) {
-      if (row.offer.photo_token) detailContent.prepend(photoControl(row.offer, row));
       if (row.offer.review) detailContent.append(reviewLine(row.offer.review));
-      if (row.offer.group_key.startsWith("gtin:")) detailContent.append(externalRating(row.offer));
-      detailContent.append(personalControl(row.offer));
-      const bookmark = bookmarkControl(row.offer.product_key);
-      detailContent.append(bookmark.group);
-      releaseBookmark = bookmark.release;
-      const watch = watchProductControl(row.offer.product_key);
-      detailContent.append(watch.group);
-      releaseWatch = watch.release;
-      detailContent.append(cart.productControl(row.offer, searched?.refreshToken, cartDraft));
+      if (priorities) detailContent.append(personalControl(row.offer));
+      if (!publicOnly) {
+        if (row.offer.photo_token) detailContent.prepend(photoControl(row.offer, row));
+        if (row.offer.group_key.startsWith("gtin:")) detailContent.append(externalRating(row.offer));
+        const bookmark = bookmarkControl(row.offer.product_key);
+        detailContent.append(bookmark.group);
+        releaseBookmark = bookmark.release;
+        const watch = watchProductControl(row.offer.product_key);
+        detailContent.append(watch.group);
+        releaseWatch = watch.release;
+        detailContent.append(cart.productControl(row.offer, searched?.refreshToken, cartDraft));
+      }
       const evidence = proof(row.offer);
       if (evidence) detailContent.append(evidence);
       detailContent.append(detailActions(row.offer));
