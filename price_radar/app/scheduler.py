@@ -18,6 +18,7 @@ from .analysis import Evaluation, best_offer
 from .catalog.capacity import measure_storage
 from .catalog.publication import prune_snapshots
 from .catalog.worker import CatalogWorker
+from .online.service import OnlineService
 from .clock import KYIV, Clock
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
@@ -55,7 +56,8 @@ def next_runs(now: datetime, schedules: Mapping[str, Sequence[time]]) -> dict[st
 
 class Scheduler:
     def __init__(self, database: Database, discovery: Discovery, matching: Matching, clock: Clock,
-                 accounts: AccountStore, sync: AccountSync, silpo_prices: SilpoMcp, renders: RenderCache) -> None:
+                 accounts: AccountStore, sync: AccountSync, silpo_prices: SilpoMcp, renders: RenderCache, *,
+                 online: OnlineService | None = None) -> None:
         self._db = database
         self._discovery = discovery
         self._matching = matching
@@ -71,15 +73,16 @@ class Scheduler:
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._follow_up = False
-        self.catalog = CatalogWorker(database, discovery, clock, scanning=lambda: self.running,
+        self.catalog = CatalogWorker(database, discovery, clock, scanning=lambda: self.running, online=online,
                                      scheduled=lambda: min(next_runs(clock.now(), self._times).values(), default=None))
 
     def apply_settings(self, discovery: dict, policy: dict, *, initial: bool = False) -> None:
         registry = self._discovery.policy
         enabled = (discovery["chains"] or registry.chains) if discovery else ()
         values = policy.get("values", {})
-        self.catalog.configure(any(registry.resolve("catalog_enabled", values, discovery, chain)["value"]
-                                   for chain in enabled))
+        self.catalog.configure(registry.resolve("catalog_enabled", values, discovery)["value"] or any(
+            registry.resolve("catalog_enabled", values, discovery, chain)["value"] for chain in enabled
+        ))
         schedules = {chain: tuple(map(time.fromisoformat,
                                       registry.resolve("scan_times", values, discovery, chain)["value"]))
                      for chain in enabled}
@@ -172,7 +175,7 @@ class Scheduler:
                         if max(deleted) < 256:
                             break
                         await asyncio.sleep(0)
-                if self._db.schema_version >= 42:
+                if self._db.schema_version >= 43:
                     async with self._db.acquire() as conn:
                         await measure_storage(conn, now=now)
                     while not self.running:

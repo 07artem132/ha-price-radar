@@ -12,6 +12,7 @@ from ..clock import Clock
 from ..db import Database, DatabaseUnavailable
 from ..discovery import Discovery
 from ..http import catalog_attempt_budget
+from ..online.service import OnlineBudgetDenied, OnlineService
 from ..providers.atb_selection import select_atb_catalog
 from ..providers.base import ProviderError, Store
 from .capacity import HostLimit, Root, Target, plan_window, record_target, storage_gate
@@ -43,8 +44,11 @@ class _Candidate:
 
 class CatalogWorker:
     def __init__(self, db: Database, discovery: Discovery, clock: Clock, *,
-                 scanning: Callable[[], bool], scheduled: Callable[[], datetime | None]):
+                 scanning: Callable[[], bool], scheduled: Callable[[], datetime | None],
+                 online: OnlineService | None = None):
         self.db, self.discovery, self.clock = db, discovery, clock
+        self.online = online
+        self._check_online_at = None
         self.scanning, self.scheduled = scanning, scheduled
         self.runs = Runs(db, discovery.policy, clock)
         self._changed = asyncio.Event()
@@ -57,6 +61,7 @@ class CatalogWorker:
         self.wake()
 
     def wake(self):
+        self._check_online_at = None
         self._changed.set()
         if self._request is not None:
             self._request.cancel()
@@ -81,7 +86,7 @@ class CatalogWorker:
             await self.db.wait_ready()
             self._changed.clear()
             try:
-                if self.db.schema_version < 42 or not self._enabled or self.scanning():
+                if self.db.schema_version < 43 or not self._enabled or self.scanning():
                     await self._changed.wait()
                     continue
                 delay = await self._dispatch()
@@ -124,7 +129,9 @@ class CatalogWorker:
         deadline = now + _RECHECK
         async with self.db.acquire() as conn, conn.transaction(isolation='repeatable_read', readonly=True):
             selection = await self.runs.selection(conn)
-            if selection.scope.empty or not any(v['catalog_enabled']['value'] for v in selection.policy['chains'].values()):
+            if selection.scope.empty or not (selection.value('catalog_enabled') or any(
+                v['catalog_enabled']['value'] for v in selection.policy['chains'].values()
+            )):
                 return deadline
         if self._yields(selection):
             return min(deadline, self.scheduled() or deadline)
@@ -144,6 +151,15 @@ class CatalogWorker:
                 deadline = min(deadline, row['retry_at'])
                 continue
             active.append(candidate)
+        if self.online and selection.value('catalog_enabled') and (
+            self._check_online_at is None or self._check_online_at <= now
+        ):
+            # Не чекати кінця великого каталогу, але й не затримувати наступну
+            # сторінку заради всієї черги вибіркових оголошень.
+            if await self._online(selection):
+                self._check_online_at = now + _RECHECK if active else None
+                return None
+            self._check_online_at = now + _RECHECK
         if not active:
             return deadline
         async with self.db.acquire() as conn:
@@ -158,6 +174,43 @@ class CatalogWorker:
         if candidate is None:
             return min(deadline, retry) if retry and retry > now else deadline
         return await self._work(candidate, selection)
+
+    async def _online(self, selection: Selection) -> bool:
+        windows = self.runs.windows
+        night = await windows.state('online')
+        if night.reason or not (jobs := await self.online.jobs(night.window_day)):
+            return False
+        state = await windows.acquire('online')
+        if state.reason or state.window_day != night.window_day or self._yields(selection):
+            return False
+        charge = windows.charge_for('online', night.window_day)
+
+        async def budget(host):
+            if self._yields(selection):
+                raise StaleWork
+            try:
+                await charge(host)
+            except CatalogAttemptDenied as exc:
+                raise OnlineBudgetDenied(exc.state.reason) from exc
+            if self._yields(selection):
+                raise StaleWork
+
+        async def permits_commit(conn):
+            return not self._yields(selection) and await windows.permits_commit(conn, 'online', night.window_day)
+
+        result = await self._request_page(self.online.run(jobs[0], budget=budget, permits_commit=permits_commit))
+        return result is not None and 'requests' in result
+
+    async def _request_page(self, operation):
+        self._request = asyncio.create_task(operation)
+        try:
+            return await self._request
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            return None
+        finally:
+            self._request = None
 
     async def _plan(self, active, selection, now):
         day = active[0].budget.window_day
@@ -227,16 +280,8 @@ class CatalogWorker:
             if work.row['collected']:
                 await self.runs.finish(store, work)
             elif not self._yields(selection):
-                self._request = asyncio.create_task(self._fetch(store, work, candidate.limit))
-                try:
-                    page = await self._request
-                except asyncio.CancelledError:
-                    if asyncio.current_task().cancelling():
-                        raise
-                    return
-                finally:
-                    self._request = None
-                if not self._yields(selection):
+                page = await self._request_page(self._fetch(store, work, candidate.limit))
+                if page is not None and not self._yields(selection):
                     await self.runs.write(store, work, page)
         except CatalogAttemptDenied as denied:
             await self.runs.failed(work, denied.state.reason, retry_at=denied.state.next_at)
@@ -286,7 +331,7 @@ class CatalogWorker:
             return await chain.provider.catalog_page(store, work.row['cursor'], limit, **params)
 
     async def health(self):
-        if self.db.schema_version < 42:
+        if self.db.schema_version < 43:
             return {'chains': {}}
         # health не чекає discovery._lock, поки мережа відповідає на зміну магазину.
         settings = await self.db.discovery_settings()

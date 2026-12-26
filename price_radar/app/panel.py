@@ -24,6 +24,8 @@ from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_sc
 from .catalog.food_panel import food_routes, is_food_path
 from .catalog.storage_admin import storage_settings
 from .catalog_access import CatalogAccess
+from .online.panel import PUBLIC_ONLINE_PATH, SELECTION_PATH, add_online_routes
+from .online.service import OnlineService
 from .catalog_registry import (
     activate_registry, check_registry_draft, registry_active, registry_draft, registry_history, registry_version,
     rollback_registry, save_registry_draft,
@@ -80,11 +82,13 @@ _REGISTRY_WRITES = {"check": check_registry_draft, "activate": activate_registry
 _CATALOG_PATHS = frozenset({
     f"{_CATALOG_PATH}/settings", f"{_CATALOG_PATH}/reset", f"{_CATALOG_PATH}/scope", _REGISTRY_PATH, f"{_REGISTRY_PATH}/version",
     f"{_CATALOG_PATH}/storage",
+    SELECTION_PATH,
     *(_REGISTRY_PATH + "/" + name for name in (*_REGISTRY_READS, *_REGISTRY_WRITES)),
 })
 _PUBLIC_PANEL_GET = frozenset({
     "/", "/panel.js", "/packages.js", "/products.js", "/product-priorities.js", "/cart.js", "/targets.js",
     "/plans.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
+    PUBLIC_ONLINE_PATH,
 })
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
 RECIPE_CALCULATOR = web.AppKey("recipe_calculator", RecipeCalculator)
@@ -125,6 +129,7 @@ def create_panel(
     cart_api: CartApi | None = None, recipe_plans: RecipePlans | None = None,
     recipe_commands: RecipeCommands | None = None, recipe_suggestions: RecipeSuggestions | None = None,
     catalog_access: CatalogAccess | None = None,
+    online_service: OnlineService | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
@@ -1110,6 +1115,8 @@ def create_panel(
         web.get("/api/accounts/{chain}/login", login, allow_head=False),
     ])
     add_package_routes(app, database)
+    if online_service is not None:
+        add_online_routes(app, online_service, catalog_access)
     if discovery is not None and clock is not None:
         add_target_routes(app, database, discovery, clock)
     return app
