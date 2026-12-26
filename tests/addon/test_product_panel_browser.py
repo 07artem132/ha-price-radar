@@ -1564,8 +1564,8 @@ async def cart_row(page, title, quantity, unit_pattern):
 
 
 async def cart_http(client, ingress, method, **kwargs):
-    async with client.request(method, ingress.upstream.make_url(CART),
-                              headers={"X-Ingress-Path": PREFIX}, **kwargs) as response:
+    headers = {"X-Ingress-Path": PREFIX, "X-Remote-User-Id": ingress.user_id}
+    async with client.request(method, ingress.upstream.make_url(CART), headers=headers, **kwargs) as response:
         assert response.status == 200, await response.text()
         return await response.json()
 
