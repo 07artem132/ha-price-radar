@@ -1,0 +1,17 @@
+[
+  {"location_osm_address_country_code":"UA","location_type":"OSM","location_osm_type":"NODE","location_osm_id":101,"location_osm_brand":"  Сільпо  ","currency":"UAH","date":"2025-01-01","type":"PRODUCT","product_code":"012345678905","category_tag":null,"price_per":null},
+  {"location_osm_address_country_code":"UA","location_type":"OSM","location_osm_type":"NODE","location_osm_id":101,"location_osm_brand":"Silpo","currency":"UAH","date":"2025-01-01","type":"PRODUCT","product_code":"00012345678905"},
+  {"location_osm_address_country_code":"ua","location_type":"OSM","location_osm_type":"WAY","location_osm_id":101,"location_osm_brand":"АТБ-Маркет","currency":"EUR","date":"2025-01-03","type":"PRODUCT","product_code":"4006381333931","price_per":"UNIT"},
+  {"location_osm_address_country_code":"UA","location_type":"OSM","location_osm_type":"NODE","location_osm_id":66,"currency":"UAH","date":"2025-01-03","type":"CATEGORY","category_tag":"en:apples","price_per":"KILOGRAM"},
+  {"location_osm_address_country_code":"UA","location_type":"OSM","location_osm_type":"NODE","location_osm_id":67,"location_osm_brand":"Невідома мережа","currency":"UAH","type":"CATEGORY","category_tag":"en:apples"},
+  {"location_osm_address_country_code":"UA","location_type":"ONLINE","currency":"UAH","date":"2025-01-01","type":"PRODUCT","product_code":"4006381333931"},
+  {"location_osm_address_country_code":"PL","location_type":"OSM","location_osm_type":"NODE","location_osm_id":333,"currency":"UAH","date":"2025-01-02","type":"PRODUCT","product_code":"4823005209379"},
+  {"location_osm_address_country_code":"UA","location_type":"OSM","location_osm_type":"NODE","location_osm_id":101,"location_osm_brand":"Сільпо","date":"2025-01-01","type":"PRODUCT","product_code":"4006381333932"},
+  {"location_osm_address_country_code":null,"currency":"UAH","date":"2025-01-02","type":"PRODUCT","product_code":"4823005209379"},
+  {"location_osm_address_country_code":"FR","currency":"EUR"},
+  {"location_osm_address_country_code":"FR","currency":"EUR"},
+  {"location_osm_address_country_code":"FR","currency":"EUR"},
+  {"location_osm_address_country_code":"","currency":"UAH"},
+  {"location_osm_address_country_code":"UA","location_type":"OSM","location_osm_type":"NODE","location_osm_id":101,"location_osm_brand":"Сільпо","currency":"UAH","date":"2025-01-03","type":"PRODUCT","product_code":"96385074"},
+  {"location_osm_address_country_code":"UA","location_type":"OSM","location_osm_type":"NODE","location_osm_id":101,"location_osm_brand":"Сільпо","currency":"UAH","date":"2025-01-03","type":"CATEGORY","product_code":"4006381333931","category_tag":"en:apples","price_per":"KILOGRAM"}
+]
