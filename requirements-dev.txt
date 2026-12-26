@@ -5,6 +5,7 @@ cryptography
 aiohttp_sse==2.2.0
 anyio==4.14.2
 gazetteer-matcher==1.1.0
+habluetooth==7.1.2
 hassil==3.12.1
 home-assistant-frontend==20260930.5
 home-assistant-intents==2026.10.6
