@@ -27,6 +27,8 @@ from .accounts.vault import Vault
 from .analysis import history_read_days
 from .browser import BrowserEngine, BrowserTransport
 from .catalog_access import CatalogAccess
+from .catalog.capacity import storage_gate
+from .online.service import OnlineService
 from .clock import Clock
 from .db import MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery
@@ -803,8 +805,10 @@ def create_app(
                                                     seasonal=lambda: app.get(RECIPE_SEASONAL))
         matching = app[MATCHING] = Matching(database, discovery, clock)
         app[WATCHLIST] = Watchlist(database, discovery, clock)
-        scheduler = app[SCHEDULER] = Scheduler(database, discovery, matching, clock,
-                                               accounts, sync, SilpoMcp(http, oauth, accounts), app[RENDERS])
+        scheduler = app[SCHEDULER] = Scheduler(
+            database, discovery, matching, clock, accounts, sync, mcp, app[RENDERS],
+            online=OnlineService(database, http, clock, storage_gate=storage_gate),
+        )
 
         async def apply_settings(settings: dict, policy: dict) -> None:
             scheduler.apply_settings(settings, policy)
@@ -870,7 +874,8 @@ def create_app(
                                  recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock,
                                  images=app[IMAGES], listex=Listex(app[HTTP], clock), cart_api=app[CART],
                                  recipe_plans=app[RECIPE_PLANS], recipe_commands=commands,
-                                 recipe_suggestions=app[RECIPE_SUGGESTIONS], catalog_access=app[CATALOG_ACCESS])
+                                 recipe_suggestions=app[RECIPE_SUGGESTIONS], catalog_access=app[CATALOG_ACCESS],
+                                 online_service=app[SCHEDULER].catalog.online)
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:
