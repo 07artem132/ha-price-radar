@@ -3,14 +3,14 @@
 import logging
 import re
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, DecimalException
 from math import isfinite
 from urllib.parse import quote
 
 from aiohttp import ClientError
 
-from ..clock import Clock
+from ..clock import KYIV, Clock
 from ..http import HostBlocked, HostPaused, HttpClient
 from ..normalize import gtin13, normalize
 from ..quantity_offers import PublicQuantityOffer, QuantityTerm
@@ -92,6 +92,35 @@ def _review(row: dict) -> ReviewAggregate | None:
     return None
 
 
+def _promotion_day(value: object) -> date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.astimezone(KYIV).date() if stamp.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _promotion_dates(details: object, price: Decimal) -> tuple[date | None, date | None]:
+    if not isinstance(details, list):
+        return None, None
+    matched = None
+    for campaign in details:
+        if not isinstance(campaign, dict):
+            continue
+        raw_price = campaign.get("price")
+        if type(raw_price) not in (int, float) or Decimal(str(raw_price)) != price:
+            continue
+        start = _promotion_day(campaign.get("startAt"))
+        stop = _promotion_day(campaign.get("stopAt"))
+        bounds = start, stop - timedelta(days=1) if stop and stop != date.min else None
+        if matched is not None and matched != bounds:
+            return None, None
+        matched = bounds
+    return matched if matched is not None else (None, None)
+
+
 def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     if row["branchId"] != store.store_id:
         raise ValueError
@@ -112,6 +141,9 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
     ean = next((code for barcode in row.get("barcodes") or ()
                 if isinstance(barcode, str) and (code := gtin13(barcode)) is not None), None)
     condition = _conditional_offer(row, seen_at, pieces_available=not weighted and bool(stock_qty))
+    promo_from, promo_until = (
+        _promotion_dates(row.get("promotionsDetails"), price) if item.old_price is not None else (None, None)
+    )
     return Offer(
         chain="silpo", store_id=store.store_id, price_scope="store", product_id=str(product_id), title=title,
         price=item.price, old_price=item.old_price, brand=row.get("brandTitle"), ean=ean,
@@ -123,7 +155,7 @@ def _offer(store: Store, row: dict, seen_at: datetime) -> Offer:
         regular_price="oldPrice" in row and row["oldPrice"] is None,
         unit_price_unit=item.unit_price_unit, category=row.get("sectionSlug"),
         conditional_offer=condition.text if condition else None, public_quantity=condition,
-        review=_review(row),
+        review=_review(row), promo_from=promo_from, promo_until=promo_until,
         url=f"https://silpo.ua/product/{slug}",
         image=_image(row),
     )

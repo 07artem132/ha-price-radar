@@ -68,7 +68,7 @@ _OFFER_CARD_JOIN = "catalog_cards card ON (card.product_key, card.content_hash) 
 _PANEL_CATEGORY = "NULLIF(btrim(card.category), '')"
 _PANEL_OFFER_COLUMNS = f"""
     p.chain, o.store_id, p.product_key, p.product_id, card.ean, card.title, card.brand, o.price, o.old_price,
-    card.size_value, card.size_unit, card.image, {_PANEL_CATEGORY} AS category,
+    o.promo_from, o.promo_until, card.size_value, card.size_unit, card.image, {_PANEL_CATEGORY} AS category,
     o.unit_price, o.unit_price_unit, s.price_scope, o.stock, o.seen_at, o.promotion_ends_at, o.sale_kind,
     o.weighted, o.pack_count, card.content_hash AS card_version, card.package_hash AS package_version
 """
@@ -197,10 +197,10 @@ _OFFER_UPSERT = """
         product_key, store_id, price, old_price, unit_price, unit_price_unit,
         stock, stock_qty, conditional_offer, seen_at, weighted, promotion_ends_at, card_price,
         sale_kind, pack_count, public_quantity,
-        price_origin, card_hash
+        price_origin, card_hash, promo_from, promo_until
     ) VALUES (
         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-        $17, remember_catalog_card($1, $18, $19, $20, $21, $22, $23, $24, $25, $14, $15, $11, $26, $27)
+        $17, remember_catalog_card($1, $18, $19, $20, $21, $22, $23, $24, $25, $14, $15, $11, $26, $27), $28, $29
     )
     ON CONFLICT (product_key, store_id) DO UPDATE SET price = EXCLUDED.price,
         old_price = EXCLUDED.old_price, unit_price = EXCLUDED.unit_price,
@@ -209,7 +209,8 @@ _OFFER_UPSERT = """
         seen_at = EXCLUDED.seen_at, weighted = EXCLUDED.weighted,
         promotion_ends_at = EXCLUDED.promotion_ends_at, card_price = EXCLUDED.card_price,
         sale_kind = EXCLUDED.sale_kind, pack_count = EXCLUDED.pack_count,
-        public_quantity = EXCLUDED.public_quantity, not_found_since = NULL,
+        public_quantity = EXCLUDED.public_quantity, promo_from = EXCLUDED.promo_from,
+        promo_until = EXCLUDED.promo_until, not_found_since = NULL,
         price_origin = EXCLUDED.price_origin, card_hash = EXCLUDED.card_hash
     WHERE offers.seen_at <= EXCLUDED.seen_at
       AND (offers.not_found_since IS NULL OR offers.not_found_since <= EXCLUDED.seen_at)
@@ -224,7 +225,7 @@ def _offer_values(offer: Offer, now: datetime, *, origin: str) -> tuple:
             quantity.to_record() if quantity is not None else None,
             origin, offer.title, offer.brand, offer.ean, offer.size_value, offer.size_unit, offer.url,
             offer.image if is_provider_cdn(offer.image) else None, offer.category,
-            offer.explicit_package, offer.explicit_pack_count)
+            offer.explicit_package, offer.explicit_pack_count, offer.promo_from, offer.promo_until)
 
 
 class Database:
@@ -1061,12 +1062,13 @@ class Database:
         async with self._connection() as connection, connection.transaction():
             package = await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
             point = history_storage.watch_observation(offer, now, from_mcp=True, package=package)
-            offer = replace(offer, public_quantity=None, review=None)
+            offer = replace(offer, public_quantity=None, review=None, promo_from=None, promo_until=None)
             # Серіалізуємо резерв із публічною сторінкою, яка спочатку пише products.
             await connection.fetchval("SELECT 1 FROM products WHERE product_key = $1 FOR UPDATE", offer.product_key)
             public = await connection.fetchrow(f"""
                 SELECT o.price, o.old_price, o.unit_price, o.unit_price_unit, o.weighted, o.sale_kind, o.pack_count,
                        o.stock, o.stock_qty, o.conditional_offer, o.promotion_ends_at, o.public_quantity,
+                       o.promo_from, o.promo_until,
                        o.card_price, o.seen_at, card.title, card.brand, card.ean, card.size_value, card.size_unit,
                        card.url, card.image, card.category, card.explicit_package, card.explicit_pack_count
                 FROM offers o JOIN {_OFFER_CARD_JOIN}
@@ -1753,6 +1755,7 @@ class Database:
                     CASE WHEN o.product_key IS NULL THEN p.image ELSE card.image END AS image, card.category,
                     o.store_id, o.price, o.old_price, o.unit_price, o.unit_price_unit, o.stock, o.stock_qty,
                     o.conditional_offer, o.seen_at, o.not_found_since, o.promotion_ends_at, o.card_price,
+                    o.promo_from, o.promo_until,
                     winners.payload AS winners,
                     ARRAY(
                         SELECT jsonb_build_object('product_key', cp.product_key, 'title', cp.title, 'brand', cp.brand,
@@ -1909,7 +1912,7 @@ class Database:
                        CASE WHEN o.store_id = s.store_id THEN o.stock ELSE 'unknown' END AS stock,
                        CASE WHEN o.store_id = s.store_id THEN o.stock_qty END AS stock_qty,
                        o.conditional_offer, o.seen_at, o.weighted, o.promotion_ends_at, o.card_price,
-                       o.sale_kind, o.pack_count,
+                       o.sale_kind, o.pack_count, o.promo_from, o.promo_until,
                        CASE WHEN o.store_id = s.store_id THEN o.public_quantity END AS public_quantity
                 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) s(chain, store_id, price_scope, pickup_mode)
                 JOIN products p ON p.chain = s.chain

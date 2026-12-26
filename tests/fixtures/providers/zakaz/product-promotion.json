@@ -1,0 +1,16 @@
+{
+  "ean": "04823090134532",
+  "title": "Auchan Milk 2.5% 900g",
+  "price": 4690,
+  "discount": {
+    "status": true,
+    "value": 6,
+    "old_price": 4980,
+    "due_date": "2026-12-29",
+    "display_value": true
+  },
+  "web_url": "https://auchan.zakaz.ua/en/products/moloko-ashan-900g-ukrayina--04823090134532/",
+  "in_stock": true,
+  "available_for_cart": true,
+  "weight": 900.0
+}

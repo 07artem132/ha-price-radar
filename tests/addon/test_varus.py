@@ -95,11 +95,13 @@ async def test_varus_search_uses_only_selected_shop_and_preserves_ranking():
     discounted, regular = await run_with_clock(provider.search(STORE, "гречка", 2), clock)
     assert (discounted.product_key, discounted.ean, discounted.scope_id) == ("varus:69607", "4820153600164", "130723")
     assert (discounted.price, discounted.old_price) == (Decimal("46.10"), Decimal("113.00"))
+    assert (discounted.promo_from.isoformat(), discounted.promo_until.isoformat()) == ("2026-02-17", "2026-12-31")
     assert discounted.url == "https://varus.ua/krupa-ekorod-grechka-400g"
     assert discounted.image == "https://varus.ua/img/product/294/294/2519459?t=1660225204"
     assert (discounted.brand, discounted.size_value, discounted.size_unit) == ("Екород", 400, "g")
     assert (discounted.stock, discounted.stock_qty) == ("out_of_stock", 0)
     assert (regular.product_id, regular.price, regular.old_price) == ("27900", Decimal("94.30"), None)
+    assert regular.promo_from is regular.promo_until is None
     assert (regular.stock, regular.stock_qty) == ("running_out", 2)
     assert await provider.availability(STORE, [discounted, regular]) == {
         "varus:69607": "out_of_stock", "varus:27900": "running_out",
@@ -131,6 +133,7 @@ async def test_varus_refresh_offer_obeys_kyiv_dates_and_keeps_conditional_price_
     provider, clock = provider_for(responses)
     offer = await run_with_clock(provider.fetch_offer(STORE, "24779"), clock)
     assert (offer.price, offer.old_price, offer.conditional_offer) == (Decimal("25"), Decimal("30.9"), None)
+    assert offer.promo_from.isoformat() == offer.promo_until.isoformat() == "2026-12-22"
     clock.advance(timedelta(days=1))
     offer = await run_with_clock(provider.fetch_offer(STORE, "24779"), clock)
     assert (offer.price, offer.old_price, offer.conditional_offer) == (Decimal("30.9"), None, None)
@@ -139,6 +142,7 @@ async def test_varus_refresh_offer_obeys_kyiv_dates_and_keeps_conditional_price_
     responses[product_route("24779")] = replay_json(200, products)
     offer = await run_with_clock(provider.fetch_offer(STORE, "24779"), clock)
     assert (offer.price, offer.old_price, offer.conditional_offer) == (Decimal("30.9"), None, "від 5 шт — 0.10 ₴")
+    assert offer.promo_from is offer.promo_until is None
     term, = offer.public_quantity.terms
     assert (term.kind, term.unit, term.threshold, term.until.isoformat()) == (
         "threshold", "piece", 5, "2026-12-24T00:00:00+02:00",
@@ -195,3 +199,4 @@ async def test_api_varus_search_shows_the_selected_shop_price(open_client, postg
     assert (offer["store_id"], offer["product_key"], offer["price"], offer["old_price"]) == (
         "130723", "varus:70349", 48.9, 113,
     )
+    assert (offer["promo_from"], offer["promo_until"]) == ("2026-02-17", "2026-12-31")
