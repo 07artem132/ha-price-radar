@@ -3,6 +3,7 @@
 import json
 import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from hashlib import sha256
 from itertools import islice
@@ -65,6 +66,11 @@ async def saved_products(database: Database, discovery: Discovery, clock: Clock)
             "saved_at": row["saved_at"].isoformat(), "offers": offers,
         })
     return {"observed_at": now.isoformat(), "bookmarks": bookmarks}
+
+
+async def read_catalog(database: Database, discovery: Discovery, clock: Clock, query: Mapping[str, str]) -> dict:
+    return await known_products(database, discovery, clock, query.get("cursor"), chain=query.get("chain"),
+                                category=query.get("category"), deal=query.get("deal", "all"))
 
 
 async def known_products(
