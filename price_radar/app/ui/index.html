@@ -214,7 +214,8 @@
     .bookmark-remove { margin-block-start: .5rem; }
     @media (max-width: 900px) {
       html { scroll-padding-bottom: calc(4.5rem + env(safe-area-inset-bottom)); }
-      #panel-nav button { padding-inline: .12rem; font-size: .875rem; }
+      #panel-nav { display: flex; gap: .125rem; padding-inline: .25rem; }
+      #panel-nav button { flex: 1 1 auto; padding-inline: .125rem; font-size: clamp(.8125rem, 3.8vw, .875rem); }
       .product-layout:has(#product-details:not([hidden])) #product-results { display: none; }
     }
     @media (min-width: 901px) {
@@ -283,14 +284,6 @@
       display: none;
     }
     #catalog-admin { margin-block: .6rem 1rem; border: 1px solid var(--line); border-radius: .9rem; background: var(--surface); }
-    @media (min-width: 60rem) {
-      #product-section:has(> #catalog-admin:not([open])) {
-        display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 1rem;
-      }
-      #product-coverage { grid-column: 1; }
-      #catalog-admin:not([open]) { grid-column: 2; grid-row: 1 / 3; align-self: start; margin: 0; }
-      #product-section > .product-layout { grid-column: 1 / -1; min-width: 0; }
-    }
     #catalog-admin > summary, #catalog-admin details > summary { padding: .8rem 1rem; cursor: pointer; color: var(--green); font-weight: 650; }
     #catalog-admin fieldset { min-inline-size: 0; border: 0; padding: .75rem clamp(.65rem, 2vw, 1rem); margin: 0; }
     #catalog-admin label { display: block; }
@@ -341,15 +334,51 @@
       .scope-actions { display: grid; gap: .45rem; }
       .scope-modes > label { width: 100%; }
     }
+    .online-panel { margin-block: .75rem 1rem; border: 1px solid var(--line); border-radius: .9rem; background: var(--surface); overflow-wrap: anywhere; }
+    .online-panel > summary { cursor: pointer; padding: .8rem 1rem; color: var(--green); font-weight: 650; }
+    .online-panel > div { padding: 0 clamp(.65rem, 2vw, 1rem) .85rem; }
+    .catalog-tools { display: flex; gap: .5rem; margin-block: .6rem 1rem; }
+    .catalog-tools > :is(#catalog-admin, #online-catalog) { margin: 0; flex: 1; min-width: 0; }
+    .catalog-tools:has(> [open]) { flex-direction: column; }
+    @media (max-width: 40rem) {
+      .catalog-tools:not(:has(> [open])) > details > summary { font-size: .88rem; padding: .5rem; min-height: 44px; }
+    }
+    @media (min-width: 60rem) {
+      #product-section:not(:has(.catalog-tools > [open])) {
+        display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 1rem;
+      }
+      #product-coverage { grid-column: 1; }
+      .catalog-tools:not(:has(> [open])) { grid-column: 2; grid-row: 1 / 3; align-self: start; margin: 0; }
+      #product-section > .product-layout { grid-column: 1 / -1; min-width: 0; }
+    }
+    .online-panel fieldset { min-inline-size: 0; margin: .75rem 0; padding: .65rem; border: 1px solid var(--line); border-radius: .65rem; }
+    .online-panel p { margin: .45rem 0; }
+    .online-panel [role="status"]:empty { display: none; }
+    .online-panel .cart-fields label { flex: 1 1 10rem; }
+    .online-panel .cart-fields :is(input:not([type="checkbox"]), select) { width: 100%; max-width: 100%; font: inherit; }
+    .online-panel .cart-fields label:not([hidden]):has(input[type="checkbox"]) { display: flex; align-items: center; }
+    .online-panel .cart-fields [hidden] { display: none; }
+    .online-panel .cart-fields input[type="checkbox"] { min-width: 1.25rem; margin: 0 .2rem; accent-color: var(--green); }
+    .online-panel .cart-fields button { max-width: 100%; white-space: normal; }
+    .online-list { list-style: none; padding: 0; display: grid; gap: .55rem; }
+    .online-list > li, .online-result { min-width: 0; padding: .65rem; border-radius: .65rem; background: var(--paper); }
+    .online-list h3, .online-list h4, .online-result h3 { margin: 0 0 .4rem; font-size: 1rem; }
+    .online-list button { margin-top: .4rem; }
+    .online-results { display: grid; gap: .65rem; }
+    @media (min-width: 60rem) {
+      #cart-online .online-results { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
   </style>
   <script src="packages.js" defer></script>
   <script src="product-priorities.js" defer></script>
+  <script src="online-basket.js" defer></script>
   <script src="products.js" defer></script>
   <script src="cart.js" defer></script>
   <script src="targets.js" defer></script>
   <script src="plans.js" defer></script>
   <script src="panel.js" defer></script>
   <script src="catalog.js" defer></script>
+  <script src="online-catalog.js" defer></script>
 </head>
 <body>
   <a id="skip-panel" href="#panel-main">До вмісту</a>
@@ -379,6 +408,7 @@
     <section id="product-section" aria-labelledby="product-heading">
       <h2 id="product-heading" tabindex="-1">Товари</h2>
       <p class="product-coverage" id="product-coverage">Відомі пропозиції у вибраних магазинах · Не повний каталог</p>
+      <div class="catalog-tools">
       <details id="catalog-admin">
         <summary>Фоновий збір цін</summary>
         <p id="catalog-admin-status" role="status"></p>
@@ -452,6 +482,47 @@
           </form>
         </details>
       </details>
+      <details id="online-catalog" class="online-panel">
+        <summary>Інтернет-магазини</summary>
+        <div>
+          <p class="product-meta">Показано лише опубліковану вибірку, не весь магазин. Архівна ціна не є поточною пропозицією. Доставка не входить у ціни товарів.</p>
+          <label>Джерело <select id="online-source-filter"><option value="">Усі джерела</option></select></label>
+          <button id="online-refresh" type="button">Оновити вибірку</button>
+          <p id="online-list-status" role="status"></p>
+          <ul id="online-sources" class="online-list" role="list" aria-label="Джерела онлайн-цін"></ul>
+          <ul id="online-offers" class="online-list" role="list" aria-label="Онлайн-пропозиції"></ul>
+          <button id="online-next" type="button" hidden>Показати ще</button>
+          <details id="online-selection" class="online-panel" hidden>
+            <summary>Налаштувати вибірковий онлайн-збір</summary>
+            <div>
+              <p>Вибір зберігається в цій інсталяції Home Assistant. «Не збирати» має перевагу; обсяг визначає спільна політика категорій.</p>
+              <p>Зона збору — мітка вибірки, не пункт видачі й не підтвердження доставки. Для загальноукраїнської вибірки залиште «ua».</p>
+              <p id="online-selection-status" role="status"></p>
+              <button id="online-selection-reload" type="button" hidden>Завантажити актуальний вибір</button>
+              <ul id="online-targets" class="online-list" role="list" aria-label="Цілі збору та покриття"></ul>
+              <form id="online-target-form" autocomplete="off">
+                <fieldset id="online-target-fields" disabled>
+                  <legend>Нова ціль збору</legend>
+                  <div class="cart-fields">
+                    <label>Джерело <select name="source" required></select></label>
+                    <label>Зона збору <input name="zone" value="ua" maxlength="64" pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="Наприклад, ua" required></label>
+                    <label>Тип цілі <select name="kind" required></select></label>
+                    <label>Посилання або код <input name="key" maxlength="512" required></label>
+                    <label id="online-target-category" hidden>Категорія магазину <input name="category" maxlength="512"></label>
+                    <button type="submit">Додати ціль</button>
+                  </div>
+                  <p id="online-target-hint" class="product-meta"></p>
+                </fieldset>
+              </form>
+              <div class="scope-actions">
+                <button type="button" id="online-selection-save" disabled>Зберегти цілі</button>
+                <button type="button" id="online-selection-reset" disabled>Скасувати незбережені зміни</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </details>
+      </div>
       <div class="product-layout">
         <div id="product-results">
           <form id="product-search" autocomplete="off">
@@ -590,6 +661,7 @@
       <p id="cart-empty" hidden>Кошик порожній. Додайте потребу або виберіть товар у «Товарах».</p>
       <ul id="cart-lines" role="list" aria-label="Рядки кошика"></ul>
       <p id="cart-removed-draft" hidden></p>
+      <div id="cart-online"></div>
     </section>
     <section id="target-section" aria-labelledby="target-title" hidden>
       <h2 id="target-title" tabindex="-1">Цілі ціни</h2>
