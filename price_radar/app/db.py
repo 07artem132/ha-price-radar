@@ -1066,9 +1066,11 @@ class Database:
             await connection.executemany(_PRODUCT_UPSERT, (_product_values(offer, now, complete=True)
                                                            for offer in ordered))
             await connection.executemany(_OFFER_UPSERT, (_offer_values(offer, now, origin="public") for offer in ordered))
-            await history_storage.write_page(
+            conflicts = await history_storage.write_page(
                 connection, (history_storage.watch_observation(offer, now, package=package) for offer in offers),
             )
+        if conflicts:
+            LOGGER.warning("Конфлікт добових цін: %d точок, попередні пакети збережено.", len(conflicts))
 
     async def record_observation(self, offer: Offer, now: datetime, *, from_mcp: bool = False) -> Offer:
         if not from_mcp:
@@ -1100,7 +1102,9 @@ class Database:
                 retained["conditional_offer"] = offer.conditional_offer or public["conditional_offer"]
                 retained["promotion_ends_at"] = offer.promotion_ends_at or public["promotion_ends_at"]
                 offer = replace(offer, **retained)
-            await history_storage.write_page(connection, (point,))
+            conflicts = await history_storage.write_page(connection, (point,))
+        if conflicts:
+            LOGGER.warning("Конфлікт добових цін: %d точок, попередні пакети збережено.", len(conflicts))
         return offer
 
     async def record_personal_offer(self, chain: str, key: str, offer: PersonalOffer,
@@ -1175,12 +1179,13 @@ class Database:
 
     def _history_query(
         self, product_key: str, scope_id: str, today: date, days: int | None, *,
-        include_package: bool, public_only: bool, now: datetime | None,
+        include_package: bool, public_only: bool, now: datetime | None, include_facts: bool = False,
     ) -> tuple[str, tuple]:
         cutoff = (now if now is not None else self._clock.now()) if public_only else None
         retention_day = cutoff.astimezone(KYIV).date() if cutoff is not None else self._clock.today()
         return history_storage.history_query(product_key, scope_id, today, days, retention_day=retention_day,
-                                             include_package=include_package, public_as_of=cutoff)
+                                             include_package=include_package, public_as_of=cutoff,
+                                             include_facts=include_facts)
 
     async def history(self, product_key: str, scope_id: str, today: date, days: int | None = _ANALYSIS_HISTORY_DAYS, *,
                       include_package: bool = False, public_only: bool = False,
@@ -1195,10 +1200,11 @@ class Database:
     async def iter_history(
         self, product_key: str, scope_id: str, today: date, days: int | None, *,
         include_package: bool = False, public_only: bool = False, now: datetime | None = None,
+        include_facts: bool = False,
     ) -> AsyncIterator[AsyncIterator[PricePoint]]:
-        """Потік тієї самої вибірки, що й history, без завантаження всієї історії в пам'ять."""
+        """Потік денної історії; include_facts додає поля D2 до старої проєкції."""
         sql, params = self._history_query(product_key, scope_id, today, days, include_package=include_package,
-                                          public_only=public_only, now=now)
+                                          public_only=public_only, now=now, include_facts=include_facts)
         async with self._connection() as connection, connection.transaction(readonly=True):
             yield (dict(row) async for row in connection.cursor(sql, *params))
 

@@ -51,9 +51,15 @@ async def test_page_rollback_and_replay_preserve_daily_store_histories(open_clie
     day = clock.today().isoformat()
     history = await read_history(original)
     assert history["title"] == changed.title
-    assert history["points"] == [{"day": day, "price": 38.5, "old_price": 48.5}]
-    assert (await read_history(other))["points"] == [{"day": day, "price": 51.0, "old_price": None}]
-    assert (await read_history(new))["points"] == [{"day": day, "price": 60.0, "old_price": None}]
+    assert history["points"] == before["points"]  # однаковий ранг: лишається перший пакет
+    for offer, price in ((other, 51.0), (new, 60.0)):
+        point, = (await read_history(offer))["points"]
+        assert (point["day"], point["price"], point["old_price"], point["winner_source"]) == (day, price, None, "watch")
+
+    later = now + timedelta(seconds=1)
+    await db.record_observation_page((changed,), later)
+    point, = (await read_history(original))["points"]
+    assert (point["day"], point["price"], point["old_price"], point["seen_at"]) == (day, 38.5, 48.5, later.isoformat())
 
 
 def offer_at(clock, chain="metro", store=METRO, scope="store"):
@@ -176,7 +182,7 @@ async def test_active_retention_keeps_inclusive_boundary_and_empty_window(
     db = api.app[DATABASE]
     offer = offer_at(clock)
     for offset in offsets:
-        seen = clock.now() - timedelta(days=offset)
+        seen = offer.seen_at - timedelta(days=offset)
         await db.record_observation(replace(offer, seen_at=seen), seen)
     # A normal scan activates the confirmed change before the panel reads the window.
     limits = {"history_retention_days": 90}
@@ -198,7 +204,13 @@ async def test_active_retention_keeps_inclusive_boundary_and_empty_window(
         assert all_history["points"] == points
         assert all_history["from_day"] == (points[0]["day"] if points else today.isoformat())
     params = {"product_key": offer.product_key, "store_id": METRO, "days": "all"}
-    assert (await request(api, "GET", "/api/history", params=params))["points"] == points
+    history = (await request(api, "GET", "/api/history", params=params))["points"]
+    assert history == [
+        {**point, "seen_at": (offer.seen_at - timedelta(days=89)).isoformat(), "from_mcp": False,
+         "winner_source": "watch", "watch_seen": True, "catalog_seen": False, "conditional_offer": None,
+         "unit_price_unit": None, "public_quantity": None, "quantity_terms": []}
+        for point in points
+    ]
     chart_path = f"/api/chart/{offer.product_key}.png"
     chart_params = {"store_id": METRO, "days": "all"}
     if points:

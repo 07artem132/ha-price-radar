@@ -73,11 +73,13 @@ async def test_price_only_change_and_retry_keep_the_card(open_client, postgres_d
         updated = await current_offer(panel)
         assert versions(updated) == versions(original)
         assert updated["seen_at"] != original["seen_at"]
-        assert await points(api, key) == [{**baseline, "old_price": 70}]
+        assert await points(api, key) == [{**baseline, "old_price": 70, "seen_at": updated["seen_at"]}]
 
         await scan()
-        assert versions(await current_offer(panel)) == versions(original)
-        assert await points(api, key) == [{**baseline, "old_price": 70}]
+        latest = await current_offer(panel)
+        assert versions(latest) == versions(original)
+        assert latest["seen_at"] != updated["seen_at"]
+        assert await points(api, key) == [{**baseline, "old_price": 70, "seen_at": latest["seen_at"]}]
 
 
 async def test_quantity_change_and_other_store_do_not_rewrite_cards(open_client, postgres_dsn, clock, tmp_path):

@@ -148,6 +148,7 @@ async def _health(request: web.Request) -> web.Response:
         "database": database.state,
         "recipes_enabled": recipes_enabled,
         "schema_version": database.schema_version,
+        "history_storage": "postgresql" if database.state == "ok" else None,
         "last_scan": last_scan,
         "providers": provider_errors,
         "host_pauses": {host: {"until": pause.until.isoformat(), "step": pause.step}
@@ -528,7 +529,7 @@ async def _history(request: web.Request) -> web.StreamResponse:
     if product:
         metadata.update((key, product[key]) for key in ("title", "url", "image"))
     history = database.iter_history(product_key, scope_id, today, history_read_days(days),
-                                    include_package=include_package)
+                                    include_package=include_package, include_facts=True)
     return await stream_history(request, history, today, days, lambda _: metadata, include_package=include_package)
 
 
