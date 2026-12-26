@@ -41,10 +41,10 @@ async def test_history_reduction_waits_for_next_scan_and_deletes_points(open_cli
             "points"
         ]
 
-    old, = await history()
     longer = {"history_retention_days": 400}
     await patch(client, longer, confirmation=longer)
     last = await scan(client, clock, last)
+    old, = await history()
     clock.advance(timedelta(days=190))
     last = await wait_for_scan(client, last, clock=clock)
     assert old in await history()

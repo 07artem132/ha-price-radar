@@ -1,0 +1,106 @@
+"""Єдине рішення D13 до запису ціни, збагачення чи автоматичного імпорту."""
+
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from typing import Generic, Literal, TypeVar
+
+from .taxonomy import CATEGORIES, ROOT_COVERAGE, Category
+
+Decision = Literal['accepted', 'excluded', 'unselected', 'unclassified']
+T = TypeVar('T')
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedRows(Generic[T]):
+    items: tuple[T, ...]
+    excluded: int
+    unselected: int
+    unclassified: int
+
+    @property
+    def received(self) -> int:
+        return len(self.items) + self.excluded + self.unselected + self.unclassified
+
+
+class CollectionScope:
+    """Компілюється раз на ревізію політики і перевіреного дерева D8, не на кожний рядок."""
+
+    def __init__(self, categories: Iterable[Category], *, mode: Literal['all', 'selected'],
+                 included: Iterable[str], excluded: Iterable[str]):
+        excluded = frozenset(excluded)
+        self.restricted = mode == 'selected' or bool(excluded)
+        included = frozenset(included)
+        parents = {category.key: category.parent for category in categories}
+        self._known = parents.keys()
+        allowed, blocked, possible, partial = set(), set(), set(), set()
+        for key in parents:
+            path = {key}
+            parent = parents[key]
+            while parent is not None:
+                path.add(parent)
+                parent = parents[parent]
+            if not path.isdisjoint(excluded):
+                blocked.add(key)
+                partial.update(path)
+            elif mode == 'all' or not path.isdisjoint(included):
+                allowed.add(key)
+        self._allowed = allowed - partial
+        for key in self._allowed:
+            while key is not None and key not in possible:
+                possible.add(key)
+                key = parents[key]
+        self._blocked = blocked
+        self._possible = possible
+        self.empty = not self._allowed
+
+    @classmethod
+    def from_policy(cls, policy: Mapping, categories: Iterable[Category] = CATEGORIES) -> 'CollectionScope':
+        values = policy['global']
+        return cls(categories, mode=values['catalog_collection_mode']['value'],
+                   included=values['catalog_included_categories']['value'],
+                   excluded=values['catalog_excluded_categories']['value'])
+
+    def decide(self, keys: Iterable[str | None]) -> Decision:
+        """Лише предметні категорії товару. Порожня/неоднозначна класифікація не є дозволом."""
+        if not self.restricted:
+            return 'accepted'
+        accepted = outside = False
+        for key in keys:
+            if key in self._blocked:
+                return 'excluded'
+            if key in self._allowed:
+                accepted = True
+            elif key in self._known and key not in self._possible:
+                outside = True
+        if accepted:
+            return 'accepted'
+        return 'unselected' if outside else 'unclassified'
+
+    def request_part(self, coverage: Iterable[str], *, compatible: bool = True) -> bool:
+        """Пропускаємо цілу частину лише за повного доказу, що вона не перетинає вибір."""
+        if self.empty:
+            return False
+        if not self.restricted or not compatible:
+            return True
+        known = False
+        for key in coverage:
+            if key not in self._known or key in self._possible:
+                return True
+            known = True
+        return not known
+
+    def excluded_roots(self, chain: str) -> frozenset[str]:
+        return frozenset(root for root, keys in ROOT_COVERAGE.get(chain, {}).items() if not self.request_part(keys))
+
+    def select(self, rows: Iterable[T], categories: Callable[[T], Iterable[str | None]]) -> SelectedRows[T]:
+        if not self.restricted:
+            return SelectedRows(tuple(rows), 0, 0, 0)
+        items = []
+        skipped = {'excluded': 0, 'unselected': 0, 'unclassified': 0}
+        for row in rows:
+            decision = self.decide(categories(row))
+            if decision == 'accepted':
+                items.append(row)
+            else:
+                skipped[decision] += 1
+        return SelectedRows(tuple(items), **skipped)

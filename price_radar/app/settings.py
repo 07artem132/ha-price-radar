@@ -297,8 +297,6 @@ _CATALOG_SETTINGS = (
           ("catalog_sensor_limit", 0, 20, 20, "next_request"),
       )),
 )
-
-
 class PolicyRegistry:
     """Приймає поля від можливостей при створенні застосунку; власник — add-on."""
 

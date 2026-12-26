@@ -119,14 +119,19 @@ async def test_search_watch_scans_and_scoped_history(open_client, postgres_dsn, 
     catalog.offer(METRO, price=9000, available_for_cart=False)
     last = await scan(client, clock, last)
     result = await history()
-    assert result == {"product_key": key, "price_scope": "store", "scope_id": METRO,
-                      "title": catalog.product["title"], "url": catalog.product["web_url"],
-                      "image": catalog.product["img"]["s350x350"],
-                      "points": [{"day": "2025-01-20", "price": 90, "old_price": None}],
-                      "ref_price": None, "min_price_90d": None, "pre_promo_min": None}
+    point, = result["points"]
+    assert {**result, "points": [{key: point[key] for key in ("day", "price", "old_price")}]} == {
+        "product_key": key, "price_scope": "store", "scope_id": METRO,
+        "title": catalog.product["title"], "url": catalog.product["web_url"],
+        "image": catalog.product["img"]["s350x350"],
+        "points": [{"day": "2025-01-20", "price": 90, "old_price": None}],
+        "ref_price": None, "min_price_90d": None, "pre_promo_min": None,
+    }
     active, = await request(client, "GET", "/api/watchlist")
     assert (active["best"]["price"], active["best"]["stock"]) == (90, "out_of_stock")
     last_seen = active["best"]["last_seen"]
+    assert (point["seen_at"], point["from_mcp"], point["winner_source"],
+            point["watch_seen"], point["catalog_seen"]) == (last_seen, False, "watch", True, False)
 
     clock.advance(timedelta(hours=16, minutes=30))  # 00:30 за Києвом, ще 20 січня за UTC.
     catalog.offer(METRO, status=404)
@@ -306,9 +311,12 @@ async def test_package_history_preserves_the_winning_observation(open_client, po
     clock.advance(timedelta(days=1))
     await wait_for_scan(client, last, clock=clock)
     assert all("package" not in point for point in await points())
+    without_package = (await points())[-1]
+    assert (without_package["day"], without_package["price"], without_package["old_price"]) == (
+        clock.today().isoformat(), 45, None,
+    )
     await enable(True)
-    assert await points() == [legacy, original, larger, smaller,
-                              {"day": clock.today().isoformat(), "price": 45, "old_price": None, "package": None}]
+    assert await points() == [legacy, original, larger, smaller, {**without_package, "package": None}]
 
 
 async def test_package_and_price_follow_public_precedence_at_kyiv_midnight(open_client, postgres_dsn, clock):
@@ -489,7 +497,8 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert {point["price"] for point in history["points"]} == {100}
     assert history["ref_price"] == history["min_price_90d"] == 100
 
-    catalog.offer(METRO, price=7990)
+    promotion = {"status": True, "old_price": 10000, "due_date": "2025-02-23"}
+    catalog.offer(METRO, price=7990, discount=promotion)
     clock.advance(timedelta(days=1))
     await request(client, "POST", "/api/scan")
     last = await wait_for_scan(client, last, clock=clock)
@@ -502,7 +511,9 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert deal["evaluation"]["history_days"] == 14
     assert deal["evaluation"]["ref_price"] == 100
     assert deal["offer"]["price"] == 79.90
+    assert (deal["offer"]["promo_from"], deal["offer"]["promo_until"]) == (None, "2025-02-23")
     assert "онлайн-ціна 79.90 ₴" in deal["message"]
+    assert deal["message"].count("акція до 23.02") == 1
     assert deal["chain_name"] == "МЕТРО"
     assert deal["message"].endswith(deal["offer"]["url"])
     await catalog.settings(client, chains=["metro", "megamarket"])
@@ -521,7 +532,7 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     last = await wait_for_scan(client, last, clock=clock)
     assert catalog.transport.requests == [search]
     assert await request(client, "GET", "/api/deals") == snapshot
-    catalog.offer(METRO, price=7990)
+    catalog.offer(METRO, price=7990, discount=promotion)
     card_path = f"/api/deals/{quote(deal['id'], safe='')}/card.png"
     missing = {"error": "Пропозицію не знайдено"}
     assert await request(client, "GET", "/api/deals/unknown/card.png", status=404) == missing
@@ -541,18 +552,20 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert await request(client, "GET", "/api/deals") == empty
     await catalog.settings(client, min_real_discount=15)
 
-    catalog.offer(METRO, price=7990, available_for_cart=False)
+    catalog.offer(METRO, price=7990, discount=promotion, available_for_cart=False)
     last = await scan(client, clock, last)
     assert await request(client, "GET", "/api/deals") == empty
-    catalog.offer(METRO, price=7990)
+    catalog.offer(METRO, price=7990, discount=promotion)
     last = await scan(client, clock, last)
-    assert [item["id"] for item in (await request(client, "GET", "/api/deals"))["deals"]] == [deal["id"]]
+    restored, = (await request(client, "GET", "/api/deals"))["deals"]
+    assert restored["id"] == deal["id"]
+    assert (restored["offer"]["promo_from"], restored["offer"]["promo_until"]) == (None, "2025-02-23")
     catalog.offer(METRO, status=404)
     last = await scan(client, clock, last)
     assert await request(client, "GET", "/api/deals") == empty
     assert await read_png(client, card_path, (800, 420)) == card
 
-    catalog.offer(METRO, price=9500, discount={"status": True, "old_price": 15000})
+    catalog.offer(METRO, price=9500, discount={"status": True, "old_price": 15000, "due_date": "2025-02-23"})
     last = await scan(client, clock, last)
     snapshot = await request(client, "GET", "/api/deals")
     assert snapshot["deals"] == []
@@ -560,6 +573,8 @@ async def test_discount_snapshot_uses_history_and_survives_restart(open_client, 
     assert fake["evaluation"]["verdict"] == "fake"
     assert fake["evaluation"]["real_pct"] == 5
     assert "inflated_old_price" in fake["evaluation"]["flags"]
+    assert (fake["offer"]["promo_from"], fake["offer"]["promo_until"]) == (None, "2025-02-23")
+    assert fake["message"].count("акція до 23.02") == 1
     await read_png(client, f"/api/deals/{quote(fake['id'], safe='')}/card.png", (800, 420))
     await client.close()
     for saved in (tmp_path / "cards").glob("*.png"):

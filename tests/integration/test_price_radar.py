@@ -68,6 +68,7 @@ class FakeAddonClient:
         self.recipe_summary = {"minimum_uah": None, "expires_at": None}
         self.recipe_summary_error = None
         self.recipe_summary_calls = 0
+        self.catalog_filters = []
         self.watches = golden("watchlist")
         self.stores = golden("stores")
         self.deals = {"deals": [], "fakes": []}
@@ -134,6 +135,11 @@ class FakeAddonClient:
         if self.recipe_summary_error:
             raise self.recipe_summary_error
         return self.recipe_summary
+
+    async def async_catalog(self, filters):
+        self.catalog_filters.append(filters)
+        return {"schema_version": 1, "enabled": True, "coverage": "known",
+                "offers": [{"title": "Молоко", "chain": "silpo"}]}
 
     async def async_chains(self):
         return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"},
@@ -695,6 +701,26 @@ async def open_options(hass, step):
     menu = await hass.config_entries.options.async_init(entry.entry_id)
     assert menu["type"] is FlowResultType.MENU
     return await select_step(hass, menu, next_step_id=step)
+
+
+async def test_watch_sensor_reports_public_promo_until(hass, addon):
+    watch = addon.watches[0]
+    best = watch["best"]
+    watch["best"] = {**best, "promo_until": "2026-12-23", "promotion_ends_at": "2026-12-22T15:00:00Z"}
+    _, watch_id = await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    assert hass.states.get(watch_id).attributes["promo_until"] == "2026-12-23"
+
+    private_only = {**best, "promotion_ends_at": "2026-12-22T15:00:00Z"}
+    addon.watches = [{**watch, "best": private_only}]
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(watch_id).attributes["promo_until"] is None
+
+    addon.watches = [{**watch, "best": None}]
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(watch_id).attributes["promo_until"] is None
 
 
 async def test_receipt_options_show_items_and_refresh_purchase_attributes(hass, addon):

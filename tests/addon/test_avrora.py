@@ -10,7 +10,7 @@ import pytest
 
 from price_radar.app.analysis import evaluate
 from price_radar.app.http import HttpClient, HttpResponse, MemoryPauseStore, ReplayTransport
-from price_radar.app.providers import create_registry
+from price_radar.app.providers.registry import create_registry
 from price_radar.app.providers.base import Offer, ProviderError
 
 from test_price_collection import scan, wait_for_scan

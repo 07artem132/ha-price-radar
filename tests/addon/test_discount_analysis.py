@@ -8,6 +8,7 @@ from price_radar.app.analysis import best_offer, evaluate
 from price_radar.app.messages import deal_id, messages
 from price_radar.app.personal_offers import PersonalOffer
 from price_radar.app.providers.base import Offer, Store
+from price_radar.app.settings import MIN_REAL_DISCOUNT, PolicyRegistry
 
 TODAY = date(2025, 7, 1)
 OFFER = Offer("metro", "42", "store", "123", "Сир 3*200г", Decimal(80),
@@ -40,10 +41,6 @@ def history(*runs, end=1):
      {"price_hike_before_promo", "overstated_discount"}, 0),
     ([(10, 99, None), (50, 99, 150)], 99, 150, 15, "fake", 99, 0, 34,
      {"always_on_sale", "overstated_discount"}, 0),
-    ([(60, 100, None)], 80, 160, 30, "normal", 100, 20, 50,
-     {"inflated_old_price", "overstated_discount"}, .40),
-    ([(60, 100, None)], 80, 160, 15, "great", 100, 20, 50,
-     {"inflated_old_price", "overstated_discount"}, .40),
     ([(13, 100, None)], 40, 160, 15, "normal", 100, 60, 75, {"short_history"}, 1),
     ([(14, 100, None)], 40, 160, 15, "great", 100, 60, 75, {"lowest_90d"}, 1),
     ([(1, 65, None), (45, 100, None)], 80, None, 15, "good", 100, 20, None, set(), .32),
@@ -68,6 +65,23 @@ def test_evaluate_own_history(runs, price, old, threshold, verdict, ref, real, c
     assert float(result.score) == pytest.approx(score, abs=.000001)
 
 
+@pytest.mark.parametrize(("price", "verdict"), [(80, "great"), (95, "fake")])
+def test_promo_until_is_explained_without_changing_the_evaluation(price, verdict):
+    public = replace(OFFER, price=Decimal(price), old_price=Decimal(150))
+    with_end = replace(public, promo_until=date(2025, 7, 23))
+    points = history((60, 100, None))
+    baseline = evaluate(public, points, today=TODAY)
+    result = evaluate(with_end, points, today=TODAY)
+    assert result.verdict == verdict
+    assert replace(result, reasons=baseline.reasons) == baseline
+    assert result.reasons == (*baseline.reasons, "акція до 23.07")
+
+    store = Store("metro", "42", "METRO", "Київ", 50.4501, 30.5234)
+    text, parts = messages(with_end, result, store, chain_name="METRO", distance_km=1)
+    assert text.count("акція до 23.07") == 1
+    assert "".join(part["text"] for part in parts).count("акція до 23.07") == 1
+
+
 def test_personal_card_price_is_shown_without_changing_the_evaluation():
     public = replace(OFFER, price=Decimal("49.90"))
     with_card = replace(public, personal=(PersonalOffer("card", Decimal("45.90"), True, "з карткою"),))
@@ -89,6 +103,70 @@ def test_90_day_baseline_excludes_today_and_uses_earlier_promo_windows():
     assert result.real_pct == 0
     assert "price_hike_before_promo" in result.flags
     assert result.verdict == "fake"
+
+
+def test_sparse_window_edges_and_exact_even_median():
+    points = (
+        history((1, 1, 200), end=0)
+        + history((1, 101, 200), end=1)
+        + history((1, 101, 200), end=5)
+        + history((3, 103, None), (3, 99, None), (1, 100, None), end=6)
+        + history((1, "100.01", None), (1, "80.01", None), (1, 120, None), end=34)
+        + history((1, 300, None), (1, 90, None), (1, "100.02", None), end=89)
+        + history((1, 900, None), (1, 60, None), end=95)
+    )
+    offer = replace(OFFER, price=Decimal(99), old_price=Decimal(200))
+    result = evaluate(offer, points, today=TODAY, show_promotion_evidence=True)
+    assert (result.history_days, result.ref_price, result.min_price_90d, result.pre_promo_min) == (
+        14, Decimal("100.015"), Decimal("80.01"), Decimal("80.01"),
+    )
+    assert result.real_pct == Decimal("101.5") / Decimal("100.015")
+    assert result.verdict == "fake"
+    evidence = result.promotion_evidence
+    assert evidence["reference"]["maximum"] == 120
+    assert evidence["promotion"]["start"] == "2025-06-26"
+    assert (evidence["before"]["observed"], evidence["before"]["maximum"]) == (9, 120)
+    assert (evidence["earlier"]["observed"], evidence["earlier"]["median"]) == (5, 100.01)
+
+
+@pytest.mark.parametrize("days,price,old,past_old,threshold,verdict,flags", [
+    pytest.param(14, "85.01", 160, None, 10, "fake", {"inflated_old_price", "overstated_discount"},
+                 id="all-conditions"),
+    pytest.param(13, "85.01", 160, None, 10, "normal", {"short_history"}, id="short-history"),
+    pytest.param(14, "85", 160, None, 30, "normal", {"inflated_old_price", "overstated_discount"},
+                 id="exactly-15-percent"),
+    pytest.param(14, "85.01", 130, None, 10, "great", {"overstated_discount"}, id="no-manipulation"),
+    pytest.param(14, "85.01", 110, 110, 10, "great", {"always_on_sale"}, id="not-overstated"),
+])
+def test_fake_requires_every_condition(days, price, old, past_old, threshold, verdict, flags):
+    points = history((1, 130, None), (days - 1, 100, past_old))
+    offer = replace(OFFER, price=Decimal(price), old_price=Decimal(old))
+    result = evaluate(offer, points, today=TODAY, min_real_discount=threshold)
+    assert (result.history_days, result.real_pct, result.verdict) == (days, 100 - Decimal(price), verdict)
+    assert set(result.flags) == flags | {"lowest_90d"}
+
+
+@pytest.mark.parametrize("override", [False, True], ids=["global", "chain"])
+def test_configured_threshold_changes_profitability_but_not_fake(override):
+    policy = PolicyRegistry({OFFER.chain}, {})
+    key = MIN_REAL_DISCOUNT.key
+    initial = {key: 15}
+    changed = ({key: 15, MIN_REAL_DISCOUNT.overrides: {OFFER.chain: 30}} if override else {key: 30})
+    for price, old, points, verdicts in (
+        (80, 160, history((60, 100, None)), ("great", "normal")),
+        (109, 199, history((30, 120, None)), ("fake", "fake")),
+    ):
+        offer = replace(OFFER, price=Decimal(price), old_price=Decimal(old))
+        before, after = (
+            evaluate(offer, points, today=TODAY,
+                     min_real_discount=policy.resolve(key, values, {}, offer.chain)["value"])
+            for values in (initial, changed)
+        )
+        assert (before.verdict, after.verdict) == verdicts
+        assert before.flags == after.flags == ("inflated_old_price", "overstated_discount", "lowest_90d")
+        assert before.history_days == after.history_days == len(points)
+        if verdicts[0] == "great":
+            assert "заявлено −50%, реально −20%" in before.reasons
 
 
 @pytest.mark.parametrize("days,other_price,stock,unit,expected,flag", [
@@ -136,15 +214,28 @@ def test_best_offer_prioritizes_verdict_then_unit_and_pack_price():
     assert best_offer(candidates)[0] == winner
 
 
-def test_always_on_sale_ignores_days_without_observations():
-    points = history((8, 99, None), end=50) + history((6, 99, 150))
-    result = evaluate(replace(OFFER, price=Decimal(99), old_price=Decimal(150)), points, today=TODAY)
-    assert result.verdict == "fake"
-    assert "always_on_sale" in result.flags
-    evidence = evaluate(replace(OFFER, price=Decimal(99), old_price=Decimal(150)),
-                        points, today=TODAY, show_promotion_evidence=True).promotion_evidence
-    assert (evidence["frequency"]["promo_days"], evidence["frequency"]["observed"],
-            evidence["frequency"]["days"]) == (6, 6, 14)
+@pytest.mark.parametrize("points,frequency", [
+    pytest.param(history((1, 110, None), (6, 99, None), end=15) + history((7, 99, 110)),
+                 (7, 7, 14), id="sparse-14-calendar-days"),
+    pytest.param(history((1, 110, None), (1, 99, 110), (24, 99, None), (35, 99, 110)),
+                 (36, 60, 60), id="day-60-included-day-61-excluded"),
+    pytest.param(history((1, 110, None), (25, 99, None), (35, 99, 110)),
+                 None, id="below-60-percent"),
+    pytest.param(history((1, 110, None), (13, 99, 110), end=15),
+                 None, id="no-observations-in-window"),
+])
+def test_always_on_sale_uses_only_observed_days_in_its_calendar_window(points, frequency):
+    offer = replace(OFFER, price=Decimal(99), old_price=Decimal(110))
+    result = evaluate(offer, points, today=TODAY, show_promotion_evidence=True)
+    assert result.history_days == len(points)
+    if frequency is None:
+        assert result.verdict == "normal"
+        assert set(result.flags) == {"overstated_discount", "lowest_90d"}
+    else:
+        assert result.verdict == "fake"
+        assert set(result.flags) == {"always_on_sale", "overstated_discount", "lowest_90d"}
+        evidence = result.promotion_evidence["frequency"]
+        assert (evidence["promo_days"], evidence["observed"], evidence["days"]) == frequency
 
 
 def test_suspicious_promotion_shows_prices_gaps_and_observed_days():
