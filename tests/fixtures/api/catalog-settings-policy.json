@@ -1,0 +1,47 @@
+{
+  "policy": {
+    "schema_version": 1,
+    "revision": 1,
+    "pending_retention": null,
+    "values": {
+      "catalog_enabled": true,
+      "catalog_enabled_overrides": {"eva": false},
+      "catalog_analysis_enabled_overrides": {"metro": false},
+      "catalog_show_enabled_overrides": {"metro": false},
+      "catalog_window": ["23:00", "02:00"],
+      "catalog_window_overrides": {"metro": ["00:00", "01:30"]},
+      "catalog_request_interval_seconds": 1.5,
+      "catalog_request_interval_seconds_overrides": {"metro": 2},
+      "catalog_zakaz_host_budget": 3200,
+      "catalog_host_budget_overrides": {"metro": 1000}
+    },
+    "global": {
+      "catalog_enabled": {"value": true, "source": "ha_global"},
+      "catalog_analysis_enabled": {"value": true, "source": "default"},
+      "catalog_show_enabled": {"value": true, "source": "default"},
+      "catalog_window": {"value": ["23:00", "02:00"], "source": "ha_global"},
+      "catalog_request_interval_seconds": {"value": 1.5, "source": "ha_global"},
+      "catalog_host_budget": {"value": 900, "source": "default"},
+      "catalog_zakaz_host_budget": {"value": 3200, "source": "ha_global"},
+      "catalog_scan_buffer_seconds": {"value": 60, "source": "default"},
+      "catalog_retention_days": {"value": "unlimited", "source": "default"},
+      "catalog_compression_enabled": {"value": true, "source": "default"},
+      "catalog_compression_after_days": {"value": 14, "source": "default"},
+      "catalog_publication_hours": {"value": 36, "source": "default"},
+      "catalog_sensor_limit": {"value": 20, "source": "default"}
+    },
+    "chains": {
+      "metro": {
+        "catalog_enabled": {"value": true, "source": "ha_global"},
+        "catalog_analysis_enabled": {"value": false, "source": "ha_chain"},
+        "catalog_show_enabled": {"value": false, "source": "ha_chain"},
+        "catalog_window": {"value": ["00:00", "01:30"], "source": "ha_chain"},
+        "catalog_request_interval_seconds": {"value": 2, "source": "ha_chain"},
+        "catalog_host_budget": {"value": 1000, "source": "ha_chain"}
+      },
+      "megamarket": {"catalog_host_budget": {"value": 3200, "source": "ha_global"}},
+      "eva": {"catalog_enabled": {"value": false, "source": "ha_chain"}},
+      "silpo": {"catalog_window": {"value": ["23:00", "02:00"], "source": "ha_global"}}
+    }
+  }
+}

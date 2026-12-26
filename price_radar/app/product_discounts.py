@@ -61,6 +61,7 @@ def local_offer(row) -> Offer:
         row["stock"], row["seen_at"], ean=row["ean"], unit_price=row["unit_price"],
         unit_price_unit=row["unit_price_unit"], promotion_ends_at=row["promotion_ends_at"],
         old_price=row.get("old_price"), size_value=row.get("size_value"), size_unit=row.get("size_unit"),
+        promo_from=row.get("promo_from"), promo_until=row.get("promo_until"),
         category=row.get("category"), image=row.get("image"), brand=row.get("brand"),
         weighted=row.get("weighted", False), pack_count=row.get("pack_count"), sale_kind=row["sale_kind"],
     )
@@ -76,6 +77,7 @@ def offer_row(
         "size_value": offer.size_value, "size_unit": offer.size_unit,
         "unit_price": offer.unit_price, "unit_price_unit": offer.unit_price_unit,
         "seen_at": offer.seen_at, "valid_until": price_valid_until(offer),
+        "promo_from": offer.promo_from, "promo_until": offer.promo_until,
         "category": normalized_category(offer.category), "discount": discount, "_has_photo": is_provider_cdn(offer.image),
     })
     if grouped:
@@ -106,8 +108,8 @@ async def panel_discounts(
     if not eligible:
         return {}
     today = now.astimezone(KYIV).date()
-    histories = await database.panel_price_history({(offer.product_key, offer.scope_id) for offer in eligible},
-                                                  now, today)
+    histories = await database.history_batch({(offer.product_key, offer.scope_id) for offer in eligible}, today,
+                                             public_as_of=now, completed_only=True)
     peers = defaultdict(dict)
     comparable = [offer for offer in eligible if offer.unit_price is not None and offer.unit_price_unit is not None]
     if comparable and len(locations) > 1:
