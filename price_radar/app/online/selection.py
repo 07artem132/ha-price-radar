@@ -18,7 +18,7 @@ _MAX_TARGETS = 100
 _ZONE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _SOURCES = {
     "epicentr_online": ("Епіцентр онлайн", ("product", "listing", "category"), 1, None),
-    "maudau": ("MAUDAU", ("product", "listing"), 1, None),
+    "maudau": ("MAUDAU", ("product", "listing", "category"), 1, None),
     "prom": ("Prom", ("product", "listing", "category"), 4, None),
     "rozetka": ("Rozetka", (), 0, "public_card_http_403_and_no_confirmed_public_feed"),
     "olx": ("OLX", (), 0, "partner_api_only_own_ads_and_public_collection_permission_unconfirmed"),
@@ -61,6 +61,9 @@ class Selection:
         if native is None:
             # Окрема картка без списку не доводить належність до категорії до запиту.
             return "missing_category"
+        if self.source == MaudauSource.source:
+            # Фільтр добирає підмножину того самого розділу.
+            native = native.partition("/")[0]
         coverage = ROOT_COVERAGE.get(self.source, {}).get(native, ())
         return None if scope.request_part(coverage) else "outside_scope"
 

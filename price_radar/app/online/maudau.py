@@ -1,10 +1,12 @@
-"""Точкова перевірка явно вибраних карток MAUDAU."""
+"""Видимий зріз категорії або явно вибрана картка MAUDAU."""
 
 import json
 import re
+from collections.abc import Iterator
+from datetime import datetime
 
 from ..clock import Clock
-from ..history.contract import online_product_id
+from ..history.contract import QuantityTier, online_product_id
 from .sources import (
     OnlineHttp,
     _SLUG,
@@ -14,24 +16,26 @@ from .sources import (
     _fetch,
     _id,
     _image,
+    _list_selection,
     _object,
     _Page,
+    _piece_tiers,
     _price_kop,
 )
 
 _ROOT = "https://maudau.com.ua/product/"
+_CATEGORY_ROOT = "https://maudau.com.ua/category/"
 _STATE = "self.__next_f.push("
-_PRODUCT_SLUG = re.compile(_SLUG)
-_FLIGHT_ROW = re.compile(r"[0-9a-f]+:(\[.*\])")
+_PRODUCT_SLUG = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
+_SECTION = re.compile(rf"{_SLUG}(?:/[a-z0-9]+(?:_[a-z0-9]+)*={_SLUG})?")
 _PACKAGE_COUNT = re.compile(r"([1-9][0-9]{0,5})\s+шт\.?")
 
 
-def _product(page: _Page, slug: str) -> dict | None:
-    result = None
-    query_key = ["getProductBySlug", slug]
+def _frames(page: _Page, markers: tuple[str, ...]) -> Iterator[tuple[str, list]]:
+    """Читаємо лише JSON-дані; код сторінки не виконуємо."""
     for script in page.states:
         script = script.rstrip().removesuffix(";")
-        if not script.endswith(")") or "getProductBySlug" not in script:
+        if not script.endswith(")") or not any(token in script for token in markers):
             continue
         try:
             frame = json.loads(script[len(_STATE):-1])
@@ -40,24 +44,37 @@ def _product(page: _Page, slug: str) -> dict | None:
         if not isinstance(frame, list) or len(frame) != 2 or frame[0] != 1 or not isinstance(frame[1], str):
             continue
         for line in frame[1].split("\n"):
-            if "getProductBySlug" not in line or (match := _FLIGHT_ROW.fullmatch(line)) is None:
+            tag, _, payload = line.partition(":")
+            if not payload.startswith("[") or not re.fullmatch("[0-9a-f]+", tag):
                 continue
             try:
-                node = json.loads(match[1])
+                node = json.loads(payload)
             except (ValueError, RecursionError):
                 continue
-            if not isinstance(node, list) or len(node) != 4 or node[0] != "$":
+            if _props(node):
+                yield "$L" + tag, node
+
+
+def _props(node: object) -> dict:
+    if isinstance(node, list) and len(node) == 4 and node[0] == "$":
+        return _object(node[3])
+    return {}
+
+
+def _product(page: _Page, slug: str) -> dict | None:
+    result = None
+    query_key = ["getProductBySlug", slug]
+    for _, node in _frames(page, ("getProductBySlug",)):
+        queries = _object(_object(node[3]).get("state")).get("queries")
+        if not isinstance(queries, list):
+            continue
+        for query in queries:
+            if _object(query).get("queryKey") != query_key:
                 continue
-            queries = _object(_object(node[3]).get("state")).get("queries")
-            if not isinstance(queries, list):
-                continue
-            for query in queries:
-                if _object(query).get("queryKey") != query_key:
-                    continue
-                data = _object(_object(query.get("state")).get("data"))
-                if data.get("slug") != slug or (result is not None and result != data):
-                    return None
-                result = data
+            data = _object(_object(query.get("state")).get("data"))
+            if data.get("slug") != slug or (result is not None and result != data):
+                return None
+            result = data
     return result
 
 
@@ -76,21 +93,166 @@ def _package(record: dict) -> int | None:
     return next(iter(values)) if len(values) == 1 else None
 
 
+class _SectionPage(_Page):
+    """Зіставляємо рядок стану з видимим посиланням у тій самій позиції сітки."""
+
+    def __init__(self, body: bytes) -> None:
+        self.links: list[set[str]] = []
+        self._grid = False
+        self.grids = 0
+        super().__init__(body, _STATE)
+
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        if tag == "ul" and dict(attrs).get("data-testid") == "products":
+            self._grid = True
+            self.grids += 1
+        elif self._grid and tag == "li":
+            self.links.append(set())
+        elif self._grid and tag == "a" and self.links and (href := dict(attrs).get("href")):
+            if href.startswith("/product/"):
+                href = "https://maudau.com.ua" + href
+            if href.startswith(_ROOT):
+                self.links[-1].add(href.split("#", 1)[0])
+
+    def handle_endtag(self, tag):
+        if tag == "ul":
+            self._grid = False
+        super().handle_endtag(tag)
+
+
+def _grids(node: list, category: str) -> Iterator[list]:
+    # Не підбираємо схожих товарів з рекомендацій, банерів чи стороннього пошуку.
+    pending = [node]
+    while pending:
+        props = _props(pending.pop())
+        child = props.get("children")
+        if not isinstance(child, list):
+            continue
+        if _props(child):
+            context = _object(props.get("value"))
+            if (context.get("item_list") == category and context.get("location_id") == "catalogue"
+                    and child[1] == "ul" and child[3].get("data-testid") == "products"):
+                groups = child[3].get("children")
+                if isinstance(groups, list) and groups and isinstance(groups[0], list):
+                    yield groups[0]
+            else:
+                pending.append(child)
+        else:
+            pending.extend(n for n in child if _props(n))
+
+
+def _section_records(page: _SectionPage, section: str) -> list | None:
+    offers = [_object(doc.get("offers")) for doc in page.documents if doc.get("@type") == "Product"]
+    if (page.grids != 1 or page.canonicals != {_CATEGORY_ROOT + section} or len(offers) != 1
+            or offers[0].get("@type") != "AggregateOffer" or offers[0].get("priceCurrency") != "UAH"):
+        return None
+    # Сума категорії та загальна кількість не доводять ціни чи повноти конкретного зрізу.
+    entries = None
+    references = {}
+    category = section.partition("/")[0]
+    for tag, node in _frames(page, ("item_list", "main_category_slug")):
+        if node[1] == "li":
+            if tag in references:
+                return None
+            references[tag] = node
+        else:
+            for rows in _grids(node, category):
+                if entries is not None:
+                    return None
+                entries = rows
+    if entries is None or len(entries) != len(page.links):
+        return None
+    for index, row in enumerate(entries):
+        if isinstance(row, str):
+            entries[index] = references.get(row)
+    return entries
+
+
+def _tiers(offer: dict, base: int) -> tuple[QuantityTier, ...] | None:
+    rows = offer.get("wholesale_prices", [])
+    if not isinstance(rows, list):
+        return None
+    if not rows:
+        return ()
+    prices = {1: base}
+    for row in rows:
+        minimum = _object(row).get("min_order_quantity")
+        price = _object(row).get("price")
+        if (type(minimum) is not int or not 1 < minimum <= 10**9 or minimum in prices
+                or type(price) is not int or not 0 < price < base):
+            return None
+        prices[minimum] = price
+    return _piece_tiers(prices)
+
+
 class MaudauSource:
     source = "maudau"
 
     @staticmethod
     def supports(target: OnlineTarget) -> bool:
-        return (target.kind in ("product", "listing") and target.category is None
-                and _PRODUCT_SLUG.fullmatch(target.key) is not None)
+        if target.kind == "category":
+            return target.category is None and _SECTION.fullmatch(target.key) is not None
+        return (target.kind in ("product", "listing") and _PRODUCT_SLUG.fullmatch(target.key) is not None
+                and (target.category is None or _SECTION.fullmatch(target.category) is not None))
 
     def __init__(self, http: OnlineHttp, clock: Clock) -> None:
         self._http = http
         self._clock = clock
 
+    def _section_offers(self, target: OnlineTarget, page: _SectionPage, entries: list,
+                        seen_at: datetime) -> Iterator[OnlineObservation | None]:
+        for node, links in zip(entries, page.links, strict=True):
+            props = _props(_props(node).get("children"))
+            product = _object(props.get("product"))
+            slug = product.get("slug")
+            if not isinstance(slug, str) or not _PRODUCT_SLUG.fullmatch(slug):
+                yield None
+                continue
+            if target.kind != "category" and slug != target.key:
+                continue
+            title = product.get("title")
+            merchant = _object(product.get("merchant")).get("id")
+            listing = product.get("id")
+            url = _ROOT + slug
+            offer = _object(product.get("offer"))
+            price = offer.get("price")
+            category = product.get("main_category_slug")
+            if (node[1] != "li" or props.get("isSearchResult") is not False or links != {url}
+                    or type(listing) is not int or listing <= 0 or node[2] != str(listing)
+                    or type(merchant) is not int or merchant <= 0 or product.get("sub_domain")
+                    or not isinstance(title, str) or not title or not isinstance(category, str) or not category
+                    or product.get("variations", False) is not None or product.get("redirect_url", False) is not None
+                    or product.get("max_quantity_per_order") is not None or type(price) is not int or price <= 0
+                    or (terms := _tiers(offer, price)) is None):
+                yield None
+                continue
+            availability = "unknown"
+            if offer.get("available") is True and offer.get("availability_status") == "available":
+                availability = "in_stock"
+            elif offer.get("available") is False and offer.get("availability_status") == "temporarily_unavailable":
+                availability = "out_of_stock"
+            photo = _object(product.get("main_photo_sized_urls")).get("md")
+            yield OnlineObservation(
+                source=self.source, seller_id=str(merchant), listing_id=str(listing), variant_id=None,
+                title=title, url=url, price_kop=price, availability=availability, observed_at=seen_at,
+                category=category, quantity_terms=terms, image=_image(photo, "image.maudau.com.ua"),
+            )
+
     async def observe(self, target: OnlineTarget) -> OnlineSelection:
         if not self.supports(target):
             return OnlineSelection(target, "unsupported")
+        section = target.key if target.kind == "category" else target.category
+        if section is not None:
+            response = await _fetch(self._http, _CATEGORY_ROOT + section)
+            if response is None or response.status != 200:
+                return OnlineSelection(target, "unavailable")
+            seen_at = self._clock.now()
+            page = _SectionPage(response.body)
+            if (entries := _section_records(page, section)) is None:
+                return OnlineSelection(target, "format_changed")
+            return _list_selection(target, self._section_offers(target, page, entries, seen_at))
+
         url = _ROOT + target.key
         response = await _fetch(self._http, url)
         if response is not None and response.status == 410:
@@ -116,6 +278,7 @@ class MaudauSource:
             or "variations" not in record or record["variations"] is not None or record.get("redirect_url")
             or not isinstance(title, str) or not title or title != record.get("title")
             or price is None or type(current_offer.get("price")) is not int or current_offer["price"] != price
+            or record.get("max_quantity_per_order") is not None or (terms := _tiers(current_offer, price)) is None
         ):
             return OnlineSelection(target, "partial", inspected=1, unresolved=1)
 
@@ -136,5 +299,6 @@ class MaudauSource:
             source=self.source, seller_id=merchant_id, listing_id=listing_id, variant_id=None,
             title=title, url=url, price_kop=price, availability=availability, observed_at=seen_at,
             category=_id(record.get("main_category_slug")), package_count=_package(record), image=image,
+            quantity_terms=terms,
         )
         return OnlineSelection(target, "unknown_availability" if availability == "unknown" else "observed", (observation,), 1)

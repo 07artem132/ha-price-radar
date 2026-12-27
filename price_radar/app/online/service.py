@@ -624,13 +624,18 @@ async def _save_offer(conn: Connection, target_id: str, item: OnlineObservation)
             return None, "identity_conflict"
         old = previous["identity"]
         same_time = item.observed_at == previous["observed_at"]
-        if (any(old[name] != identity[name] for name in ("title", "condition", "complete", "package_count"))
+        if (any(old[name] != identity[name] for name in ("title", "condition", "complete"))
+                or old["package_count"] is not None and identity["package_count"] is not None
+                and old["package_count"] != identity["package_count"]
                 or old["gtin"] and identity["gtin"] and old["gtin"] != identity["gtin"]
                 or same_time and any(previous["facts"][name] != facts[name] for name in
                                      ("price_kop", "availability", "quantity_terms"))):
             await conn.execute("UPDATE online_observations SET quarantined = true WHERE product_key = $1", key)
             return None, "identity_conflict"
         identity["gtin"] = identity["gtin"] or old["gtin"]
+        # Той самий продавець, оголошення, варіант і назва: брак поля у списку не спростовує картки.
+        if identity["package_count"] is None:
+            identity["package_count"] = facts["package_count"] = old["package_count"]
     expires = item.observed_at + FRESH_FOR
     if item.valid_until is not None:
         expires = min(expires, item.valid_until)
@@ -640,7 +645,10 @@ async def _save_offer(conn: Connection, target_id: str, item: OnlineObservation)
         ON CONFLICT (product_key) DO UPDATE SET native_category = EXCLUDED.native_category,
             identity = EXCLUDED.identity, facts = EXCLUDED.facts, observed_at = EXCLUDED.observed_at,
             expires_at = EXCLUDED.expires_at, closed_at = NULL
-        WHERE online_observations.observed_at < EXCLUDED.observed_at
+        WHERE (online_observations.observed_at < EXCLUDED.observed_at
+            OR (online_observations.observed_at = EXCLUDED.observed_at
+                AND online_observations.identity->>'package_count' IS NULL
+                AND EXCLUDED.identity->>'package_count' IS NOT NULL))
             AND (online_observations.closed_at IS NULL OR online_observations.closed_at < EXCLUDED.observed_at)
     """, key, item.source, item.category, identity, facts, item.observed_at, expires)
     await conn.execute("INSERT INTO online_target_observations VALUES ($1,$2) ON CONFLICT DO NOTHING", target_id, key)

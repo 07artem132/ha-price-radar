@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -90,6 +91,47 @@ class OnlineSource(Protocol):
 
 _SLUG = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 _PRICE = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,2})?")
+
+
+def _piece_tiers(prices: dict[int, int]) -> tuple[QuantityTier, ...]:
+    """Підтверджена ціна за одну продажну одиницю для всієї партії, межі включні."""
+    levels = sorted(prices.items())
+    one = Decimal(1)
+    return tuple(QuantityTier(
+        minimum=Decimal(start), maximum=Decimal(levels[index + 1][0] - 1) if index + 1 < len(levels) else None,
+        step=one, unit="piece", pack_size=one, price=Decimal(price) / 100, mode="all",
+    ) for index, (start, price) in enumerate(levels))
+
+
+def _list_selection(target: OnlineTarget, rows: Iterable[OnlineObservation | None]) -> OnlineSelection:
+    """Непідтверджені та суперечливі рядки не замінюють перевірених цін інших продавців."""
+    observations = {}
+    conflicts = set()
+    inspected = unresolved = 0
+    for observation in rows:
+        inspected += 1
+        if observation is None:
+            unresolved += 1
+            continue
+        identity = observation.seller_id, observation.listing_id, observation.variant_id
+        if identity in conflicts:
+            unresolved += 1
+        elif (previous := observations.get(identity)) is None:
+            observations[identity] = observation
+        elif previous != observation:
+            conflicts.add(identity)
+            del observations[identity]
+            unresolved += 2
+    result = tuple(observations.values())
+    if unresolved:
+        status = "partial"
+    elif not result:
+        status = "not_seen"
+    elif any(offer.availability == "unknown" for offer in result):
+        status = "unknown_availability"
+    else:
+        status = "observed"
+    return OnlineSelection(target, status, result, inspected, unresolved)
 
 
 def _price_kop(offer: dict) -> int | None:

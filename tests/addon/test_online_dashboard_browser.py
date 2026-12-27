@@ -31,6 +31,52 @@ async def screenshot(page, width, name, selector):
 
 
 @pytest.mark.parametrize("width", [320, 1280])
+async def test_maudau_category_and_product_are_selected_without_card_requests(open_panel, postgres_dsn, clock, width):
+    catalog = Catalogue()
+    section = "tualetnyi-papir/kilkist_rulonivupakovok=32-sht-9"
+    url = f"https://maudau.com.ua/category/{section}"
+    transport = ReplayTransport({("GET", url): _response("maudau/category.html")})
+    roles = ReplayTransport({ROLE: HttpResponse(204, b"", {})})
+    service = None
+
+    def options(app):
+        nonlocal service
+        service = OnlineService(app[DATABASE], HttpClient(transport, clock, MemoryPauseStore()), clock)
+        return {"catalog_access": CatalogAccess(roles, "synthetic-token"), "online_service": service}
+
+    async with open_panel(postgres_dsn, catalog, width=width, panel_options=options) as (_, ingress, page):
+        await open_products(page, ingress, 0)
+        await page.click("#online-catalog > summary")
+        await page.click("#online-selection > summary")
+        await page.until("!document.querySelector('#online-target-fields').disabled")
+        await page.choose("#online-target-form select[name=source]", "maudau", "Джерело")
+        await fill_cart_input(page, "#online-target-form input[name=key]", MAU_URL)
+        await fill_cart_input(page, "#online-target-form input[name=category]", MAU_URL)
+        await page.click("#online-target-form button[type=submit]")
+        await page.until("document.querySelector('#online-selection-status').innerText.includes('Перевірте адресу')")
+        await fill_cart_input(page, "#online-target-form input[name=category]", url)
+        await screenshot(page, width, "maudau-item", "#online-target-form")
+        await page.click("#online-target-form button[type=submit]")
+        await page.until("document.querySelector('.online-target-row')?.innerText.includes('kilkist_rulonivupakovok')")
+        await page.choose("#online-target-form select[name=kind]", "category", "Тип цілі")
+        await fill_cart_input(page, "#online-target-form input[name=key]", url + "?utm_source=sample#products")
+        await screenshot(page, width, "maudau-group", "#online-target-form")
+        await page.click("#online-target-form button[type=submit]")
+        await page.until("document.querySelectorAll('.online-target-row').length === 2")
+        await page.click("#online-selection-save")
+        await page.until("document.querySelector('#online-selection-status').innerText.includes('збережено в Home Assistant')")
+        first, second = await service.jobs(clock.today())
+        assert first.selection.target.category == section and first.selection.target.key == MAU
+        assert second.selection.target.key == section and second.selection.target.category is None
+        assert not transport.requests
+        assert (await service.run(second, budget=permit_public_host))["accepted"] == 2
+        await page.click("#online-refresh")
+        await page.until("document.querySelector('#online-offers').innerText.includes('Категорія: Туалетний папір')")
+        assert transport.requests == [("GET", url)]
+        await screenshot(page, width, "maudau-result", "#online-offers")
+
+
+@pytest.mark.parametrize("width", [320, 1280])
 async def test_prom_listing_category_and_scope_draft_survive_each_other(open_panel, postgres_dsn, clock, width):
     catalog = Catalogue()
     transport = ReplayTransport({

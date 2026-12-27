@@ -304,9 +304,12 @@
 
   function publicKey(value, categoryKey = false) {
     if (source.value === "prom" || !value.includes(":")) return value;
+    const section = categoryKey || kind.value === "category";
     const match = source.value === "maudau"
-      ? /^https:\/\/maudau\.com\.ua\/product\/([a-z0-9-]+)\/?(?:[?#].*)?$/.exec(value)
-      : (categoryKey || kind.value === "category") && /^https:\/\/epicentrk\.ua\/ua\/shop\/([a-z0-9-]+(?:\/fs\/[a-z0-9-]+)?)\/?(?:[?#].*)?$/.exec(value);
+      ? section
+        ? /^https:\/\/maudau\.com\.ua\/category\/([a-z0-9-]+(?:\/[a-z0-9_]+=[a-z0-9-]+)?)\/?(?:[?#].*)?$/.exec(value)
+        : /^https:\/\/maudau\.com\.ua\/product\/([a-z0-9_-]+)\/?(?:[?#].*)?$/.exec(value)
+      : section && /^https:\/\/epicentrk\.ua\/ua\/shop\/([a-z0-9-]+(?:\/fs\/[a-z0-9-]+)?)\/?(?:[?#].*)?$/.exec(value);
     return match ? match[1] : "";
   }
   function targetValue({ source, zone, kind, key, category }) {
@@ -326,16 +329,17 @@
     const kindsForSource = settings?.sources.find(row => row.source === source.value)?.kinds ?? [];
     kind.replaceChildren(...kindsForSource.map(value => new Option(kinds[value], value)));
     if (kindsForSource.includes(previous)) kind.value = previous;
-    const needsCategory = source.value === "epicentr_online" && kind.value !== "category";
-    const promCategory = source.value === "prom" && kind.value !== "category";
     const field = byId("online-target-category");
-    field.hidden = category.disabled = !needsCategory && !promCategory;
-    field.querySelector("span").textContent = promCategory ? "Категорія продавця на Prom" : "Категорія магазину";
+    const needsCategory = source.value === "epicentr_online" && kind.value !== "category";
+    field.hidden = category.disabled = kind.value === "category";
+    field.querySelector("span").textContent = source.value === "prom" ? "Категорія продавця на Prom" : "Категорія магазину";
     category.required = needsCategory;
     if (category.disabled) category.value = "";
     byId("online-target-hint").textContent = ({
       epicentr_online: needsCategory ? "Вкажіть код пропозиції та посилання на її категорію в Епіцентрі." : "Вставте посилання на категорію Епіцентру або її код.",
-      maudau: "Вставте посилання на товар MAUDAU або частину адреси після /product/.",
+      maudau: kind.value === "category"
+        ? "Вставте посилання на розділ MAUDAU. Перевіряється перша сторінка, без переходів у картки та інші магазини."
+        : "Вставте посилання на товар MAUDAU. За обмеження категорій додайте посилання на розділ: перевіримо товар лише на першій сторінці списку.",
       prom: kind.value === "category" ? "Вкажіть канонічне HTTPS-посилання на категорію магазину на Prom."
         : "Вставте посилання на товар або номер оголошення. Для номера або за обмеження категорій потрібне також посилання на категорію цього продавця.",
     })[source.value] ?? "";
@@ -348,7 +352,7 @@
     if (target.scope_reason === "missing_category") {
       return target.source === "prom"
         ? "На паузі. Додайте оголошення з посиланням на категорію продавця, щоб перевірити його до запиту картки."
-        : "На паузі. У цій картці не можна перевірити категорію до запиту. Обмеження категорій діють і для онлайн-збору.";
+        : "На паузі. Додайте товар із посиланням на розділ MAUDAU, щоб перевіряти його в списку без запиту картки.";
     }
     if (target.scope_reason === "empty_scope") return "На паузі. Немає дозволених категорій.";
     if (target.scope_reason === "outside_scope") return "На паузі. Розділ поза вибором категорій цієї інсталяції.";
@@ -472,7 +476,7 @@
     const target = targetValue({ source: source.value, zone: zone.value.trim(), kind: kind.value, key: publicKey(key.value.trim()),
       category: category.disabled || !category.value.trim() ? undefined : publicKey(category.value.trim(), true) });
     const needsGroup = source.value === "prom" && /^\d+$/.test(target.key);
-    if (!target.key || ((category.required || needsGroup) && !target.category)) {
+    if (!target.key || target.category === "" || ((category.required || needsGroup) && !target.category)) {
       selectionStatus.textContent = "Перевірте адресу або код і потрібну категорію вибраного магазину.";
       return;
     }
