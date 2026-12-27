@@ -17,6 +17,7 @@ from ..providers.atb_selection import select_atb_catalog
 from ..providers.base import ProviderError, Store
 from .calendar import Calendar
 from .capacity import PAGE_ROUTES, HostLimit, Root, Target, plan_window, record_target, storage_gate
+from .eligibility import unsupported_reason
 from .enrichment import CatalogEnrichment
 from .pages import IncompletePage
 from .publication import read_publication
@@ -24,10 +25,6 @@ from .runs import Runs, Selection, StaleWork, StoragePaused
 from .windows import BudgetState, CatalogAttemptDenied, window_bounds
 
 _LOG = logging.getLogger(__name__)
-_UNSUPPORTED_COVERAGE = {
-    'avrora': 'branch_availability_requires_product_requests',
-    'eva': 'search_is_bounded_and_branch_inventory_unavailable',
-}
 _RECHECK = timedelta(minutes=1)
 
 
@@ -114,10 +111,10 @@ class CatalogWorker:
                 await self._wait(self.clock.now() + _RECHECK)
 
     def _route(self, chain, selection):
-        route = PAGE_ROUTES.get(self.discovery.registry[chain].catalog)
-        if chain == 'atb' and not select_atb_catalog(selection.policy, scope=selection.scope).roots:
+        catalog = self.discovery.registry[chain].catalog
+        if unsupported_reason(catalog, selection.policy, selection.scope):
             return None
-        return route
+        return PAGE_ROUTES[catalog]
 
     async def _candidates(self, stores, selection):
         windows = self.runs.windows
@@ -375,15 +372,8 @@ class CatalogWorker:
             chain = store.chain
             if not selection.value('catalog_enabled', chain):
                 result[chain] = {'state': 'disabled', 'last_complete': None}
-            elif (catalog := self.discovery.registry[chain].catalog) not in PAGE_ROUTES:
-                result[chain] = {'state': 'unsupported', 'last_complete': None,
-                                 'reason': _UNSUPPORTED_COVERAGE.get(catalog, 'coverage_unverified')}
-            elif chain == 'atb' and not select_atb_catalog(selection.policy, scope=selection.scope).roots:
-                result[chain] = {
-                    'state': 'unsupported', 'last_complete': None,
-                    'reason': ('full_store_inventory_unverified' if not selection.scope.restricted else
-                               'selected_roots_unverified'),
-                }
+            elif reason := unsupported_reason(self.discovery.registry[chain].catalog, selection.policy, selection.scope):
+                result[chain] = {'state': 'unsupported', 'last_complete': None, 'reason': reason}
             elif selection.scope.empty:
                 result[chain] = {'state': 'paused', 'reason': 'empty_scope', 'last_complete': None}
         if not selection.scope.empty:

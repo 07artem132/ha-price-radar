@@ -4,6 +4,7 @@ from ..catalog_registry import active_catalog_tree
 from ..db import Database
 from ..discovery import Discovery
 from ..settings import CATALOG_POLICY_FIELDS, SCHEMA_VERSION, InvalidSettings
+from .eligibility import unsupported_reason
 from .scope import CollectionScope
 from .taxonomy import CLASSIFICATION_VERSION
 
@@ -16,6 +17,25 @@ def scope_patch(data: dict) -> dict:
         raise InvalidSettings('invalid_collection_scope')
     return {'schema_version': SCHEMA_VERSION, 'revision': data['revision'],
             'values': {SETTINGS[key]: data[key] for key in keys}}
+
+
+def _chain_impact(discovery, chains, view, scope, tree):
+    result = []
+    native = scope.native_categories() if chains and scope.restricted and not scope.empty else None
+    for chain in sorted(chains, key=lambda key: discovery.registry[key].name):
+        provider = discovery.registry[chain]
+        reason = 'empty_scope' if scope.empty else unsupported_reason(provider.catalog, view, scope)
+        groups = []
+        if not reason and native is not None:
+            # Лише точні відповідності активного дерева, а не всі нащадки вибраного вузла.
+            keys = {scope.provider_category(chain, code) for code in native.get(chain, ())}
+            groups = [node.key for node in tree if node.key in keys]
+        result.append({
+            'chain': chain, 'name': provider.name,
+            'enabled': view['chains'][chain]['catalog_enabled']['value'],
+            'reason': reason, 'groups': groups, 'showcase': provider.catalog == 'atb',
+        })
+    return result
 
 
 async def preview(database: Database, discovery: Discovery, data: dict) -> dict:
@@ -41,7 +61,7 @@ async def preview(database: Database, discovery: Discovery, data: dict) -> dict:
         'classification_version': CLASSIFICATION_VERSION,
         'categories': [{'key': node.key, 'parent': node.parent, 'title': node.title,
                         'outcome': scope.decide((node.key,))} for node in tree],
-        'chains': sorted(discovery.registry[chain].name for chain in chains),
+        'chains': _chain_impact(discovery, chains, view, scope, tree),
         'watches': [title for title, _ in sorted(affected)],
         'empty': scope.empty,
         'restricted': scope.restricted,
