@@ -11,6 +11,7 @@ from asyncpg import Record
 from ..catalog_registry import active_catalog_tree
 from ..clock import Clock
 from ..db import Database
+from ..http import http_collection_admission
 from ..providers.base import Store
 from ..settings import PolicyRegistry
 from .capacity import storage_gate
@@ -50,6 +51,29 @@ class StoragePaused(Exception):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class CollectionWork:
+    runs: 'Runs'
+    selection: Selection
+
+    @property
+    def scope(self) -> CollectionScope:
+        return self.selection.scope
+
+    async def _guard(self, conn) -> None:
+        await self.runs.guard_scope(conn, self.selection)
+
+    def transaction(self):
+        return self.runs.db.collection_transaction(self._guard)
+
+    async def check(self) -> None:
+        async with self.transaction():
+            pass
+
+    def requests(self):
+        return http_collection_admission(self.check, allow_browser=not self.scope.restricted)
+
+
 class Runs:
     def __init__(self, database: Database, policy: PolicyRegistry, clock: Clock):
         self.db = database
@@ -81,11 +105,21 @@ class Runs:
         identity = json.dumps([scope.taxonomy_version, rules], separators=(',', ':'))
         return Selection(policy, scope, revision, sha256(identity.encode()).hexdigest(), categories)
 
-    async def _guard(self, conn, store: Store, day: date, expected: Selection):
+    async def collection_work(self) -> CollectionWork:
+        async with self.db.acquire() as conn, conn.transaction(isolation='repeatable_read', readonly=True):
+            return CollectionWork(self, await self.selection(conn))
+
+    async def guard_scope(self, conn, expected: Selection):
         selection = await self.selection(conn, lock=True)
-        if (selection.scope.empty or selection.scope_hash != expected.scope_hash
+        if (selection.scope_hash != expected.scope_hash
                 or selection.registry_revision != expected.registry_revision
                 or selection.policy['revision'] != expected.policy['revision']):
+            raise StaleWork
+        return selection
+
+    async def _guard(self, conn, store: Store, day: date, expected: Selection):
+        selection = await self.guard_scope(conn, expected)
+        if selection.scope.empty:
             raise StaleWork
         revision = await conn.fetchval("""
             SELECT ss.catalog_revision FROM store_selection ss JOIN stores s USING (chain, store_id)

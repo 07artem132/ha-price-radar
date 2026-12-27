@@ -75,10 +75,9 @@ async def morning(api, clock, source, *, hours=24):
             await asyncio.sleep(0.01)
 
 
-async def configure(open_client, dsn, clock, tmp_path, catalog, *, sources=None, browser=None):
-    options = {} if sources is None else {'reference_sources': sources}
+async def configure(open_client, dsn, clock, tmp_path, catalog, *, sources, browser=None):
     api = await open_ready(open_client, dsn, catalog.transport, data_dir=tmp_path, scan_times=('09:00',),
-                           browser=browser, **options)
+                           reference_sources=sources, browser=browser)
     await drive(clock, catalog.settings(api))
     await wait_for_scan(api, clock=clock, timeout=10)
     return api
@@ -142,7 +141,7 @@ async def test_reference_gate_checks_storage_then_effective_scope(open_client, p
     catalog = Catalogue()
     minfin_routes(catalog)
     watch_offer(catalog, METRO_EAN)
-    api = await configure(open_client, postgres_dsn, clock, tmp_path, catalog)
+    api = await configure(open_client, postgres_dsn, clock, tmp_path, catalog, sources=('minfin', 'pereplata'))
     await drive(clock, catalog.watch(api, clock))
     assert (await morning(api, clock, 'pereplata', hours=1))['reason'] == 'storage_unknown'
     await quota(api, clock, tmp_path)
@@ -220,6 +219,52 @@ async def test_pereplata_human_challenge_pauses_only_its_source(open_client, pos
     assert browser.requests == [route]
     assert (await health(api))['reference']['minfin']['state'] == 'ok'
     assert {row[0] for row in await reference_rows(api)} == {'minfin'}
+
+
+async def test_pereplata_discards_retargeted_gtin_response_without_refunding_its_request(
+        open_client, postgres_dsn, clock, tmp_path):
+    clock.advance(date(2026, 12, 16) - clock.today())
+    catalog = Catalogue()
+    watch_offer(catalog, METRO_EAN)
+    url = pereplata_query(METRO_EAN, 'Київ').url
+    route = 'GET', url
+    ready = asyncio.get_running_loop().create_future()
+    catalog.responses[route] = ready
+    api = await configure(open_client, postgres_dsn, clock, tmp_path, catalog, sources=('pereplata',))
+    await quota(api, clock, tmp_path)
+    await drive(clock, catalog.watch(api, clock))
+    text = '\n'.join(line for line in KYIV_TEXT.splitlines() if not line.startswith('- VARUS:'))
+    reply = HttpResponse(200, text.replace(OTHER_EAN, METRO_EAN)
+                         .replace('26 грудня о 08:59', '16 грудня о 04:57').encode(), {})
+    run = asyncio.create_task(morning(api, clock, 'pereplata', hours=1))
+    try:
+        async with asyncio.timeout(10):
+            while route not in catalog.transport.requests:
+                if run.done():
+                    raise AssertionError(await run)
+                await asyncio.sleep(0.01)
+        async with _panel(api, clock, tmp_path, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
+            saved = await body(panel, 'GET', SETTINGS, headers=ADMIN)
+            await body(panel, 'POST', SETTINGS, headers=ADMIN, json={
+                **saved, 'collection_mode': 'selected', 'included_categories': [], 'excluded_categories': [],
+            })
+    finally:
+        if not ready.done():
+            ready.set_result(reply)
+        report = await run
+    assert (report['state'], report['reason']) == ('paused', 'scope_changed')
+    assert hits(catalog, 'pereplata.com.ua') == [url]
+    assert not await reference_rows(api)
+    async with api.app[DATABASE].acquire() as conn:
+        assert await conn.fetchval("SELECT requests FROM reference_collection WHERE source = 'pereplata'") == 1
+
+    async with _panel(api, clock, tmp_path, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
+        current = await body(panel, 'GET', SETTINGS, headers=ADMIN)
+        await body(panel, 'POST', SETTINGS, headers=ADMIN, json={**current, 'collection_mode': 'all'})
+    catalog.responses[route] = reply
+    assert (await morning(api, clock, 'pereplata'))['state'] == 'ok'
+    assert hits(catalog, 'pereplata.com.ua') == [url, url]
+    assert {row[2] for row in await reference_rows(api)} == {METRO_EAN}
 
 
 async def test_scope_change_discards_the_inflight_graph_and_stops_backfill(open_client, postgres_dsn, clock, tmp_path):

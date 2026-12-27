@@ -208,7 +208,10 @@ async def test_product_and_saved_cart_compare_without_sending_purchase_or_invent
         await page.click("#cart-online-submit")
         await page.until("document.querySelector('#cart-online-result [data-mode=local]')?.innerText.includes('Бракує позицій')")
         await page.click("#cart-lines .cart-match")
+        await page.until("!document.querySelector('#product-list').hasAttribute('aria-busy') && "
+                         "document.querySelector('#product-list button')?.getClientRects().length")
         await page.click("#product-list button", offer.title)
+        await page.shown("#cart-match-confirm")
         await page.click("#cart-match-confirm")
         await page.focused("#cart-online-comparison > summary")
         await page.click("#cart-online-submit")
@@ -216,3 +219,45 @@ async def test_product_and_saved_cart_compare_without_sending_purchase_or_invent
         assert [status for path, status, _ in ingress.responses if path == BASKET] == [200] * 10
         assert transport.requests == [("GET", PROM)]
         assert catalog.transport.requests == collected
+
+
+@pytest.mark.parametrize("width", [320, 1280])
+async def test_online_history_uses_same_lot_and_expires_without_refetching_the_store(
+    open_panel, postgres_dsn, clock, width,
+):
+    catalog = Catalogue()
+    replay = ReplayTransport({("GET", PROM): _response("prom/retail-and-wholesale.html")})
+    service = None
+
+    def options(app):
+        nonlocal service
+        service = OnlineService(app[DATABASE], HttpClient(replay, clock, MemoryPauseStore()), clock)
+        return {"online_service": service}
+
+    async with open_panel(postgres_dsn, catalog, width=width, panel_options=options) as (_, ingress, page):
+        await service.save_selection({"revision": 0, "targets": [_target("prom", PROM, kind="listing", zone="ukraine")]})
+        job, = await service.jobs(clock.today())
+        assert (await service.run(job, budget=permit_public_host))["status"] == "observed"
+        await open_products(page, ingress, 0)
+        await page.click("#online-catalog > summary")
+        await page.shown(".online-history > summary")
+        history = "/products/catalog/online/history"
+        assert ("GET", history) not in ingress.requests
+        await page.click(".online-history > summary")
+        await page.until("document.querySelector('.online-history-result li')?.innerText.includes('600,00')")
+        await page.choose(".online-history select", "all", "Період")
+        for amount, expected in (("13", "7800,00"), ("14", "4872,00")):
+            await fill_cart_input(page, ".online-history input", amount)
+            assert not await page.js("() => document.querySelector('.online-history-result li') !== null")
+            await page.click(".online-history button[type=submit]")
+            await page.until(r"document.querySelector('.online-history-result li strong')?.innerText.replace(/\s/g,'').includes('" + expected + "')")
+        assert await page.js("() => document.querySelector('.online-history').innerText.includes('Зараз за 14 шт.')")
+        await screenshot(page, width, "lot-price", ".online-history")
+        clock.advance(timedelta(hours=24))
+        await page.click("#online-refresh")
+        await page.until("document.querySelector('#online-offers [data-state=stale] .online-history') !== null")
+        await page.click(".online-history > summary")
+        await page.until("document.querySelector('.online-history-result li')?.innerText.includes('600,00')")
+        assert await page.js("() => document.querySelector('.online-history [role=status]').innerText === 'Актуальної ціни немає.'")
+        assert ingress.requests.count(("GET", history)) == 4
+        assert replay.requests == [("GET", PROM)]

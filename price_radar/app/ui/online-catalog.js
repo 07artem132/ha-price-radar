@@ -90,6 +90,112 @@
     }));
   }
 
+  const historyRequests = new Map();
+  function stopHistory(row) {
+    historyRequests.get(row)?.abort();
+    historyRequests.delete(row);
+  }
+  function clearHistories() {
+    for (const pending of historyRequests.values()) pending.abort();
+    historyRequests.clear();
+  }
+
+  function quantityHistory(row, offer) {
+    const section = node("details", "");
+    section.className = "online-history";
+    const controls = node("form", "");
+    controls.className = "cart-fields";
+    const first = offer.quantity_terms?.[0] ?? offer.archive_quantity_terms?.[0];
+    const unit = first?.unit ?? "piece";
+    const input = node("input", "");
+    input.name = "quantity";
+    input.type = "number";
+    input.inputMode = unit === "kg" ? "decimal" : "numeric";
+    input.required = true;
+    input.step = input.min = unit === "kg" ? "0.000001" : "1";
+    input.max = "1000000000";
+    input.value = first?.minimum ?? "1";
+    const amount = node("label", "Кількість, " + units[unit]);
+    amount.append(input);
+    const period = node("select", "");
+    period.name = "days";
+    period.append(new Option("30 днів", "30"), new Option("90 днів", "90"), new Option("Уся історія", "all"));
+    const interval = node("label", "Період");
+    interval.append(period);
+    const submit = node("button", "Показати");
+    submit.type = "submit";
+    controls.append(amount, interval, submit);
+    const notice = node("p", "");
+    notice.setAttribute("role", "status");
+    const result = node("div", "");
+    result.className = "online-history-result";
+    section.append(node("summary", "Історія для моєї кількості"),
+      node("p", "Сума за товар у цього продавця. Без доставки й комісій. Враховано умови кожного дня."),
+      controls, notice, result);
+
+    function invalidate() {
+      stopHistory(row);
+      notice.textContent = "";
+      submit.disabled = false;
+      result.replaceChildren();
+    }
+    async function load() {
+      invalidate();
+      if (!controls.reportValidity()) return;
+      const current = new AbortController();
+      historyRequests.set(row, current);
+      submit.disabled = true;
+      notice.textContent = "Завантажуємо історію…";
+      const query = new URLSearchParams({ product_key: offer.product_key, quantity: input.value, unit, days: period.value });
+      try {
+        const data = await json(url + "/history?" + query, { signal: current.signal });
+        if (current.signal.aborted || !row.isConnected) return;
+        const count = data.quantity.toLocaleString("uk-UA", { maximumFractionDigits: 6 }) + " " + units[data.unit];
+        notice.textContent = data.current_price != null && row.dataset.state === "fresh"
+          ? "Зараз за " + count + ": " + money.format(data.current_price)
+          : data.reason === "quantity_not_confirmed" ? "Немає підтвердженої ціни на таку кількість."
+            : "Актуальної ціни немає.";
+        if (!data.points.length) {
+          result.append(node("p", "Немає спостережень для цієї кількості за обраний період."));
+          return;
+        }
+        const list = node("ol", "");
+        list.setAttribute("aria-label", "Вартість за " + count + " за датами");
+        const older = node("button", "Показати попередні дні");
+        older.type = "button";
+        let remaining = data.points.length;
+        function showPage() {
+          const start = Math.max(remaining - 30, 0);
+          while (remaining > start) {
+            const point = data.points[--remaining];
+            const day = node("time", point.day.split("-").reverse().join("."));
+            day.dateTime = point.day;
+            const item = node("li", "");
+            item.append(day, node("strong", money.format(point.price)));
+            list.append(item);
+          }
+          older.hidden = !remaining;
+        }
+        older.addEventListener("click", showPage);
+        result.append(list, older);
+        showPage();
+      } catch (error) {
+        if (!current.signal.aborted) notice.textContent = error.status === 400 ? "Перевірте кількість."
+          : error.status === 404 ? "Пропозиція більше не доступна." : "Не вдалося завантажити історію. Спробуйте ще раз.";
+      } finally {
+        if (historyRequests.get(row) === current) {
+          historyRequests.delete(row);
+          submit.disabled = false;
+        }
+      }
+    }
+    controls.addEventListener("input", invalidate);
+    period.addEventListener("change", invalidate);
+    controls.addEventListener("submit", event => { event.preventDefault(); void load(); });
+    section.addEventListener("toggle", () => { if (section.open) void load(); else invalidate(); });
+    return section;
+  }
+
   function offerRow(offer) {
     const item = node("li", "");
     item.dataset.state = offer.state;
@@ -126,6 +232,7 @@
     if (offer.observed_at) item.append(node("p", `Перевірено: ${date.format(new Date(offer.observed_at))}`));
     if (offer.zones?.length) item.append(node("p", `Зона збору: ${offer.zones.join(", ")}`));
     if (offer.category) item.append(node("p", `Категорія: ${offer.category}`));
+    if (offer.reason !== "identity_conflict") item.append(quantityHistory(item, offer));
     return item;
   }
 
@@ -138,6 +245,7 @@
         next = Math.min(next, expiration);
         continue;
       }
+      stopHistory(row);
       row.replaceWith(offerRow({ ...offer, available: false, state: "stale", reason: "confirmation_expired" }));
       activePrices.delete(row);
     }
@@ -154,6 +262,7 @@
       cursor = null;
       clearTimeout(expiryTimer);
       activePrices.clear();
+      clearHistories();
       offers.replaceChildren();
     }
     more.disabled = true;
@@ -312,6 +421,7 @@
       request = undefined;
       clearTimeout(expiryTimer);
       activePrices.clear();
+      clearHistories();
     }
   }
   portal.addEventListener("toggle", syncPortal);

@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from ..catalog.scope import Decision
 from ..history.contract import QuantityTier, online_product_id
 from ..http import HttpResponse
 
@@ -75,6 +76,7 @@ class OnlineSelection:
     inspected: int = 0
     unresolved: int = 0
     closed_key: str | None = None
+    skipped: tuple[Decision, ...] = ()
 
 
 class OnlineSource(Protocol):

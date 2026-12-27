@@ -75,6 +75,7 @@ class Target:
     attempt_limit: int | None = None
     budget_key: str | None = None
     seconds_per_attempt: float | None = None
+    roots_complete: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,10 +126,10 @@ class _Job:
         return self.target.deadline, self.target.last_complete or _OLDEST, self.target.target_id
 
 
-def _estimate(target: Target) -> TargetForecast:
+def _estimate(target: Target, *, known_subset: bool = False) -> TargetForecast:
     if not target.supported:
         return TargetForecast(None, None, reason='unsupported')
-    if target.roots is None:
+    if target.roots is None or (not target.roots_complete and not known_subset):
         return TargetForecast(None, None, reason='count_unknown')
     pages = 0
     estimated = False
@@ -262,9 +263,13 @@ def _forecast(window: ScheduleWindow, now: datetime, targets: Sequence[Target], 
             raise ValueError('seconds_per_attempt має бути додатним')
         if estimate.expected_attempts is not None:
             jobs.append(_Job(target, opens, deadline, slot, estimate.expected_attempts))
-        elif target.roots and any(root.count is None and root.estimated_count is None and not root.done
-                                  and not root.pages_done for root in target.roots):
-            probes.append(_Job(target, opens, deadline, slot, 1 + target.overhead_attempts + target.retry_attempts))
+        elif target.roots:
+            if not target.roots_complete and (subset := _estimate(target, known_subset=True)).expected_attempts:
+                # Резерв на відомий поточний корінь не є прогнозом завершення всієї цілі.
+                probes.append(_Job(target, opens, deadline, slot, subset.expected_attempts))
+            elif any(root.count is None and root.estimated_count is None and not root.done
+                     and not root.pages_done for root in target.roots):
+                probes.append(_Job(target, opens, deadline, slot, 1 + target.overhead_attempts + target.retry_attempts))
 
     reserved: list[_Job] = []
     probes_reserved: list[_Job] = []
