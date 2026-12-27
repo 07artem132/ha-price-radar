@@ -98,9 +98,10 @@
     #product-status:empty { margin: 0; }
     #product-warning:empty, #product-stores:empty { display: none; }
     #product-stores { display: flex; flex-wrap: wrap; gap: .45rem; margin: .75rem 0; padding: 0; list-style: none; }
-    #product-stores > li {
-      min-width: 0; margin: 0; padding: .3rem .6rem; overflow-wrap: anywhere;
-      border: 1px solid var(--line); border-radius: .6rem; color: var(--muted); background: var(--surface);
+    #product-stores > li { display: flex; min-width: 0; margin: 0; }
+    #product-stores button { padding: .4rem .7rem; border-radius: 1.4rem; font-weight: 600; }
+    #product-stores button[aria-pressed="true"] {
+      background: var(--green); color: var(--paper); border-color: var(--green);
     }
     #product-list {
       display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
@@ -144,12 +145,20 @@
     @media (max-width: 40rem) {
       .product-photo-option { float: right; font-size: .9rem; }
       #product-status { clear: both; margin-block: .5rem; }
-      #product-stores { margin-block: .5rem; font-size: .85rem; }
+      #product-stores {
+        position: relative; flex-wrap: nowrap; gap: .3rem; margin-block: .4rem; font-size: .85rem;
+        overflow-x: auto; scrollbar-width: thin; overscroll-behavior-inline: contain;
+      }
+      #product-stores > li { flex: none; min-width: 44px; max-width: 92%; }
+      #product-stores button { padding: .3rem .48rem; font-weight: 500; }
+      #product-list { margin-block-start: .45rem; }
+      #product-stores button:focus-visible { outline-offset: -4px; }
+      #product-stores button span { display: none; }
       #product-filters { margin-block: .5rem; }
       #product-search { margin-bottom: .5rem; }
       #product-search label { flex-basis: 100%; }
       #product-search button { font-size: .9rem; min-height: 44px; padding-inline: .6rem; flex: 1; }
-      .product-coverage { margin-bottom: .65rem; }
+      .product-coverage { margin-bottom: .45rem; }
     }
     #product-list button {
       border: 0; padding: 0; text-align: start; background: transparent; font-weight: 700;
@@ -697,7 +706,7 @@
           </details>
           <p id="product-status" role="status"></p>
           <p id="product-warning" role="status"></p>
-          <ul id="product-stores" aria-label="Вибрані магазини"></ul>
+          <ul id="product-stores" aria-label="Фільтр за магазином"></ul>
           <a id="product-settings" href="/config/integrations/integration/price_radar" target="_blank" rel="noopener" hidden>Налаштувати магазини в Home Assistant</a>
           <button id="product-retry" type="button" hidden>Спробувати ще раз</button>
           <ul id="product-list" aria-label="Відомі пропозиції"></ul>

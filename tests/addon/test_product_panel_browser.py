@@ -1741,6 +1741,56 @@ async def test_local_filters_find_later_rows_and_restore_selected_view(open_pane
         assert not ingress.search_queries
 
 
+@pytest.mark.parametrize("width", [320, 1280])
+async def test_store_buttons_filter_all_pages_switch_and_reset(open_panel, postgres_dsn, clock, width):
+    catalog = milk_catalogue()
+    async with open_panel(postgres_dsn, catalog, width=width) as (api, ingress, page):
+        selected = await select_search_stores(api, clock, catalog, ["metro", "silpo", "megamarket"])
+        now = clock.now()
+        first = [f"Крупа добірна, зразок {i:02d}" for i in range(24)]
+        later = ["Сир кисломолочний", "Молоко пастеризоване"]
+        for i, title in enumerate(first):
+            await api.app[DATABASE].record_observation(local_offer(selected["metro"], f"grain-{i}", title, now), now)
+        earlier = now - timedelta(minutes=1)
+        for i, title in enumerate(later):
+            offer = local_offer(selected["silpo"], str(930000 + i), title, earlier, price=40 + i)
+            await api.app[DATABASE].record_observation(offer, earlier)
+        baseline = catalog.transport.requests.copy()
+        await open_products(page, ingress, 24)
+        await wait_for_titles(page, first)
+        buttons = "#product-stores button"
+        await page.click(buttons, selected["silpo"]["name"])
+        await wait_for_titles(page, later)
+        assert await page.js(r"""name => {
+            const buttons = [...document.querySelectorAll('#product-stores button')];
+            const active = buttons.filter(b => b.getAttribute('aria-pressed') === 'true');
+            return active.length === 1 && active[0].innerText === name &&
+                document.querySelector('#product-chain').value === 'silpo' &&
+                /пропозицій(?: у списку)?: 2\b/i.test(document.querySelector('#product-status').innerText) &&
+                document.querySelector('#product-more').hidden && document.documentElement.scrollWidth === innerWidth &&
+                buttons.every(b => b.offsetHeight >= 44 && b.offsetWidth >= 44);
+        }""", selected["silpo"]["name"])
+        await page.js("() => document.querySelector('#product-stores').scrollIntoView({block:'center'})")
+        await page.capture("selected", width, 720, slice_="store-filter")
+        await page.click("#product-list button", later[0])
+        await page.focused("#product-detail-heading")
+        await page.click("#product-back")
+        await wait_for_titles(page, later)
+        await page.click(buttons, selected["megamarket"]["name"])
+        await wait_for_titles(page, [])
+        await page.focused("#product-stores button[aria-pressed=true]")
+        await page.key("Enter")
+        await wait_for_titles(page, first)
+        await page.shown("#product-more")
+        await page.click(buttons, selected["silpo"]["name"])
+        await wait_for_titles(page, later)
+        await page.click(buttons, "Усі магазини")
+        await wait_for_titles(page, first)
+        await page.click("#product-more")
+        await wait_for_titles(page, [*first, *later])
+        assert not ingress.search_queries and catalog.transport.requests == baseline
+
+
 async def test_search_filters_keep_partial_coverage_without_another_search(open_panel, postgres_dsn, clock):
     catalog = milk_catalogue()
     unknown = {**milk_rows()[0], "icon": None}
@@ -1782,6 +1832,12 @@ async def test_search_filters_keep_partial_coverage_without_another_search(open_
         assert await page.js("""() => /немає в наявності/i.test(
             document.querySelector('#product-list').innerText)""")
         await page.choose("#product-stock", "in_stock", "Наявність")
+        await wait_for_titles(page, [confirmed, scarce])
+        await page.click("#product-stores button", stores["silpo"]["name"])
+        await wait_for_titles(page, [])
+        await page.click("#product-stores button", stores["metro"]["name"])
+        await wait_for_titles(page, [confirmed, scarce])
+        await page.click("#product-stores button", "Усі магазини")
         await wait_for_titles(page, [confirmed, scarce])
         await page.choose("#product-category", "Молоко", "Категорія")
         await wait_for_titles(page, [confirmed])
