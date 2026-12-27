@@ -69,7 +69,7 @@ class Calendar:
                     host = routes.get(chain)
                     items.append({'id': key, 'hours': list(selection.value('catalog_window', chain)),
                                   'host': host or '', 'supported': host is not None,
-                                  'mode': 'sample' if chain == 'atb' or selection.scope.restricted else 'full',
+                                  'mode': 'sample' if selection.scope.restricted else 'full',
                                   'revision': target_revision(selection.scope_hash, selected[key])})
                 if items or not stores:
                     schedule = {'policy': selection.policy['revision'], 'hours': list(selection.value('catalog_window')),
