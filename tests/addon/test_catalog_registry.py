@@ -2,7 +2,7 @@ import asyncio
 import json
 from dataclasses import asdict
 
-from price_radar.app.catalog.taxonomy import CATEGORIES, CLASSIFICATION_VERSION
+from price_radar.app.catalog.taxonomy import CATEGORIES
 from price_radar.app.http import HttpResponse, ReplayTransport
 
 from test_catalog_access import ADMIN, MEMBER, PREFIX, REGISTRY, ROLE, SETTINGS, _panel
@@ -48,7 +48,8 @@ async def test_registry_checks_examples_and_activates_at_most_one_concurrent_req
     roles = ReplayTransport({ROLE: HttpResponse(204, b'', {})})
     async with _panel(api, clock, tmp_path, roles) as panel:
         initial = await _get(panel, REGISTRY + '/active')
-        assert initial['revision'] == CLASSIFICATION_VERSION
+        before = (await _get(panel, REGISTRY + '/history'))['events']
+        assert before[0]['version'] == initial['version'] and before[-1]['action'] == 'seed'
         assert initial['categories'] == [asdict(node) for node in CATEGORIES]
         base = await _get(panel, REGISTRY)
         assert base['categories'] == initial['categories'] and base['version'] is None
@@ -56,7 +57,7 @@ async def test_registry_checks_examples_and_activates_at_most_one_concurrent_req
         tree = [*base['categories'], NEW_CATEGORY, *(
             {'key': f'cheese_group_{i}', 'title': f'Сири {i}', 'parent': 'cheese'} for i in range(260)
         )]
-        draft = await _post(panel, REGISTRY, _draft(base, tree=tree, fields=(AGE, TYPE)))
+        draft = await _post(panel, REGISTRY, _draft(base, tree=tree, fields=(*base['fields'], AGE, TYPE)))
         assert await _get(panel, REGISTRY + '/active') == initial
         assert (await _post(panel, REGISTRY + '/activate', _publish(draft), status=409))['error'] == 'unchecked_registry_draft'
         uncovered = await _post(panel, REGISTRY + '/check', {
@@ -91,14 +92,17 @@ async def test_registry_checks_examples_and_activates_at_most_one_concurrent_req
         assert await conflict.json() == {'error': 'stale_catalog_revision'}
         active = await _get(panel, REGISTRY + '/active')
         assert await applied.json() == {'revision': initial['revision'] + 1, 'version': draft['version']}
-        assert active['category_fields']['cheese_group_259'] == ['age_days', 'cheese_type']
-        assert 'milk' not in active['category_fields']
-        assert active['fields'][0]['minimum'] == 0 and active['fields'][0]['filters'] == ['range']
-        assert active['fields'][1]['values'] == TYPE['values']
+        original = set(initial['category_fields']['cheese'])
+        assert set(active['category_fields']['cheese_group_259']) == original | {'age_days', 'cheese_type'}
+        assert active['category_fields']['milk'] == initial['category_fields']['milk']
+        fields = {field['key']: field for field in active['fields']}
+        assert fields['age_days']['minimum'] == 0 and fields['age_days']['filters'] == ['range']
+        assert fields['cheese_type']['values'] == TYPE['values']
         old = await _get(panel, REGISTRY + '/version', params={'version': initial['version']})
         assert old == {key: value for key, value in initial.items() if key != 'revision'}
         history = (await _get(panel, REGISTRY + '/history'))['events']
-        assert [row['action'] for row in history] == ['activate', 'check', 'check', 'check', 'draft', 'seed']
+        assert [row['action'] for row in history[:5]] == ['activate', 'check', 'check', 'check', 'draft']
+        assert history[5:] == before
         assert history[0]['author'] == ADMIN['X-Remote-User-Id']
         assert history[0]['reason'] == 'Прийняти проєкцію' and history[0]['at'] == clock.now().isoformat()
 
