@@ -4,7 +4,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from price_radar.app.providers.base import Offer
-from price_radar.app.server import DATABASE, DISCOVERY
+from price_radar.app.server import DATABASE
 
 from test_price_collection import Catalogue, METRO, OTHER, request, scan, wait_for_scan
 from test_product_panel import PREFIX, ingress, products, ready
@@ -103,16 +103,19 @@ async def test_bookmarks_concurrent_save_store_change_and_restart(open_client, p
         assert await bookmarks(panel, params=payload) == {"saved": True}
         assert (await bookmarks(panel))["bookmarks"] == [row]
         clock.advance(timedelta(days=400))
-        await database.prune(clock.now(), restarted.app[DISCOVERY].policy)
-        assert await database.product_identity(KEY) is None
+        await database.prune_history_batch(clock.now())
+        assert await database.product_identity(KEY) == ("metro", "saved-sku", None)
         baseline = catalog.transport.requests.copy()
         before = await unrelated_data(database)
+        assert before["prices"] is None
         assert await bookmarks(panel, "POST", json=payload) == {"saved": True}
-        assert (await bookmarks(panel))["bookmarks"] == [{**row, "title": sku.title}]
+        assert (await bookmarks(panel))["bookmarks"] == [row]
         for _ in range(2):
             assert await bookmarks(panel, "DELETE", json=payload) == {"saved": False}
         assert await bookmarks(panel, params=payload) == {"saved": False}
         assert not (await bookmarks(panel))["bookmarks"]
+        await database.prune_history_batch(clock.now())
+        assert await database.product_identity(KEY) is None
         await bookmarks(panel, "POST", json=payload, status=404)
         assert await unrelated_data(database) == before
         assert catalog.transport.requests == baseline
