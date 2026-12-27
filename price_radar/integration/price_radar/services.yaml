@@ -57,4 +57,14 @@ import_receipt:
         text:
           type: url
 
+export_archive: {}
+
+import_archive:
+  fields:
+    file:
+      required: true
+      example: price-radar-20261226-120000.jsonl.gz
+      selector:
+        text:
+
 scan_now: {}
