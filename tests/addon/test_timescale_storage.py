@@ -169,6 +169,40 @@ async def chunk_status(connection, schema, day):
         """, schema, day)
 
 
+async def test_concurrent_first_watch_prices_share_chunk_and_warm_writes_remain_parallel(storage_case):
+    _, _, blocker, clock, open_app = storage_case
+    async with open_app() as client:
+        await expect_database(client, "ok")
+        db = client.app[DATABASE]
+        assert db.history_storage == "timescaledb"
+        first = Offer(chain="metro", product_id="cold-a", title="Молоко", price=Decimal("43.25"),
+                      store_id=METRO, price_scope="store", stock="in_stock", seen_at=clock.now(),
+                      url="https://example.org/cold-a")
+        second = replace(first, store_id=OTHER, product_id="cold-b", price=Decimal("44.30"))
+        async with asyncio.TaskGroup() as tasks:
+            async with blocker.transaction():
+                # Запускаємо обох дописувачів до завершення створення першого тижня.
+                await blocker.execute("LOCK TABLE ONLY prices IN SHARE UPDATE EXCLUSIVE MODE")
+                for offer in (first, second):
+                    tasks.create_task(db.record_observation(offer, clock.now()))
+                async with asyncio.timeout(8):
+                    while await blocker.fetchval("""
+                        SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted
+                            AND relation IN ('products'::regclass, 'prices'::regclass)
+                        """) < 2:
+                        await asyncio.sleep(0.02)
+
+        async with blocker.transaction(), asyncio.timeout(5):
+            # На готовому тижні чужий запис незалежного товару не затримує скан.
+            await blocker.execute("LOCK TABLE products IN ROW EXCLUSIVE MODE")
+            await db.record_observation(replace(second, price=Decimal("42.50")), clock.now() + timedelta(minutes=5))
+        saved = await blocker.fetch("SELECT product_key, scope_id, day, price FROM prices ORDER BY product_key")
+        assert [tuple(row) for row in saved] == [
+            (first.product_key, METRO, clock.today(), Decimal("43.25")),
+            (second.product_key, OTHER, clock.today(), Decimal("42.50")),
+        ]
+
+
 @pytest.mark.parametrize("storage_case", ["plain", "timescale"], indirect=True)
 async def test_replay_and_cleanup_keep_new_membership_on_compressed_history(storage_case):
     dsn, schema, connection, clock, open_app = storage_case
