@@ -101,9 +101,7 @@ async def test_archive_canonical_round_trip_and_legacy_rows(open_client, postgre
     assert transport.requests == network
 
 
-async def test_archive_four_offer_keys_and_quantity_tiers(open_client, postgres_dsn, clock, tmp_path, sample):
-    api, share, _ = await _client(open_client, postgres_dsn, tmp_path)
-    clock.advance(datetime.fromisoformat("2026-12-20T08:00:00+00:00") - clock.now())
+def four_offer_records(sample):
     header, card, local, *_ = sample["archive_rows"]
     records = [header, card, local]
     expected = {(local["product_key"], local["scope_id"]): (local["price"], [])}
@@ -119,6 +117,16 @@ async def test_archive_four_offer_keys_and_quantity_tiers(open_client, postgres_
                "seller_contact": "not-for-archive"}
         records.extend([{**card, "product_key": key, "chain": online["source"], "product_id": sku}, row])
         expected[key, "*"] = (online["price"], tiers)
+    return records, expected
+
+
+async def test_archive_four_offer_keys_and_quantity_tiers(open_client, postgres_dsn, clock, tmp_path, sample):
+    api, share, _ = await _client(open_client, postgres_dsn, tmp_path)
+    clock.advance(datetime.fromisoformat("2026-12-20T08:00:00+00:00") - clock.now())
+    records, expected = four_offer_records(sample)
+    header, card = records[:2]
+    row = records[-1]
+    tiers = row["quantity_terms"]
     records.append({**row, "quantity_terms": [{**tiers[0], "step": "0"}, tiers[1]]})
     name = _archive(share, "online.jsonl.gz", records)
     result = await _import(api, name)

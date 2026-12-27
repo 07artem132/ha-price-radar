@@ -333,6 +333,53 @@ title: Стеження
 
 У полі `database_url` задайте адресу за шаблоном `postgresql://<роль>:<пароль>@<внутрішнє-ім’я-PostgreSQL>:5432/<база>`. Закодуйте спеціальні символи в паролі для URL (наприклад, `@` → `%40`). Для окремого віддаленого сервера увімкніть TLS: щонайменше `?sslmode=require`, а за можливості `sslmode=verify-full` із довіреним кореневим сертифікатом. Не діліться цією адресою: вона містить пароль.
 
+### Необов’язкова TimescaleDB
+
+Радар працює і без розширень. Щоб зберігати історію в TimescaleDB, підготуйте **Community Edition 2.31.0 або новішу** (`timescaledb.license=timescale`). Адміністратор встановлює й попередньо завантажує розширення, дозволяє гіпертаблиці, політики і стиснення та вмикає його **в самій базі радара**. У разі [expaso TimescaleDB](https://github.com/expaso/hassos-addon-timescaledb) додайте `price_radar` (або фактичну назву бази) до `timescale_enabled`, залиште інші записи й перезапустіть серверний add-on. Перевірте результат, підключившись саме до бази радара:
+
+```sql
+SELECT extversion, extnamespace::regnamespace FROM pg_extension WHERE extname = 'timescaledb';
+```
+
+Роль радара лишається без `SUPERUSER`: потрібні її звичайні права на базу та власну схему, `USAGE` на схему API TimescaleDB, доступ до `timescaledb_information.jobs` і `EXECUTE` дозволених функцій TimescaleDB. Для політик потрібні фонові воркери, а для upsert у стиснені чанки — `timescaledb.enable_dml_decompression=on`. Add-on не встановлює розширення й не потребує Toolkit. Наявність пакета на сервері не означає наявності розширення в конкретній базі.
+
+Міграція 0046 фіксує режим схеми й переносить наявні ціни, якщо TimescaleDB доступна. `/health` показує `history_storage` (`postgresql` або `timescaledb`) та `history_storage_reason`. Такі причини, як `timescaledb_not_installed` або `timescaledb_configuration_or_privileges`, пояснюють, чому обрано PostgreSQL. `timescale_migration_failed:<SQLSTATE>` означає, що міграція відкочена, а не переключена в plain; усуньте помилку перед повторним запуском.
+
+У TimescaleDB стиснення ввімкнено за замовчуванням після 14 днів; чанк має розмір тижня. Зміна `catalog_compression_after_days` або вимкнення `catalog_compression_enabled` не розпаковує вже стиснені дані. Строки видимості стежень і каталогу діють незалежно від сховища. Видалення цілих чанків планувальником радара можливе тільки за двох скінченних чинних строків і не раніше від довшого з них. Не запускайте і не переплановуйте політики цього радара вручну на робочій базі.
+
+#### Явне перенесення вже зафіксованої PostgreSQL-схеми
+
+Якщо 0046 уже вибрала `postgresql`, сама наявність розширення під час наступного запуску не змінить цей режим.
+
+1. Спершу відновіть резервну копію в **окремій** PostgreSQL-базі та звірте кілька відомих цін через `/api/history`. Підготуйте TimescaleDB у цій базі за кроками вище. Зупиніть радар, який використовує цю базу.
+2. Із кореня репозиторію в середовищі з залежностями радара задайте `PRICE_RADAR_DATABASE_URL` без публікації значення, від ролі-власника схеми. Виконайте явне перенесення (підставте назву схеми відновленої копії):
+
+   ```bash
+   python -m tools.timescale_convert --schema price_radar --apply
+   ```
+
+3. Запустіть радар для цієї копії. Перевірте `/health` (`database: "ok"`, `history_storage: "timescaledb"`) і звірте ті самі точки. Помилка команди залишає схему в попередньому режимі. Не видаляйте розширення, поки його використовує гіпертаблиця; для повернення до plain відновлюйте перевірену копію, зроблену **до** перетворення.
+
+#### Ізольована перевірка у WSL
+
+Потрібен окремий **PostgreSQL 17** із TimescaleDB **2.31.0**, завантаженою через `shared_preload_libraries`, і середовище Python з `requirements-dev.txt`. Docker Desktop не потрібен. У свіжому одноразовому кластері, не в базі HA, виконайте від адміністратора:
+
+```bash
+psql -X -U postgres -d postgres -f tools/timescale-test-bootstrap.sql
+```
+
+Підставте локальний порт цього кластера (тут `5432`). Скрипт створює тестові бази, а розширення — лише в `radar_ts_storage`. Тести працюють від несуперкористувача, кожен у власній тимчасовій схемі:
+
+```bash
+export PRICE_RADAR_TEST_TIMESCALE_DSN=postgresql://radar_ts_test:radar-ts-test@127.0.0.1:5432/radar_ts_storage
+export PRICE_RADAR_TEST_TIMESCALE_PLAIN_DSN=postgresql://radar_ts_test:radar-ts-test@127.0.0.1:5432/radar_plain_storage
+export PRICE_RADAR_TEST_DSN="$PRICE_RADAR_TEST_TIMESCALE_DSN"
+export PRICE_RADAR_TEST_TIMESCALE_REQUIRED=1
+python -m pytest -q tests/addon/test_timescale_storage.py \
+  tests/addon/test_catalog_publication.py::test_publication_evaluates_previous_public_days_and_keeps_exact_card \
+  tests/addon/test_catalog_publication.py::test_quarantine_requires_another_complete_window
+```
+
 ### Резервне копіювання та відновлення
 
 Сесії акаунтів мереж зашифровані в PostgreSQL, а ключ зберігається окремо в `/data/accounts.key` у даних add-on'а. Якщо відновити лише БД без ключа, в акаунти потрібно буде увійти знову. Профілі браузера можуть містити cookies без шифрування; не діліться копіями профілів і зберігайте резервні копії Home Assistant зашифрованими.
@@ -353,6 +400,8 @@ title: Стеження
    pg_restore --single-transaction --no-owner --no-privileges \
      --dbname=price_radar_restore price-radar.dump
    ```
+
+   **Для дампа бази з TimescaleDB** замість plain-команди вище використовуйте [повне відновлення TimescaleDB](https://docs.tigerdata.com/self-hosted/latest/backup-and-restore/logical-backup/). У новій базі відтворіть потрібні ролі, підготуйте сумісні версії PostgreSQL і TimescaleDB, викличте `timescaledb_pre_restore()` від адміністратора, відновіть повний дамп зі збереженням власників і викличте `timescaledb_post_restore()`. Функції викликайте через фактичну схему API. Не стартуйте радар до завершення відновлення і не виключайте внутрішні схеми або чанки TimescaleDB з дампа.
 
 3. Укажіть `database_url` відновленої бази в окремому тестовому HA для проби або в зупиненому add-on'і для перенесення, потім запустіть радар. Якщо `/health` показує `schema_newer`, оновіть add-on: міграції працюють лише вперед. За `database: "ok"` звірте вибрані магазини (`GET /api/stores`), стеження і статистику покупок (`GET /api/watchlist`) та кілька відомих цін (`GET /api/history?product_key=…`). У тестовому середовищі повторний імпорт уже наявного тестового чека через `price_radar.import_receipt` має повідомити про дублікат, а не додати покупку.
 
