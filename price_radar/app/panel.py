@@ -22,6 +22,7 @@ from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
 from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_scope, scope_patch
 from .catalog.food_panel import food_routes, is_food_path
+from .catalog.calendar import coverage
 from .catalog.storage_admin import storage_settings
 from .catalog_access import CatalogAccess
 from .online.checkout import add_basket_route
@@ -82,7 +83,7 @@ _REGISTRY_READS = {"active": registry_active, "history": registry_history}
 _REGISTRY_WRITES = {"check": check_registry_draft, "activate": activate_registry, "rollback": rollback_registry}
 _CATALOG_PATHS = frozenset({
     f"{_CATALOG_PATH}/settings", f"{_CATALOG_PATH}/reset", f"{_CATALOG_PATH}/scope", _REGISTRY_PATH, f"{_REGISTRY_PATH}/version",
-    f"{_CATALOG_PATH}/storage",
+    f"{_CATALOG_PATH}/storage", f"{_CATALOG_PATH}/coverage",
     SELECTION_PATH,
     *(_REGISTRY_PATH + "/" + name for name in (*_REGISTRY_READS, *_REGISTRY_WRITES)),
 })
@@ -352,6 +353,13 @@ def create_panel(
             raise web.HTTPForbidden()
         if discovery is None or clock is None:
             raise web.HTTPServiceUnavailable()
+        if request.path == f"{_CATALOG_PATH}/coverage":
+            await catalog_access.require(request, admin=True)
+            if len(request.query) != 1 or request.query.get("days") not in ("7", "30"):
+                raise web.HTTPBadRequest()
+            result = await coverage(database, clock.now(), int(request.query["days"]))
+            return web.json_response(result, dumps=partial(json.dumps, default=lambda value: value.isoformat()),
+                                     headers={"Cache-Control": "no-store"})
         if request.query:
             raise web.HTTPBadRequest()
         data = (await json_object(request, "Некоректний запит каталогу", loads=_load_unique_json)
@@ -1081,6 +1089,7 @@ def create_panel(
         web.post(f"{_CATALOG_PATH}/scope", catalog_admin),
         web.get(f"{_CATALOG_PATH}/reset", catalog_admin),
         web.post(f"{_CATALOG_PATH}/reset", catalog_admin),
+        web.get(f"{_CATALOG_PATH}/coverage", catalog_admin),
         web.get(f"{_CATALOG_PATH}/storage", catalog_admin),
         web.post(f"{_CATALOG_PATH}/storage", catalog_admin),
         web.get(f"{_PRODUCTS_PATH}/cart", product_cart),

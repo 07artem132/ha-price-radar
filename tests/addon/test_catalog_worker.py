@@ -229,6 +229,13 @@ async def test_obsolete_paid_response_is_not_published_after_handoff(
     assert transport.requests.count(route()) == 2
     assert await rows(api, 'SELECT product_key FROM prices') == [('silpo:552',)]
     assert await rows(api, 'SELECT count(*) FROM catalog_publications') == [(1,)]
+    if change == 'window':
+        async with _panel(api, clock, tmp_path, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
+            coverage = await body(panel, 'GET', '/products/catalog/coverage?days=7', headers=ADMIN)
+        night, = coverage['windows']
+        target, = night['targets']
+        assert target['target_id'] == f'silpo:{LOCAL}'
+        assert night['window_start'] == (await rows(api, 'SELECT starts_at FROM catalog_windows'))[0][0].isoformat()
 
 
 async def test_host_pause_preserves_last_complete_and_budget_across_restart(
@@ -322,7 +329,12 @@ async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
     assert report['coverage'] == 'selected_showcase' and report['accepted'] == 3
     assert [call for call in transport.requests[baseline:] if '/catalog/' in call[1]] == [atb_route(SUSHI)]
     assert await rows(api, 'SELECT DISTINCT scope_id FROM prices') == [('1262',)]
-    assert await rows(api, "SELECT mode FROM catalog_capacity_targets WHERE target_id='atb:1262'") == [('sample',)]
+    async with _panel(api, clock, tmp_path, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
+        coverage = await body(panel, 'GET', '/products/catalog/coverage?days=7', headers=ADMIN)
+    night, = coverage['windows']
+    target, = night['targets']
+    assert (target['target_id'], target['mode'], target['supported']) == ('atb:1262', 'sample', True)
+    assert coverage['modes']['full']['complete'] == 0
 
 
 async def test_zakaz_shared_allowance_finishes_one_store_and_prioritizes_the_other_next_night(
@@ -393,3 +405,37 @@ async def test_zakaz_shared_allowance_finishes_one_store_and_prioritizes_the_oth
     assert later['metro']['pages'] == 2 and later['metro']['last_complete']
     assert later['megamarket']['last_complete'] == tonight['megamarket']['last_complete']
     assert await rows(api, 'SELECT attempts FROM catalog_host_attempts ORDER BY window_day') == [(4,), (3,)]
+
+
+async def test_missed_nights_use_their_own_selection_even_after_restart(open_client, postgres_dsn, clock, tmp_path):
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): page(product(79))})
+    await enable(api)
+    await until(api, clock, lambda entry: entry['state'] == 'complete')
+    await api.close()
+    # Одна ціла ніч без процесу. За цей день немає ні спроб, ні catalog_runs.
+    clock.advance(timedelta(days=2))
+    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',))
+    await until(restarted, clock, lambda entry: entry['state'] == 'complete')
+    await choose(restarted, clock, tmp_path, ['pantry'])
+    await until(restarted, clock, lambda entry: entry['state'] == 'complete' and entry['coverage'] == 'selected')
+    access = {ROLE: HttpResponse(204, b'', {})}
+    roles = ReplayTransport(access)
+    async with _panel(restarted, clock, tmp_path, roles) as panel:
+        url = '/products/catalog/coverage'
+        for days in (7, 30):
+            result = await body(panel, 'GET', url, params={'days': str(days)}, headers=ADMIN)
+            assert result['scheduler_missed_windows'] == 1
+            assert result['modes']['full']['complete'] == result['modes']['full']['missed'] == 1
+            assert result['modes']['sample']['complete'] == 1
+            first, middle, latest = result['windows']
+            previous, = first['targets']
+            missed, = middle['targets']
+            selected, = latest['targets']
+            assert previous['target_id'] == missed['target_id'] == selected['target_id'] == f'silpo:{LOCAL}'
+            assert previous['target_revision'] == missed['target_revision'] != selected['target_revision']
+            assert (missed['attempts'], missed['reason']) == (0, 'scheduler_missed')
+            assert len(result['unknown_schedule_days']) == days - 3
+        for query in ('', '?days=1', '?days=30&days=7', '?scope=all'):
+            assert (await panel.get(url + query, headers=ADMIN)).status == 400
+        access[ROLE] = HttpResponse(403, b'', {})
+        assert (await panel.get(url + '?days=7', headers=ADMIN)).status == 403

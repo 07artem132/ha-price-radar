@@ -269,9 +269,76 @@ if (!document.body.classList.contains("public-catalog")) {
     await restore(true);
   }
 
+  const coverage = document.getElementById("catalog-coverage");
+  const range = document.getElementById("catalog-coverage-days");
+  const coverStatus = document.getElementById("catalog-coverage-note");
+  const dates = document.getElementById("catalog-coverage-dates");
+  const dayLabel = new Intl.DateTimeFormat("uk-UA", { day: "numeric", month: "long", timeZone: "Europe/Kiev" });
+  const outcomes = {
+    complete: "Завершено", missed: "Пропущено", unsupported: "Не підтримується", running: "Збір триває",
+    pending: "Заплановано", paused: "Призупинено",
+  };
+  const reasons = {
+    scheduler_missed: "планувальник не запустився", attempt_budget: "не вистачає спроб",
+    time_budget: "недостатньо часу", count_unknown: "обсяг невідомий", deadline: "вікно завершилося",
+    host_budget_exhausted: "спроби хоста вичерпано", chain_budget_exhausted: "спроби мережі вичерпано",
+    storage_unknown: "квоту БД не підтверджено", storage_insufficient: "недостатньо місця в БД",
+    completion_after_deadline: "завершено запізно", host_paused: "джерело на паузі",
+    unavailable: "джерело недоступне", unsupported: "обхід не підтверджено",
+  };
+  let coverageRequest;
+  function addLine(parent, tag, text) {
+    const row = document.createElement(tag);
+    row.textContent = text;
+    parent.append(row);
+  }
+  async function showCoverage() {
+    coverageRequest?.abort();
+    if (!coverage.open) return;
+    const current = coverageRequest = new AbortController();
+    dates.replaceChildren();
+    coverStatus.textContent = "Читаємо журнал…";
+    try {
+      const result = await request(`coverage?days=${range.value}`, undefined, current.signal);
+      if (current.signal.aborted) return;
+      const { full, sample } = result.modes;
+      coverStatus.textContent = [`За ${result.days} днів`,
+        `повних публікацій — ${full.complete}`, `завершених вибірок — ${sample.complete}`,
+        `пропущених цілей — ${full.missed + sample.missed}`,
+        `непідтримуваних — ${full.unsupported + sample.unsupported}`,
+        `без запуску — ${result.scheduler_missed_windows}`,
+        `з невідомим складом — ${result.unknown_target_windows}`,
+        `днів без відомого розкладу — ${result.unknown_schedule_days.length}`].join(" · ");
+      for (const window of result.windows.reverse()) {
+        const section = document.createElement("details");
+        const date = dayLabel.format(new Date(window.window_start));
+        const state = !window.targets_known ? "склад невідомий" : window.scheduler_missed ? "без запуску"
+          : `завершено ${window.targets.filter(t => t.status === "complete").length} із ${window.targets.length}`;
+        addLine(section, "summary", `${date} · ${state}`);
+        for (const item of window.targets) {
+          const reason = item.reason || item.forecast_reason;
+          const parts = [item.target_id, item.mode === "full" ? "повний обхід" : "вибірка", outcomes[item.status],
+            `Спроб: ${item.attempts}`, `Сторінок: ${item.pages}`];
+          if (reason && item.status !== "complete") parts.push(reasons[reason] || `Причина: ${reason}`);
+          if (item.deficit_attempts) parts.push(`Бракує спроб: ${item.deficit_attempts}`);
+          if (item.deficit_seconds) parts.push(`Бракує часу: ${Math.ceil(item.deficit_seconds)} с`);
+          addLine(section, "p", parts.join(" · "));
+        }
+        dates.append(section);
+      }
+    } catch {
+      if (!current.signal.aborted) coverStatus.textContent = "Не вдалося отримати журнал. Перевірте доступ адміністратора.";
+    }
+  }
+  coverage.addEventListener("toggle", showCoverage);
+  range.addEventListener("change", showCoverage);
+  document.getElementById("catalog-coverage-refresh").addEventListener("click", showCoverage);
+
   catalogAdmin.addEventListener("toggle", () => {
     if (catalogAdmin.open) void perform(load);
   });
+  // Нативний details можна відкрити, доки виконується попередній defer-скрипт.
+  if (catalogAdmin.open) void perform(load);
   search.addEventListener("input", filterTree);
   search.addEventListener("keydown", event => { if (event.key === "Enter") event.preventDefault(); });
   for (const input of mode) input.addEventListener("change", () => void preview());
