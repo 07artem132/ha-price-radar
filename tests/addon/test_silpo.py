@@ -276,7 +276,9 @@ async def test_first_scan_does_not_backfill_declared_promotional_dates(open_clie
     watch, = await body(client, "GET", "/api/watchlist")
     assert (watch["best"]["promo_from"], watch["best"]["promo_until"]) == ("2026-12-14", "2026-12-30")
     repeated = await body(client, "GET", "/api/history", params={"product_key": key})
-    assert repeated["points"] == [point]
+    observed, = repeated["points"]
+    assert datetime.fromisoformat(observed["seen_at"]) > datetime.fromisoformat(point["seen_at"])
+    assert observed == {**point, "seen_at": observed["seen_at"]}
 
     responses[route] = replay_json(200, {**row, "oldPrice": None})
     await scan(client, clock, last)
