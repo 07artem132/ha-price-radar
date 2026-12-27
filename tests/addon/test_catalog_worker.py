@@ -588,7 +588,33 @@ async def test_missed_nights_use_their_own_selection_even_after_restart(open_cli
     restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
                                  reference_sources=())
     await until(restarted, clock, lambda entry: entry['state'] == 'complete')
-    await choose(restarted, clock, tmp_path, ['pantry'])
+    async with restarted.app[DATABASE].acquire() as conn:
+        # Зупиняємо саме кінцевий запис вибіркової цілі, не збір і не аналіз.
+        await conn.execute('''
+            CREATE FUNCTION hold_sample_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(hashtext(current_schema()), 1);
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER hold_sample_completion BEFORE UPDATE ON catalog_capacity_targets
+            FOR EACH ROW WHEN (NEW.mode = 'sample' AND NEW.status = 'complete')
+            EXECUTE FUNCTION hold_sample_completion();
+        ''')
+        async with conn.transaction():
+            pid = await conn.fetchval('''
+                SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtext(current_schema()), 1)
+            ''')
+            await choose(restarted, clock, tmp_path, ['pantry'])
+            async with asyncio.timeout(20):
+                while not await conn.fetchval('''
+                    SELECT EXISTS (SELECT FROM pg_locks
+                        WHERE locktype = 'advisory' AND NOT granted AND $1 = ANY(pg_blocking_pids(pid)))
+                ''', pid):
+                    await asyncio.sleep(0.02)
+                    clock.advance(timedelta(milliseconds=250))
+            entry = (await health(restarted))['catalog']['chains']['silpo']
+            assert (entry['state'], entry['coverage']) == ('running', 'selected')
     await until(restarted, clock, lambda entry: entry['state'] == 'complete' and entry['coverage'] == 'selected')
     access = {ROLE: HttpResponse(204, b'', {})}
     roles = ReplayTransport(access)

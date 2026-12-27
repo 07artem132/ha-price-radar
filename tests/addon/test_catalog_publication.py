@@ -73,41 +73,47 @@ async def test_publication_evaluates_previous_public_days_and_keeps_exact_card(
 
     sale = page(product(501, title='Тестовий соус 250 г', displayRatio='250г', price=109, oldPrice=199, stock=10),
                 product(502, price=109, oldPrice=199, stock=5), product(503, price=None, oldPrice=199))
-    await next_night(api, clock, replies, sale)
-    second = await current(api)
-    candidates = await visible(api, clock.now(), target(second))
-    fake = candidates['silpo:501']
-    assert fake['verdict'] == 'fake'
-    assert fake['evaluation']['history_days'] == 14
-    assert fake['evaluation']['ref_price'] == 120
-    assert {'inflated_old_price', 'overstated_discount'} <= set(fake['evaluation']['flags'])
-    assert fake['card']['size_value'] == 250
-    assert candidates['silpo:502']['evaluation']['history_days'] == 1
-    assert candidates['silpo:502']['verdict'] == 'normal'
-    assert 'silpo:503' not in candidates
-    assert await body(api, 'GET', '/api/watchlist') == []
-
-    # Новий вибір, новий D13-обсяг і вимкнена мережа не підкладають старе покоління.
-    assert not await visible(api, clock.now(), target(second, selection_revision=second['selection_revision'] + 1))
-    assert not await visible(api, clock.now(), target(second, scope_hash='changed'))
-    assert not await visible(api, clock.now())
-    assert (await visible(api, clock.now(), target(second, analysis_enabled=False)))['silpo:501']['verdict'] is None
-    ttl = second['published_at'] + timedelta(hours=2)
-    assert await visible(api, ttl - timedelta(microseconds=1), target(second, publication_hours=2))
-    assert not await visible(api, ttl, target(second, publication_hours=2))
-    assert (await current(api))['last_complete'] == second['last_complete']
-
+    # Переведення годинника через північ також пробуджує фонове очищення.
+    # Утримуємо обидва покоління до перевірки розміру пакетів: інший збирач
+    # мусить пропустити їх через SKIP LOCKED, а поточний бачить власні блокування.
     async with api.app[DATABASE].acquire() as conn, conn.transaction():
-        assert await publish(conn, second['run_id'], now=clock.now() + timedelta(minutes=1)) == 'complete'
-    assert (await current(api))['published_at'] == second['published_at']
+        await conn.execute('SELECT id FROM catalog_runs WHERE id = $1 FOR NO KEY UPDATE', first['run_id'])
+        await next_night(api, clock, replies, sale)
+        second = await current(api)
+        candidates = await visible(api, clock.now(), target(second))
+        fake = candidates['silpo:501']
+        assert fake['verdict'] == 'fake'
+        assert fake['evaluation']['history_days'] == 14
+        assert fake['evaluation']['ref_price'] == 120
+        assert {'inflated_old_price', 'overstated_discount'} <= set(fake['evaluation']['flags'])
+        assert fake['card']['size_value'] == 250
+        assert candidates['silpo:502']['evaluation']['history_days'] == 1
+        assert candidates['silpo:502']['verdict'] == 'normal'
+        assert 'silpo:503' not in candidates
+        assert await body(api, 'GET', '/api/watchlist') == []
 
-    await settings(api, catalog_analysis_enabled=False)
-    assert (await current(api))['run_id'] == second['run_id']
-    await next_night(api, clock, replies, sale)
-    third = await current(api)
-    assert not third['analyzed']
-    assert (await visible(api, clock.now(), target(third)))['silpo:501']['evaluation'] is None
-    async with api.app[DATABASE].acquire() as conn:
+        # Новий вибір, новий D13-обсяг і вимкнена мережа не підкладають старе покоління.
+        assert not await visible(api, clock.now(), target(second, selection_revision=second['selection_revision'] + 1))
+        assert not await visible(api, clock.now(), target(second, scope_hash='changed'))
+        assert not await visible(api, clock.now())
+        assert (await visible(api, clock.now(), target(second, analysis_enabled=False)))['silpo:501']['verdict'] is None
+        ttl = second['published_at'] + timedelta(hours=2)
+        assert await visible(api, ttl - timedelta(microseconds=1), target(second, publication_hours=2))
+        assert not await visible(api, ttl, target(second, publication_hours=2))
+        assert (await current(api))['last_complete'] == second['last_complete']
+
+        # Повторна публікація бере FOR UPDATE для другого покоління в цій самій транзакції.
+        assert await publish(conn, second['run_id'], now=clock.now() + timedelta(minutes=1)) == 'complete'
+        assert (await current(api))['published_at'] == second['published_at']
+
+        await settings(api, catalog_analysis_enabled=False)
+        assert (await current(api))['run_id'] == second['run_id']
+        await next_night(api, clock, replies, sale)
+        third = await current(api)
+        assert not third['analyzed']
+        assert (await visible(api, clock.now(), target(third)))['silpo:501']['evaluation'] is None
+        async with api.app[DATABASE].acquire() as concurrent:
+            assert await prune_snapshots(concurrent) == 0
         assert await prune_snapshots(conn, limit=1) == 1
         reclaimed = [await prune_snapshots(conn, limit=2) for _ in range(6)]
         assert reclaimed == [2, 2, 2, 2, 1, 0]
