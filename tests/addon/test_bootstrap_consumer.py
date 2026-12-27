@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 import json
 from shutil import disk_usage
 from threading import Event
@@ -88,7 +89,8 @@ def _release(root, key, records, *, revision=1, sources=None, base=None, schema=
         format='price-radar-public-selection', version=1, revision=revision, schema_version=schema,
         released_on=(_DAY + timedelta(days=revision - 1)).isoformat(), source_revisions=sources or {},
         taxonomy_version=taxonomy or taxonomy_version({category.key: category.parent for category in CATEGORIES}),
-        categories={'honey': 'Мед', 'buckwheat': 'Гречка', 'butter': 'Вершкове масло'}, records=records,
+        categories={'honey': 'Мед', 'buckwheat': 'Гречка', 'butter': 'Вершкове масло',
+                    'dog_food': 'Корм для собак'}, records=records,
     )), root, admissions=_ADMISSIONS, base_directory=base, signing_key=key)
     assert not release.rejected
     return release
@@ -384,6 +386,63 @@ async def test_scope_per_installation(open_client, postgres_dsn, clock, tmp_path
     assert (await service.status())['state'] == 'complete'
     assert [key for key, in await rows(api, 'SELECT product_key FROM prices ORDER BY product_key')] == expected
     assert [key for key, in await rows(api, 'SELECT product_key FROM bootstrap_cards ORDER BY product_key')] == expected
+
+
+async def test_two_homes_filter_mixed_snapshot_and_delta_then_expand_at_same_revision(
+        open_client, postgres_dsn, clock, tmp_path):
+    food, pets = tmp_path / 'food', tmp_path / 'pets'
+    food.mkdir()
+    pets.mkdir()
+    first, first_http = await _setup(open_client, postgres_dsn, clock, food)
+    second, second_http = await _setup(partial(open_client, instance='pets'), postgres_dsn, clock, pets)
+    async with _panel(first, clock, food, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
+        current = await body(panel, 'GET', SETTINGS, headers=ADMIN)
+        await body(panel, 'POST', SETTINGS, headers=ADMIN, json={
+            **current, 'collection_mode': 'all', 'excluded_categories': ['pets'],
+        })
+    await choose(second, clock, pets, ['pet_food'])
+    before = first_http.requests.copy(), second_http.requests.copy()
+    key = Ed25519PrivateKey.generate()
+    base, update = tmp_path / 'one', tmp_path / 'two'
+    items = [('honey', 'honey'), ('kibble', 'dog_food')]
+    complete = [entry for sku, category in items for entry in (_card(sku, category), _price(sku, category))]
+    _release(base, key, complete)
+    next_day = _DAY + timedelta(days=1)
+    changes = [_price(sku, category, day=str(next_day), price='85', seen_at='2025-01-19T08:00:00+00:00')
+               for sku, category in items]
+    published = _release(update, key, changes, revision=2, base=base / 'snapshot')
+    mixed = next(part for part in published.snapshot.parts if part.kind == 'price')
+    assert set(mixed.categories) == {'honey', 'dog_food'}
+    # Обидві інсталяції потребують саме дельти: повна частина тимчасово недоступна.
+    month = update / 'snapshot' / mixed.name
+    saved_month = month.read_bytes()
+    month.unlink()
+    query = 'SELECT product_key, day, price FROM prices ORDER BY product_key, day'
+
+    def history(product):
+        return [(product, _DAY, Decimal('100')), (product, next_day, Decimal('85'))]
+
+    for api, directory, product in [(first, food, 'silpo:honey'), (second, pets, 'silpo:kibble')]:
+        start = _consumer(api, clock, base, key, directory / 'stage')
+        await start.start()
+        await start.refresh()
+        assert await rows(api, query) == history(product)[:1]
+        load = _consumer(api, clock, update, key, directory / 'stage')
+        await load.refresh()
+        assert (await load.status())['applied_revision'] == 2
+        assert await rows(api, query) == history(product)
+        assert await rows(api, 'SELECT product_key FROM bootstrap_cards') == [(product,)]
+        assert await rows(api, 'SELECT product_key FROM products') == [(product,)]
+
+    month.write_bytes(saved_month)
+    await choose(first, clock, food, ['honey', 'pet_food'])
+    expanded = _consumer(first, clock, update, key, food / 'stage')
+    await expanded.refresh()
+    await expanded.refresh()
+    assert (await expanded.status())['applied_revision'] == 2
+    assert await rows(first, query) == history('silpo:honey') + history('silpo:kibble')
+    assert await rows(second, query) == history('silpo:kibble')
+    assert (first_http.requests, second_http.requests) == before
 
 
 async def test_empty_chain_list_keeps_confirmed_chain_wide_scope_not_branch(open_client, postgres_dsn, clock, tmp_path):
