@@ -5,7 +5,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Sequence
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
@@ -22,7 +22,10 @@ from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
 from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_scope, scope_patch
 from .catalog_access import CatalogAccess
-from .catalog_registry import registry_draft, save_registry_draft
+from .catalog_registry import (
+    activate_registry, check_registry_draft, registry_active, registry_draft, registry_history, registry_version,
+    rollback_registry, save_registry_draft,
+)
 from .clock import Clock
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
@@ -69,7 +72,13 @@ _RECIPES_PATH = "/recipes"
 _PRODUCTS_PATH = "/products"
 _WATCHES_PATH = f"{_PRODUCTS_PATH}/watches"
 _CATALOG_PATH = f"{_PRODUCTS_PATH}/catalog"
-_CATALOG_PATHS = frozenset(_CATALOG_PATH + "/" + name for name in ("registry", "settings", "scope", "reset"))
+_REGISTRY_PATH = f"{_CATALOG_PATH}/registry"
+_REGISTRY_READS = {"active": registry_active, "history": registry_history}
+_REGISTRY_WRITES = {"check": check_registry_draft, "activate": activate_registry, "rollback": rollback_registry}
+_CATALOG_PATHS = frozenset({
+    f"{_CATALOG_PATH}/settings", f"{_CATALOG_PATH}/reset", f"{_CATALOG_PATH}/scope", _REGISTRY_PATH, f"{_REGISTRY_PATH}/version",
+    *(_REGISTRY_PATH + "/" + name for name in (*_REGISTRY_READS, *_REGISTRY_WRITES)),
+})
 _PUBLIC_PANEL_GET = frozenset({
     "/", "/panel.js", "/packages.js", "/products.js", "/product-priorities.js", "/cart.js", "/targets.js",
     "/plans.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
@@ -229,7 +238,7 @@ def create_panel(
             raise web.HTTPUnsupportedMediaType()
         try:
             payload = await request.json(loads=loads)
-        except (ValueError, RecursionError, LookupError):
+        except (ValueError, RecursionError, LookupError, InvalidOperation):
             raise web.HTTPBadRequest(text=message) from None
         if not isinstance(payload, dict):
             raise web.HTTPBadRequest(text=message)
@@ -283,6 +292,44 @@ def create_panel(
         return web.json_response({"scope": scope, **await read_priorities(database, owner)},
                                  headers={"Cache-Control": "no-store"})
 
+    async def registry_admin(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        if catalog_access is None:
+            raise web.HTTPForbidden()
+        owner = await catalog_access.require(request, admin=True)
+        if clock is None or database.state != "ok":
+            raise web.HTTPServiceUnavailable()
+        operation = request.path.rsplit("/", 1)[1]
+        status = 200
+        try:
+            if operation == "version":
+                versions = request.query.getall("version", [])
+                if len(request.query) != 1 or len(versions) != 1 or not re.fullmatch(r"[1-9][0-9]{0,18}", versions[0]):
+                    raise web.HTTPBadRequest()
+                version = int(versions[0])
+                if version >= 2**63:
+                    raise web.HTTPBadRequest()
+                result = await registry_version(database, version)
+            elif request.query:
+                raise web.HTTPBadRequest()
+            elif request.method == "POST":
+                data = await json_object(request, "Некоректний запит реєстру",
+                                         loads=partial(_load_unique_json, parse_float=Decimal))
+                command = save_registry_draft if operation == "registry" else _REGISTRY_WRITES[operation]
+                result = await command(database, data, owner, clock.now())
+                if operation == "check" and not result["passed"]:
+                    status = 422
+            else:
+                read = registry_draft if operation == "registry" else _REGISTRY_READS[operation]
+                result = await read(database)
+        except InvalidSettings as exc:
+            result = {"error": str(exc)}
+            if exc.field is not None:
+                result["field"] = exc.field
+            status = exc.status
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+
     async def catalog_admin(request: web.Request) -> web.Response:
         check_product_ingress(request)
         if catalog_access is None:
@@ -293,14 +340,11 @@ def create_panel(
             raise web.HTTPBadRequest()
         data = (await json_object(request, "Некоректний запит каталогу", loads=_load_unique_json)
                 if request.method == "POST" else None)
-        owner = await catalog_access.require(request, admin=True)
+        await catalog_access.require(request, admin=True)
         operation = request.path.rsplit("/", 1)[1]
         try:
             if operation == "scope":
                 result = await preview_scope(database, discovery, data)
-            elif operation == "registry":
-                result = (await save_registry_draft(database, data, owner, clock.now()) if data is not None
-                          else await registry_draft(database))
             elif operation == "reset":
                 if data is None:
                     policy = await discovery.effective_settings(include_admin=True)
@@ -1006,8 +1050,11 @@ def create_panel(
         web.delete(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.get(f"{_PRODUCTS_PATH}/priorities", product_priorities),
         web.post(f"{_PRODUCTS_PATH}/priorities", product_priorities),
-        web.get(f"{_CATALOG_PATH}/registry", catalog_admin),
-        web.post(f"{_CATALOG_PATH}/registry", catalog_admin),
+        web.get(_REGISTRY_PATH, registry_admin),
+        web.post(_REGISTRY_PATH, registry_admin),
+        web.get(f"{_REGISTRY_PATH}/version", registry_admin),
+        *(web.get(f"{_REGISTRY_PATH}/{name}", registry_admin) for name in _REGISTRY_READS),
+        *(web.post(f"{_REGISTRY_PATH}/{name}", registry_admin) for name in _REGISTRY_WRITES),
         web.get(f"{_CATALOG_PATH}/settings", catalog_admin),
         web.post(f"{_CATALOG_PATH}/settings", catalog_admin),
         web.post(f"{_CATALOG_PATH}/scope", catalog_admin),
