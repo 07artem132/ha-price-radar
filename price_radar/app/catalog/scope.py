@@ -2,9 +2,11 @@
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from hashlib import sha256
+import json
 from typing import Generic, Literal, TypeVar
 
-from .taxonomy import CATEGORIES, ROOT_COVERAGE, Category
+from .taxonomy import CATEGORIES, CLASSIFICATION_VERSION, ROOT_COVERAGE, Category
 
 Decision = Literal['accepted', 'excluded', 'unselected', 'unclassified']
 T = TypeVar('T')
@@ -22,6 +24,12 @@ class SelectedRows(Generic[T]):
         return len(self.items) + self.excluded + self.unselected + self.unclassified
 
 
+def taxonomy_version(parents: Mapping[str, str | None]) -> str:
+    """Одна класифікація на незалежних HA незалежно від локальних номерів ревізій."""
+    data = json.dumps(parents, sort_keys=True, separators=(',', ':')).encode()
+    return f'{CLASSIFICATION_VERSION}.{sha256(data).hexdigest()}'
+
+
 class CollectionScope:
     """Компілюється раз на ревізію політики і перевіреного дерева D8, не на кожний рядок."""
 
@@ -31,6 +39,7 @@ class CollectionScope:
         self.restricted = mode == 'selected' or bool(excluded)
         included = frozenset(included)
         parents = {category.key: category.parent for category in categories}
+        self.taxonomy_version = taxonomy_version(parents)
         self._known = parents.keys()
         allowed, blocked, possible, partial = set(), set(), set(), set()
         for key in parents:

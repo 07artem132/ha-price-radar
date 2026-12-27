@@ -1,0 +1,59 @@
+{
+  "format": "price-radar-public-selection",
+  "version": 1,
+  "revision": 1,
+  "schema_version": 27,
+  "released_on": "2026-12-20",
+  "taxonomy_version": "1.1",
+  "categories": {"honey": "Мед"},
+  "source_revisions": {"minfin": 1},
+  "records": [
+    {
+      "level": "B",
+      "source": "public-probe",
+      "geography": "all",
+      "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "row_id": "synthetic-card",
+      "rules_version": "d11-v1",
+      "evidence": "exact_public",
+      "record": {
+        "type": "product", "product_key": "silpo:fixture-honey", "chain": "silpo", "product_id": "fixture-honey",
+        "title": "Синтетична картка меду", "category": "honey", "ean": "4820000195461",
+        "size_value": "350", "size_unit": "g", "last_seen": "2026-12-15T08:00:00Z"
+      }
+    },
+    {
+      "level": "B",
+      "source": "public-probe",
+      "geography": "kyiv",
+      "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "row_id": "synthetic-price",
+      "rules_version": "d11-v1",
+      "evidence": "exact_public",
+      "category": "honey",
+      "currency": "UAH",
+      "record": {
+        "type": "price", "product_key": "silpo:fixture-honey", "scope_id": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+        "day": "2026-12-15", "seen_at": "2026-12-15T08:00:00Z", "price": "117.5", "winner_source": "catalog",
+        "watch_seen": false, "catalog_seen": true, "from_mcp": false
+      }
+    },
+    {
+      "level": "C",
+      "source": "minfin",
+      "geography": "kyiv",
+      "input_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "row_id": "synthetic-reference",
+      "rules_version": "d11-v1",
+      "evidence": "dated_source_file",
+      "source_revision": 1,
+      "currency": "UAH",
+      "record": {
+        "type": "reference", "source": "minfin", "chain": "silpo", "gtin": "4820000195461",
+        "source_scope": "city:kyiv", "price_kind": "retail", "day": "2026-12-15", "price": "103.5",
+        "source_url": "https://index.minfin.com.ua/synthetic/example", "category": "honey",
+        "source_updated_at": "2026-12-15T07:00:00Z", "fetched_at": "2026-12-15T08:00:00Z"
+      }
+    }
+  ]
+}
