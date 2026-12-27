@@ -315,11 +315,14 @@ class _Band:
     charged_through: Decimal = _ZERO
     previous_charge_numerator: Decimal = _ZERO  # Ціна × вміст; поділимо на pack_size один раз.
 
-    def line(self, sale: "_Sale", quantity: Decimal) -> BasketLine:
-        offer, pack = sale.offer, sale.pack
+    def subtotal_cents(self, quantity: Decimal, pack: Decimal) -> int:
         numerator = (self.previous_charge_numerator + (quantity - self.charged_through) * self.rate) * 100
         quotient, remainder = divmod(numerator, pack)
-        cents = int(quotient) + int(remainder * 2 >= pack)
+        return int(quotient) + int(remainder * 2 >= pack)
+
+    def line(self, sale: "_Sale", quantity: Decimal) -> BasketLine:
+        offer, pack = sale.offer, sale.pack
+        cents = self.subtotal_cents(quantity, pack)
         return BasketLine(offer.item_id, offer.order, offer.offer_id, offer.shipment_id, quantity,
                           quantity / pack, cents, _fee(offer.fee_cents, cents), offer.revision,
                           sale.unit, pack, self.rate, self.tier)
@@ -381,9 +384,26 @@ def _sale(offer: BasketOffer, need: BasketNeed, stock: Decimal) -> _Sale | None:
         incremental = first.mode == "incremental"
     if unit != need.unit:
         return None
+    bands = _bands(terms, unit, pack, stock, incremental=incremental, weighted=offer.weighted)
+    return _Sale(offer, unit, pack, bands) if bands else None
+
+
+def tier_subtotal_cents(tiers: tuple[QuantityTier, ...], quantity: Decimal, unit: Unit) -> int | None:
+    """Ціна рівно цієї партії без зборів; не округлюємо кількість до вигіднішої сходинки."""
+    first = tiers[0]
+    if first.unit != unit or quantity < first.minimum:
+        return None
+    terms = ((tier.minimum, tier.maximum, tier.step, tier.price, tier) for tier in tiers)
+    bands = _bands(terms, unit, first.pack_size, quantity, incremental=first.mode == "incremental",
+                   weighted=unit == "kg")
+    return next((band.subtotal_cents(quantity, first.pack_size) for band in bands if band.maximum == quantity), None)
+
+
+def _bands(terms: Iterable[tuple[Decimal, Decimal | None, Decimal, Decimal, QuantityTier | None]],
+           unit: Unit, pack: Decimal, stock: Decimal, *, incremental: bool, weighted: bool) -> tuple[_Band, ...]:
     _quantity(stock, unit)
     _quantity(pack, unit)
-    if offer.weighted and unit == "piece":
+    if weighted and unit == "piece":
         raise ValueError("weighted_basket_requires_measure")
     bands = []
     previous_max = previous_end = None
@@ -395,7 +415,7 @@ def _sale(offer: BasketOffer, need: BasketNeed, stock: Decimal) -> _Sale | None:
             _quantity(maximum, unit)
         if (not price_per_sale.is_finite() or price_per_sale <= 0
                 or (maximum is not None and maximum < minimum)
-                or (not offer.weighted and (minimum % pack or step % pack))):
+                or (not weighted and (minimum % pack or step % pack))):
             raise ValueError("invalid_basket_price")
         if previous_end is not None and (previous_max is None or minimum <= previous_max
                                          or (incremental and minimum != previous_end + step)):
@@ -410,7 +430,7 @@ def _sale(offer: BasketOffer, need: BasketNeed, stock: Decimal) -> _Sale | None:
         previous_max = maximum
         if incremental:
             previous_charge += (previous_end - charged) * rate
-    return _Sale(offer, unit, pack, tuple(bands)) if bands else None
+    return tuple(bands)
 
 
 def _delivery(shipment: Shipment, checkout: CheckoutContext | None, now: datetime,

@@ -26,6 +26,10 @@ _LOG = logging.getLogger(__name__)
 # Суцільні обходи та окрема вибіркова вітрина АТБ. Пошук працює незалежно.
 _ROUTES = {'silpo': ('sf-ecom-api.silpo.ua', 100), 'varus': ('varus.ua', 500),
            'zakaz': ('stores-api.zakaz.ua', 100), 'atb': ('www.atbmarket.com', 36)}
+_UNSUPPORTED_COVERAGE = {
+    'avrora': 'branch_availability_requires_product_requests',
+    'eva': 'search_is_bounded_and_branch_inventory_unavailable',
+}
 _RECHECK = timedelta(minutes=1)
 
 
@@ -253,10 +257,12 @@ class CatalogWorker:
                 hosts[c.host] = HostLimit(seconds, paused_until=available, remaining_attempts=b.host_remaining,
                                           scan_blocks=blocks)
                 roots = [Root(None, c.limit)]
+                roots_complete = False
                 zakaz = self.discovery.registry[chain].catalog == 'zakaz'
                 if row and row['pages']:
                     if row['total'] is not None:
                         roots = [Root(row['total'], c.limit, row['pages'])]
+                        roots_complete = True
                     else:
                         current = await conn.fetchrow('''
                             SELECT root_total, root_done, root FROM catalog_pages
@@ -270,9 +276,9 @@ class CatalogWorker:
                 first = not row or not row['pages']
                 targets.append(Target(c.key, c.host, b.starts_at, b.ends_at, revision, roots,
                                       last_complete=c.publication['published_at'] if c.publication else None,
-                                      mode='sample' if chain == 'atb' or selection.scope.restricted else 'full',
+                                      mode='sample' if selection.scope.restricted else 'full',
                                       overhead_attempts=(3 if first else 2) if chain == 'atb' else int(zakaz and first),
-                                      attempt_limit=b.chain_remaining))
+                                      attempt_limit=b.chain_remaining, roots_complete=roots_complete))
             plan = await plan_window(conn, window_start=start, window_end=end, now=now,
                                      schedule_revision=self.calendar.revision, targets=targets,
                                      remaining_attempts=sum(h.remaining_attempts for h in hosts.values()), host_limits=hosts)
@@ -365,9 +371,15 @@ class CatalogWorker:
             chain = store.chain
             if not selection.value('catalog_enabled', chain):
                 result[chain] = {'state': 'disabled', 'last_complete': None}
-            elif (self.discovery.registry[chain].catalog not in _ROUTES or
-                  chain == 'atb' and not select_atb_catalog(selection.policy, scope=selection.scope).roots):
-                result[chain] = {'state': 'unsupported', 'reason': 'coverage_unverified', 'last_complete': None}
+            elif (catalog := self.discovery.registry[chain].catalog) not in _ROUTES:
+                result[chain] = {'state': 'unsupported', 'last_complete': None,
+                                 'reason': _UNSUPPORTED_COVERAGE.get(catalog, 'coverage_unverified')}
+            elif chain == 'atb' and not select_atb_catalog(selection.policy, scope=selection.scope).roots:
+                result[chain] = {
+                    'state': 'unsupported', 'last_complete': None,
+                    'reason': ('full_store_inventory_unverified' if not selection.scope.restricted else
+                               'selected_roots_unverified'),
+                }
             elif selection.scope.empty:
                 result[chain] = {'state': 'paused', 'reason': 'empty_scope', 'last_complete': None}
         if not selection.scope.empty:
