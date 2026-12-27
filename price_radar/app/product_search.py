@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
 
+from .catalog.taxonomy import category_descendants, category_for
+from .catalog_registry import active_catalog_tree
 from .clock import Clock
 from .db import Database
 from .discovery import Discovery
@@ -22,6 +24,7 @@ from .product_discounts import (
     store_row,
 )
 from .product_groups import product_group_fields
+from .product_priorities import read_priority_context
 from .providers.base import Offer, Store
 from .settings import PRODUCTS_ENABLED, InvalidSettings
 
@@ -59,7 +62,7 @@ class ProductSearch:
     def _disabled(self) -> dict:
         return {"enabled": False, "offers": [], "stores": [], "categories": [], "observed_at": self._now().isoformat()}
 
-    async def search(self, body: dict) -> dict:
+    async def search(self, body: dict, *, owner: str | None = None, show_hidden: bool = False) -> dict:
         if body.keys() - {"query", "chains"}:
             raise InvalidSettings("invalid_search")
         raw_query = body.get("query")
@@ -93,7 +96,7 @@ class ProductSearch:
         snapshot = _SearchSnapshot(self._now() + _SNAPSHOT_AGE, store_locations(self._discovery, selected),
                                    offers, store_rows)
         token = token_urlsafe(24)
-        result = await self._render(snapshot, token)
+        result = await self._render(snapshot, token, owner=owner, show_hidden=show_hidden)
         if result["enabled"]:
             self._prune(self._now())
             self._snapshots[token] = snapshot
@@ -173,7 +176,7 @@ class ProductSearch:
                 return newer if next(matches, None) is None and eligible(newer) else None
         return offer
 
-    async def refresh(self, body: dict) -> dict:
+    async def refresh(self, body: dict, *, owner: str | None = None, show_hidden: bool = False) -> dict:
         token = body.get("token")
         if body.keys() != {"token"} or not isinstance(token, str) or len(token) != 32:
             raise InvalidSettings("invalid_search_token")
@@ -182,18 +185,40 @@ class ProductSearch:
         snapshot = self._snapshots.get(token)
         if snapshot is None or snapshot.expires_at <= now:
             raise InvalidSettings("search_expired", status=404)
-        return await self._render(snapshot, token)
+        return await self._render(snapshot, token, owner=owner, show_hidden=show_hidden)
 
-    async def _render(self, snapshot: _SearchSnapshot, token: str) -> dict:
+    async def _visible_offers(self, offers: list[Offer], owner: str | None, show_hidden: bool) -> list[Offer]:
+        if not offers or owner is None or show_hidden:
+            return offers
+        async with self._db.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+            roots = (await read_priority_context(conn, owner)).hidden
+            if not roots:
+                return offers
+            categories, _ = await active_catalog_tree(conn)
+            hidden = category_descendants(categories, roots)
+            if not hidden:
+                return offers
+            # Позиція в «Акціях» може не мати категорії, підтвердженої для того ж SKU в каталозі.
+            published = await conn.fetch("""
+                SELECT DISTINCT s.product_key
+                FROM catalog_snapshot s JOIN catalog_publications p USING (run_id)
+                WHERE s.product_key = ANY($1::text[]) AND s.category_keys && $2::text[]
+            """, list({offer.product_key for offer in offers}), sorted(hidden))
+        blocked = {row["product_key"] for row in published}
+        blocked.update(offer.product_key for offer in offers if category_for(offer.chain, offer.category) in hidden)
+        return [offer for offer in offers if offer.product_key not in blocked] if blocked else offers
+
+    async def _render(self, snapshot: _SearchSnapshot, token: str, *, owner: str | None, show_hidden: bool) -> dict:
         settings, policy = await self._db.settings_state()
         values = policy["values"]
         if not self._enabled(settings, values):
             return self._disabled()
         now = self._now()
         discount_policy = DiscountPolicy.read(self._discovery, settings, values, snapshot.selection)
-        discounts = await panel_discounts(self._db, self._discovery, snapshot.selection, snapshot.offers,
+        offers = await self._visible_offers(snapshot.offers, owner, show_hidden)
+        discounts = await panel_discounts(self._db, self._discovery, snapshot.selection, offers,
                                           now, discount_policy, from_search=True)
-        reviews = await panel_reviews(self._db, self._discovery, snapshot.offers, now)
+        reviews = await panel_reviews(self._db, self._discovery, offers, now)
         current = await self._discovery.selected_stores(refresh=False)
         settings, policy = await self._db.settings_state()
         if not self._enabled(settings, policy["values"]):
@@ -203,9 +228,14 @@ class ProductSearch:
         if snapshot.expires_at <= self._now():
             raise InvalidSettings("search_expired", status=404)
         names = {(row["chain"], row["store_id"]): row["name"] for row in snapshot.stores}
-        categories = {category for offer in snapshot.offers if (category := normalized_category(offer.category))}
+        stores = snapshot.stores
+        if offers is not snapshot.offers:
+            visible = {(offer.chain, offer.store_id) for offer in offers}
+            stores = [dict(row, status="empty") if row["status"] == "results" and
+                      (row["chain"], row["store_id"]) not in visible else row for row in stores]
+        categories = {category for offer in offers if (category := normalized_category(offer.category))}
         return {"enabled": True, "offers": [offer_row(offer, names[offer.chain, offer.store_id],
                                                    discounts.get(offer.product_key), grouped=True, review=reviews.get(index))
-                                          for index, offer in enumerate(snapshot.offers)],
-                "stores": snapshot.stores, "categories": sorted(categories), "observed_at": now.isoformat(),
+                                          for index, offer in enumerate(offers)],
+                "stores": stores, "categories": sorted(categories), "observed_at": now.isoformat(),
                 "refresh_token": token}
