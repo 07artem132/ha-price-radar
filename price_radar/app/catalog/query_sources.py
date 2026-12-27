@@ -14,6 +14,27 @@ WITH terms AS (
     FROM catalog_cards c CROSS JOIN terms
     WHERE numnode(needle) > 0 AND
         to_tsvector('simple', coalesce(c.title, '') || ' ' || coalesce(c.brand, '') || ' ' || coalesce(c.ean, '')) @@ needle
+), archive_rows AS (
+    SELECT a.* FROM ({ARCHIVE_CARDS_SQL}) a
+    WHERE $2::text::jsonb->>'text' = '' OR
+          to_tsvector('simple', concat_ws(' ', a.search_text, a.card->>'brand')) @@ (SELECT needle FROM terms)
+), search_keys AS (
+    -- Збіг будь-якої версії потребує ВСІХ чинних версій SKU. Інакше старіша
+    -- назва з каталогу або архіву може витіснити новішу, яка вже не збігається.
+    SELECT product_key FROM matched_cards
+    UNION ALL SELECT product_key FROM archive_rows
+    UNION ALL
+    -- Назву родини визначає вся група GTIN, не лише збіги пошуку.
+    SELECT peer.product_key FROM matched_cards m
+    JOIN catalog_display_keys hit ON (hit.product_key, hit.card_hash) = (m.product_key, m.content_hash)
+    JOIN catalog_display_keys peer ON peer.group_key = hit.group_key
+    WHERE hit.group_key LIKE 'gtin:%'
+    UNION ALL
+    -- Підтверджений варіант може бути прихованим за даними іншої картки D8.
+    SELECT peer.product_key FROM matched_cards m
+    JOIN catalog_food_projection hit ON (hit.product_key, hit.card_hash) = (m.product_key, m.content_hash)
+    JOIN catalog_food_projection peer ON peer.variant_key = hit.variant_key
+    WHERE $2::text::jsonb->'hidden' <> '[]'::jsonb
 ), owner_rows AS (
     SELECT chain, store_id, product_key, scope_id, card_hash, card, category_keys, source,
            observed_at, published_at, publication_until, not_found_since, promo_ends_at,
@@ -26,6 +47,7 @@ WITH terms AS (
            stock, stock_qty, price, old_price, unit_price, unit_price_unit, conditional_offer,
            public_quantity, promo_from, promo_until, review, evaluation, verdict
     FROM ({PUBLICATION_ROWS_SQL}) published
+    WHERE $2::text::jsonb->>'text' = '' OR published.product_key IN (SELECT product_key FROM search_keys)
 ), evaluated AS (
     SELECT * FROM jsonb_to_recordset($10::text::jsonb) AS e(product_key text, store_id text,
         evaluation jsonb)
@@ -79,7 +101,6 @@ SELECT a.chain, a.store_id, a.product_key, a.variant_key, a.family_key, a.source
            NOT (a.category_keys && ARRAY(SELECT jsonb_array_elements_text($12::text::jsonb->'blocked'))))),
        a.category_keys, a.resolved_attributes, a.card, a.review,
        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '{{}}'::jsonb,
-       to_tsvector('simple', concat_ws(' ', a.search_text, a.card->>'brand')) @@ (SELECT needle FROM terms),
-       NULL, NULL, NULL, NULL
-FROM ({ARCHIVE_CARDS_SQL}) a
+       true, NULL, NULL, NULL, NULL
+FROM archive_rows a
 """
