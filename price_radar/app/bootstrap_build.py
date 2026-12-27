@@ -118,7 +118,7 @@ def _read_base(path: Path, admissions: Mapping[str, Admission], schema_version: 
     rows = {}
     for part in manifest.parts:
         with verify_part(path / part.name, manifest, part) as verified:
-            for entry in verified:
+            for entry in verified.rows:
                 if isinstance(entry, Record):
                     if entry.key in rows:
                         raise BootstrapError("duplicate_base_key")
