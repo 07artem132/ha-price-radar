@@ -11,11 +11,12 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 from aiohttp import ClientError, CookieJar
 
+from ..catalog.atb_categories import ATB_SECTIONS
 from ..clock import Clock
 from ..geo import distance_km
 from ..http import HostBlocked, HostPaused, HttpClient
 from ..normalize import normalize
-from .atb_catalog import PROVEN_ROOTS, CatalogNavigation, CategoryCursor
+from .atb_catalog import CatalogNavigation, CategoryCursor
 from .base import Coordinates, Offer, ProviderError, Stock, Store
 from .catalog import CatalogPage, CatalogSkip
 
@@ -248,9 +249,17 @@ class AtbProvider:
         self._sessions[store.store_id] = self._clock.now() + _SESSION_TTL, jar
         return jar
 
-    async def _session(self, store: Store) -> CookieJar:
+    def _active_session(self, store: Store) -> CookieJar | None:
         cached = self._sessions.get(store.store_id)
-        return cached[1] if cached and cached[0] > self._clock.now() else await self._pickup(store)
+        return cached[1] if cached and cached[0] > self._clock.now() else None
+
+    def catalog_overhead(self, store: Store, *, first: bool) -> int:
+        # Перша сторінка потребує меню, а вибір самовивозу — лише новий сеанс.
+        return int(first) + (2 if self._active_session(store) is None else 0)
+
+    async def _session(self, store: Store) -> CookieJar:
+        active = self._active_session(store)
+        return active if active is not None else await self._pickup(store)
 
     async def _pickup_page(self, store: Store, jar: CookieJar, path: str, nav: CatalogNavigation) -> _Page:
         page = await self._page(path, cookies=jar, nav=nav)
@@ -264,7 +273,8 @@ class AtbProvider:
         """Сторінка явно дозволеної гілки. Сирі категорії та лічильники лишаються для D13."""
         if (store.chain != "atb" or store.pickup_mode != "shelf" or not store.store_id.isascii()
                 or not store.store_id.isdecimal() or limit < 1
-                or not selected_roots or not selected_roots <= PROVEN_ROOTS):
+                or not selected_roots or not selected_roots <= ATB_SECTIONS.keys()
+                or any(ATB_SECTIONS[root].parent in selected_roots for root in selected_roots)):
             raise ProviderError("format_changed")
         state = CategoryCursor.decode(cursor, store.store_id, selected_roots) if cursor is not None else None
         async with self._catalog_lock:
@@ -286,7 +296,10 @@ class AtbProvider:
         total, following = nav.advance(state, store.store_id, shop, len(page.cards), selected_roots)
         offers, skipped, seen = [], [], set()
         now = self._clock.now()
+        section = ATB_SECTIONS[state.root]
         for card in page.cards:
+            if section.parent and card.product.get("data-category") not in section.categories:
+                raise ProviderError("format_changed")
             code = card.product.get("data-productid") or ""
             if not code.isascii() or not code.isdecimal() or code in seen:
                 raise ProviderError("format_changed")

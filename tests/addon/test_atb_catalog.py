@@ -1,5 +1,6 @@
 import re
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 
 import pytest
@@ -17,6 +18,11 @@ SUSHI = '415-yapons-ka-kukhnya'
 PETS = '436-tovari-dlya-tvarin'
 CHEESE = 'siri'
 MEAT = '360-kovbasa-i-m-yasni-delikatesi'
+MILK_ONLY = '398-moloko'
+EGGS = '381-yaytsya-kuryachi-perepelini'
+FEED = '437-korm'
+LITTER = '449-napovnyuvach'
+HARD_CHEESE = '433-siri-tverdi'
 
 
 def fixture(name):
@@ -24,9 +30,16 @@ def fixture(name):
 
 
 def menu(roots):
-    links = ''.join(f'<li><a href="/catalog/{key}" class="category-menu__link-wrap"></a></li>'
-                    for key in ('economy', 'novetly', '388-aktsiya-7-dniv', *roots))
-    return f'<ul class="category-menu">{links}</ul>'
+    items = []
+    for item in ('economy', 'novetly', '388-aktsiya-7-dniv', *roots):
+        root, children = item if isinstance(item, tuple) else (item, ())
+        links = ''.join(f'<li class="submenu__item"><a class="submenu__link" href="/catalog/{key}"></a></li>'
+                        for key in children)
+        nested = (f'<ul class="category-dropdown__list"><li class="category-dropdown__item">'
+                  f'<ul class="submenu">{links}</ul></li></ul>') if links else ''
+        items.append(f'<li class="category-menu__item"><a href="/catalog/{root}" class="category-menu__link-wrap">'
+                     f'</a>{nested}</li>')
+    return '<ul class="category-menu">' + ''.join(items) + '</ul>'
 
 
 def route(root, number=1):
@@ -207,7 +220,8 @@ async def test_atb_host_pause_stops_catalog_and_search(clock):
     assert transport.requests[-1] == route(MILK)
 
 
-@pytest.mark.parametrize('roots', [frozenset(), frozenset({'322-zamorozheni-produkti'}), frozenset({MILK, 'economy'})])
+@pytest.mark.parametrize('roots', [frozenset(), frozenset({'322-zamorozheni-produkti'}),
+                                   frozenset({MILK, 'economy'}), frozenset({MILK, MILK_ONLY})])
 async def test_atb_rejects_empty_or_unproven_allowlist_without_requests(clock, roots):
     provider, transport = replay(clock, ['322-zamorozheni-produkti', MILK, SUSHI], {})
     with pytest.raises(ProviderError, match='format_changed'):
@@ -220,3 +234,62 @@ async def test_atb_missing_selected_menu_entry_never_falls_back_to_other_root(cl
     with pytest.raises(ProviderError, match='format_changed'):
         await run_with_clock(provider.catalog_page(STORE, None, 36, selected_roots=frozenset({SUSHI, MILK})), clock)
     assert not any('/catalog/' in url for _, url in transport.requests)
+
+
+@pytest.mark.parametrize('roots', [[MILK], [(CHEESE, [MILK_ONLY])], [MILK_ONLY], [(MILK, [MILK_ONLY, MILK_ONLY])]])
+async def test_direct_group_requires_one_link_under_its_own_department(clock, roots):
+    provider, transport = replay(clock, roots, {})
+    with pytest.raises(ProviderError, match='format_changed'):
+        await run_with_clock(provider.catalog_page(STORE, None, 36, selected_roots=frozenset({MILK_ONLY})), clock)
+    assert not any('/catalog/' in url for _, url in transport.requests)
+
+
+@pytest.mark.parametrize('change', ['parent', 'label', 'filter', 'shop'])
+async def test_direct_section_response_must_match_pickup_menu_and_row_categories(clock, change):
+    roots = [(MILK, [MILK_ONLY])]
+    response = fixture('milk-only-first')
+    if change == 'label':
+        response = response.replace('data-category="Молоко"', 'data-category="Вершки"', 1)
+    elif change == 'filter':
+        response = response.replace('data-cat="398"', 'data-cat="585"', 1)
+    elif change == 'shop':
+        response = response.replace('data-shopid="200381"', 'data-shopid="200382"', 1)
+    else:
+        response = HttpResponse(200, (menu([(CHEESE, [MILK_ONLY])]) + response).encode(), {})
+    source, transport = replay(clock, roots, {route(MILK_ONLY): response})
+    with pytest.raises(ProviderError, match='format_changed'):
+        await run_with_clock(source.catalog_page(STORE, None, 36, selected_roots=frozenset({MILK_ONLY})), clock)
+    assert [call for call in transport.requests if '/catalog/' in call[1]] == [route(MILK_ONLY)]
+
+
+async def test_atb_direct_resume_keeps_sibling_order_and_rejects_shifted_menu(clock):
+    roots = [(MILK, [MILK_ONLY, EGGS]), (PETS, [FEED, LITTER])]
+    chosen = frozenset({MILK_ONLY, EGGS, LITTER})
+    first, transport = replay(clock, roots, {route(MILK_ONLY): fixture('milk-only-first')})
+    milk = await run_with_clock(first.catalog_page(STORE, None, 36, selected_roots=chosen), clock)
+    assert milk.root_done and milk.next_cursor and milk.row_count == 24
+    assert [call for call in transport.requests if '/catalog/' in call[1]] == [route(MILK_ONLY)]
+    remaining = {route(EGGS): fixture('eggs-first'), route(LITTER): fixture('litter-first')}
+    stale, _ = replay(clock, [(MILK, [EGGS, MILK_ONLY]), roots[1]], remaining)
+    with pytest.raises(ProviderError, match='format_changed'):
+        await run_with_clock(stale.catalog_page(STORE, milk.next_cursor, 36, selected_roots=chosen), clock)
+    resumed, calls = replay(clock, roots, remaining)
+    eggs = await run_with_clock(resumed.catalog_page(STORE, milk.next_cursor, 36, selected_roots=chosen), clock)
+    litter = await run_with_clock(resumed.catalog_page(STORE, eggs.next_cursor, 36, selected_roots=chosen), clock)
+    assert (eggs.row_count, litter.row_count, litter.next_cursor) == (9, 3, None)
+    assert [call for call in calls.requests if '/catalog/' in call[1]] == list(remaining)
+
+
+async def test_atb_expired_pickup_needs_a_new_session_but_not_another_menu(clock):
+    roots = [(PETS, [FEED, LITTER])]
+    selected = frozenset({FEED})
+    source, transport = replay(clock, roots, {route(FEED): fixture('feed-first'), route(FEED, 2): fixture('feed-last')})
+    assert source.catalog_overhead(STORE, first=True) == 3
+    first = await run_with_clock(source.catalog_page(STORE, None, 36, selected_roots=selected), clock)
+    assert source.catalog_overhead(STORE, first=False) == 0
+    assert source.catalog_overhead(replace(STORE, store_id='1263'), first=False) == 2
+    clock.advance(timedelta(hours=12))
+    assert source.catalog_overhead(STORE, first=False) == 2
+    last = await run_with_clock(source.catalog_page(STORE, first.next_cursor, 36, selected_roots=selected), clock)
+    assert last.root_done and first.row_count + last.row_count == 47
+    assert transport.requests[4:] == [('GET', ROOT + '/'), ('POST', ROOT + '/site/setdelivery'), route(FEED, 2)]

@@ -81,7 +81,7 @@ def provider_category_keys(parents: Mapping[str, str | None]) -> set[str]:
 
 
 # Версію змінюємо разом із деревом або відповідностями: старі курсори несумісні.
-CLASSIFICATION_VERSION = 7
+CLASSIFICATION_VERSION = 8
 
 _PROVIDER_CATEGORIES = {
     **ZAKAZ_CATEGORIES,

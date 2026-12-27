@@ -47,7 +47,7 @@ async def test_offline_observed_provider_capacity(capacity_db, clock):
     known = {
         'silpo:1998': ('silpo', (17772,), 0, 'full'),
         'varus:130723': ('varus', (76484,), 0, 'full'),
-        'atb:selected:milk,japanese_food': ('atb', (291, 3), 3, 'sample'),
+        'atb:selected:milk,japanese_food': ('atb', (24, 3), 3, 'sample'),
     }
     online = {source['source']: source for source in source_status()}
     unavailable = {
@@ -130,7 +130,7 @@ async def test_offline_observed_provider_capacity(capacity_db, clock):
             assert (metro.expected_pages, metro.expected_attempts, metro.reason) == (None, None, 'count_unknown')
             assert metro.reserved_attempts == (8 if growth == 1 else 15)
             assert floor.targets['metro:48215610'].expected_pages == (269 if growth == 1 else 537)
-            assert full.targets['atb:selected:milk,japanese_food'].expected_attempts == (13 if growth == 1 else 21)
+            assert full.targets['atb:selected:milk,japanese_food'].expected_attempts == (5 if growth == 1 else 6)
             assert any(item.deficit_attempts > 0 for item in floor.targets.values()) == (growth == 2)
             assert all(full.targets[key].reason is None for key in known)
             silpo = stress.targets['silpo:1998']

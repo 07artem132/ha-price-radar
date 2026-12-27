@@ -3,6 +3,7 @@
 from ..catalog_registry import active_catalog_tree
 from ..db import Database
 from ..discovery import Discovery
+from ..providers.atb_selection import select_atb_catalog
 from ..settings import CATALOG_POLICY_FIELDS, SCHEMA_VERSION, InvalidSettings
 from .eligibility import unsupported_reason
 from .scope import CollectionScope
@@ -23,7 +24,7 @@ def _chain_impact(discovery, chains, view, scope, tree):
     result = []
     for chain in sorted(chains, key=lambda key: discovery.registry[key].name):
         provider = discovery.registry[chain]
-        reason = 'empty_scope' if scope.empty else unsupported_reason(provider, view, scope)
+        reason = 'empty_scope' if scope.empty else unsupported_reason(provider, scope)
         groups = []
         if not reason and scope.restricted:
             # Лише точні відповідності активного дерева, а не всі нащадки вибраного вузла.
@@ -35,6 +36,7 @@ def _chain_impact(discovery, chains, view, scope, tree):
             'reason': reason, 'groups': groups, 'showcase': provider.catalog == 'atb',
             'direct_groups': not reason and scope.selected_only and (
                 provider.catalog in ('zakaz', 'varus')
+                or provider.catalog == 'atb' and select_atb_catalog(scope).direct
                 or provider.catalog == 'silpo' and provider.provider.catalog_selects(scope.selected_codes(chain))
             ),
         })
