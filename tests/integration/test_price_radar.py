@@ -2456,10 +2456,24 @@ async def test_persistent_media_signatures_and_assistant_url(
             assert response.status == status
             if status == 200:
                 assert await response.read() == PNG
+                expected_cache = "private, no-store" if "/media/chart/" in url else "private, max-age=3600"
+                assert response.headers["Cache-Control"] == expected_cache
 
     assistant_path = external.removeprefix("https://ha.example.com")
     for url in (card, chart, assistant_path):
         await expect(url, 200)
+
+    # Зовнішній клієнт (наприклад, Telegram) завантажує актуальний PNG за тим самим підписом.
+    addon_path = f"/api/chart/{quote(fake['offer']['product_key'], safe='')}.png"
+    latest = tiny_png()
+    addon.media[addon_path] = latest
+    async with client.get(assistant_path) as response:
+        assert response.status == 200 and await response.read() == latest
+        assert response.headers["Cache-Control"] == "private, no-store"
+    del addon.media[addon_path]
+    async with client.get(assistant_path) as response:
+        assert response.status == 404 and response.headers["Cache-Control"] == "private, no-store"
+    addon.media[addon_path] = PNG
     await expect(assistant_path.replace("days=60", "days=61"), 401)
     frozen.tick(timedelta(hours=24, seconds=1))
     await expect(assistant_path, 401)

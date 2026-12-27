@@ -4,9 +4,9 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from contextlib import AsyncExitStack, suppress
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -26,7 +26,7 @@ from .accounts.silpo_oauth import CALLBACK_PATH, SILPO_BASE_URL, SilpoLoginFlow,
 from .accounts.store import AccountStore
 from .accounts.sync import AccountSync
 from .accounts.vault import Vault
-from .analysis import history_read_days, history_window_start
+from .analysis import REFERENCE_DAYS, Evaluation, describe_reference, history_read_days, history_window_start
 from .archive import SHARE_DIR, ArchiveApi, ReferenceArchive, ReferenceCsv
 from .bootstrap import MAX_MANIFEST, read_admissions
 from .bootstrap_import import BootstrapService, archive_plan
@@ -56,7 +56,7 @@ from .plan_view import apply_plan_visibility, read_plan
 from .planning import PlanCriteria, PlanItem, plan
 from .price_targets import PriceTargetsApi
 from .product_history import parse_history_days, stream_history
-from .providers.base import ProviderError, Stock, Store
+from .providers.base import Offer, ProviderError, Stock, Store
 from .providers.registry import create_registry
 from .purchases import Habit, purchase_stats
 from .receipts import checkbox_receipt_url, parse_receipt
@@ -70,7 +70,7 @@ from .recipe_sitemap_jobs import SitemapJobs
 from .recipe_suggestions import RecipeSuggestions, SeasonalSnapshot
 from .reference import DEFAULT_REFERENCE_SOURCES
 from .reference.collection import ReferenceSources
-from .reference.public import read_history as read_reference_history
+from .reference.public import read_histories, read_history as read_reference_history
 from .render_cache import RenderCache
 from .product_panel import read_catalog
 from .scheduler import Scheduler
@@ -278,6 +278,32 @@ async def _stores(request: web.Request) -> web.Response:
     return web.json_response(await discovery.stores(chain, all_stores=request.query.get("all") == "true"))
 
 
+async def _explain_reference(
+    app: web.Application, evaluated: Sequence[tuple[Offer, Evaluation]],
+) -> list[dict]:
+    if all(evaluation.history_days >= 14 for _, evaluation in evaluated):
+        return [evaluation_payload(evaluation) for _, evaluation in evaluated]
+    today = app[CLOCK].today()
+    if today == date.min:
+        return [evaluation_payload(evaluation) for _, evaluation in evaluated]
+    start = history_window_start(today, REFERENCE_DAYS + 1)
+    end = today - timedelta(days=1)
+    registry = app[DISCOVERY].registry
+    chain_names = {key: value.name for key, value in registry.items()}
+    def key(offer: Offer):
+        return offer.product_key, offer.chain, offer.store_id if offer.price_scope == "store" else None
+
+    targets = {key(offer) for offer, evaluation in evaluated if evaluation.history_days < 14}
+    async with app[DATABASE].acquire() as connection:
+        series_by_scope = await read_histories(connection, targets, start, end, session_id=app[REFERENCE_SESSION])
+    payload = []
+    for offer, evaluation in evaluated:
+        if evaluation.history_days < 14 and (series := series_by_scope.get(key(offer))):
+            evaluation = describe_reference(evaluation, series, chain=offer.chain, today=today, chain_names=chain_names)
+        payload.append(evaluation_payload(evaluation))
+    return payload
+
+
 async def _search(request: web.Request) -> web.Response:
     discovery = request.app[DISCOVERY]
     query = request.query.get("q", "").strip()
@@ -302,9 +328,10 @@ async def _search(request: web.Request) -> web.Response:
             {index: [offer] for index, offer in enumerate(offers)}, thresholds,
             show_promotion_evidence=discovery.policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"],
         )
-        for index, row in enumerate(payload):
-            row["evaluation"] = evaluation_payload(evaluated[index][0][1])
-    return web.json_response({"offers": payload, "errors": errors})
+        explanations = await _explain_reference(request.app, [evaluated[index][0] for index in range(len(payload))])
+        for row, explanation in zip(payload, explanations, strict=True):
+            row["evaluation"] = explanation
+    return web.json_response({"offers": payload, "errors": errors}, headers={"Cache-Control": "no-store"})
 
 
 async def _compare(request: web.Request) -> web.Response:
@@ -326,10 +353,11 @@ async def _compare(request: web.Request) -> web.Response:
     offers, errors = found
     evidence = request.app[DISCOVERY].policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"]
     evaluated = (await matching.evaluate_groups({0: offers}, thresholds, show_promotion_evidence=evidence))[0] if offers else []
-    payload = [{**offer_payload(offer), "evaluation": evaluation_payload(evaluation)}
-               for offer, evaluation in evaluated]
+    explanations = await _explain_reference(request.app, evaluated)
+    payload = [{**offer_payload(offer), "evaluation": explanation}
+               for (offer, _), explanation in zip(evaluated, explanations, strict=True)]
     await _personalize(request.app[DATABASE], payload)
-    return web.json_response({"offers": payload, "errors": errors})
+    return web.json_response({"offers": payload, "errors": errors}, headers={"Cache-Control": "no-store"})
 
 
 async def _personalize(database: Database, offers: list[dict]) -> None:
@@ -719,12 +747,23 @@ async def _chart(request: web.Request) -> web.Response:
         days = parse_history_days(request.query.get("days", "90"), minimum=14)
     except ValueError:
         return web.json_response({"error": "invalid_days"}, status=400)
-    scope_id = await _history_scope(request, chain, registry[chain].price_scope)
+    price_scope = registry[chain].price_scope
+    scope_id = await _history_scope(request, chain, price_scope)
+    headers = {"Cache-Control": "no-store"}
     if scope_id is not None:
-        chart = await request.app[RENDERS].chart(product_key, scope_id, days)
+        today = request.app[CLOCK].today()
+        async with request.app[DATABASE].acquire() as connection:
+            reference = await read_reference_history(
+                connection, product_key, chain, scope_id if price_scope == "store" else None,
+                history_window_start(today, days), today, session_id=request.app[REFERENCE_SESSION],
+            )
+        chart = await request.app[RENDERS].chart(
+            product_key, scope_id, today, days, reference=reference,
+            chain_names={key: value.name for key, value in registry.items()},
+        )
         if chart is not None:
-            return web.Response(body=chart, content_type="image/png")
-    return web.json_response({"error": "Історії цін немає"}, status=404)
+            return web.Response(body=chart, content_type="image/png", headers=headers)
+    return web.json_response({"error": "Історії цін немає"}, status=404, headers=headers)
 
 
 async def _deal_card(request: web.Request) -> web.Response:
@@ -959,7 +998,8 @@ def create_app(
                                  images=app[IMAGES], listex=Listex(app[HTTP], clock), cart_api=app[CART],
                                  recipe_plans=app[RECIPE_PLANS], recipe_commands=commands,
                                  recipe_suggestions=app[RECIPE_SUGGESTIONS], catalog_access=app[CATALOG_ACCESS],
-                                 online_service=app[SCHEDULER].catalog.online, bootstrap=app[BOOTSTRAP])
+                                 online_service=app[SCHEDULER].catalog.online, bootstrap=app[BOOTSTRAP],
+                                 reference_session=app[REFERENCE_SESSION])
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:

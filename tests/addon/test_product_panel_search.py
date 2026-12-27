@@ -8,7 +8,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from price_radar.app.accounts.browser_login import LoginManager
 from price_radar.app.browser import BrowserEngine
 from price_radar.app.panel import create_panel
-from price_radar.app.server import ACCOUNTS, DATABASE, DISCOVERY, IMAGES, MATCHING
+from price_radar.app.server import ACCOUNTS, DATABASE, DISCOVERY, IMAGES, MATCHING, REFERENCE_SESSION
 
 from test_price_collection import Catalogue, MEGAMARKET, METRO, OTHER, request, wait_for_scan
 from test_product_panel import PREFIX, products, ready
@@ -26,7 +26,7 @@ def ingress(api, clock, tmp_path):
     return TestClient(TestServer(create_panel(
         LoginManager(BrowserEngine(tmp_path, api.session), accounts, clock, tmp_path), accounts, api.app[DATABASE],
         allowed_peer="127.0.0.1", matching=api.app[MATCHING], discovery=api.app[DISCOVERY], clock=clock,
-        images=api.app[IMAGES],
+        images=api.app[IMAGES], reference_session=api.app[REFERENCE_SESSION],
     )))
 
 
