@@ -13,7 +13,7 @@ from ..package_history import observation_package
 from ..providers.base import Offer
 from ..settings import PACKAGE_HISTORY
 from .contract import DailyFacts, DailyKey, DailyPoint, DailyQuantityOffer, DailyQuantityTerm, QuantityTier, merge_daily
-from .retention import retained_sql
+from .retention import DAILY_LOCK_SQL, retained_sql
 
 PACKAGE_HISTORY_SQL = (
     f"COALESCE((SELECT value::boolean FROM settings WHERE key = 'policy.{PACKAGE_HISTORY.key}'), false)"
@@ -107,16 +107,13 @@ async def write_page(
     await connection.execute(f"""
         SELECT pg_advisory_xact_lock(lock_id)
         FROM (
-            SELECT DISTINCT hashtextextended(jsonb_build_array('daily_history', current_schema(),
-                                    product_key, scope_id, day - DATE '0001-01-01')::text, 0) AS lock_id
+            SELECT DISTINCT {DAILY_LOCK_SQL} AS lock_id
             FROM {_KEY_ROWS}
         ) locks ORDER BY lock_id
         """, *keys)
     rows = await connection.fetch(f"""
         SELECT product_key, scope_id, day, {_DAILY_COLUMNS}
         FROM {_KEY_ROWS} JOIN prices USING (product_key, scope_id, day)
-        ORDER BY product_key, scope_id, day
-        FOR UPDATE OF prices
         """, *keys)
     existing = {(row["product_key"], row["scope_id"], row["day"]): _daily_point(row) for row in rows}
 
