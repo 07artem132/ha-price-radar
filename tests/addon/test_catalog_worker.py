@@ -262,3 +262,110 @@ async def test_duplicate_filtered_sku_cannot_prove_completeness(open_client, pos
     assert report['pages'] == 1 and report['accepted'] == 99 and report['unselected'] == 1
     assert await rows(api, 'SELECT count(*) FROM catalog_page_fingerprints') == [(0,)]
     assert await rows(api, "SELECT product_key FROM products WHERE product_id IN ('1', '102')") == []
+
+
+async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(open_client, postgres_dsn,
+                                                                              clock, tmp_path):
+    from test_atb import ROOT, replay
+    from test_atb_catalog import MILK, PETS, SUSHI, fixture as atb_page, menu, route as atb_route
+
+    _, _, replies, _ = replay(clock)
+    homepage = replies['GET', ROOT + '/']
+    nav = menu([PETS, MILK, SUSHI]).encode()
+    pickup = b'<form class="header-search" data-search="1262"></form><input id="self-delivery" checked>'
+    replies['GET', ROOT + '/'] = HttpResponse(200, homepage.body + pickup + nav, {})
+    replies[atb_route(SUSHI)] = HttpResponse(200, nav + atb_page('single').encode(), {})
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, replies)
+    selected = await drive(clock, body(api, 'POST', '/api/settings', json={
+        **CENTER, 'chains': ['atb'], 'store_overrides': {'atb': '1262'},
+    }))
+    assert selected['stores'][0]['store_id'] == '1262'
+    await wait_for_scan(api, clock=clock, timeout=15)
+    baseline = len(transport.requests)
+    await enable(api)
+    assert (await health(api))['catalog']['chains']['atb']['state'] == 'unsupported'
+    await choose(api, clock, tmp_path, ['eggs', 'dog_food'])
+    assert (await health(api))['catalog']['chains']['atb']['state'] == 'unsupported'
+    assert len(transport.requests) == baseline
+    await choose(api, clock, tmp_path, ['japanese_food'])
+    async with asyncio.timeout(15):
+        while True:
+            report = (await health(api))['catalog']['chains']['atb']
+            if report['state'] in ('incomplete', 'complete'):
+                break
+            await asyncio.sleep(0.02)
+            clock.advance(timedelta(seconds=1))
+    assert report['coverage'] == 'selected_showcase' and report['accepted'] == 3
+    assert [call for call in transport.requests[baseline:] if '/catalog/' in call[1]] == [atb_route(SUSHI)]
+    assert await rows(api, 'SELECT DISTINCT scope_id FROM prices') == [('1262',)]
+    assert await rows(api, "SELECT mode FROM catalog_capacity_targets WHERE target_id='atb:1262'") == [('sample',)]
+
+
+async def test_zakaz_shared_allowance_finishes_one_store_and_prioritizes_the_other_next_night(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    from dataclasses import replace
+
+    from test_price_collection import MEGAMARKET, METRO, Catalogue, fixture as zakaz_data
+    from test_zakaz_catalog import METRO as BRANCH, category, envelope, products_url, tree_url
+
+    branches = {'metro': METRO, 'megamarket': MEGAMARKET}
+    store = {name: replace(BRANCH, chain=name, store_id=code) for name, code in branches.items()}
+    replies = Catalogue().responses
+    cards = zakaz_data('catalog-pages')['metro']
+    for name, location in store.items():
+        roots = [f'special-offers-{name}']
+        if name == 'metro':
+            roots.append('new-year-metro')
+        replies['GET', tree_url(location)] = replay_json(200, [category(root) for root in roots])
+        for root, sample in zip(roots, ('first', 'last')):
+            row = cards[sample]['results'][0]
+            item = dict(row, category_id=root, parent_category_id=root,
+                        web_url=row['web_url'].replace('metro.zakaz.ua', f'{name}.zakaz.ua'))
+            replies['GET', products_url(location, root, size=100)] = replay_json(200, envelope(root, 1, item))
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, replies)
+    last = (await health(api))['last_scan']
+    clock.advance(timedelta(seconds=1))
+    selected = await drive(clock, body(api, 'POST', '/api/settings?scan=true', json={
+        **CENTER, 'chains': list(branches), 'store_overrides': branches,
+    }))
+    assert {s['chain']: s['store_id'] for s in selected['stores']} == branches
+    await wait_for_scan(api, last, clock=clock, timeout=15)
+    await enable(api, catalog_host_budget=6, catalog_zakaz_host_budget=4)
+
+    async def exhausted():
+        async with asyncio.timeout(20):
+            while True:
+                chains = (await health(api))['catalog']['chains']
+                if (all(ent.get('remaining') == 0 for ent in chains.values())
+                        and any(ent['state'] == 'complete' for ent in chains.values())
+                        and sum(ent['pages'] for ent in chains.values()) == 2):
+                    return chains
+                clock.advance(timedelta(seconds=1))
+                await asyncio.sleep(0.02)
+
+    tonight = await exhausted()
+    assert tonight['megamarket']['state'] == 'complete'
+    assert tonight['metro']['last_complete'] is None
+    assert await rows(api, 'SELECT chain, cursor IS NULL FROM catalog_runs ORDER BY chain') == [
+        ('megamarket', True), ('metro', False),
+    ]
+    assert await rows(api, 'SELECT chain FROM catalog_publications') == [('megamarket',)]
+    boundary = len(transport.requests)
+    clock.advance(timedelta(days=1))
+    async with asyncio.timeout(20):
+        while not any('/categories/' in url for _, url in transport.requests[boundary:]):
+            clock.advance(timedelta(seconds=1))
+            await asyncio.sleep(0.02)
+    first = next(url for _, url in transport.requests[boundary:] if '/categories/' in url)
+    assert first == tree_url(store['metro'])
+    async with asyncio.timeout(20):
+        while True:
+            later = (await health(api))['catalog']['chains']
+            if later['metro']['state'] == 'complete':
+                break
+            await asyncio.sleep(0.02)
+            clock.advance(timedelta(seconds=1))
+    assert later['metro']['pages'] == 2 and later['metro']['last_complete']
+    assert later['megamarket']['last_complete'] == tonight['megamarket']['last_complete']
+    assert await rows(api, 'SELECT attempts FROM catalog_host_attempts ORDER BY window_day') == [(4,), (3,)]

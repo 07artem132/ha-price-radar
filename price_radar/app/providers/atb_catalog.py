@@ -6,11 +6,16 @@ from hashlib import sha256
 
 from .base import ProviderError
 
-# Рекламні добірки дублюють товарні гілки й мають власну ширину сторінки.
+DAIRY_ROOT = "molocni-produkti-ta-ajca"
+JAPANESE_ROOT = "415-yapons-ka-kukhnya"
+PAGE_WIDTH = 36
+_BRANCH_IDS = {DAIRY_ROOT: "585", JAPANESE_ROOT: "415"}
+PROVEN_ROOTS = frozenset(_BRANCH_IDS)
+
 _COLLECTIONS = {"economy", "novetly", "388-aktsiya-7-dniv"}
 _ROOT = re.compile(r"/catalog/([a-z0-9]+(?:-[a-z0-9]+)*)")
-_CURSOR = re.compile(r"atb1:([0-9]+):([0-9a-f]{64}):([0-9a-f]{64}):([0-9]+):([a-z0-9-]+):"
-                     r"([1-9][0-9]{0,7}):([0-9]{1,4}):([0-9]{1,9})")
+_CURSOR = re.compile(r"atb2:([0-9]+):([0-9a-f]{64}):([0-9a-f]{64}):([0-9]+):([a-z0-9-]+):"
+                     r"([1-9][0-9]{0,7}):([0-9]{1,9})")
 
 
 def _digest(keys) -> str:
@@ -23,31 +28,27 @@ class CategoryCursor:
     menu: str
     shop: str = ""
     page: int = 1
-    width: int = 0
     total: int = 0
 
     @property
     def path(self) -> str:
         return "catalog/" + self.root + (f"?page={self.page}" if self.page > 1 else "")
 
-    def encode(self, store_id: str, excluded: frozenset[str]) -> str:
-        policy = _digest(sorted(excluded))
-        return (f"atb1:{store_id}:{policy}:{self.menu}:{self.shop}:{self.root}:"
-                f"{self.page}:{self.width}:{self.total}")
+    def encode(self, store_id: str, selected: frozenset[str]) -> str:
+        route = _digest(sorted(selected))
+        return f"atb2:{store_id}:{route}:{self.menu}:{self.shop}:{self.root}:{self.page}:{self.total}"
 
     @classmethod
-    def decode(cls, token: str, store_id: str, excluded: frozenset[str]) -> 'CategoryCursor':
+    def decode(cls, token: str, store_id: str, selected: frozenset[str]) -> 'CategoryCursor':
         match = _CURSOR.fullmatch(token)
         if not match:
             raise ProviderError("format_changed")
-        store, policy, menu, shop, root, page, width, total = match.groups()
-        if store != store_id or policy != _digest(sorted(excluded)) or root in excluded or root in _COLLECTIONS:
+        store, route, menu, shop, root, page, total = match.groups()
+        if store != store_id or route != _digest(sorted(selected)) or root not in selected:
             raise ProviderError("format_changed")
-        state = cls(root, menu, shop, int(page), int(width), int(total))
-        if state.page == 1:
-            if state.width or state.total:
-                raise ProviderError("format_changed")
-        elif not state.width or (state.page - 1) * state.width >= state.total:
+        state = cls(root, menu, shop, int(page), int(total))
+        if (state.page == 1 and state.total != 0
+                or state.page > 1 and (state.page - 1) * PAGE_WIDTH >= state.total):
             raise ProviderError("format_changed")
         return state
 
@@ -57,7 +58,7 @@ class CatalogNavigation:
     """Збирається тим самим HTMLParser, що й картки; довільні href не виконуємо."""
 
     roots: list[str] = field(default_factory=list)
-    filters: set[tuple[str, str]] = field(default_factory=set)
+    filters: set[tuple[str | None, str | None, str | None]] = field(default_factory=set)
     _menu_depth: int = 0
     _menus: int = 0
     _inside_nav: bool = False
@@ -81,7 +82,7 @@ class CatalogNavigation:
             if match[1] not in _COLLECTIONS:
                 self.roots.append(match[1])
         elif tag == "form" and "catalog-filter" in classes:
-            self.filters.add((attrs.get("action"), attrs.get("data-store")))
+            self.filters.add((attrs.get("action"), attrs.get("data-store"), attrs.get("data-cat")))
         elif tag == "div" and "catalog-list" in classes:
             self._lists += 1
         elif tag == "div" and "product-search-count-bottom" in classes:
@@ -113,34 +114,34 @@ class CatalogNavigation:
         elif tag == "li":
             self._item = None
 
-    def selected(self, excluded: frozenset[str]) -> list[str]:
-        if self._menus != 1 or self._menu_depth or not self.roots or len(self.roots) != len(set(self.roots)):
+    def selected(self, selected: frozenset[str]) -> list[str]:
+        if self._menus != 1 or self._menu_depth or len(self.roots) != len(set(self.roots)):
             raise ProviderError("format_changed")
-        roots = [key for key in self.roots if key not in excluded]
-        if not roots:
+        roots = [key for key in self.roots if key in selected]
+        if len(roots) != len(selected):
             raise ProviderError("format_changed")
         return roots
 
-    def first(self, excluded: frozenset[str]) -> CategoryCursor:
-        return CategoryCursor(self.selected(excluded)[0], _digest(self.roots))
+    def first(self, selected: frozenset[str]) -> CategoryCursor:
+        return CategoryCursor(self.selected(selected)[0], _digest(self.roots))
 
     def advance(self, state: CategoryCursor, store_id: str, shop: str, rows: int,
-                excluded: frozenset[str]) -> tuple[int, CategoryCursor | None]:
-        roots = self.selected(excluded)
+                selected: frozenset[str]) -> tuple[int, CategoryCursor | None]:
+        roots = self.selected(selected)
         path = "/catalog/" + state.root
-        if (state.root not in roots or state.menu != _digest(self.roots) or self.filters != {(path, store_id)}
+        if (state.root not in roots or state.menu != _digest(self.roots)
+                or self.filters != {(path, store_id, _BRANCH_IDS[state.root])}
                 or self._lists != 1 or self._navs != 1 or self._inside_nav or self._counting):
             raise ProviderError("format_changed")
         count = re.fullmatch(r"Показано ([0-9]{1,4}) з ([0-9]{1,9})", " ".join("".join(self._count).split()))
         if not count or int(count[1]) != rows:
             raise ProviderError("format_changed")
         total = int(count[2])
-        width = state.width or rows
-        offset = (state.page - 1) * width
-        if (not rows or rows != min(width, total - offset) or (state.page > 1 and total != state.total)):
+        offset = (state.page - 1) * PAGE_WIDTH
+        if (not rows or rows != min(PAGE_WIDTH, total - offset) or (state.page > 1 and total != state.total)):
             raise ProviderError("format_changed")
         more = offset + rows < total
-        if total > width:
+        if total > PAGE_WIDTH:
             active = "/" + state.path
             step = "next" if more else "disabled"
             if self._links.get("active") == path + "?" and state.page == 1:
@@ -151,7 +152,7 @@ class CatalogNavigation:
         elif self._links:
             raise ProviderError("format_changed")
         if more:
-            return total, CategoryCursor(state.root, state.menu, shop, state.page + 1, width, total)
+            return total, CategoryCursor(state.root, state.menu, shop, state.page + 1, total)
         next_index = roots.index(state.root) + 1
         following = CategoryCursor(roots[next_index], state.menu, shop) if next_index < len(roots) else None
         return total, following

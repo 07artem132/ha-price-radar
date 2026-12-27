@@ -12,6 +12,7 @@ from ..clock import Clock
 from ..db import Database, DatabaseUnavailable
 from ..discovery import Discovery
 from ..http import catalog_attempt_budget
+from ..providers.atb_selection import select_atb_catalog
 from ..providers.base import ProviderError, Store
 from .capacity import HostLimit, Root, Target, plan_window, record_target, storage_gate
 from .pages import IncompletePage
@@ -20,9 +21,9 @@ from .runs import Runs, Selection, StaleWork, StoragePaused
 from .windows import BudgetState, CatalogAttemptDenied, window_bounds
 
 _LOG = logging.getLogger(__name__)
-# Лише читачі з підтвердженим обходом усіх сторінок. Підтримка пошуку незалежна.
+# Суцільні обходи та окрема вибіркова вітрина АТБ. Пошук працює незалежно.
 _ROUTES = {'silpo': ('sf-ecom-api.silpo.ua', 100), 'varus': ('varus.ua', 500),
-           'zakaz': ('stores-api.zakaz.ua', 100)}
+           'zakaz': ('stores-api.zakaz.ua', 100), 'atb': ('www.atbmarket.com', 36)}
 _RECHECK = timedelta(minutes=1)
 
 
@@ -102,6 +103,8 @@ class CatalogWorker:
             chain = store.chain
             route = _ROUTES.get(self.discovery.registry[chain].catalog)
             if not route or not selection.value('catalog_enabled', chain):
+                continue
+            if chain == 'atb' and not select_atb_catalog(selection.policy, scope=selection.scope).roots:
                 continue
             host, limit = route
             state = await windows.state(chain, host)
@@ -193,9 +196,11 @@ class CatalogWorker:
                                                         row['id'], current['root'])
                             roots = [Root(current['root_total'], c.limit, pages)]
                 revision = int(selection.scope_hash[:15], 16)
+                first = not row or not row['pages']
                 targets.append(Target(c.key, c.host, b.starts_at, b.ends_at, revision, roots,
                                       last_complete=c.publication['published_at'] if c.publication else None,
-                                      overhead_attempts=int(zakaz and not (row and row['pages'])),
+                                      mode='sample' if chain == 'atb' else 'full',
+                                      overhead_attempts=(3 if first else 2) if chain == 'atb' else int(zakaz and first),
                                       attempt_limit=b.chain_remaining))
             plan = await plan_window(conn, window_start=start, window_end=end, now=now,
                                      schedule_revision=selection.policy['revision'], targets=targets,
@@ -272,6 +277,11 @@ class CatalogWorker:
                 raise StaleWork
 
         params = {'excluded_roots': work.selection.scope.excluded_roots(store.chain)} if chain.catalog == 'zakaz' else {}
+        if chain.catalog == 'atb':
+            plan = select_atb_catalog(work.selection.policy, scope=work.selection.scope)
+            if not plan.roots:
+                raise StaleWork
+            params['selected_roots'] = plan.roots
         with catalog_attempt_budget(admit):
             return await chain.provider.catalog_page(store, work.row['cursor'], limit, **params)
 
@@ -292,7 +302,8 @@ class CatalogWorker:
             chain = store.chain
             if not selection.value('catalog_enabled', chain):
                 result[chain] = {'state': 'disabled', 'last_complete': None}
-            elif self.discovery.registry[chain].catalog not in _ROUTES:
+            elif (self.discovery.registry[chain].catalog not in _ROUTES or
+                  chain == 'atb' and not select_atb_catalog(selection.policy, scope=selection.scope).roots):
                 result[chain] = {'state': 'unsupported', 'reason': 'coverage_unverified', 'last_complete': None}
             elif selection.scope.empty:
                 result[chain] = {'state': 'paused', 'reason': 'empty_scope', 'last_complete': None}
@@ -309,7 +320,7 @@ class CatalogWorker:
                 result[chain] = {
                     'state': state, 'reason': reason, 'remaining': budget.remaining,
                     'last_complete': previous['last_complete'].isoformat() if previous else None,
-                    'coverage': 'selected' if selection.scope.restricted else 'all',
+                    'coverage': 'selected_showcase' if chain == 'atb' else 'selected' if selection.scope.restricted else 'all',
                     **{k: row[k] if row else 0 for k in ('pages', 'received', 'accepted', 'excluded', 'unselected',
                                                          'unclassified', 'invalid', 'missing', 'duplicate_count')},
                 }
