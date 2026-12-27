@@ -1,0 +1,5 @@
+{
+  "chains": {
+    "silpo": {"state": "paused", "reason": "empty_scope", "last_complete": null}
+  }
+}

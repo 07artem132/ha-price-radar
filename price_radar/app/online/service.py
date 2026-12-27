@@ -21,6 +21,7 @@ from ..history.contract import DailyFacts, DailyPoint, QuantityTier
 from ..http import HostPaused, HttpClient, HttpResponse
 from ..settings import InvalidSettings
 from .basket import BasketOffer, BasketPrice, OrderKey
+from .prom import PromOnlineSource
 from .selection import READERS, Selection, known_source, parse_targets, source_status
 from .sources import OnlineObservation, OnlineSelection
 
@@ -82,6 +83,10 @@ class _Snapshot:
     def allows(self, selection: Selection) -> bool:
         target = selection.target
         native = target.key if target.kind == "category" else target.category
+        if self.scope.restricted and (selection.source == "maudau" or
+                                      (selection.source == "prom" and native is None)):
+            # Точна URL сама по собі не підтверджує категорію до запиту деталей.
+            return False
         return self.scope.request_part(ROOT_COVERAGE.get(selection.source, {}).get(native, ()))
 
 
@@ -136,7 +141,7 @@ async def _read_page(response: aiohttp.ClientResponse) -> bytes:
 
 
 class _RunHttp:
-    def __init__(self, http: HttpClient, check: Callable[[], Awaitable[None]], budget: OnlineBudget) -> None:
+    def __init__(self, http: HttpClient, check: Callable[[], Awaitable[_Snapshot]], budget: OnlineBudget) -> None:
         self._http = http
         self._check = check
         self._budget = budget
@@ -270,7 +275,7 @@ class OnlineService:
         """Один цільовий зріз. `budget(host)` — резерв кожної спроби спільного нічного бюджету."""
         async with self._run_lock:
             try:
-                await self._check(job)
+                state = await self._check(job)
                 async with self._db.acquire() as conn:
                     if await self._done(conn, job):
                         return {"status": "already_finished"}
@@ -279,8 +284,12 @@ class OnlineService:
                 request = _RunHttp(self._http, lambda: self._check(job), budget)
                 selection = job.selection
                 try:
-                    result = await READERS[selection.source](request, self._clock).observe(selection.target)
-                    reason = request.reason or _REASONS.get(result.status)
+                    reader = READERS[selection.source]
+                    source = (PromOnlineSource(request, self._clock, classify_detail=lambda native:
+                                               state.scope.decide((state.scope.provider_category(selection.source, native),)))
+                              if reader is PromOnlineSource and state.scope.restricted else reader(request, self._clock))
+                    result = await source.observe(selection.target)
+                    reason = request.reason or (None if result.skipped else _REASONS.get(result.status))
                 except HostPaused as exc:
                     result = OnlineSelection(selection.target, "unavailable")
                     reason = f"http_{exc.status}" if exc.status is not None else "host_paused"
@@ -291,13 +300,14 @@ class OnlineService:
             except _Superseded:
                 return {"status": "superseded", "reason": "policy_or_selection_changed"}
 
-    async def _check(self, job: OnlineJob) -> None:
+    async def _check(self, job: OnlineJob) -> _Snapshot:
         if not self._enabled():
             raise _Superseded
         async with self._db.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             state = await _snapshot(conn)
         if not state.matches(job) or not state.allows(job.selection):
             raise _Superseded
+        return state
 
     @staticmethod
     async def _done(conn: Connection, job: OnlineJob) -> bool:
@@ -357,12 +367,15 @@ class OnlineService:
                         await conn.execute("UPDATE online_observations SET closed_at = $2 WHERE product_key = $1",
                                            row["product_key"], now)
             status = result.status
-            if rows.unclassified or rows.excluded or rows.unselected or failed:
+            excluded = rows.excluded + result.skipped.count("excluded")
+            unselected = rows.unselected + result.skipped.count("unselected")
+            unclassified = rows.unclassified + result.skipped.count("unclassified")
+            if unclassified or excluded or unselected or failed:
                 status = "partial"
-                reason = reason or ("unclassified_category" if rows.unclassified else "collection_scope")
+                reason = reason or ("unclassified_category" if unclassified else "collection_scope")
             data = {"status": status, "reason": reason, "requests": requests, "inspected": result.inspected,
-                    "accepted": accepted, "excluded": rows.excluded, "unselected": rows.unselected,
-                    "unclassified": rows.unclassified, "unresolved": result.unresolved + failed}
+                    "accepted": accepted, "excluded": excluded, "unselected": unselected,
+                    "unclassified": unclassified, "unresolved": result.unresolved + failed}
             await conn.execute("""
                 INSERT INTO online_runs (window_day, selection_revision, policy_revision, classification_version,
                     registry_revision, target_id, source, finished_at, status, reason, requests, inspected, accepted,

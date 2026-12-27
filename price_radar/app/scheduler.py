@@ -4,7 +4,7 @@ import asyncio
 import logging
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 from time import perf_counter
@@ -17,6 +17,7 @@ from .accounts.sync import AccountSync, can_use_account
 from .analysis import Evaluation, best_offer
 from .catalog.capacity import measure_storage
 from .catalog.publication import prune_snapshots
+from .catalog.runs import CollectionWork, StaleWork
 from .catalog.worker import CatalogWorker
 from .online.service import OnlineService
 from .clock import KYIV, Clock
@@ -230,7 +231,7 @@ class Scheduler:
                     if succeeded is not None and morning and generation == self._generation:
                         self._reference.start()
                     if succeeded:
-                        await self._sync.start_scheduled(succeeded, self._discovery.policy)
+                        await self._sync.start_scheduled(succeeded, self._discovery.policy, self.catalog.runs)
                     elif succeeded is None and generation == self._generation:
                         self._pending.update(chains)
                         self._pending_morning.update(morning)
@@ -261,7 +262,9 @@ class Scheduler:
                 return scanned
             target_rows = await self._db.price_target_scan_rows() if values.get(PRICE_TARGETS_KEY) is True else ()
             targets = TargetScan(target_rows) if target_rows else None
-            active = await self._db.active_watch_products()
+            work = await self.catalog.runs.collection_work()
+            active = await self._db.active_watch_products(work.scope)
+            explicit = await self._db.manual_product_watches() if active else {}
             registry = self._discovery.policy
             interval = registry.resolve(NEED_MATCH_INTERVAL_DAYS.key, values, settings)["value"]
             observed = []
@@ -269,15 +272,27 @@ class Scheduler:
             stores_scanned = 0
             failed = set()
             matching_failures = set()
-            if active or await self._matching.due_needs(scanned, interval):
-                stores = await self._discovery.selected_stores(refresh=True, chains=scanned)
+            due = await self._matching.due_needs(scanned, interval, work)
+            # Без обмежень шукаємо відповідник у кожній запланованій мережі,
+            # навіть якщо первинне стеження належить іншій мережі.
+            refresh = (scanned.copy() if active and not work.scope.restricted
+                       else scanned & {chain for chain, *_ in active})
+            refresh.update(chain for need in due for chain in need.chains)
+            if refresh or active and not work.scope.empty:
+                stores = []
+                if refresh:
+                    with work.requests():
+                        stores = await self._discovery.selected_stores(refresh=True, chains=refresh)
+                # Для збагачення також потрібні вже вибрані філії, яким не потрібен мережевий пошук.
+                if not work.scope.empty and (remaining := scanned - refresh):
+                    stores.extend(await self._discovery.selected_stores(chains=remaining))
                 # Оновлення вибору магазину може заново зробити потребу доступною до підбору.
-                if stores and (due := await self._matching.due_needs(scanned, interval)):
+                if stores and (due := await self._matching.due_needs(scanned, interval, work)):
                     limits = {chain: registry.resolve(NEED_CANDIDATE_LIMIT.key, values, settings, chain)["value"]
                               for chain in scanned}
-                    await self._matching.refresh_needs(stores, due, enabled=enabled, limits=limits,
+                    await self._matching.refresh_needs(stores, due, enabled=enabled, limits=limits, work=work,
                                                        matching_failures=matching_failures if targets is not None else None)
-                    active = await self._db.active_watch_products()
+                    active = await self._db.active_watch_products(work.scope)
                 products = defaultdict(list)
                 for chain, key, ref, _ in active:
                     products[chain].append((key, ref))
@@ -286,7 +301,8 @@ class Scheduler:
                     for chain, key, _, watch_ids in active:
                         required[chain][key] = watch_ids
                 results = await asyncio.gather(*(
-                    self._scan_store(store, products[store.chain], targets, required[store.chain] if required else None)
+                    self._scan_store(store, products[store.chain], targets, required[store.chain] if required else None,
+                                     work=work, explicit=explicit)
                     for store in stores if store.chain in products
                 ), return_exceptions=True)
                 stores_scanned = len(results)
@@ -299,9 +315,9 @@ class Scheduler:
                         failed.add(failed_chain)
                 if stores:
                     count = len(observed)
-                    await self._matching.refresh(stores, observed, failed,
+                    await self._matching.refresh(stores, observed, failed, work=work,
                                                  matching_failures=matching_failures if targets is not None else None)
-                    active = await self._db.active_watch_products()
+                    active = await self._db.active_watch_products(work.scope)
                     if targets is not None and count < len(observed):
                         active_keys = {key: watch_ids for _, key, _, watch_ids in active}
                         for index in range(count, len(observed)):
@@ -309,9 +325,9 @@ class Scheduler:
                             location = store.chain, store.store_id
                             if (offer.store_id == store.store_id and offer.chain == store.chain
                                     and (scope := targets.watches.get(location)) is not None
-                                    and not scope.isdisjoint(active_keys[offer.product_key])):
+                                    and not scope.isdisjoint(active_keys.get(offer.product_key, ()))):
                                 targets.public[location].setdefault(offer.product_key, (offer, offer.seen_at))
-            elif targets is not None:
+            elif targets is not None and not work.scope.empty:
                 stores = await self._discovery.selected_stores(chains=scanned)
             now = self._clock.now()
             await self._discovery.prune()
@@ -322,18 +338,25 @@ class Scheduler:
                 scopes = {store.chain: self._discovery.registry[store.chain].price_scope for store in other_stores}
                 latest = await self._db.plan_offers(list(watches), other_stores, scopes)
                 observed.extend((offer, by_location[chain, store_id]) for (chain, store_id, _), offer in latest.items())
-            snapshots, best, best_habitual = (
-                await self._snapshots(observed, watches, scanned, settings, self._matching.discount_thresholds(values),
-                                      registry.resolve(PROMOTION_EVIDENCE.key, values, settings)["value"], targets)
-                if observed else ([], {}, {})
-            )
-            target_results = ()
-            if targets is not None:
-                refs = await self._db.price_target_matching(targets.definitions)
-                await targets.collect(stores, self._discovery, self._clock, refs)
-                target_results = await targets.results(refs, stores, scanned, failed | matching_failures, self._clock.now())
-            await self._db.finish_scan(now, snapshots, best, best_habitual, scanned=scanned, enabled=enabled,
-                                       target_results=target_results)
+            with work.requests():
+                snapshots, best, best_habitual = (
+                    await self._snapshots(observed, watches, scanned, settings, self._matching.discount_thresholds(values),
+                                          registry.resolve(PROMOTION_EVIDENCE.key, values, settings)["value"], targets,
+                                          work=work, explicit=explicit)
+                    if observed else ([], {}, {})
+                )
+                target_results = ()
+                if targets is not None:
+                    refs = await self._db.price_target_matching(targets.definitions)
+                    await targets.collect(stores, self._discovery, self._clock, refs)
+                    target_results = await targets.results(
+                        refs, stores, scanned, failed | matching_failures, self._clock.now())
+            async with work.transaction():
+                await self._db.finish_scan(now, snapshots, best, best_habitual, scanned=scanned, enabled=enabled,
+                                           target_results=target_results)
+        except StaleWork:
+            _LOGGER.info("Збір перервано: змінено обсяг каталогу")
+            return set()
         except DatabaseUnavailable:
             _LOGGER.warning("Скан перервано: PostgreSQL недоступний")
             return None
@@ -346,7 +369,8 @@ class Scheduler:
     async def _snapshots(self, observed: list[tuple[Offer, Store]], watches: dict[str, dict[int, str | None]],
                          scanned: set[str], settings: dict,
                          thresholds: Mapping[str, int | float],
-                         show_promotion_evidence: bool, targets: TargetScan | None = None,
+                         show_promotion_evidence: bool, targets: TargetScan | None = None, *, work: CollectionWork,
+                         explicit: Mapping[str, set[int]],
                          ) -> tuple[list[dict], dict[int, dict], dict[int, dict]]:
         home = (settings["latitude"], settings["longitude"])
         candidates: dict[int, list[Offer]] = defaultdict(list)
@@ -355,7 +379,14 @@ class Scheduler:
         for offer, store in observed:
             if (units := watches.get(offer.product_key)) is None:
                 continue
+            manual = None
+            if not work.scope.includes_native(offer.chain, offer.category):
+                manual = explicit.get(offer.product_key)
+                if manual is None:
+                    continue
             for watch_id, unit in units.items():
+                if manual is not None and watch_id not in manual:
+                    continue
                 if unit is None or (offer.unit_price is not None and offer.unit_price_unit == unit):
                     candidates[watch_id].append(offer)
                     if unit is not None:
@@ -376,7 +407,7 @@ class Scheduler:
 
         for watch_id, evaluated in (await self._confirm_deal_stock(
                 candidates, stores, purchases, scanned, thresholds,
-                show_promotion_evidence=show_promotion_evidence, targets=targets)).items():
+                show_promotion_evidence=show_promotion_evidence, targets=targets, work=work)).items():
             habit = Habit(bought.get(watch_id, ()), today) if watch_id in needs else None
             habitual = {offer.product_key for offer, _ in evaluated
                         if habit is not None and habit.matches(offer.title, offer.brand)}
@@ -417,7 +448,8 @@ class Scheduler:
                                   scanned: set[str],
                                   thresholds: Mapping[str, int | float], *,
                                   show_promotion_evidence: bool,
-                                  targets: TargetScan | None = None) -> dict[int, list[tuple[Offer, Evaluation]]]:
+                                  targets: TargetScan | None = None,
+                                  work: CollectionWork) -> dict[int, list[tuple[Offer, Evaluation]]]:
         evaluated = await self._matching.evaluate_groups(candidates, thresholds, purchases,
                                                         show_promotion_evidence=show_promotion_evidence)
         checked = set()
@@ -433,10 +465,12 @@ class Scheduler:
                 if targets is not None:
                     targets.record_stock(store, offers, {}, started, provider)
                 return {}
+            stocks = {offer.product_key: stocks[offer.product_key] for offer in offers if offer.product_key in stocks}
             if targets is not None:
                 targets.record_stock(store, offers, stocks, started, provider)
-            await self._db.record_availability(store.store_id, {k: (s, None) for k, s in stocks.items()
-                                                                if s != "unknown"}, started)
+            async with work.transaction():
+                await self._db.record_availability(store.store_id, {k: (s, None) for k, s in stocks.items()
+                                                                    if s != "unknown"}, started)
             return stocks
 
         # Після вилучення відсутнього з порівняння інший товар може стати вигідним кандидатом.
@@ -466,6 +500,7 @@ class Scheduler:
 
     async def _scan_store(self, store: Store, products: list[tuple[str, str]], targets: TargetScan | None = None,
                           target_watches: Mapping[str, Mapping[int, str | None]] | None = None,
+                          *, work: CollectionWork, explicit: Mapping[str, set[int]],
                           ) -> tuple[list[tuple[Offer, Store]], str | None]:
         provider = self._discovery.registry[store.chain].provider
         location = store.chain, store.store_id
@@ -486,11 +521,15 @@ class Scheduler:
         divergences = 0
         used_fallback = False
         for key, ref in products:
+            manual = key in explicit
+            requests = nullcontext if manual else work.requests
+            transaction = nullcontext if manual else work.transaction
             offer = None
             failure = stop_provider
             if failure is None:
                 try:
-                    offer = await provider.fetch_offer(store, ref)
+                    with requests():
+                        offer = await provider.fetch_offer(store, ref)
                 except ProviderError as exc:
                     failure = error = exc
                     if exc.kind not in warned:
@@ -498,7 +537,11 @@ class Scheduler:
                         warned.add(exc.kind)
                     if exc.kind in ("blocked", "paused"):
                         stop_provider = exc
-            if (facts is not None and key in required and failure is None and
+            in_scope = offer is None or work.scope.includes_native(offer.chain, offer.category)
+            if not in_scope and not manual:
+                answered = True
+                continue
+            if (in_scope and facts is not None and key in required and failure is None and
                     (offer is None or (offer.product_key == key and offer.store_id == store.store_id))):
                 facts[key] = offer, self._clock.now()
             if budget is None and failure is not None:
@@ -510,26 +553,36 @@ class Scheduler:
             from_mcp = False
             if budget is not None:
                 product = catalog[key]
-                with http_attempt_budget(budget.charge):
+                if offer is None and not manual and not work.scope.includes_native(store.chain, product["category"]):
+                    continue
+                with requests(), http_attempt_budget(budget.charge):
                     result = await overlay_price(self._silpo_prices, store, key, offer, failure, now,
                                                  product_title=product["title"], product_url=product["url"])
                 if result.personal is not None:
-                    await self._db.record_personal_offer(store.chain, key, result.personal, now, silpo["connected_at"])
+                    async with transaction():
+                        await self._db.record_personal_offer(
+                            store.chain, key, result.personal, now, silpo["connected_at"])
                 offer, from_mcp = result.offer, result.from_mcp
+                if from_mcp:
+                    # MCP підтвердив той самий SKU, а категорію доводить збережена картка.
+                    offer = replace(offer, category=product["category"])
                 divergences += result.divergence
                 used_fallback |= result.source == "mcp"
             if offer is not None:
                 answered = True
-                observed_offer = await self._db.record_observation(offer, now, from_mcp=from_mcp)
+                async with transaction():
+                    observed_offer = await self._db.record_observation(offer, now, from_mcp=from_mcp)
                 if from_mcp and abs(offer.price - observed_offer.price) > observed_offer.price / 100:
                     divergences += 1
                 observed.append((observed_offer, store))
             elif failure is None:
-                await self._db.mark_not_found(key, store.store_id, now)
+                async with transaction():
+                    await self._db.mark_not_found(key, store.store_id, now)
         if budget is not None:
             self.price_diagnostics[store.chain] = {
                 "price_divergences": divergences, **({"source": "mcp"} if used_fallback else {}),
             }
-        await self._discovery.report_scan(store, error, failed=not answered)
+        with work.requests():
+            await self._discovery.report_scan(store, error, failed=not answered)
         _LOGGER.info("Скан мережі %s: товарів %d, пропозицій %d", store.chain, len(products), len(observed))
         return observed, store.chain if error is not None else None

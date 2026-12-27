@@ -2,9 +2,11 @@
 
 import json
 import re
+from collections.abc import Callable
 from decimal import Decimal
 from html.parser import HTMLParser
 
+from ..catalog.scope import Decision
 from ..clock import Clock
 from ..history.contract import QuantityTier
 from .sources import (
@@ -205,9 +207,11 @@ def _detail(
 class PromOnlineSource:
     source = "prom"
 
-    def __init__(self, http: OnlineHttp, clock: Clock) -> None:
+    def __init__(self, http: OnlineHttp, clock: Clock, *,
+                 classify_detail: Callable[[str | None], Decision] | None = None) -> None:
         self._http = http
         self._clock = clock
+        self._classify_detail = classify_detail
 
     async def _card(
         self, match: re.Match[str], seller: str | None = None, group: str | None = None,
@@ -240,6 +244,8 @@ class PromOnlineSource:
         exact = None if all_rows else _LISTING.fullmatch(target.key)
         category = target.key if all_rows else target.category
         if category is None:
+            if self._classify_detail is not None and (decision := self._classify_detail(None)) != "accepted":
+                return OnlineSelection(target, "partial", skipped=(decision,))
             status, offer = await self._card(exact)
             inspected = int(status in ("observed", "unknown_availability", "partial", "format_changed"))
             return OnlineSelection(target, status, (offer,) if offer else (), inspected, inspected - bool(offer))
@@ -261,6 +267,7 @@ class PromOnlineSource:
                 visible.add(url.removeprefix(storefront))
         rows = page.rows.items() if all_rows else ((listing, page.rows[listing]),) if listing in page.rows else ()
         observations = []
+        skipped = []
         inspected = attempts = 0
         exact_status: SelectionStatus = "not_seen"
         for row_id, choices in rows:
@@ -273,11 +280,16 @@ class PromOnlineSource:
             match = _LISTING.fullmatch(storefront + path)
             if match is None or match["id"] != row_id:
                 continue
+            if self._classify_detail is not None:
+                decision = self._classify_detail(scope["group"])
+                if decision != "accepted":
+                    skipped.append(decision)
+                    continue
             attempts += 1
             exact_status, offer = await self._card(match, seller, scope["group"])
             if offer is not None:
                 observations.append(offer)
-        unresolved = inspected - len(observations)
+        unresolved = inspected - len(observations) - len(skipped)
         if not all_rows and attempts:
             status = exact_status
         elif unresolved:
@@ -288,4 +300,4 @@ class PromOnlineSource:
             status = "unknown_availability"
         else:
             status = "observed"
-        return OnlineSelection(target, status, tuple(observations), inspected, unresolved)
+        return OnlineSelection(target, status, tuple(observations), inspected, unresolved, skipped=tuple(skipped))
