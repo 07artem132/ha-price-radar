@@ -170,8 +170,9 @@ async def test_two_ha_keep_independent_scope_on_the_same_mixed_nightly_pages(ope
             assert await rows(api, f'SELECT product_key FROM {table}') == [(f'silpo:{sku}',)]
 
 
+@pytest.mark.parametrize('switch_back', [False, True])
 async def test_scheduled_need_matching_drops_an_inflight_response_after_catalog_retarget(
-        open_client, postgres_dsn, clock, tmp_path):
+        open_client, postgres_dsn, clock, tmp_path, switch_back):
     api, transport, replies = await setup(open_client, postgres_dsn, clock, tmp_path, {})
     await settings(api, scan_times=['08:05'])
     await choose(api, clock, tmp_path, ['pantry'], ['buckwheat', 'pets'])
@@ -192,6 +193,8 @@ async def test_scheduled_need_matching_drops_an_inflight_response_after_catalog_
     try:
         await until(api, clock, lambda _: search in transport.requests[before:])
         await choose(api, clock, tmp_path, ['pets'], ['pets'])
+        if switch_back:
+            await choose(api, clock, tmp_path, ['pantry'], ['buckwheat', 'pets'])
     finally:
         if not pending.done():
             pending.set_result(result)
@@ -200,7 +203,8 @@ async def test_scheduled_need_matching_drops_an_inflight_response_after_catalog_
     for table in ('products', 'prices', 'offers', 'watch_products'):
         assert await rows(api, f'SELECT product_key FROM {table}') == []
 
-    await choose(api, clock, tmp_path, ['pantry'], ['buckwheat', 'pets'])
+    if not switch_back:
+        await choose(api, clock, tmp_path, ['pantry'], ['buckwheat', 'pets'])
     replies[search] = result
     prior = (await body(api, 'GET', '/api/scan'))['last_scan']
     assert await body(api, 'POST', '/api/scan') == {'started': True}
