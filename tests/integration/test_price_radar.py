@@ -2767,6 +2767,144 @@ async def test_sensor_keeps_addon_evaluation_and_caps_deal_attributes(hass, addo
         assert attribute in state.state_info["unrecorded_attributes"]
 
 
+async def test_catalog_fakes_use_shared_api_example_and_expire_offline(hass, addon, frozen, notices):
+    frozen.move_to("2025-01-21T06:00:00Z")
+    addon.deals = golden("catalog-fakes")
+    legacy, = golden("deals")["deals"]
+    events = listen_to_deals(hass)
+    registry, _ = await install(hass)
+    fake_id = registry.async_get_entity_id("sensor", DOMAIN, "fake_discounts")
+    good_id = registry.async_get_entity_id("sensor", DOMAIN, "deals")
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    coordinator = entry.runtime_data
+
+    def view():
+        return hass.states.get(fake_id)
+
+    state = view()
+    assert state.state == "2" and state.attributes["catalog_total"] == 2
+    assert state.attributes["catalog_truncated"] is True
+    assert state.attributes["catalog_valid_until"] == addon.deals["catalog_fakes"]["valid_until"]
+    item, = state.attributes["fakes"]
+    assert item["source_label"] == "Каталог"
+    assert item["id"] == addon.deals["catalog_fakes"]["items"][0]["id"]
+    assert "card_path" not in item
+    assert hass.states.get(good_id).state == "0"
+
+    # Зміна номера звичайного скану не перетворює каталожний підсумок на сповіщення.
+    await tick(hass, frozen, 1)
+    addon.health["last_scan"] = dt_util.utcnow().isoformat()
+    await coordinator.async_refresh()
+    assert events == [] and "price_radar_deals" not in notices
+
+    tracked = {**legacy, "id": "tracked-fake", "evaluation": {**legacy["evaluation"], "verdict": "fake"}}
+    addon.deals["fakes"] = [tracked]
+    addon.deals["deals"] = [legacy]
+    await coordinator.async_refresh()
+    assert view().state == "3"
+    assert "source_label" not in view().attributes["fakes"][0]
+    good = hass.states.get(good_id)
+    assert good.state == "1"
+
+    addon.online = False
+    await coordinator.async_refresh()
+    assert view().state == "3"
+    await tick(hass, frozen, 118)
+    assert view().state == "3"
+    await tick(hass, frozen, 1)
+    state = view()
+    assert state.state == "1" and state.attributes["catalog_total"] is None
+    assert [row["id"] for row in state.attributes["fakes"]] == [tracked["id"]]
+    assert "catalog_valid_until" not in state.attributes
+    assert hass.states.get(good_id).attributes == good.attributes
+
+    frozen.move_to("2025-01-21T12:00:00Z")
+    addon.online = True
+    await coordinator.async_refresh()  # Запізнілі дані, які мали спливти о 08:00.
+    assert view().state == "1" and view().attributes["catalog_total"] is None
+    addon.deals["catalog_fakes"].update(
+        observed_at=dt_util.utcnow().isoformat(), valid_until=(dt_util.utcnow() + timedelta(hours=2)).isoformat(),
+        revision="updated-publication",
+    )
+    await coordinator.async_refresh()
+    assert view().state == "3" and view().attributes["catalog_total"] == 2
+
+
+async def test_catalog_show_confirmation_rejects_an_old_deals_response(hass, addon, frozen, monkeypatch):
+    frozen.move_to("2025-01-21T06:00:00Z")
+    field = "catalog_show_enabled"
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy.update(revision=1)
+    addon.policy["global"][field] = {"value": True, "source": "default"}
+    addon.deals = golden("catalog-fakes")
+    registry, _ = await install(hass)
+    eid = registry.async_get_entity_id("sensor", DOMAIN, "fake_discounts")
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    assert hass.states.get(eid).state == "2"
+
+    async def confirm(policy, changes, *, confirm_retention=None):
+        assert policy["revision"] == 1 and changes == {field: False}
+        addon.policy = {**policy, "revision": 2, "values": {**policy["values"], field: False},
+                        "global": {**policy["global"], field: {"value": False, "source": "ha_global"}}}
+        return addon.policy
+
+    async def stale_response():
+        # Навіть перед отриманням нового знімка локальна картка вже не показує старий внесок.
+        state = hass.states.get(eid)
+        assert state.state == "0" and state.attributes["catalog_total"] is None
+        return old
+
+    old = addon.deals
+    with monkeypatch.context() as patch:
+        patch.setattr(addon, "async_write_policy", confirm)
+        patch.setattr(addon, "async_deals", stale_response)
+        menu = await open_options(hass, "settings")
+        catalog = await select_step(hass, menu, next_step_id="catalog")
+        global_fields = await select_step(hass, catalog, next_step_id="catalog_global")
+        form = await select_step(hass, global_fields, field=field)
+        result = await select_step(hass, form, inherit=False, value=False)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert hass.states.get(eid).attributes["catalog_total"] is None
+
+    # Порожній, але чинний підсумок відрізняється від невідомого.
+    addon.deals = {**old, "catalog_fakes": {**old["catalog_fakes"], "items": [], "total": 0,
+                                          "next_cursor": None, "truncated": False, "policy_revision": 3}}
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(eid).attributes["catalog_total"] == 0
+
+
+async def test_catalog_fakes_do_not_follow_an_old_store_response(hass, addon, frozen, monkeypatch):
+    frozen.move_to("2025-01-21T06:00:00Z")
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["chains"]["silpo"] = addon.policy["chains"]["metro"].copy()
+    addon.deals = golden("catalog-fakes")
+    current, = addon.stores["stores"]
+    current.update(chain="silpo", store_id=addon.deals["catalog_fakes"]["items"][0]["offer"]["store_id"])
+    other = {**current, "store_id": "1edb6b3e-a1b6-6e00-b76a-51de6a88d469", "address": "Інша адреса"}
+    addon.stores["stores"].append(other)
+    registry, _ = await install(hass)
+    eid = registry.async_get_entity_id("sensor", DOMAIN, "fake_discounts")
+    assert hass.states.get(eid).attributes["catalog_total"] == 2
+
+    await tick(hass, frozen, 1)
+    old = addon.deals
+
+    async def old_store_response():
+        assert hass.states.get(eid).attributes["catalog_total"] is None
+        return old
+
+    with monkeypatch.context() as patch:
+        patch.setattr(addon, "async_deals", old_store_response)
+        form = await scanning_option(hass, "stores")
+        form = await select_step(hass, form, next_step_id="store_chain")
+        form = await select_step(hass, form, chain="silpo")
+        saved = await select_step(hass, form, store_id=f"store:{other['store_id']}")
+    assert saved["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.settings[-1] == {"store_choice": {"chain": "silpo", "radius_km": None,
+                                                  "store_id": other["store_id"]}}
+    assert hass.states.get(eid).attributes["catalog_total"] is None
+
+
 async def test_recipe_minimum_sensor_expires_without_polling(hass, addon, frozen):
     addon.health["recipes_enabled"] = True
     expiry = dt_util.utcnow() + timedelta(minutes=1)

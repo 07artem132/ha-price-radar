@@ -18,6 +18,7 @@ import asyncpg
 from . import history_timescale
 from .analysis import PricePoint
 from .catalog.food_store import pin_food_registry, remember_offer_features
+from .catalog.offer_projection import clear_public_absences, record_public_absence
 from .catalog.taxonomy import category_for
 from .catalog_registry import seed_catalog_registry, validate_collection_keys
 from .clock import KYIV, Clock
@@ -1136,6 +1137,7 @@ class Database:
                     _OFFER_UPSERT + " RETURNING product_key, card_hash, $30::integer AS position",
                     ((*values, position) for position, values in enumerate(offer_values)),
                 )
+            await clear_public_absences(connection, ordered, now)
             result = await history_storage.write_page(
                 connection, (history_storage.watch_observation(offer, now, package=package) for offer in offers),
                 retention_day=self._clock.today(),
@@ -1246,7 +1248,8 @@ class Database:
                     """, ((key, store_id, stock, qty, started) for key, (stock, qty) in stocks.items()))
 
     async def mark_not_found(self, product_key: str, store_id: str, now: datetime) -> None:
-        async with self._connection() as connection:
+        async with self._connection() as connection, connection.transaction():
+            await record_public_absence(connection, product_key, store_id, now)
             await connection.execute("""
                 UPDATE offers SET not_found_since = COALESCE(not_found_since, $3),
                     stock = 'out_of_stock', stock_qty = NULL
@@ -2102,9 +2105,10 @@ class Database:
             )
         return (row["first_seen"], row["scan_at"], row["deal"], row["days"]) if row else None
 
-    async def latest_deals(self) -> list[dict]:
-        async with self._connection() as connection:
-            rows = await connection.fetch(f"""
+    @staticmethod
+    async def deal_entries(connection: asyncpg.Connection, now: datetime) -> list[dict]:
+        """Знімки звичайного скану в тій самій транзакції, що й їхні споживачі."""
+        rows = await connection.fetch(f"""
                 SELECT deal
                 FROM deal_snapshots s CROSS JOIN LATERAL jsonb_array_elements(s.payload) AS d(deal)
                 JOIN watches w ON w.id = (d.deal->>'watch_id')::bigint
@@ -2124,8 +2128,8 @@ class Database:
                   AND (cfg.chains = '[]'::jsonb OR cfg.chains ? (deal#>>'{{offer,chain}}'))
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
                 ORDER BY (deal#>>'{{evaluation,score}}')::numeric DESC, s.deal_id, w.id
-                """, self._clock.now(),
-            )
+            """, now,
+        )
         return [row["deal"] for row in rows]
 
     async def prune(self, now: datetime, registry: PolicyRegistry, *, activate: bool = False) -> bool:

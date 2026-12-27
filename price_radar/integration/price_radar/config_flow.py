@@ -399,7 +399,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
 
     async def _save_catalog(self, changes, submitted, confirmation=None):
         try:
-            await self._client.async_write_policy(self._catalog_policy, changes, confirm_retention=confirmation)
+            confirmed = await self._client.async_write_policy(self._catalog_policy, changes,
+                                                              confirm_retention=confirmation)
         except AddonResponseError as error:
             if error.status == 409:
                 return await self._catalog_edit_form({"base": "stale_settings"})
@@ -410,9 +411,12 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             return await self._catalog_edit_form({"base": "cannot_confirm_settings"})
         except AddonError:
             return await self._catalog_edit_form({"base": "cannot_confirm_settings"})
-        if self._catalog_field in ("catalog_enabled", "catalog_show_enabled", "catalog_publication_hours",
-                                   "catalog_sensor_limit"):
-            await self._refresh_data()
+        if self._catalog_field in ("catalog_enabled", "catalog_show_enabled", "catalog_analysis_enabled",
+                                   "catalog_publication_hours", "catalog_sensor_limit"):
+            if coordinator := getattr(self.config_entry, "runtime_data", None):
+                if confirmed["revision"] != self._catalog_policy["revision"]:
+                    coordinator.async_catalog_selection_changed(policy_revision=confirmed["revision"])
+                await coordinator.async_refresh()
         return self.async_create_entry(data=None)
 
     async def async_step_products_enabled(self, user_input=None):
@@ -440,12 +444,16 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         if self._reset_local_options() != self._reset_local:
             return await self._reset_form("stale_settings")
         try:
-            await self._client.async_reset_policy(self._reset_policy)
+            confirmed = await self._client.async_reset_policy(self._reset_policy)
         except AddonError as error:
             status = error.status if isinstance(error, AddonResponseError) else None
             return await self._reset_form({403: "reset_requires_ingress", 409: "stale_settings"}.get(
                 status, "cannot_confirm_settings",
             ))
+        if (confirmed["revision"] != self._reset_policy["revision"]
+                and (coordinator := getattr(self.config_entry, "runtime_data", None)) is not None):
+            coordinator.async_catalog_selection_changed(policy_revision=confirmed["revision"])
+            await coordinator.async_refresh()
         if self._reset_local_options() != self._reset_local:
             return await self._reset_form("reset_local_stale", addon_confirmed=True)
         if not self._reset_local:
@@ -1115,6 +1123,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         }
         pending = await self._client.async_set_settings(payload)
         if coordinator := getattr(self.config_entry, "runtime_data", None):
+            if changes.keys() - {CONF_MIN_REAL_DISCOUNT}:
+                coordinator.async_catalog_selection_changed()
             if pending:
                 coordinator.async_refresh_after_scan()
             if legacy is not None:
