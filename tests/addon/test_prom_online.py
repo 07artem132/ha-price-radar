@@ -37,6 +37,25 @@ def _source(clock, responses=None, *, browser=None):
     return PromOnlineSource(HttpClient(transport, clock, MemoryPauseStore(), browser=browser), clock), transport
 
 
+@pytest.mark.parametrize('change,expected', [
+    (None, True),
+    (('property="og:url" content="https://prom.ua/ua/p1357829570',
+      'property="og:url" content="https://prom.ua/ua/p1234567890'), False),
+    (('https://images.prom.ua/', 'https://images.prom.ua.invalid/'), False),
+    (('<meta property="og:image"', '<meta property="og:image" content="https://images.prom.ua/other.jpg">'
+                                  '<meta property="og:image"'), False),
+])
+async def test_prom_photo_belongs_to_one_exact_public_listing(clock, change, expected):
+    body = _fixture('retail-and-wholesale.html')
+    if change:
+        body = body.replace(*(part.encode() for part in change))
+    url = MARKET + MIXED_PATH
+    source, transport = _source(clock, {url: body})
+    row, = (await source.observe(OnlineTarget('listing', url))).observations
+    assert row.image == ('https://images.prom.ua/3004091042_w700_h500_kontsentrirovannyj-fruktovyj-chaj.jpg' if expected else None)
+    assert row.price_kop == 60000 and transport.requests == [('GET', url)]
+
+
 @pytest.mark.parametrize("url,fixture,seller,listing,stock,expected", [
     (STORE + MIXED_PATH, "retail-and-wholesale.html", "3325549", "1357829570", "in_stock",
      [(1, 13, 600), (14, None, 348)]),

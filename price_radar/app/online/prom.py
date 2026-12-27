@@ -9,7 +9,7 @@ from ..catalog.scope import Decision
 from ..clock import Clock
 from ..history.contract import QuantityTier
 from .sources import (
-    Availability, OnlineHttp, OnlineObservation, OnlineSelection, OnlineTarget, SelectionStatus, _fetch, _object,
+    Availability, OnlineHttp, OnlineObservation, OnlineSelection, OnlineTarget, SelectionStatus, _fetch, _image, _object,
     _piece_tiers, _price_kop,
 )
 
@@ -45,6 +45,8 @@ class _Page(HTMLParser):
     def __init__(self, body: bytes, *, storefront: bool) -> None:
         super().__init__()
         self.canonicals: set[str] = set()
+        self.photo_pages: set[str] = set()
+        self.photos: set[str] = set()
         self.products: list[dict] = []
         self.states: list[dict] = []
         self.rows: dict[str, set[tuple[str, str]]] = {}
@@ -55,13 +57,18 @@ class _Page(HTMLParser):
         self.close()
 
     def handle_starttag(self, tag, attrs):
-        if tag not in ("script", "link") and (not self._storefront or tag not in ("div", "li", "button")):
+        if tag not in ("script", "link", "meta") and (not self._storefront or tag not in ("div", "li", "button")):
             return
         attrs = dict(attrs)
         if tag == "script":
             self._script = attrs.get("type", "")
         elif tag == "link" and attrs.get("rel") == "canonical" and (href := attrs.get("href")):
             self.canonicals.add(href)
+        elif tag == "meta" and not self._storefront and (content := attrs.get("content")):
+            if attrs.get("property") == "og:url":
+                self.photo_pages.add(content)
+            elif attrs.get("property") == "og:image":
+                self.photos.add(content)
         elif tag == "div" and attrs.get("data-bazooka") == "CompanyOnlineEdit":
             if seller := _number(attrs.get("data-edit-company-id")):
                 self.store_sellers.add(seller)
@@ -200,6 +207,8 @@ def _detail(
         source=PromOnlineSource.source, seller_id=company_id, listing_id=listing, variant_id=None,
         title=title, url=url, price_kop=base, availability=stock, observed_at=clock.now(), quantity_terms=tiers,
         category=_seller_group(company_id, group_id),
+        image=_image(next(iter(page.photos)), "images.prom.ua")
+        if page.photo_pages == {url} and len(page.photos) == 1 else None,
     )
 
 

@@ -304,7 +304,7 @@ async def online_basket(service: OnlineService, request: BasketRequest, position
             if offer.ean != code:
                 gtins.add(offer.ean)
     keys = {key for _, key in decisions}
-    rows = await service.basket_offers(gtins=gtins, product_keys=keys)
+    rows = await service.fresh_offers(gtins=gtins, product_keys=keys)
     public = {row["product_key"]: row for row in rows}
     if not keys <= public.keys():
         raise InvalidSettings("stale_online_match", status=409)

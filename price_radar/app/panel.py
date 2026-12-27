@@ -150,7 +150,9 @@ def create_panel(
     pantry_clock = clock if clock is not None else Clock()
     if recipe_suggestions is None and all(dep is not None for dep in (discovery, clock, recipe_search, recipe_policies)):
         recipe_suggestions = RecipeSuggestions(database, discovery, clock, recipe_search, recipe_policies)
-    photos = ProductPhotos(database, discovery, clock, images) if (
+    photos = ProductPhotos(
+        database, discovery, clock, images, online_image=online_service.image_source if online_service else None,
+    ) if (
         discovery is not None and clock is not None and images is not None
     ) else None
     product_search = ProductSearch(database, discovery, matching, clock) if (
@@ -1200,7 +1202,7 @@ def create_panel(
     app.router.add_get(f"{_PRODUCTS_PATH}/bootstrap", bootstrap_status)
     add_package_routes(app, database)
     if online_service is not None:
-        add_online_routes(app, online_service, catalog_access)
+        add_online_routes(app, online_service, catalog_access, photos)
     if discovery is not None and clock is not None:
         add_target_routes(app, database, discovery, clock)
         catalog_query_panel.register(

@@ -412,7 +412,11 @@ class OnlineService:
                 raise _Superseded
             return data
 
-    async def basket_offers(self, *, gtins: Collection[str], product_keys: Collection[str] = ()) -> list[dict]:
+    async def image_source(self, product_key: str) -> str | None:
+        rows = await self.fresh_offers(gtins=(), product_keys=(product_key,))
+        return rows[0]["image"] if rows else None
+
+    async def fresh_offers(self, *, gtins: Collection[str], product_keys: Collection[str] = ()) -> list[dict]:
         """Свіжі пропозиції за точним доказом товару; ніколи не шукаємо за назвою або по всьому каталогу."""
         if len(gtins) + len(product_keys) > _MAX_BASKET_KEYS:
             raise InvalidSettings("online_basket_key_limit")
@@ -434,7 +438,7 @@ class OnlineService:
                 ) links ON links.targets IS NOT NULL
                 WHERE (o.product_key = ANY($1::text[])
                     OR (o.facts->>'gtin' IS NOT NULL AND o.facts->>'gtin' = ANY($2::text[])))
-                  AND o.closed_at IS NULL AND NOT o.quarantined AND o.expires_at > $4
+                  AND o.closed_at IS NULL AND NOT o.quarantined AND o.observed_at <= $4 AND o.expires_at > $4
                   AND o.facts->>'availability' = 'in_stock'
                 ORDER BY o.product_key
             """, list(product_keys), list(gtins), list(selected), now):
