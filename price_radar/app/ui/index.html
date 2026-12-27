@@ -379,6 +379,12 @@
     .online-list > li, .online-result { min-width: 0; padding: .65rem; border-radius: .65rem; background: var(--paper); }
     .online-list h3, .online-list h4, .online-result h3 { margin: 0 0 .4rem; font-size: 1rem; }
     .online-list button { margin-top: .4rem; }
+    .online-history { margin-top: .65rem; padding-top: .55rem; border-top: 1px solid var(--line); }
+    .online-history > summary { color: var(--green); font-weight: 650; cursor: pointer; }
+    .online-history [role="status"] { font-weight: 650; }
+    .online-history-result ol { list-style: none; padding: 0; margin: .45rem 0; }
+    .online-history-result li { display: flex; flex-wrap: wrap; gap: .2rem .75rem; justify-content: space-between;
+      padding-block: .4rem; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
     .online-results { display: grid; gap: .65rem; }
     @media (min-width: 60rem) {
       #cart-online .online-results { grid-template-columns: repeat(3, minmax(0, 1fr)); }
