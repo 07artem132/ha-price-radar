@@ -338,6 +338,8 @@ class BootstrapService:
 
     async def run(self) -> None:
         """Завдання add-on'а; не блокує готовність БД чи локальний скан."""
+        if self.store is None:
+            return
         await self.db.wait_ready()
         async with self.db.acquire() as conn:
             if not await conn.fetchval("SELECT to_regclass('bootstrap_state') IS NOT NULL"):
@@ -464,14 +466,16 @@ class BootstrapService:
             return current, reference_heads
 
     async def _refresh(self) -> None:
+        # Без джерела status() сам показує no_archive. Не затираємо стан
+        # іншого процесу, який продовжує імпорт у цю саму БД.
+        if self.store is None:
+            return
         async with self.db.acquire() as conn:
             saved = await conn.fetchrow(_STATE)
             if not saved['enabled']:
                 return
             plan = await self.plan(conn, lock=False)
-        if self.store is None:
-            await self._state('waiting', 'no_archive')
-            return
+
         waiting = 'empty_scope' if plan.scope.empty else 'no_selected_chains' if not plan.chains else None
         if waiting and saved['head_revision'] is None:
             await self._state('waiting', waiting)

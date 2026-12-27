@@ -368,6 +368,9 @@ async def test_empty_chain_list_keeps_confirmed_chain_wide_scope_not_branch(open
     await service.start()
     await choose(api, clock, tmp_path, [])
     await service.refresh()
+    offline = _consumer(api, clock)
+    await offline.refresh()
+    assert (await offline.status())['reason'] == 'no_archive'
     assert (await service.status())['reason'] == 'empty_scope'
     assert not stage.exists()
 
@@ -375,6 +378,7 @@ async def test_empty_chain_list_keeps_confirmed_chain_wide_scope_not_branch(open
     preview = await service.preview(chains=[])
     assert preview['state'] == 'ready' and {'avrora', 'silpo'} <= set(preview['policy']['chains'])
     await service.refresh()
+    await offline.refresh()
     assert (await service.status())['state'] == 'complete'
     assert await rows(api, 'SELECT product_key, scope_id FROM prices ORDER BY product_key') == [
         ('avrora:123', '*'), ('silpo:honey', LOCAL),
