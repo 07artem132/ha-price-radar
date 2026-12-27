@@ -9,7 +9,7 @@ from hashlib import sha256
 from asyncpg import Record
 
 from ..catalog_registry import active_catalog_tree
-from ..clock import Clock
+from ..clock import KYIV, Clock
 from ..db import Database
 from ..providers.base import Store
 from ..settings import PolicyRegistry
@@ -140,6 +140,8 @@ class Runs:
 
     async def write(self, store, work, page):
         async with self.guarded(store, work) as (conn, row):
+            if self.db.history_storage == 'timescaledb' and page.offers:
+                await self.db.prepare_price_write(conn, {o.seen_at.astimezone(KYIV).date() for o in page.offers})
             await commit_page(conn, row, page, work.selection.scope, now=self.clock.now(),
                               package=work.selection.value('package_history_enabled'))
 

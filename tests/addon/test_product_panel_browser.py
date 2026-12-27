@@ -394,6 +394,8 @@ async def test_price_target_forms_preserve_draft_and_switch_live(open_panel, pos
 
 async def open_products(page, ingress, count):
     await page.call("goto", url=str(ingress.url))
+    # Статичний HTML уже має видимий порожній список, але ще не має обробників навігації.
+    await page.until("location.hash === '#products' && !document.querySelector('#product-list').hasAttribute('aria-busy')")
     await page.shown("#product-section")
     await page.until(f"document.querySelectorAll('#product-list li').length === {count}")
 
