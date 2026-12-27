@@ -52,10 +52,6 @@ def catalog():
 
 async def test_card_and_daily_availability_use_separate_requests(clock):
     responses = catalog()
-    promo = fixture("search.html").replace(
-        '<div class="product-label--wrap"></div>', '<div class="product-label--wrap">від 2 шт</div>',
-    ).replace('>64</span>', '>46</span><span id="sec_list_price_20907">56</span>')
-    responses[SEARCH] = response(promo)
     replay = ReplayTransport(responses)
     provider = create_registry(HttpClient(replay, clock, MemoryPauseStore()), clock)["avrora"].provider
 
@@ -64,6 +60,16 @@ async def test_card_and_daily_availability_use_separate_requests(clock):
 
     stores = await run(provider.stores(tuple(CENTER.values()), "Київ"))
     by_id = {store.store_id: store for store in stores}
+    # The listing has the same priced SKU even where the stock response says it is absent.
+    for store in (OTHER, FAR):
+        listed, = await run(provider.search(by_id[store], "гречана", 20))
+        assert (listed.product_key, listed.store_id, listed.scope_id) == (KEY, store, "*")
+        assert (listed.price, listed.stock) == (64, "unknown")
+
+    promo = fixture("search.html").replace(
+        '<div class="product-label--wrap"></div>', '<div class="product-label--wrap">від 2 шт</div>',
+    ).replace('>64</span>', '>46</span><span id="sec_list_price_20907">56</span>')
+    responses[SEARCH] = response(promo)
     offer, = await run(provider.search(by_id[LOCAL], "гречана", 20))
     assert (offer.product_key, offer.store_id, offer.scope_id) == (KEY, LOCAL, "*")
     assert (offer.price, offer.old_price, offer.conditional_offer) == (46, 56, "від 2 шт")
@@ -72,7 +78,7 @@ async def test_card_and_daily_availability_use_separate_requests(clock):
     assert (offer.sale_kind, offer.size_value, offer.size_unit, offer.pack_count) == ("packaged", 350, "g", None)
     assert offer.url.endswith("/konservi-hapay-kasha-grechana-z-kurkoyu-ovochami-doy-pak-350-g/")
     assert offer.image == "https://images.avrora.ua/images/thumbnails/250/250/detailed/96/106420_001.jpg"
-    assert replay.requests == [CITIES, STORES, SEARCH]
+    assert replay.requests == [CITIES, STORES, SEARCH, SEARCH, SEARCH]
 
     responses.update({DETAIL: HttpResponse(301, b"", {"location": CANONICAL[1]}),
                       CANONICAL: response(fixture("product.html")), STOCK: response(fixture("stock.html"))})
