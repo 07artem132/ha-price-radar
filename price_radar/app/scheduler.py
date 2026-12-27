@@ -74,6 +74,9 @@ class Scheduler:
         self._accounts, self._sync, self._silpo_prices = accounts, sync, silpo_prices
         self.price_diagnostics: dict[str, dict] = {}
         self._lock = asyncio.Lock()
+        self._scan_started = asyncio.Event()
+        self._scan_idle = asyncio.Event()
+        self._scan_idle.set()
         self._task: asyncio.Task[None] | None = None
         self._follow_up = False
         self.catalog = CatalogWorker(database, discovery, clock, scanning=lambda: self.running, online=online,
@@ -102,14 +105,25 @@ class Scheduler:
     def running(self) -> bool:
         return self._lock.locked()
 
+    async def wait_scan_started(self) -> None:
+        await self._scan_started.wait()
+
+    async def wait_scan_idle(self) -> None:
+        await self._scan_idle.wait()
+
     async def start(self, *, follow_up: bool = False) -> bool:
         if self.running:
             self._follow_up |= follow_up
             return False
-        await self._lock.acquire()
-        self.catalog.wake()
-        self._task = asyncio.create_task(self._scan_locked(manual=True))
+        await self._start_locked(manual=True)
         return True
+
+    async def _start_locked(self, *, manual: bool) -> None:
+        await self._lock.acquire()
+        self._scan_idle.clear()
+        self._scan_started.set()
+        self.catalog.wake()
+        self._task = asyncio.create_task(self._scan_locked(manual=manual))
 
     async def close(self) -> None:
         if self._task is not None:
@@ -154,9 +168,7 @@ class Scheduler:
                         self._pending_morning.add(chain)
                     runs[chain] = next_run(now, times)
                 if not self.running:
-                    await self._lock.acquire()
-                    self.catalog.wake()
-                    self._task = asyncio.create_task(self._scan_locked(manual=False))
+                    await self._start_locked(manual=False)
             if not runs:
                 await self._changed.wait()
             else:
@@ -225,6 +237,8 @@ class Scheduler:
                 manual, self._follow_up = self._follow_up, False
         finally:
             self._lock.release()
+            self._scan_started.clear()
+            self._scan_idle.set()
             self.catalog.wake()
 
     async def _scan_once(self, chains: set[str] | None) -> set[str] | None:

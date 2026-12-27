@@ -31,7 +31,7 @@ from .bootstrap_import import BootstrapService
 from .catalog.query_reader import CatalogQueries
 from .catalog_access import CatalogAccess
 from .online.checkout import add_basket_route
-from .online.panel import PUBLIC_ONLINE_PATH, SELECTION_PATH, add_online_routes
+from .online.panel import HISTORY_PATH as ONLINE_HISTORY_PATH, PUBLIC_ONLINE_PATH, SELECTION_PATH, add_online_routes
 from .online.service import OnlineService
 from .catalog_registry import (
     activate_registry, check_registry_draft, registry_active, registry_draft, registry_history, registry_version,
@@ -100,7 +100,7 @@ _CATALOG_PATHS = frozenset({
 _PUBLIC_PANEL_GET = frozenset({
     "/", "/panel.js", "/packages.js", "/products.js", "/product-priorities.js", "/cart.js", "/targets.js",
     "/plans.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
-    f"{_PRODUCTS_PATH}/bootstrap", "/catalog-review.js", "/online-catalog.js", "/online-basket.js", PUBLIC_ONLINE_PATH,
+    f"{_PRODUCTS_PATH}/bootstrap", "/catalog-review.js", "/online-catalog.js", "/online-basket.js", PUBLIC_ONLINE_PATH, ONLINE_HISTORY_PATH,
 })
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
 RECIPE_CALCULATOR = web.AppKey("recipe_calculator", RecipeCalculator)

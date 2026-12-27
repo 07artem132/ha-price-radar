@@ -7,10 +7,12 @@ from aiohttp import web
 
 from ..catalog_access import CatalogAccess
 from ..settings import InvalidSettings
+from .history_http import online_history
 from .service import OnlineService
 
 PUBLIC_ONLINE_PATH = "/products/catalog/online"
 SELECTION_PATH = PUBLIC_ONLINE_PATH + "/selection"
+HISTORY_PATH = PUBLIC_ONLINE_PATH + "/history"
 
 
 def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
@@ -57,5 +59,6 @@ def add_online_routes(app: web.Application, service: OnlineService, access: Cata
         except ValueError:
             return _json({"error": "invalid_online_query"}, status=400)
 
-    app.add_routes([web.get(PUBLIC_ONLINE_PATH, offers), web.get(SELECTION_PATH, selection),
-                    web.put(SELECTION_PATH, selection)])
+    app.add_routes([web.get(PUBLIC_ONLINE_PATH, offers),
+                    web.get(HISTORY_PATH, partial(online_history, service=service)),
+                    web.get(SELECTION_PATH, selection), web.put(SELECTION_PATH, selection)])

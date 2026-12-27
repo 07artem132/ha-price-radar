@@ -5,7 +5,9 @@ import pytest
 
 from price_radar.app.http import HttpResponse, ReplayTransport
 from price_radar.app.server import DATABASE, SCHEDULER
+from test_avrora import LOCAL as AVRORA_LOCAL, catalog as avrora_catalog
 from test_catalog_access import ADMIN, ROLE, SETTINGS, _panel
+from test_eva import STORE as EVA_STORE, locations as eva_locations
 from test_price_collection import wait_for_scan
 from test_providers import replay_json
 from test_silpo import BRANCHES, LOCAL, OTHER, catalog, catalog_ready, control, fixture
@@ -77,6 +79,39 @@ async def until(api, clock, pred):
 async def rows(api, sql):
     async with api.app[DATABASE].acquire() as conn:
         return [tuple(row) for row in await conn.fetch(sql)]
+
+
+async def test_avrora_and_eva_discovery_does_not_enable_catalog_collection(open_client, postgres_dsn, clock, tmp_path):
+    transport = ReplayTransport({**avrora_catalog(), **eva_locations()})
+    api = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
+                           reference_sources=())
+    selected = await drive(clock, body(api, 'POST', '/api/settings', json={**CENTER, 'chains': ['avrora', 'eva']}))
+    assert {store['chain']: store['store_id'] for store in selected['stores']} == {
+        'avrora': AVRORA_LOCAL, 'eva': EVA_STORE.store_id,
+    }
+    await wait_for_scan(api, clock=clock, timeout=15)
+    async with _panel(api, clock, tmp_path, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
+        storage = '/products/catalog/storage'
+        before = await body(panel, 'GET', storage, headers=ADMIN)
+        verified = await body(panel, 'POST', storage, headers=ADMIN, json={
+            'revision': before['revision'], 'quota_bytes': 1 << 40, 'reserve_bytes': 1 << 25,
+        })
+        assert verified['reason'] is None
+    network = list(transport.requests)
+    await enable(api)
+    async with asyncio.timeout(5):
+        while not await rows(api, '''
+            SELECT revision FROM catalog_schedule_history
+            WHERE schedule @> '{"targets":[{"id":"avrora:2771","supported":false},{"id":"eva:eva-329","supported":false}]}'
+        '''):
+            await asyncio.sleep(0.02)
+    chains = (await health(api))['catalog']['chains']
+    assert {key: (status['state'], status['reason'], status['last_complete']) for key, status in chains.items()} == {
+        'avrora': ('unsupported', 'branch_availability_requires_product_requests', None),
+        'eva': ('unsupported', 'search_is_bounded_and_branch_inventory_unavailable', None),
+    }
+    assert await rows(api, 'SELECT chain FROM catalog_runs') == []
+    assert transport.requests == network
 
 
 async def test_mixed_page_respects_manual_scope_before_any_product_write(open_client, postgres_dsn, clock, tmp_path):
@@ -314,9 +349,19 @@ async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
     await wait_for_scan(api, clock=clock, timeout=15)
     baseline = len(transport.requests)
     await enable(api)
-    assert (await health(api))['catalog']['chains']['atb']['state'] == 'unsupported'
+    assert (await health(api))['catalog']['chains']['atb'] == {
+        'state': 'unsupported', 'reason': 'full_store_inventory_unverified', 'last_complete': None,
+    }
+    async with asyncio.timeout(5):
+        while not await rows(api, '''
+            SELECT revision FROM catalog_schedule_history
+            WHERE schedule @> '{"targets":[{"id":"atb:1262","mode":"full","supported":false}]}'
+        '''):
+            await asyncio.sleep(0.02)
     await choose(api, clock, tmp_path, ['eggs', 'dog_food'])
-    assert (await health(api))['catalog']['chains']['atb']['state'] == 'unsupported'
+    assert (await health(api))['catalog']['chains']['atb'] == {
+        'state': 'unsupported', 'reason': 'selected_roots_unverified', 'last_complete': None,
+    }
     assert len(transport.requests) == baseline
     await choose(api, clock, tmp_path, ['japanese_food'])
     async with asyncio.timeout(15):
