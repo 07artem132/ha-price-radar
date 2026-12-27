@@ -63,7 +63,7 @@ def _read(directory, manifest):
     rows = {}
     for part in manifest.parts:
         with verify_part(directory / part.name, manifest, part) as checked:
-            for item in checked:
+            for item in checked.rows:
                 if isinstance(item, Record):
                     assert item.key not in rows
                     rows[item.key] = item
