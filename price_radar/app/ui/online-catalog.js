@@ -59,7 +59,9 @@
     if (code.includes("budget")) return "Вичерпано бюджет запитів.";
     return "Джерело не підтвердило результат збору.";
   }
-  function title(sourceId) { return metadata.get(sourceId)?.title ?? sourceId; }
+  function title(sourceId) {
+    return metadata.get(sourceId)?.title ?? settings?.sources.find(row => row.source === sourceId)?.title ?? sourceId;
+  }
   async function json(path, { signal, body } = {}) {
     const response = await fetch(new URL(path, document.baseURI), {
       signal, cache: "no-store",
@@ -360,9 +362,9 @@
         : "Вставте посилання на товар або номер оголошення. Для номера або за обмеження категорій потрібне також посилання на категорію цього продавця.",
     })[source.value] ?? "";
   }
+  const sharedPage = row => row.requests === 0 && row.status !== "unavailable";
   function counters(row) {
-    const attempts = row.requests === 0 && row.status !== "unavailable"
-      ? "Спільна сторінка · додаткових запитів: 0" : `Запитів: ${row.requests}`;
+    const attempts = sharedPage(row) ? "Спільна сторінка · додаткових запитів: 0" : `Запитів: ${row.requests}`;
     return [attempts, `Оглянуто: ${row.inspected}`, `Прийнято: ${row.accepted}`, `Виключено: ${row.excluded}`,
       `Поза вибором: ${row.unselected}`, `Без категорії: ${row.unclassified}`, `Не з’ясовано: ${row.unresolved}`].join(" · ");
   }
@@ -376,29 +378,103 @@
     if (target.scope_reason === "outside_scope") return "На паузі. Розділ поза вибором категорій цієї інсталяції.";
     return "";
   }
+  function compactIdentifier(value) {
+    return value.length <= 36 ? value : `${value.slice(0, 23)}…${value.slice(-10)}`;
+  }
+  function targetTitle(target) {
+    const confirmed = target.kind === "category" ? target.section_title : target.display_title;
+    if (confirmed) return confirmed;
+    // Ідентифікатор — не назва товару: не перетворюємо частини адреси на слова.
+    if (target.source === "prom" && target.key.startsWith("https://")) {
+      try {
+        const address = new URL(target.key);
+        const id = /\/([pg]\d+)(?=[-/]|$)/.exec(address.pathname)?.[1];
+        return id ? `${address.hostname} · ${id}` : compactIdentifier(address.hostname + address.pathname);
+      } catch {
+        // До збереження в чернетці може бути некоректна адреса.
+      }
+    }
+    return compactIdentifier(target.key);
+  }
+  const explainedByState = reason => reason === "incomplete_source_evidence" || reason === "not_in_selected_slice";
+  function targetDetails(target, name) {
+    const details = node("details", "");
+    details.className = "online-target-details";
+    const summary = node("summary", "Технічні дані");
+    summary.setAttribute("aria-label", `Технічні дані: ${name}`);
+    details.append(summary, node("p", `Повний ключ: ${target.key}`), node("p", `Зона збору: ${target.zone}`));
+    if (target.section_title) details.append(node("p", `Розділ: ${target.section_title}`));
+    if (target.category) details.append(node("p", target.source === "prom"
+      ? `Категорія продавця на Prom: ${target.category}` : `Розділ джерела: ${target.category}`));
+    if (target.source !== "prom") {
+      const section = target.kind === "category" ? target.key : target.category;
+      const separator = section?.indexOf("/") ?? -1;
+      if (separator !== -1) details.append(node("p", `Фільтр: ${section.slice(separator + 1)}`));
+    }
+    if (target.latest) {
+      details.append(node("p", counters(target.latest)));
+      if (target.latest.finished_at) {
+        details.append(node("p", `Збір завершено: ${date.format(new Date(target.latest.finished_at))}`));
+      }
+      if (explainedByState(target.latest.reason)) details.append(node("p", explain(target.latest.reason)));
+    }
+    const diagnostics = [target.scope_reason, target.latest?.reason].filter(Boolean);
+    if (diagnostics.length) details.append(node("p", `Діагностика: ${diagnostics.join(" · ")}`));
+    return details;
+  }
   function renderTargets() {
+    const labels = draft.map(target => {
+      const heading = targetTitle(target);
+      const context = `${title(target.source)} · ${kinds[target.kind]}`;
+      return { heading, context, name: `${context} · ${heading}` };
+    });
+    const zones = new Map();
+    for (const [index, { name }] of labels.entries()) {
+      const zone = draft[index].zone;
+      if (!zones.has(name)) zones.set(name, zone);
+      else if (zones.get(name) !== zone) zones.set(name, null);
+    }
     targets.replaceChildren(...draft.map((target, index) => {
       const row = node("li", "");
       row.className = "online-target-row";
-      const name = `${title(target.source)} · ${kinds[target.kind]} · ${target.key}`;
-      row.append(node("h3", name), node("p", `Зона збору: ${target.zone}${target.category ? ` · Категорія джерела: ${target.category}` : ""}`));
+      const { heading, context, name } = labels[index];
+      const fullName = `${name} · зона ${target.zone}`;
+      const overline = node("p", zones.get(name) === null ? `${context} · Зона: ${target.zone}` : context);
+      overline.className = "online-target-context";
+      row.append(overline, node("h3", heading));
       const latest = target.latest;
       const note = scopeNote(target);
+      if (latest) {
+        const state = node("p", states[latest.status] ?? "Спостереження записано");
+        if (latest.window_day) {
+          const day = node("time", latest.window_day.split("-").reverse().join("."));
+          day.dateTime = latest.window_day;
+          state.append(" · ", day);
+        }
+        row.append(state);
+        if (latest.reason && !explainedByState(latest.reason)) {
+          row.append(node("p", explain(latest.reason)));
+        }
+        row.append(node("p", `Прийнято: ${latest.accepted}${sharedPage(latest) ? " · Спільна сторінка" : ""}`));
+      } else if (!note) {
+        row.append(node("p", settings.targets.includes(target)
+          ? "Ще немає результатів для цього вибору." : "Ціль ще не збережена."));
+      }
       if (note) row.append(node("p", note));
-      if (!note || latest) row.append(node("p", latest
-        ? [states[latest.status] ?? "Спостереження записано", latest.window_day, explain(latest.reason)].filter(Boolean).join(" · ")
-        : settings.targets.some(item => sameTarget(item, target)) ? "Ще немає результатів для цього вибору." : "Ціль ще не збережена."));
-      if (latest) row.append(node("p", counters(latest)));
-      const remove = node("button", "Вилучити ціль");
+      const actions = node("div", "");
+      actions.className = "online-target-actions";
+      const remove = node("button", "Вилучити");
       remove.type = "button";
-      remove.setAttribute("aria-label", `Вилучити ціль: ${name}, ${target.zone}`);
+      remove.setAttribute("aria-label", `Вилучити ціль: ${fullName}`);
       remove.addEventListener("click", () => {
         draft.splice(index, 1);
         renderTargets();
-        (targets.querySelectorAll("button")[index] ?? source).focus();
+        const buttons = targets.querySelectorAll(".online-target-actions > button");
+        (buttons[Math.min(index, buttons.length - 1)] ?? source).focus();
         selectionStatus.textContent = "Ціль вилучено з чернетки. Збережіть зміни.";
       });
-      row.append(remove);
+      actions.append(targetDetails(target, fullName), remove);
+      row.append(actions);
       return row;
     }));
     if (settings.freshness?.length) {
@@ -412,11 +488,24 @@
     const coverage = settings.coverage ?? [];
     for (const days of [7, 30]) {
       const report = node("li", "");
-      report.append(node("h3", `Покриття за ${days} днів`));
       const rows = coverage.filter(row => row.days === days);
-      for (const row of rows) report.append(node("p", `${title(row.source)} · Вибірковий режим · ${states[row.status] ?? "Спостереження записано"} · цілей з результатом: ${row.completed_runs}. ${counters(row)} ${explain(row.reason)}`));
-      if (!rows.length) report.append(node("p", "Немає результатів вибіркового збору."));
-      report.append(node("p", "Повних онлайн-обходів не підтверджено."));
+      const heading = `Покриття за ${days} днів`;
+      if (rows.length) {
+        const details = node("details", "");
+        details.className = "online-coverage";
+        const summary = node("summary", "");
+        const attempts = rows.reduce((count, row) => count + row.requests, 0);
+        const incomplete = rows.reduce((count, row) => row.status === "observed" ? count : count + row.completed_runs, 0);
+        summary.append(node("strong", heading), node("span", `Запитів: ${attempts} · Без повного підтвердження: ${incomplete}`));
+        details.append(summary);
+        for (const row of rows) {
+          details.append(node("p", `${title(row.source)} · Вибірковий режим · ${states[row.status] ?? "Спостереження записано"} · цілей з результатом: ${row.completed_runs}. ${counters(row)} ${explain(row.reason)}`));
+        }
+        details.append(node("p", "Повних онлайн-обходів не підтверджено."));
+        report.append(details);
+      } else {
+        report.append(node("strong", heading), node("p", "Немає результатів вибіркового збору."));
+      }
       targets.append(report);
     }
     updateControls();
@@ -507,7 +596,7 @@
       selectionStatus.textContent = reasons.online_target_limit;
       return;
     }
-    draft.push(target);
+    draft.push(settings.targets.find(item => sameTarget(item, target)) ?? target);
     renderTargets();
     key.value = "";
     category.value = "";

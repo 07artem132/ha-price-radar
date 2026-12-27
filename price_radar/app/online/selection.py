@@ -66,15 +66,19 @@ class Selection:
             return "empty_scope"
         if not scope.restricted:
             return None
-        native = self.target.section
-        if native is None:
+        if self.target.section is None:
             # Окрема картка без списку не доводить належність до категорії до запиту.
             return "missing_category"
+        return None if scope.request_part(self.section_groups()) else "outside_scope"
+
+    def section_groups(self) -> tuple[str, ...]:
+        native = self.target.section
+        if native is None:
+            return ()
         if self.source == MaudauSource.source:
             # Фільтр добирає підмножину того самого розділу.
             native = native.partition("/")[0]
-        coverage = ROOT_COVERAGE.get(self.source, {}).get(native, ())
-        return None if scope.request_part(coverage) else "outside_scope"
+        return ROOT_COVERAGE.get(self.source, {}).get(native, ())
 
     def payload(self) -> dict:
         data = {"source": self.source, "zone": self.zone, "kind": self.target.kind, "key": self.target.key}

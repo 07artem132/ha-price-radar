@@ -102,8 +102,55 @@ async def _policy_scope(connection: Connection, tree: tuple[Category, ...]) -> t
     return rules.get("policy_revision", 0), scope
 
 
-def _target_report(target: Selection, scope: CollectionScope, latest: dict | None = None) -> dict:
-    return dict(target.payload(), latest=latest, scope_reason=target.scope_reason(scope))
+async def _target_reports(
+    conn: Connection, targets: tuple[Selection, ...], scope: CollectionScope, tree: tuple[Category, ...],
+    reports: dict, now: datetime, *, labels: bool,
+) -> list[dict]:
+    """Підписи для адміністратора, не частина ключа цілі чи звіту пілоту."""
+    results = []
+    exact = {}
+    titles = {node.key: node.title for node in tree} if labels and targets else {}
+    for target in targets:
+        key = target.id
+        reason = target.scope_reason(scope)
+        latest = reports.get(key)
+        row = dict(target.payload(), latest=latest, scope_reason=reason)
+        results.append(row)
+        if not labels or reason:
+            continue
+        groups = target.section_groups()
+        if len(groups) == 1 and groups[0] in scope.mapped_groups(target.source):
+            row["section_title"] = titles[groups[0]]
+        if target.target.kind != "category":
+            exact[key] = row
+    if not exact:
+        return results
+
+    # Спільний SKU міг оновитися в іншій зоні. Перевіряємо останній результат саме цієї
+    # цілі навіть після зміни порядку. Вікно до опівночі може завершитись наступного дня.
+    cutoff = now - FRESH_FOR
+    matches = {}
+    async for row in conn.cursor("""
+        WITH recent AS (
+            SELECT DISTINCT ON (target_id) target_id, accepted FROM online_runs
+            WHERE target_id = ANY($1::text[]) AND window_day >= $3 AND finished_at > $4 AND finished_at <= $2
+            ORDER BY target_id, finished_at DESC, window_day DESC, selection_revision DESC,
+                     policy_revision DESC, registry_revision DESC, classification_version DESC
+        )
+        SELECT target_id, o.source, o.native_category, o.facts->>'title' AS title
+        FROM recent JOIN online_target_observations t USING (target_id) JOIN online_observations o USING (product_key)
+        WHERE recent.accepted = 1 AND o.observed_at <= $2 AND o.expires_at > $2
+            AND NOT o.quarantined AND o.closed_at IS NULL AND o.facts->>'availability' = 'in_stock'
+    """, list(exact), now, cutoff.astimezone(KYIV).date() - timedelta(days=1), cutoff):
+        category = scope.provider_category(row["source"], row["native_category"])
+        if scope.decide((category,)) != "accepted":
+            continue
+        key = row["target_id"]
+        matches[key] = None if key in matches else row["title"]
+    for key, title in matches.items():
+        if title:
+            exact[key]["display_title"] = title
+    return results
 
 
 async def _snapshot(connection: Connection, *, lock: bool = False) -> _Snapshot:
@@ -171,7 +218,8 @@ async def selection_diagnostics(conn: Connection, *, now: datetime, today: date,
             active = set(ids)
             windows = [dict(row) for row in rows if row["target_id"] in active]
     result = {"revision": state.revision, "enabled": enabled, "sources": source_status(),
-              "targets": [_target_report(target, state.scope, reports.get(target.id)) for target in state.targets],
+              "targets": await _target_reports(conn, state.targets, state.scope, state.tree, reports, now,
+                                               labels=not include_windows),
               "coverage": coverage, "freshness": freshness}
     if include_windows:
         result.update(windows=windows, active_targets=ids if state.targets else [])
@@ -279,8 +327,9 @@ class OnlineService:
                 raise InvalidSettings("stale_online_selection", status=409)
             tree, _ = await active_catalog_tree(conn)
             _, scope = await _policy_scope(conn, tree)
+            summaries = await _target_reports(conn, targets, scope, tree, {}, self._clock.now(), labels=True)
         return {"revision": changed, "enabled": self._enabled(), "sources": source_status(),
-                "targets": [_target_report(target, scope) for target in targets], "coverage": [], "freshness": []}
+                "targets": summaries, "coverage": [], "freshness": []}
 
     async def jobs(self, day: date) -> tuple[OnlineJob, ...]:
         """Поточний вибір для дня нічного вікна (може початися до півночі)."""

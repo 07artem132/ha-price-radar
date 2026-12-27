@@ -393,6 +393,15 @@
     .online-list > li, .online-result { min-width: 0; padding: .65rem; border-radius: .65rem; background: var(--paper); }
     .online-list h3, .online-list h4, .online-result h3 { margin: 0 0 .4rem; font-size: 1rem; }
     .online-list button { margin-top: .4rem; }
+    #online-targets > li { margin: 0; padding: .5rem .65rem; font-size: .875rem; }
+    .online-target-row :is(h3, p) { margin: 0 0 .25rem; }
+    .online-target-context, .online-coverage span { color: var(--muted); }
+    .online-target-actions { display: flex; flex-wrap: wrap; align-items: start; gap: .25rem .5rem; }
+    .online-target-actions > button { margin: 0; padding-inline: .6rem; }
+    .online-target-details { flex: 1 1 7rem; min-width: 0; }
+    .online-target-details[open] { flex-basis: 100%; }
+    .online-target-details > summary, .online-coverage > summary { min-height: 44px; align-content: center; color: var(--green); cursor: pointer; }
+    .online-coverage span { display: block; margin-top: .2rem; }
     #online-offers h3 a { color: inherit; text-decoration-color: var(--green); text-underline-offset: .17em; }
     #online-offers h3 a:hover { color: var(--green); }
     #online-catalog .product-photo-option { float: none; }
@@ -548,15 +557,6 @@
         <summary><span class="wide-label">Інтернет-магазини</span><span class="short-label">Онлайн</span></summary>
         <div>
           <p class="product-meta">Показано лише опубліковану вибірку, не весь магазин. Архівна ціна не є поточною пропозицією. Доставка не входить у ціни товарів.</p>
-          <label>Джерело <select id="online-source-filter"><option value="">Усі джерела</option></select></label>
-          <button id="online-refresh" type="button">Оновити вибірку</button>
-          <p id="online-list-status" role="status"></p>
-          <ul id="online-sources" class="online-list" role="list" aria-label="Джерела онлайн-цін"></ul>
-          <label class="product-photo-option" hidden title="Завантажувати лише фото видимих пропозицій">
-            <input id="online-photos" type="checkbox" autocomplete="off"> Завантажувати фото
-          </label>
-          <ul id="online-offers" class="online-list" role="list" aria-label="Онлайн-пропозиції"></ul>
-          <button id="online-next" type="button" hidden>Показати ще</button>
           <details id="online-selection" class="online-panel" hidden>
             <summary>Налаштувати вибірковий онлайн-збір</summary>
             <div>
@@ -585,6 +585,18 @@
               </div>
             </div>
           </details>
+          <label>Джерело <select id="online-source-filter"><option value="">Усі джерела</option></select></label>
+          <button id="online-refresh" type="button">Оновити вибірку</button>
+          <p id="online-list-status" role="status"></p>
+          <details class="online-panel" id="online-source-details">
+            <summary>Джерела й обмеження</summary>
+            <ul id="online-sources" class="online-list" role="list" aria-label="Джерела онлайн-цін"></ul>
+          </details>
+          <label class="product-photo-option" hidden title="Завантажувати лише фото видимих пропозицій">
+            <input id="online-photos" type="checkbox" autocomplete="off"> Завантажувати фото
+          </label>
+          <ul id="online-offers" class="online-list" role="list" aria-label="Онлайн-пропозиції"></ul>
+          <button id="online-next" type="button" hidden>Показати ще</button>
         </div>
       </details>
       <details class="online-panel" id="product-bootstrap">
