@@ -182,13 +182,14 @@ async def test_quota_rechecked_after_dispatch_before_next_page_and_resumes(capac
         before = await measure_storage(conn, now=now - timedelta(days=30))
         await configure_storage(conn, quota_bytes=before, reserve_bytes=None)
         assert await storage_gate(conn) == 'storage_unknown'
-        await configure_storage(conn, quota_bytes=before, reserve_bytes=1)
+        # pg_database_size змінюється і під час VACUUM; не покладаємося на точність до байта.
+        margin = 1024 * 1024
+        await configure_storage(conn, quota_bytes=before, reserve_bytes=margin)
         assert await storage_gate(conn) == 'storage_insufficient'
-        margin = 32768
-        await configure_storage(conn, quota_bytes=before + 8 * margin, reserve_bytes=margin)
+        await configure_storage(conn, quota_bytes=before + 3 * margin, reserve_bytes=margin)
         assert await storage_gate(conn) is None
         # Відправка вже дозволена; інший запис у цій PostgreSQL БД займає місце.
-        await conn.execute('CREATE TABLE capacity_other_writer AS SELECT generate_series(1, 50000) AS item')
+        await conn.execute('CREATE TABLE capacity_other_writer AS SELECT generate_series(1, 250000) AS item')
         assert await storage_gate(conn) == 'storage_insufficient'
         latest = await measure_storage(conn, now=now)
         await configure_storage(conn, quota_bytes=latest + 4 * margin, reserve_bytes=margin)
