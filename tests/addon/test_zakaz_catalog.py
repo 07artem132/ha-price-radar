@@ -64,6 +64,101 @@ async def test_catalog_supports_every_zakaz_chain(chain, clock, recorded):
     assert [(offer.product_key, offer.scope_id) for offer in page.offers] == [(f"{chain}:{row['ean']}", store.store_id)]
 
 
+@pytest.fixture
+def sections():
+    return json.loads((FIXTURES / "selected-pages.json").read_text(encoding="utf-8"))
+
+
+async def test_direct_group_only_reads_verified_sections_and_resumes_with_the_same_selection(clock, sections):
+    store = replace(METRO, chain="auchan", store_id="48246415")
+    first, last = sections["milk"]["results"]
+    root, leaf = first["parent_category_id"], first["category_id"]
+    plant = "vegetable-milk-auchan"
+    milk = category("milk-auchan", root, [category(leaf, "milk-auchan"), category(plant, "milk-auchan")])
+    tree = [category(root, children=[milk]), category("for-animals-auchan"), category("new-mixed-auchan")]
+    # Першу й останню картки з 33 зведено у дві однорядкові сторінки.
+    chosen = frozenset({leaf, "uht-milk-auchan"})
+    provider, transport = provider_at(clock, {
+        tree_url(store): (200, tree),
+        products_url(store, leaf, size=1): (200, envelope(leaf, 2, first, available=1)),
+    })
+    start = await run_with_clock(provider.catalog_page(store, None, 1, selected_categories=chosen), clock)
+    assert (start.root, start.root_done, start.offers[0].price) == (leaf, False, Decimal("59.90"))
+    assert transport.requests == [("GET", tree_url(store)), ("GET", products_url(store, leaf, size=1))]
+    second = products_url(store, leaf, 2, 1)
+    resumed, transport = provider_at(clock, {second: (200, envelope(leaf, 2, last, available=1))})
+    for changed in (None, frozenset({leaf}), frozenset({leaf, plant})):
+        with pytest.raises(ProviderError, match="format_changed"):
+            await resumed.catalog_page(store, start.next_cursor, 1, selected_categories=changed)
+    final = await run_with_clock(resumed.catalog_page(store, start.next_cursor, 1, selected_categories=chosen), clock)
+    assert final.next_cursor is None and final.root_done
+    assert (final.offers[0].category, final.offers[0].stock, final.offers[0].price) == (
+        leaf, "out_of_stock", Decimal("65.50"),
+    )
+    assert transport.requests == [("GET", second)]
+
+
+@pytest.mark.parametrize("unverified", [False, True])
+async def test_selected_parent_is_read_once_only_if_all_children_are_selected(clock, unverified):
+    root, child, next_root = "cheese-metro", "pickled-cheese-metro", "rice-metro"
+    children = [category(child, root)]
+    if unverified:
+        children.append(category("new-unverified", root))
+    tree = [category(root, children=children), category(next_root), category("bakery-metro")]
+    chosen = frozenset({root, child, next_root})
+    first = child if unverified else root
+    empty = (200, {"count": 0, "categories": [], "results": []})
+    provider, transport = provider_at(clock, {
+        tree_url(METRO): (200, tree), products_url(METRO, first): empty, products_url(METRO, next_root): empty,
+    })
+    page = await run_with_clock(provider.catalog_page(METRO, None, 2, selected_categories=chosen), clock)
+    final = await run_with_clock(provider.catalog_page(METRO, page.next_cursor, 2, selected_categories=chosen), clock)
+    assert (page.root, final.root, final.next_cursor) == (first, next_root, None)
+    assert transport.requests == [("GET", tree_url(METRO)), ("GET", products_url(METRO, first)),
+                                  ("GET", products_url(METRO, next_root))]
+
+
+@pytest.mark.parametrize("issue", ["empty", "absent", "duplicate", "bad_parent", "excluded"])
+async def test_unknown_or_empty_selection_never_falls_back_to_store(clock, issue):
+    root, key = "for-animals-metro", "food-cat-metro"
+    tree = [category(root, children=[category(key, "moved" if issue == "bad_parent" else root)])]
+    if issue == "duplicate":
+        tree.append(category("other", children=[category(key, "other")]))
+    chosen = frozenset() if issue == "empty" else frozenset({"other" if issue == "absent" else key})
+    excluded = frozenset({root}) if issue == "excluded" else frozenset()
+    provider, transport = provider_at(clock, {tree_url(METRO): (200, tree)})
+    reason = "format_changed" if issue in ("duplicate", "bad_parent") else "empty_scope"
+    with pytest.raises(ProviderError, match=reason):
+        await provider.catalog_page(METRO, None, 2, excluded_roots=excluded, selected_categories=chosen)
+    assert transport.requests == ([] if issue == "empty" else [("GET", tree_url(METRO))])
+
+
+@pytest.mark.parametrize("mismatch", [None, "category_id", "parent_category_id"])
+async def test_direct_feed_keeps_sold_out_and_invalid_rows_and_rejects_mixed_codes(clock, sections, mismatch):
+    store = replace(METRO, chain="masterzoo", store_id="482917587")
+    first = sections["feed_first"]["results"][0]
+    root, leaf = first["parent_category_id"], first["category_id"]
+    chosen = frozenset({leaf})
+    if mismatch:
+        first[mismatch] = "dogs-masterzoo"
+    tree = [category(root, children=[category(leaf, root)])]
+    provider, transport = provider_at(clock, {
+        tree_url(store): (200, tree),
+        products_url(store, leaf, size=3): (200, envelope(leaf, 3, first, *sections["feed_last"]["results"],
+                                                        available=1)),
+    })
+    query = provider.catalog_page(store, None, 3, selected_categories=chosen)
+    if mismatch:
+        with pytest.raises(ProviderError, match="format_changed"):
+            await run_with_clock(query, clock)
+    else:
+        page = await run_with_clock(query, clock)
+        assert [offer.stock for offer in page.offers] == ["in_stock", "out_of_stock"]
+        assert page.skipped == (CatalogSkip("masterzoo02700000072400", leaf, "invalid_row"),)
+        assert (page.row_count, page.root_total, page.next_cursor) == (3, 3, None)
+    assert transport.requests == [("GET", tree_url(store)), ("GET", products_url(store, leaf, size=3))]
+
+
 async def test_metro_reads_all_root_rows_and_resumes_without_redownloading_tree(clock, recorded):
     first = recorded["metro"]["first"]["results"][0]
     last = recorded["metro"]["last"]["results"][0]

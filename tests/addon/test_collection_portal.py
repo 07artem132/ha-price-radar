@@ -90,6 +90,7 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
         assert limited['atb']['showcase'] and limited['atb']['groups'] == ['milk', 'hard_cheese']
         assert limited['atb']['reason'] is None
         assert not limited['metro']['showcase'] and limited['metro']['groups'] == ['milk']
+        assert limited['metro']['direct_groups'] and not every['metro']['direct_groups']
         # АТБ не розрізняє вид тварини; розширення до всього корму без згоди неприпустиме.
         only_cats = await impacts(collection_mode='selected', included_categories=['cat_food'], excluded_categories=[])
         assert only_cats['atb']['reason'] == 'selected_roots_unverified' and not only_cats['atb']['groups']
@@ -107,7 +108,7 @@ async def test_choose_only_milk_and_hard_cheese_then_restore_in_portal(open_pane
     catalog = Catalogue()
     catalog.responses.update(atb_replay(clock)[2])
     async with open_panel(postgres_dsn, catalog, width=width) as (api, ingress, page):
-        await drive(clock, catalog.settings(api, chains=['atb'], store_overrides={'atb': '1262'}))
+        await drive(clock, catalog.settings(api, chains=['atb', 'metro'], store_overrides={'atb': '1262', 'metro': METRO}))
         await wait_for_scan(api, clock=clock, timeout=15)
         calls = catalog.transport.requests.copy()
         await open_products(page, ingress, 0)
@@ -141,6 +142,7 @@ async def test_choose_only_milk_and_hard_cheese_then_restore_in_portal(open_pane
         await page.until("document.getElementById('scope-state-hard_cheese').textContent === 'Дозволено'")
         assert await page.js("() => document.querySelector('#scope-chains dd').innerText === 'Вибіркова вітрина: Молоко, Тверді сири.'")
         assert await page.js("() => document.querySelector('#scope-chains dt').innerText.includes('збір вимкнено')")
+        assert await page.js("() => document.querySelector('#scope-chains').innerText.includes('Сторінки груп: Молоко.')")
         assert await page.js('() => document.documentElement.scrollWidth === innerWidth')
         await page.capture('selected', width, 720, slice_='scope')
         if width == 320:

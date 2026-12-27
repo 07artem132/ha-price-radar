@@ -252,6 +252,30 @@ async def test_atb_uses_selected_showcase_and_charges_guest_session_actions(arch
     assert_public_b(product, 'atb', 128128, store['store_id'], clock, '70.90')
 
 
+async def test_zakaz_selected_archive_reads_only_exact_group_and_charges_tree_once(archive_dsn, clock):
+    store = replace(zakaz.METRO, chain='auchan', name='Ашан', store_id='48246415',
+                    address='Публічна філія Ашан', city='Київ')
+    sample = json.loads((zakaz.FIXTURES / 'selected-pages.json').read_bytes())['milk']
+    first, last = sample['results']
+    dairy, leaf = first['parent_category_id'], first['category_id']
+    milk = 'milk-auchan'
+    tree = [zakaz.category('for-animals-auchan'), zakaz.category(dairy, children=[
+        zakaz.category(milk, dairy, [zakaz.category(leaf, milk), zakaz.category('vegetable-milk-auchan', milk)]),
+    ])]
+    # Бюджету вистачає лише на дерево і вибрану підгрупу. Немає відповіді спільного кореня чи карток.
+    data = raw(reply(zakaz.tree_url(store), tree),
+               reply(zakaz.products_url(store, leaf, size=100), zakaz.envelope(leaf, 2, first, last, available=1)),
+               stores=[asdict(store)], catalog_host_budget=2, catalog_zakaz_host_budget=2,
+               catalog_collection_mode='selected', catalog_included_categories=['milk', 'pets'],
+               catalog_excluded_categories=['pets'])
+    report = await collect_to(archive_dsn, clock, data, complete)
+    assert (report['coverage'], report['remaining'], report['pages'], report['accepted']) == ('selected', 0, 1, 2)
+    points = {fact.product_key: fact for fact in await facts(archive_dsn, clock)}
+    assert set(points) == {'auchan:04823005209379', 'auchan:04820184660618'}
+    assert_public_b(points['auchan:04823005209379'], 'auchan', first['ean'], store.store_id, clock, '59.90')
+    assert_public_b(points['auchan:04820184660618'], 'auchan', last['ean'], store.store_id, clock, '65.50')
+
+
 async def test_zakaz_shares_budget_between_two_branches_and_preserves_it_on_restart(archive_dsn, clock):
     from test_price_collection import MEGAMARKET
 
