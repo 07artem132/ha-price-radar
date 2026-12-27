@@ -5,7 +5,7 @@ from urllib.parse import urlsplit, urlunsplit
 import asyncpg
 import pytest
 
-from tools.catalog_pilot_report import main, read_database
+from tools.catalog_pilot_report import main, measured_capacity, read_database
 from test_storage import expect_database
 
 
@@ -147,6 +147,45 @@ def test_cli_rejects_external_database_and_does_not_print_secret(capsys, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_saved_receipts_set_the_forecast_before_scope_filtering_and_reject_wrong_counts(
+        open_client, postgres_dsn, clock, schema, tmp_path, capsys):
+    from test_catalog_worker import choose, enable, page, product, route, setup, until
+
+    raw = page(*(product(i) for i in range(1, 52)), product(52, 'maslo-4980'))
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): raw})
+    await choose(api, clock, tmp_path, ['pantry'])
+    await enable(api)
+    status = await until(api, clock, lambda row: row['state'] == 'complete')
+    assert status['accepted'] == 51 and status['received'] == 52
+    await api.close()
+    before = list(transport.requests)
+    parts = urlsplit(postgres_dsn)
+    dsn = urlunsplit(parts._replace(netloc=parts.netloc.replace('localhost', '127.0.0.1')))
+    reports, _, _, volumes = await read_database(dsn, schema, clock.now(), include_volumes=True)
+    window = reports[-1]['windows'][-1]
+    target, = window['targets']
+    start, end = window['window_start'], window['window_end']
+    catalog = {start.date(): [window]}
+    selection = dict(target_id=target['target_id'], target_revision=target['target_revision'],
+                     host='local', budget_key=None, opens_at=start, deadline=end, attempt_limit=100, supported=True)
+    config = dict(window_start=start, window_end=end, targets=[selection], attempt_limit=100, shared_attempts={},
+                  disk=dict(database_bytes=1, quota_bytes=100, reserve_bytes=2, doubled_reserve_bytes=4),
+                  hosts={'local': dict(seconds_per_attempt=1, attempt_limit=100, scan_seconds=0,
+                                       scan_blocks=[], paused_until=None)})
+    assert measured_capacity(config, '5.2', catalog, volumes=volumes)
+    output = capsys.readouterr().out
+    assert 'до об’єднання 52 позицій' in output and 'сторінок 1,' in output and 'сторінок 2,' in output
+    assert target['target_id'] not in output
+    selection['roots'] = [dict(count=51, page_size=100)]
+    assert not measured_capacity(config, '5.2', catalog, volumes=volumes)
+    assert 'відрізняються від нічного обходу' in capsys.readouterr().out
+    del selection['roots']
+    assert not measured_capacity(config, '5.2', catalog, volumes={})
+    assert 'дефіцит спроб невідомо' in capsys.readouterr().out
+    assert transport.requests == before
+
+
+@pytest.mark.asyncio
 async def test_readonly_postgres_recovers_missed_schedule_without_materializing_it(open_client, postgres_dsn, schema):
     api = await open_client(postgres_dsn)
     await expect_database(api, 'ok')
@@ -164,7 +203,8 @@ async def test_readonly_postgres_recovers_missed_schedule_without_materializing_
         before = await conn.fetchval('SELECT count(*) FROM catalog_capacity_windows')
         parts = urlsplit(postgres_dsn)
         dsn = urlunsplit(parts._replace(netloc=parts.netloc.replace('localhost', '127.0.0.1')))
-        reports, _, pauses = await read_database(dsn, schema, now)
+        reports, _, pauses, volumes = await read_database(dsn, schema, now, include_volumes=True)
+        assert volumes == {}
         report7, report30 = reports
         assert report7['scheduler_missed_windows'] == report30['scheduler_missed_windows'] == 3
         assert report7['modes']['full']['missed'] == 3 and report7['modes']['full']['complete'] == 0

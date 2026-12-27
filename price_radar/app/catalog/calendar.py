@@ -2,9 +2,12 @@
 
 from datetime import datetime, time, timedelta
 from hashlib import sha256
+from itertools import groupby
 
 from ..clock import KYIV
-from .capacity import ScheduleWindow, Target, record_schedule, report
+from ..providers.zakaz import ZAKAZ_CHAINS
+from .capacity import PAGE_ROUTES, ScheduleWindow, Target, record_schedule, report
+from .runs import FORMAT_VERSION
 from .windows import window_bounds
 
 _DAY = timedelta(days=1)
@@ -122,6 +125,43 @@ class Calendar:
                 WHERE window_start = $1 AND schedule_revision = $2 AND supported
                   AND status NOT IN ('complete', 'missed') AND reason IS DISTINCT FROM $3
             ''', self._active.window_start, self.revision, reason)
+
+
+async def measured_volumes(conn, window, now):
+    """Лише завершені обходи поточного вибору. Рахуємо сторінки до відсіву та дедуплікації."""
+    targets = {t['target_id']: t for t in window['targets'] if t['supported'] and t['status'] == 'complete'}
+    if not targets:
+        return {}
+    receipts = await conn.fetch('''
+        SELECT r.id, r.chain, r.store_id, r.scope_hash, r.selection_revision, r.restricted,
+               r.pages, r.received, p.root, count(*) AS root_pages, sum(p.received) AS root_items,
+               max(p.received) AS largest_page, CASE WHEN p.root='' THEN r.total
+                   WHEN bool_or(p.root_done) THEN min(p.root_total) END AS expected
+        FROM catalog_windows w JOIN catalog_runs r USING (window_day)
+        JOIN catalog_pages p ON p.run_id=r.id
+        WHERE w.starts_at=$1 AND r.state='complete' AND r.finished_at <= $2 AND r.format_version=$3
+        GROUP BY r.id, p.root ORDER BY r.id, min(p.page)
+    ''', window['window_start'], now, FORMAT_VERSION)
+    result = {}
+    for _, group in groupby(receipts, key=lambda r: r['id']):
+        roots = list(group)
+        run = roots[0]
+        chain = run['chain']
+        key = f"{chain}:{run['store_id']}"
+        target = targets.get(key)
+        route = PAGE_ROUTES.get('zakaz' if chain in ZAKAZ_CHAINS else chain)
+        if (not target or not route or target['mode'] != ('sample' if run['restricted'] else 'full')
+                or target_revision(run['scope_hash'], run['selection_revision']) != target['target_revision']
+                or target['pages'] != run['pages'] or target['attempts'] < run['pages']):
+            continue
+        width = route[1]
+        if (sum(r['root_pages'] for r in roots) != run['pages'] or sum(r['root_items'] for r in roots) != run['received']
+                or any(r['expected'] != r['root_items'] or r['largest_page'] > width
+                       or r['root_pages'] != max(1, (r['root_items'] + width - 1) // width) for r in roots)):
+            continue
+        result[key] = {'roots': [{'count': r['root_items'], 'page_size': width} for r in roots],
+                       'extra_attempts': target['attempts'] - run['pages']}
+    return result
 
 
 async def coverage(database, now, days):

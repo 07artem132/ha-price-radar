@@ -10,6 +10,10 @@ import asyncpg
 
 from ..clock import KYIV
 
+# Суцільні обходи та окрема вибіркова вітрина АТБ. Пошук працює незалежно.
+PAGE_ROUTES = {'silpo': ('sf-ecom-api.silpo.ua', 100), 'varus': ('varus.ua', 500),
+               'zakaz': ('stores-api.zakaz.ua', 100), 'atb': ('www.atbmarket.com', 36)}
+
 _DAY = timedelta(days=1)
 _ZERO = timedelta()
 _OLDEST = datetime.min.replace(tzinfo=UTC)

@@ -16,16 +16,13 @@ from ..online.service import OnlineBudgetDenied, OnlineService
 from ..providers.atb_selection import select_atb_catalog
 from ..providers.base import ProviderError, Store
 from .calendar import Calendar
-from .capacity import HostLimit, Root, Target, plan_window, record_target, storage_gate
+from .capacity import PAGE_ROUTES, HostLimit, Root, Target, plan_window, record_target, storage_gate
 from .pages import IncompletePage
 from .publication import read_publication
 from .runs import Runs, Selection, StaleWork, StoragePaused
 from .windows import BudgetState, CatalogAttemptDenied, window_bounds
 
 _LOG = logging.getLogger(__name__)
-# Суцільні обходи та окрема вибіркова вітрина АТБ. Пошук працює незалежно.
-_ROUTES = {'silpo': ('sf-ecom-api.silpo.ua', 100), 'varus': ('varus.ua', 500),
-           'zakaz': ('stores-api.zakaz.ua', 100), 'atb': ('www.atbmarket.com', 36)}
 _UNSUPPORTED_COVERAGE = {
     'avrora': 'branch_availability_requires_product_requests',
     'eva': 'search_is_bounded_and_branch_inventory_unavailable',
@@ -115,7 +112,7 @@ class CatalogWorker:
                 await self._wait(self.clock.now() + _RECHECK)
 
     def _route(self, chain, selection):
-        route = _ROUTES.get(self.discovery.registry[chain].catalog)
+        route = PAGE_ROUTES.get(self.discovery.registry[chain].catalog)
         if chain == 'atb' and not select_atb_catalog(selection.policy, scope=selection.scope).roots:
             return None
         return route
@@ -373,7 +370,7 @@ class CatalogWorker:
             chain = store.chain
             if not selection.value('catalog_enabled', chain):
                 result[chain] = {'state': 'disabled', 'last_complete': None}
-            elif (catalog := self.discovery.registry[chain].catalog) not in _ROUTES:
+            elif (catalog := self.discovery.registry[chain].catalog) not in PAGE_ROUTES:
                 result[chain] = {'state': 'unsupported', 'last_complete': None,
                                  'reason': _UNSUPPORTED_COVERAGE.get(catalog, 'coverage_unverified')}
             elif chain == 'atb' and not select_atb_catalog(selection.policy, scope=selection.scope).roots:
