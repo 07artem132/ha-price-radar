@@ -72,6 +72,8 @@ from .recipe_sitemap_jobs import SitemapJobs
 from .recipe_suggestions import RecipeSuggestions, SeasonalSnapshot
 from .reference import DEFAULT_REFERENCE_SOURCES
 from .reference.collection import ReferenceSources
+from .reference.archive import ReferenceArchive as LocalReferenceArchive
+from .reference.csv_import import import_csv
 from .reference.public import read_histories, read_history as read_reference_history
 from .render_cache import RenderCache
 from .product_panel import read_catalog
@@ -868,7 +870,18 @@ def create_app(
     clock = app[CLOCK] = clock or Clock()
     app[REFERENCE_SESSION] = uuid4()
     database = app[DATABASE] = Database(database_url, clock, schema=schema, migrations=migrations)
-    archive = ArchiveApi(database, clock, archive_dir, reference=reference_archive, reference_csv=reference_csv)
+
+    async def local_csv(connection, source, *, today: date) -> dict:
+        return await import_csv(connection, source, today=today, chains=app[DISCOVERY].registry.keys())
+
+    async def verify_references(conn, entries):
+        return await app[BOOTSTRAP].verify_references(conn, entries)
+
+    reference_restore = reference_archive if reference_archive is not None else LocalReferenceArchive(
+        session_id=app[REFERENCE_SESSION], verify=verify_references,
+    )
+    archive = ArchiveApi(database, clock, archive_dir, reference=reference_restore,
+                         reference_csv=reference_csv if reference_csv is not None else local_csv)
     accounts = app[ACCOUNTS] = AccountStore(database, Vault(data_dir / "accounts.key"), clock, data_dir)
 
     async def validate_recipe_cart(plan: dict, chain: str, mode: CartMode | None) -> None:

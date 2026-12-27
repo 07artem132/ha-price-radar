@@ -69,7 +69,7 @@ async def test_archive_canonical_round_trip_and_legacy_rows(open_client, postgre
                     {**card, "url": "https://example.invalid/p?token=private-only", "provider_data": {"private": 9}}])
     network = transport.requests.copy()
     assert await _import(api, name) == {
-        "kind": "archive", "products": 1, "prices": 5, "reference": 0, "skipped": 1, "errors": [],
+        "kind": "archive", "products": 1, "prices": 5, "reference": 1, "skipped": 0, "errors": [],
     }
     async with api.app[DATABASE].acquire() as conn:
         await conn.execute("""
@@ -82,13 +82,13 @@ async def test_archive_canonical_round_trip_and_legacy_rows(open_client, postgre
             """, card["product_key"], clock.now())
     first, second = await asyncio.gather(request(api, "POST", _EXPORT), request(api, "POST", _EXPORT))
     assert {first["file"], second["file"]} == {"price-radar-20261220-100000.jsonl.gz", "price-radar-20261220-100000-2.jsonl.gz"}
-    assert (first["products"], first["prices"], first["reference"]) == (1, 5, 0)
+    assert (first["products"], first["prices"], first["reference"]) == (1, 5, 1)
     exported = _rows(share, first["file"])
     assert exported == _rows(share, second["file"])
     assert exported[0] == {**header, "schema_version": api.app[DATABASE].schema_version}
     assert exported[1]["size_value"] == "850.000"
     assert exported[1]["url"] == "https://example.invalid/p"
-    prices = {(row["scope_id"], row["day"]): row for row in exported[2:]}
+    prices = {(row["scope_id"], row["day"]): row for row in exported[2:] if row["type"] == "price"}
     assert prices[own["scope_id"], own["day"]] == {**own, "quantity_terms": []}
     for row in (old, watch_old, absent_old):
         restored = prices[row["scope_id"], row["day"]]
