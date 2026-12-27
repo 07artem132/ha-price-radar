@@ -1,6 +1,7 @@
 """Контроль TimescaleDB для денних цін; інсталяція розширення належить адміністратору."""
 
 import re
+from collections.abc import Collection
 from datetime import date, timedelta
 
 from asyncpg import Connection, PostgresError
@@ -103,6 +104,25 @@ async def eligibility(connection: Connection) -> tuple[str | None, str | None]:
     finally:
         await savepoint.rollback()
     return api, None
+
+
+async def reserve_chunks(connection: Connection, days: Collection[date] | None) -> None:
+    # Під час створення chunk TimescaleDB копіює FK до products. Два скани з
+    # RowExclusive на products не можуть одночасно підвищити цей замок після
+    # захоплення гіпертаблиці. Випереджаємо DDL лише для відсутнього тижня.
+    # Архів може відновлювати довільні роки в одній транзакції.
+    if days is None or await connection.fetchval("""
+        SELECT EXISTS (
+            SELECT FROM unnest($1::date[]) d(day)
+            WHERE NOT EXISTS (
+                SELECT FROM timescaledb_information.chunks c
+                WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'prices'
+                  AND c.range_start <= d.day::timestamp AT TIME ZONE 'UTC'
+                  AND c.range_end > d.day::timestamp AT TIME ZONE 'UTC'
+            )
+        )
+        """, days):
+        await connection.execute("LOCK TABLE products IN SHARE ROW EXCLUSIVE MODE")
 
 
 async def convert(connection: Connection, api: str) -> None:
