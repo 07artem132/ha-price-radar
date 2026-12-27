@@ -12,7 +12,7 @@ from functools import partial
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
+from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, web
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from . import bootstrap_api
@@ -48,7 +48,7 @@ from .online.service import OnlineService
 from .clock import Clock
 from .db import MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery
-from .http import AiohttpTransport, HostBlocked, HostPaused, HttpClient, Transport, public_https_session
+from .http import AiohttpTransport, HttpClient, Transport, public_https_session
 from .listex import Listex
 from .matching import Matching
 from .media import ImageCache
@@ -60,11 +60,12 @@ from .plan_inputs import prepare_plan_inputs
 from .plan_view import apply_plan_visibility, read_plan
 from .planning import PlanCriteria, PlanItem, plan
 from .price_targets import PriceTargetsApi
+from .product_external_reviews import comparison_review
 from .product_history import parse_history_days, stream_history
 from .providers.base import Offer, ProviderError, Stock, Store
 from .providers.registry import create_registry
 from .purchases import Habit, purchase_stats
-from .receipts import checkbox_receipt_url, parse_receipt
+from .receipt_import import ReceiptImportError, import_receipt
 from .recipe_commands import RecipeCommands
 from .recipe_library import RecipeLibraryError
 from .recipe_network import RecipeNetwork
@@ -107,6 +108,7 @@ CLOCK = web.AppKey("clock", Clock)
 BROWSER = web.AppKey("browser", BrowserTransport)
 IMAGES = web.AppKey("images", ImageCache)
 HTTP = web.AppKey("http", HttpClient)
+LISTEX = web.AppKey("listex", Listex)
 RECIPE_NETWORK = web.AppKey("recipe_network", RecipeNetwork)
 RECIPE_SEARCH = web.AppKey("recipe_search", RecipeSearch)
 RECIPE_POLICIES = web.AppKey("recipe_policies", RecipePolicies)
@@ -312,6 +314,17 @@ async def _explain_reference(
     return payload
 
 
+def _choice_payload(offer: Offer) -> dict:
+    row = offer_payload(offer)
+    row["review"] = None if offer.review is None else json_fields({
+        "source": offer.chain, "observed_at": offer.seen_at, "mean": offer.review.mean,
+        "count": offer.review.count, "scale": 5,
+    })
+    if offer.public_quantity is not None:
+        row["public_quantity"] = offer.public_quantity.to_record()
+    return row
+
+
 async def _search(request: web.Request) -> web.Response:
     discovery = request.app[DISCOVERY]
     query = request.query.get("q", "").strip()
@@ -329,7 +342,8 @@ async def _search(request: web.Request) -> web.Response:
         _, policy = await request.app[DATABASE].settings_state()
         thresholds = matching.discount_thresholds(policy["values"])
     offers, errors = await matching.search(query, frozenset(chains))
-    payload = [offer_payload(offer) for offer in offers]
+    serialize = _choice_payload if evaluate else offer_payload
+    payload = [serialize(offer) for offer in offers]
     await _personalize(request.app[DATABASE], payload)
     if offers and evaluate:
         evaluated = await matching.evaluate_groups(
@@ -345,6 +359,9 @@ async def _search(request: web.Request) -> web.Response:
 async def _compare(request: web.Request) -> web.Response:
     query = request.query.get("q", "").strip()
     key = request.query.get("product_key", "")
+    independent = request.query.get("review_source")
+    if independent is not None and (independent != "listex" or not key or len(request.query) != 2):
+        return web.json_response({"error": "invalid_query"}, status=400)
     if bool(query) == bool(key):
         return web.json_response({"error": "invalid_query"}, status=400)
     if key:
@@ -362,10 +379,15 @@ async def _compare(request: web.Request) -> web.Response:
     evidence = request.app[DISCOVERY].policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"]
     evaluated = (await matching.evaluate_groups({0: offers}, thresholds, show_promotion_evidence=evidence))[0] if offers else []
     explanations = await _explain_reference(request.app, evaluated)
-    payload = [{**offer_payload(offer), "evaluation": explanation}
+    payload = [{**_choice_payload(offer), "evaluation": explanation}
                for (offer, _), explanation in zip(evaluated, explanations, strict=True)]
     await _personalize(request.app[DATABASE], payload)
-    return web.json_response({"offers": payload, "errors": errors}, headers={"Cache-Control": "no-store"})
+    result = {"offers": payload, "errors": errors}
+    if independent is not None:
+        result["independent_review"] = await comparison_review(
+            request.app[DATABASE], request.app[DISCOVERY], request.app[CLOCK], request.app[LISTEX], offers, key,
+        )
+    return web.json_response(result, headers={"Cache-Control": "no-store"})
 
 
 async def _personalize(database: Database, offers: list[dict]) -> None:
@@ -475,33 +497,17 @@ async def _import_receipt(request: web.Request) -> web.Response:
         data = await request.json()
     except ValueError:
         return web.json_response({"error": "invalid_json"}, status=400)
-    if (not isinstance(data, dict) or set(data) not in ({"text"}, {"url"})
-            or not isinstance(value := next(iter(data.values())), str) or not value.strip()):
-        return web.json_response({"error": "invalid_receipt"}, status=400)
-    receipt_url = None
-    if "url" in data:
-        receipt_url = value.strip()
-        try:
-            url = checkbox_receipt_url(receipt_url)
-        except ValueError:
-            return web.json_response({"error": "invalid_receipt_url"}, status=400)
-        try:
-            response = await request.app[HTTP].request("GET", url, browser_fallback=False)
-            if response.status != 200:
-                return web.json_response({"error": "receipt_unavailable"}, status=502)
-            value = response.body.decode("utf-8-sig")
-        except (ClientError, HostBlocked, HostPaused, OSError, UnicodeDecodeError):
-            return web.json_response({"error": "receipt_unavailable"}, status=502)
-    receipt = parse_receipt(value)
-    if not receipt.items:
-        return web.json_response({"error": "no_receipt_items", "unparsed": receipt.unparsed}, status=400)
-    receipt_id, duplicate, items = await request.app[DATABASE].import_receipt(
-        receipt, source="checkbox" if receipt_url else "text", receipt_url=receipt_url,
-    )
+    try:
+        result = await import_receipt(request.app[DATABASE], request.app[HTTP], data)
+    except ReceiptImportError as exc:
+        error = {"error": str(exc)}
+        if str(exc) == "no_receipt_items":
+            error["unparsed"] = exc.unparsed
+        return web.json_response(error, status=exc.status)
     return web.json_response({
-        "id": receipt_id, "duplicate": duplicate, "unparsed": receipt.unparsed,
+        "id": result.receipt_id, "duplicate": result.duplicate, "unparsed": result.unparsed,
         "items": [json_fields({"title": item.title, "qty": item.qty, "price": item.price, "total": item.total})
-                  for item in items],
+                  for item in result.items],
     })
 
 
@@ -917,6 +923,7 @@ def create_app(
         sitemaps = app[SITEMAP_JOBS] = SitemapJobs(network, clock, database, live_recipe_settings)
         recipe_search = app[RECIPE_SEARCH] = RecipeSearch(network, live_recipe_settings, clock, sitemaps, database)
         app[IMAGES] = ImageCache(data_dir / "images", http, clock)
+        app[LISTEX] = Listex(http, clock)
         registry = create_registry(http, clock, product_codes=database)
         addon_values = {SCAN_TIMES.key: sorted(set(scan_times))} if scan_times else {}
         oauth = app[SILPO_OAUTH] = SilpoOAuth(http, accounts, clock, silpo_base_url)
@@ -1018,7 +1025,8 @@ def create_app(
             panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], database, recipe_search=app[RECIPE_SEARCH],
                                  matching=app[MATCHING], recipe_settings=live_recipe_settings,
                                  recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock,
-                                 images=app[IMAGES], listex=Listex(app[HTTP], clock), cart_api=app[CART],
+                                 images=app[IMAGES], listex=app[LISTEX], cart_api=app[CART],
+                                 account_sync=app[ACCOUNT_SYNC], receipt_http=app[HTTP],
                                  recipe_plans=app[RECIPE_PLANS], recipe_commands=commands,
                                  recipe_suggestions=app[RECIPE_SUGGESTIONS], catalog_access=app[CATALOG_ACCESS],
                                  online_service=app[SCHEDULER].catalog.online, bootstrap=app[BOOTSTRAP],

@@ -44,6 +44,14 @@ class AccountSync:
     def supports(self, chain: str) -> bool:
         return chain in self._adapters
 
+    async def receipt_accounts(self) -> list[dict]:
+        """Стан доступних джерел без мітки, ідентифікатора або даних лояльності."""
+        async with self._manual:
+            rows = await self._store.list()
+            return [{"chain": row["chain"], "state": row["state"], "connected": can_use_account(row),
+                     "last_sync": row["last_sync"], "running": row["chain"] in self._tasks}
+                    for row in rows if self.supports(row["chain"])]
+
     def _start(self, row: dict, *, runs: Runs | None = None) -> None:
         chain = row["chain"]
         if chain not in self._tasks:
