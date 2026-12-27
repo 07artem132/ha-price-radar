@@ -316,6 +316,13 @@ def _forecast(window: ScheduleWindow, now: datetime, targets: Sequence[Target], 
     return CapacityPlan(tuple(queue), estimates, window.targets is not None, next_at)
 
 
+def forecast_window(window: ScheduleWindow, *, remaining_attempts: int, host_limits: Mapping[str, HostLimit],
+                    shared_attempts: Mapping[str, int]) -> CapacityPlan:
+    """Прогноз повного вікна без журналювання, оренди чи витрати спроб."""
+    return _forecast(window, window.window_start, window.targets or (), remaining_attempts,
+                     host_limits, shared_attempts, ())
+
+
 async def _record_schedule(conn: asyncpg.Connection, window: ScheduleWindow) -> None:
     revision = window.schedule_revision
     start = window.window_start
@@ -535,6 +542,7 @@ async def report(conn: asyncpg.Connection, *, now: datetime, days: int,
             if row['target_id'] is None:
                 continue
             item = dict(row)
+            item['attempt_status'] = item['status']
             mode = modes[item['mode']]
             if not item['supported']:
                 item.update(status='unsupported', reason='unsupported')

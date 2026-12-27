@@ -138,6 +138,11 @@ async def _configure_connection(connection: asyncpg.Connection) -> None:
     )
 
 
+async def read_active_host_pauses(conn: asyncpg.Connection, now: datetime) -> dict[str, HostPause]:
+    rows = await conn.fetch("SELECT host, until, step FROM host_pauses WHERE until > $1", now)
+    return {host: HostPause(until, step) for host, until, step in rows}
+
+
 class DatabaseUnavailable(Exception):
     pass
 
@@ -2251,10 +2256,7 @@ class Database:
 
     async def active_host_pauses(self) -> dict[str, HostPause]:
         async with self._connection() as connection:
-            rows = await connection.fetch(
-                "SELECT host, until, step FROM host_pauses WHERE until > $1", self._clock.now(),
-            )
-        return {host: HostPause(until, step) for host, until, step in rows}
+            return await read_active_host_pauses(connection, self._clock.now())
 
     async def browser_hosts(self) -> dict[str, datetime]:
         async with self._connection() as connection:
