@@ -58,12 +58,26 @@ def clock() -> ManualClock:
 @pytest_asyncio.fixture
 async def open_client(schema: str, clock: ManualClock):
     clients = []
+    instances = {}
 
-    async def open_(dsn, **kwargs):
-        client = TestClient(TestServer(create_app(dsn, schema=schema, clock=clock, **kwargs)))
+    async def open_(dsn, *, instance=None, **kwargs):
+        if instance is None:
+            target = schema
+        else:
+            address = dsn, instance
+            if address not in instances:
+                instances[address] = f"radar_test_{uuid4().hex}"
+            target = instances[address]
+        client = TestClient(TestServer(create_app(dsn, schema=target, clock=clock, **kwargs)))
         clients.append(client)
         await client.start_server()
         return client
 
     yield open_
     await asyncio.gather(*(client.close() for client in clients))
+    for (dsn, _), target in instances.items():
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{target}" CASCADE')
+        finally:
+            await connection.close()

@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from price_radar.app.catalog.scope import CollectionScope
+from price_radar.app.catalog.taxonomy import CATEGORIES, category_for
 from price_radar.app.history.contract import online_product_id
 from price_radar.app.http import HostPaused, HttpClient, HttpResponse, MemoryPauseStore, ReplayTransport, http_attempt_budget
 from price_radar.app.online.prom import PromOnlineSource
@@ -98,6 +100,26 @@ async def test_prom_mixed_storefront_is_scoped_and_caps_details_under_shared_bud
     assert transport.requests == [("GET", url) for url in [CATEGORY, *map(_url, valid)]]
     assert len(starts) == 4
     assert starts[2] - starts[1] == starts[3] - starts[2] == timedelta(seconds=1)
+
+
+async def test_prom_background_listing_requires_proof_before_requesting_its_card(clock):
+    exact = OnlineTarget("listing", MARKET + MIXED_PATH)
+    mixed = OnlineTarget("category", CATEGORY)
+    transport = ReplayTransport({("GET", CATEGORY): HttpResponse(200, _fixture("category.html"), {})})
+    scope = CollectionScope(CATEGORIES, mode="selected", included=["pantry"], excluded=["pets"])
+    source = PromOnlineSource(
+        HttpClient(transport, clock, MemoryPauseStore()), clock,
+        classify_detail=lambda native: scope.decide((category_for("prom", native),)),
+    )
+
+    result = await source.observe(exact)
+    assert result.skipped == ("unclassified",)
+    assert not result.observations and not transport.requests
+    result = await source.observe(mixed)
+    assert result.skipped.count("unclassified") > 1
+    assert result.inspected == len(result.skipped) + result.unresolved
+    assert not result.observations
+    assert transport.requests == [("GET", CATEGORY)]
 
 
 @pytest.mark.parametrize("listing,group,status,requests_detail", [
