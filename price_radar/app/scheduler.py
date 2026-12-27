@@ -169,6 +169,8 @@ class Scheduler:
             try:
                 await self._discovery.prune()
                 await self._renders.prune_cards()
+                if self._db.schema_version >= 46:
+                    await self._db.maintain_history_storage()
                 if self._db.schema_version >= 37:
                     while not self.running:
                         deleted = await self._db.prune_history_batch(now)

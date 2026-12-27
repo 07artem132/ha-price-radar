@@ -282,21 +282,28 @@ _CATALOG_BUDGET = PolicyField("catalog_host_budget", "catalog",
 _ZAKAZ_BUDGET = PolicyField("catalog_zakaz_host_budget", "catalog",
                             _bounded("catalog_zakaz_host_budget", 1, float("inf"), integer=True),
                             3600, "next_page", public=True, resettable=True)
+CATALOG_COMPRESSION_ENABLED = _catalog_switch("catalog_compression_enabled", True, "next_maintenance")
+CATALOG_COMPRESSION_AFTER = PolicyField(
+    "catalog_compression_after_days", "catalog",
+    _bounded("catalog_compression_after_days", 1, date.max.toordinal(), integer=True),
+    14, "next_maintenance", public=True, resettable=True,
+)
 _CATALOG_SETTINGS = (
     _catalog_switch("catalog_enabled", False, "next_page", per_chain=True),
     _catalog_switch("catalog_analysis_enabled", True, "next_evaluation", per_chain=True),
     _catalog_switch("catalog_show_enabled", True, "next_request", per_chain=True),
     _CATALOG_WINDOW, _CATALOG_INTERVAL, _CATALOG_BUDGET, _ZAKAZ_BUDGET,
-    _catalog_switch("catalog_compression_enabled", True, "next_maintenance"),
+    CATALOG_COMPRESSION_ENABLED, CATALOG_COMPRESSION_AFTER,
     *(PolicyField(key, "catalog", _bounded(key, lower, upper, integer=True), default, apply,
                   public=True, resettable=True)
       for key, lower, upper, default, apply in (
           ("catalog_scan_buffer_seconds", 0, 86399, 60, "next_page"),
-          ("catalog_compression_after_days", 1, date.max.toordinal(), 14, "next_maintenance"),
           ("catalog_publication_hours", 1, 36, 36, "next_request"),
           ("catalog_sensor_limit", 0, 20, 20, "next_request"),
       )),
 )
+
+
 class PolicyRegistry:
     """Приймає поля від можливостей при створенні застосунку; власник — add-on."""
 
