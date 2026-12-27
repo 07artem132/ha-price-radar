@@ -13,6 +13,24 @@ from .storage import LOCAL_SOURCES
 type ReferenceTarget = tuple[str, str, str | None]
 
 
+async def branch_price_checks(
+    conn: asyncpg.Connection, *, chain: str, store_id: str, gtin: str, day: date, session_id: UUID,
+) -> list[dict]:
+    """Лише чинний випуск C, де постачальник явно підтвердив код філії самої мережі."""
+    # Ключ branch:... належить агрегатору. Навіть збіг його номера з кодом магазину не є доказом.
+    rows = await conn.fetch("""
+        SELECT p.source, p.source_url, p.price
+        FROM reference_prices p
+        JOIN reference_revisions r USING (source, chain, gtin, source_scope, price_kind, day)
+        JOIN reference_checkpoints c ON c.source=p.source
+        WHERE p.chain=$1 AND p.gtin=$2 AND p.day=$3 AND p.source_scope=$4
+          AND p.price_kind='retail' AND p.promo='no' AND p.old_price IS NULL AND p.promo_until IS NULL
+          AND p.source=ANY($5::text[]) AND r.fact_digest IS NOT NULL AND r.revision<=c.revision
+          AND c.session_id=$6 ORDER BY p.source
+        """, chain, gtin, day, f"retailer_branch:{store_id}", list(LOCAL_SOURCES), session_id)
+    return [dict(row) for row in rows]
+
+
 async def read_history(
     conn: asyncpg.Connection, product_key: str, chain: str, selected_scope: str | None,
     start: date, today: date, *, session_id: UUID,

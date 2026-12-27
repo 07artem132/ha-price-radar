@@ -292,12 +292,14 @@ _CATALOG_SETTINGS = (
     _catalog_switch("catalog_enabled", False, "next_page", per_chain=True),
     _catalog_switch("catalog_analysis_enabled", True, "next_evaluation", per_chain=True),
     _catalog_switch("catalog_show_enabled", True, "next_request", per_chain=True),
+    _catalog_switch("catalog_enrichment_enabled", False, "next_page"),
     _CATALOG_WINDOW, _CATALOG_INTERVAL, _CATALOG_BUDGET, _ZAKAZ_BUDGET,
     CATALOG_COMPRESSION_ENABLED, CATALOG_COMPRESSION_AFTER,
     *(PolicyField(key, "catalog", _bounded(key, lower, upper, integer=True), default, apply,
                   public=True, resettable=True)
       for key, lower, upper, default, apply in (
           ("catalog_scan_buffer_seconds", 0, 86399, 60, "next_page"),
+          ("catalog_enrichment_daily_budget", 0, 40, 20, "next_page"),
           ("catalog_publication_hours", 1, 36, 36, "next_request"),
           ("catalog_sensor_limit", 0, 20, 20, "next_request"),
       )),

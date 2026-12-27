@@ -894,8 +894,17 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     return new URL(`products/photo/${encodeURIComponent(token)}`, document.baseURI);
   }
 
-  async function loadPhoto(url, signal) {
-    const response = await fetch(url, {
+  function enrichmentUrl(offer, photo = false) {
+    const request = new URL("products/enrichment", document.baseURI);
+    request.search = new URLSearchParams({
+      chain: offer.chain, store_id: offer.store_id, product_key: offer.product_key, card_version: offer.card_version,
+    });
+    if (photo) request.pathname += "/photo";
+    return request;
+  }
+
+  async function loadPhoto(url, signal, cached = false) {
+    const response = await fetch(url, cached ? { signal, cache: "no-store" } : {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
       signal, cache: "no-store",
     });
@@ -919,7 +928,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     if (!photos.checked) return;
     for (const image of visiblePhotos) {
       if (loadingPhotos.size >= 2) break;
-      if (!image.isConnected || !image.complete || image.naturalWidth || image.dataset.attempted) continue;
+      if (!image.isConnected || !image.complete || image.naturalWidth || image.dataset.attempted || image.dataset.cached) continue;
       const controller = new AbortController();
       loadingPhotos.set(image, controller);
       image.dataset.attempted = "true";
@@ -965,28 +974,36 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     image.loading = "lazy";
     image.addEventListener("error", () => {
       image.classList.remove("ready");
+      if (image.dataset.cached && offer.photo_token) {
+        delete image.dataset.cached;
+        image.src = photoUrl(offer.photo_token);
+        return;
+      }
       fillPhotos();
     });
     image.addEventListener("load", () => image.classList.add("ready"));
-    image.src = photoUrl(offer.photo_token);
+    if (offer.catalog_photo) image.dataset.cached = "true";
+    image.src = offer.catalog_photo ? enrichmentUrl(offer, true) : photoUrl(offer.photo_token);
     return image;
   }
 
-  function photoControl(offer, row) {
+  function photoControl(offer, row, cachedUrl) {
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = "Завантажити фото";
+    button.textContent = cachedUrl ? "Переглянути кешоване фото" : "Завантажити фото";
     const message = paragraph("");
     message.setAttribute("role", "status");
     const group = document.createElement("div");
     group.append(button, message);
-    const url = photoUrl(offer.photo_token);
+    const url = cachedUrl ?? photoUrl(offer.photo_token);
     const image = document.createElement("img");
     image.className = "product-photo";
     image.alt = offer.title;
     let pending;
     let objectUrl;
+    const previous = releasePhoto;
     releasePhoto = () => {
+      previous?.();
       pending?.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
@@ -997,12 +1014,12 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       button.setAttribute("aria-disabled", "true");
       message.textContent = "Завантажуємо фото…";
       try {
-        const jpeg = await loadPhoto(url, controller.signal);
+        const jpeg = await loadPhoto(url, controller.signal, Boolean(cachedUrl));
         if (controller.signal.aborted) return;
         objectUrl = URL.createObjectURL(jpeg);
         image.src = objectUrl;
         group.prepend(image);
-        if (row.thumbnail) row.thumbnail.src = url;
+        if (!cachedUrl && row.thumbnail) row.thumbnail.src = url;
         if (document.activeElement === button) detailHeading.focus({ preventScroll: true });
         button.hidden = true;
         message.textContent = "Фото завантажено.";
@@ -1396,6 +1413,78 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     return line;
   }
 
+  function catalogEnrichment(row) {
+    const offer = row.offer;
+    const controller = new AbortController();
+    const request = enrichmentUrl(offer);
+    const section = document.createElement("section");
+    section.hidden = true;
+    const labels = { ingredients: "Склад", allergens: "Заявлені алергени", photo: "Фото", rating: "Оцінки покупців" };
+    const allergens = new Map(Object.entries({
+      "en:celery": "селера", "en:crustaceans": "ракоподібні", "en:eggs": "яйця", "en:fish": "риба",
+      "en:gluten": "глютен", "en:lupin": "люпин", "en:milk": "молоко", "en:molluscs": "молюски",
+      "en:mustard": "гірчиця", "en:nuts": "горіхи", "en:peanuts": "арахіс", "en:sesame-seeds": "кунжут",
+      "en:soybeans": "соя", "en:sulphur-dioxide-and-sulphites": "діоксид сірки та сульфіти",
+    }));
+    const evidenceDate = evidence => date.format(new Date(evidence.source_updated_at ?? evidence.observed_at));
+    fetch(request, { signal: controller.signal, cache: "no-store" }).then(async response => {
+      if (!response.ok) return;
+      const { fields, price_checks = [] } = await response.json();
+      if (controller.signal.aborted) return;
+      const comparable = price_checks.filter(check => offer.catalog_status === "live" &&
+        offer.price != null && Number(check.catalog_price) === Number(offer.price));
+      if (comparable.length) {
+        const heading = document.createElement("h3");
+        heading.textContent = "Звірка ціни";
+        section.append(heading);
+        for (const check of comparable) {
+          const link = document.createElement("a");
+          link.href = check.url;
+          link.textContent = check.source === "minfin" ? "Мінфін" : "Pereplata";
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          const line = paragraph(check.agrees ? "Ціни збігаються. " : "Ціни різняться. ");
+          line.append(link, ` · ${check.day}: ${currency.format(check.price)}. Довідково.`);
+          section.append(line);
+        }
+      }
+      for (const [key, label] of Object.entries(labels)) {
+        const field = fields[key];
+        if ((key === "rating" && offer.review) || (!field && key !== "ingredients" && key !== "allergens")) continue;
+        const title = document.createElement("h3");
+        title.textContent = label;
+        section.append(title);
+        if (field?.state === "conflict") section.append(paragraph("Джерела не узгоджуються. Перевірте упаковку."));
+        if (!field) section.append(paragraph("Немає підтверджених даних."));
+        for (const evidence of field?.evidence ?? []) {
+          if (key === "rating") section.append(reviewLine({ ...evidence.value, ...evidence }));
+          else if (key === "photo") {
+            const photo = new URL(request);
+            photo.pathname += "/photo";
+            section.append(photoControl(offer, row, photo));
+          } else {
+            const value = key === "allergens" ? evidence.value.map(tag => allergens.get(tag) ?? tag).join(", ") : evidence.value;
+            section.append(paragraph(value));
+          }
+          const provenance = paragraph("");
+          const reference = document.createElement("a");
+          const source = new URL(evidence.url);
+          reference.href = source.href;
+          reference.textContent = evidence.attribution ?? evidence.source;
+          reference.target = "_blank";
+          reference.rel = "noopener noreferrer";
+          provenance.append(source.protocol === "https:" ? reference : reference.textContent, ` · ${evidenceDate(evidence)}`,
+            evidence.license ? ` · ${evidence.license}` : "");
+          section.append(provenance);
+        }
+      }
+      section.hidden = !section.childNodes.length;
+    }).catch(() => {
+      // Довідкові дані не блокують решту картки.
+    });
+    return { section, release: () => controller.abort() };
+  }
+
   function externalRating(offer) {
     const section = document.createElement("section");
     const button = document.createElement("button");
@@ -1505,7 +1594,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     variant.className = "product-variant";
     const lead = offers[0].offer;
     const title = document.createElement("h3");
-    const imageRow = offers.find(row => row.offer.photo_token);
+    const imageRow = offers.find(row => row.offer.catalog_photo) ?? offers.find(row => row.offer.photo_token);
     if (imageRow) {
       imageRow.thumbnail ??= thumbnail(imageRow.offer);
       if (photos.checked) observer.observe(variant);
@@ -1623,6 +1712,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
 
   let displayedDetail;
   let cartDraft;
+  let releaseEnrichment;
   function select(id) {
     const row = rows.get(id);
     if (activeDetail === id && displayedDetail === row) return id == null ? heading : detailHeading;
@@ -1633,6 +1723,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     reviewRequest = undefined;
     releaseDetails?.();
     releaseDetails = undefined;
+    releaseEnrichment?.();
+    releaseEnrichment = undefined;
     releaseBookmark?.();
     releaseBookmark = undefined;
     releaseWatch?.();
@@ -1654,9 +1746,14 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       const actions = categoryActions(row.offer.category_keys ?? []);
       if (actions.childElementCount) detailContent.append(actions);
       if (row.offer.review) detailContent.append(reviewLine(row.offer.review));
+      if (row.offer.catalog_enrichment && row.offer.card_version) {
+        const { section, release } = catalogEnrichment(row);
+        detailContent.append(section);
+        releaseEnrichment = release;
+      }
       if (priorities) detailContent.append(personalControl(row.offer));
       if (!publicOnly && row.offer.source !== "archive") {
-        if (row.offer.photo_token) detailContent.prepend(photoControl(row.offer, row));
+        if (row.offer.photo_token && !row.offer.catalog_photo) detailContent.prepend(photoControl(row.offer, row));
         if (row.offer.group_key?.startsWith("gtin:")) detailContent.append(externalRating(row.offer));
         const bookmark = bookmarkControl(row.offer.product_key);
         detailContent.append(bookmark.group);
