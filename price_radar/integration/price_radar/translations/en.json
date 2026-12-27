@@ -531,6 +531,17 @@
         "url": {"name": "Checkbox link", "description": "Link to a public Checkbox electronic receipt."}
       }
     },
+    "export_archive": {
+      "name": "Export price archive",
+      "description": "Writes your price archive to /share/price_radar/. Returns the file name and record counts when a response is requested. Administrator only."
+    },
+    "import_archive": {
+      "name": "Import price archive",
+      "description": "Imports the specified file from /share/price_radar/. Returns the import summary when a response is requested. Administrator only.",
+      "fields": {
+        "file": {"name": "File name", "description": "A .jsonl.gz or .csv file name without a path."}
+      }
+    },
     "scan_now": {"name": "Scan now", "description": "Starts an extra scan unless one is already running."}
   },
   "exceptions": {

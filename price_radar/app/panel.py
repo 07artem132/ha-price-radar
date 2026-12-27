@@ -21,6 +21,7 @@ from .accounts.flows import LoginNeedsLogout, LoginResult
 from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
 from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_scope, scope_patch
+from .catalog.food_panel import food_routes, is_food_path
 from .catalog_access import CatalogAccess
 from .catalog_registry import (
     activate_registry, check_registry_draft, registry_active, registry_draft, registry_history, registry_version,
@@ -148,6 +149,7 @@ def create_panel(
             raise web.HTTPServiceUnavailable()
         path = request.path
         if (catalog_access is not None and path != f"{_PRODUCTS_PATH}/priorities" and path not in _CATALOG_PATHS
+                and not is_food_path(path)
                 and not (request.method in ("GET", "HEAD") and path in _PUBLIC_PANEL_GET)):
             # Supervisor більше не обмежує всю панель адміністраторами.
             # Старі API домогосподарства залишаються адміністративними.
@@ -1029,6 +1031,7 @@ def create_panel(
     app.on_response_prepare.append(prevent_data_caching)
     app.on_shutdown.append(shutdown)
     app.add_routes([
+        *food_routes(database, catalog_access, clock, loads=_load_unique_json, check_ingress=check_product_ingress),
         web.get("/", index),
         web.get("/panel.js", javascript),
         web.get("/packages.js", package_javascript),

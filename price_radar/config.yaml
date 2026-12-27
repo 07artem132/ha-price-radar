@@ -19,6 +19,8 @@ map:
   - type: homeassistant_config
     read_only: false
     path: /homeassistant
+  - type: share
+    read_only: false
 options:
   install_integration: true
   database_url: ""
