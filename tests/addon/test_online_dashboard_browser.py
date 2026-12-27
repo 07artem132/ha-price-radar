@@ -61,7 +61,12 @@ async def test_maudau_category_and_product_are_selected_without_card_requests(op
         await fill_cart_input(page, "#online-target-form input[name=category]", url)
         await screenshot(page, width, "maudau-item", "#online-target-form")
         await page.click("#online-target-form button[type=submit]")
-        await page.until("document.querySelector('.online-target-row')?.innerText.includes('kilkist_rulonivupakovok')")
+        await page.until("document.querySelector('.online-target-row')?.innerText.includes('Ціль ще не збережена')")
+        assert await page.js("""(key, section) => {
+            const row = document.querySelector('.online-target-row');
+            return row.querySelector('h3').innerText.startsWith('tualetnyi-papir-smarahd') &&
+                !row.innerText.includes(key) && !row.innerText.includes(section);
+        }""", MAU, section)
         await page.choose("#online-target-form select[name=kind]", "category", "Тип цілі")
         await fill_cart_input(page, "#online-target-form input[name=key]", url + "?utm_source=sample#products")
         await screenshot(page, width, "maudau-group", "#online-target-form")
@@ -76,6 +81,47 @@ async def test_maudau_category_and_product_are_selected_without_card_requests(op
         await page.until("document.querySelector('#online-offers').innerText.includes('Категорія: Туалетний папір')")
         await page.until("document.querySelectorAll('.online-target-row')[1]?.innerText.includes('Спільна сторінка')")
         await screenshot(page, width, "shared-page", "#online-targets")
+        assert await page.js("""(key, section, day) => {
+            const [product, group] = document.querySelectorAll('.online-target-row');
+            return product.querySelector('h3').innerText.includes('Каховинська папірня Смарагд') &&
+                group.querySelector('h3').innerText === 'Туалетний папір' &&
+                product.innerText.includes('MAUDAU · Товар') && group.innerText.includes('MAUDAU · Категорія') &&
+                product.innerText.includes('Прийнято: 1') && group.innerText.includes('Прийнято: 2') &&
+                product.querySelector('time')?.dateTime === day && group.querySelector('time')?.dateTime === day &&
+                !product.innerText.includes(key) && !group.innerText.includes(section) &&
+                [product, group].every(row => !row.innerText.includes('Поза вибором: 0')) &&
+                group.getBoundingClientRect().bottom - product.getBoundingClientRect().top < 440;
+        }""", MAU, section, job.window_day.isoformat())
+
+        before_details = list(ingress.requests)
+        summary = ".online-target-row:nth-child(2) details > summary"
+        await page.js("selector => document.querySelector(selector).focus()", summary)
+        await page.key("Enter")
+        await page.until("document.querySelector('.online-target-row:nth-child(2) details')?.open")
+        assert await page.js("""(section, width) => {
+            const details = document.querySelector('.online-target-row:nth-child(2) details');
+            return [`Повний ключ: ${section}`, 'Розділ: Туалетний папір', 'Зона збору: ua',
+                'Фільтр: kilkist_rulonivupakovok=32-sht-9', 'додаткових запитів: 0', 'Оглянуто: 3',
+                'Прийнято: 2', 'Поза вибором: 0', 'Не з’ясовано: 1', 'incomplete_source_evidence'
+            ].every(text => details.innerText.includes(text)) && document.documentElement.scrollWidth === width;
+        }""", section, width)
+        await page.key("Enter")
+        await page.until("!document.querySelector('.online-target-row:nth-child(2) details').open")
+        assert await page.js("""() => {
+            const periods = [...document.querySelectorAll('.online-coverage')];
+            return periods.length === 2 && periods.every((row, index) =>
+                !row.open && row.innerText.includes('Запитів: 1 · Без повного підтвердження: 1') &&
+                row.innerText.includes(index ? 'Покриття за 30 днів' : 'Покриття за 7 днів'));
+        }""")
+        await page.click(".online-coverage > summary")
+        assert await page.js("""() => {
+            const [week, month] = document.querySelectorAll('.online-coverage');
+            return week.open && !month.open && week.innerText.includes('Часткова вибірка') &&
+                week.innerText.includes('Спільна сторінка · додаткових запитів: 0') &&
+                week.innerText.includes('Оглянуто: 3') && week.innerText.includes('Оглянуто: 1') &&
+                week.innerText.includes('Повних онлайн-обходів не підтверджено');
+        }""")
+        assert ingress.requests == before_details
         assert transport.requests == [("GET", url)]
         assert await page.js("""url => {
             const row = document.querySelector('#online-offers [data-state=fresh]');
@@ -136,6 +182,18 @@ async def test_prom_listing_category_and_scope_draft_survive_each_other(open_pan
         await fill_cart_input(page, "#online-target-form input[name=key]", PROM)
         await page.click("#online-target-form button[type=submit]")
         await page.until("document.querySelectorAll('.online-target-row').length === 2")
+        assert await page.js("""(listing, section) => {
+            const [number, link] = document.querySelectorAll('.online-target-row');
+            return number.querySelector('h3').innerText === '1357829570' &&
+                link.querySelector('h3').innerText.includes('prom.ua') &&
+                link.querySelector('h3').innerText.includes('1357829570') &&
+                !link.innerText.includes(listing) && !number.innerText.includes(section);
+        }""", PROM, PROM_STOREFRONT)
+        await page.click(".online-target-row:nth-child(2) details > summary")
+        await page.shown(".online-target-row:nth-child(2) details[open] > p")
+        assert await page.js("""listing =>
+            document.querySelector('.online-target-row:nth-child(2) details[open]').innerText.includes(listing)
+        """, PROM)
         await page.click("#online-selection-save")
         await page.until("document.querySelector('#scope-online')?.innerText.includes('До перевірки: 1 з 2')")
         assert await page.js("() => document.querySelector('#scope-online').innerText.includes('Без підтвердженої категорії: 1')")
@@ -144,7 +202,11 @@ async def test_prom_listing_category_and_scope_draft_survive_each_other(open_pan
         assert len(await service.jobs(clock.today())) == 2
         await page.click("#scope-save")
         await page.until("document.getElementById('scope-save-status').textContent.includes('збережено')")
-        await page.until("document.querySelector('#online-targets').innerText.includes('На паузі. Додайте оголошення')")
+        await page.until("document.querySelector('.online-target-row:nth-child(2)').innerText.includes('На паузі. Додайте оголошення')")
+        assert await page.js("""listing => {
+            const row = document.querySelector('.online-target-row:nth-child(2)');
+            return !row.innerText.includes(listing) && !row.innerText.includes('missing_category');
+        }""", PROM)
         assert not transport.requests
         job, = await service.jobs(clock.today())
         assert job.selection.target.category == PROM_STOREFRONT
@@ -153,6 +215,54 @@ async def test_prom_listing_category_and_scope_draft_survive_each_other(open_pan
         await page.until("document.querySelector('#online-offers').innerText.includes('Категорія: Чай')")
         assert transport.requests == [("GET", PROM_STOREFRONT), ("GET", PROM)]
         await screenshot(page, width, "scope-saved", "#online-targets")
+
+
+@pytest.mark.parametrize("width", [320, 1280])
+async def test_online_target_zones_distinguish_equal_names_and_removal_restores_focus(
+    open_panel, postgres_dsn, clock, width,
+):
+    catalog = Catalogue()
+    transport = ReplayTransport({})
+    roles = ReplayTransport({ROLE: HttpResponse(204, b"", {})})
+
+    def options(app):
+        service = OnlineService(app[DATABASE], HttpClient(transport, clock, MemoryPauseStore()), clock)
+        return {"catalog_access": CatalogAccess(roles, "synthetic-token"), "online_service": service}
+
+    source = "#online-target-form select[name=source]"
+    remove = ".online-target-row button"
+    async with open_panel(postgres_dsn, catalog, width=width, panel_options=options) as (_, ingress, page):
+        await open_products(page, ingress, 0)
+        await page.click("#online-catalog > summary")
+        await page.click("#online-selection > summary")
+        await page.until("!document.querySelector('#online-target-fields').disabled")
+        await page.until("document.querySelector('#online-list-status').innerText.includes('немає опублікованих')")
+        before_draft = list(ingress.requests)
+        await page.choose(source, "maudau", "Джерело")
+        for zone in ("ua", "kyiv"):
+            await fill_cart_input(page, "#online-target-form input[name=zone]", zone)
+            await fill_cart_input(page, "#online-target-form input[name=key]", MAU_URL)
+            await page.click("#online-target-form button[type=submit]")
+        await page.until("document.querySelectorAll('.online-target-row').length === 2")
+        assert await page.js("""(width, key) => {
+            const [ua, kyiv] = document.querySelectorAll('.online-target-row');
+            return ua.querySelector('h3').innerText === kyiv.querySelector('h3').innerText &&
+                [[ua, 'ua'], [kyiv, 'kyiv']].every(([row, zone]) => {
+                    const label = row.querySelector('button').getAttribute('aria-label');
+                    return row.innerText.includes(`Зона: ${zone}`) && !row.innerText.includes(key) &&
+                        label.startsWith('Вилучити') && label.includes(`зона ${zone}`);
+                }) && document.documentElement.scrollWidth === width;
+        }""", width, MAU)
+        await page.click(".online-target-row:first-child button")
+        await page.focused(remove)
+        assert await page.js("""selector => document.activeElement.getAttribute('aria-label').includes('зона kyiv') &&
+            document.querySelectorAll(selector).length === 1
+        """, remove)
+        await page.key("Enter")
+        await page.focused(source)
+        await page.until("!document.querySelector('.online-target-row')")
+        assert ingress.requests == before_draft
+        assert not transport.requests
 
 
 @pytest.mark.parametrize("width", [320, 1280])
@@ -172,8 +282,17 @@ async def test_online_portal_persists_selected_targets_and_keeps_stale_prices_se
     async with open_panel(postgres_dsn, catalog, width=width, panel_options=options) as (_, ingress, page):
         await open_products(page, ingress, 0)
         await page.click("#online-catalog > summary")
+        await page.until("document.querySelector('#online-sources [data-source=rozetka]')?.textContent.includes('HTTP 403')")
+        await screenshot(page, width, "first-screen", "#online-catalog")
+        assert await page.js("""() => {
+            const editor = document.querySelector('#online-selection > summary');
+            const rect = editor.getBoundingClientRect();
+            return editor.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+        }""")
+        await page.click("#online-source-details > summary")
         await page.until("document.querySelector('#online-sources [data-source=rozetka]')?.innerText.includes('HTTP 403')")
         await page.until("document.querySelector('#online-sources [data-source=olx]')?.innerText.includes('лише для власних оголошень')")
+        await page.click("#online-source-details > summary")
         await page.click("#online-selection > summary")
         await page.until("!document.querySelector('#online-target-fields').disabled")
         await page.choose("#online-target-form select[name=source]", "maudau", "Джерело")
