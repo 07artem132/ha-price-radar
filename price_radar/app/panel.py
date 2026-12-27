@@ -22,6 +22,7 @@ from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
 from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_scope, scope_patch
 from .catalog.food_panel import food_routes, is_food_path
+from .catalog.storage_admin import storage_settings
 from .catalog_access import CatalogAccess
 from .catalog_registry import (
     activate_registry, check_registry_draft, registry_active, registry_draft, registry_history, registry_version,
@@ -78,6 +79,7 @@ _REGISTRY_READS = {"active": registry_active, "history": registry_history}
 _REGISTRY_WRITES = {"check": check_registry_draft, "activate": activate_registry, "rollback": rollback_registry}
 _CATALOG_PATHS = frozenset({
     f"{_CATALOG_PATH}/settings", f"{_CATALOG_PATH}/reset", f"{_CATALOG_PATH}/scope", _REGISTRY_PATH, f"{_REGISTRY_PATH}/version",
+    f"{_CATALOG_PATH}/storage",
     *(_REGISTRY_PATH + "/" + name for name in (*_REGISTRY_READS, *_REGISTRY_WRITES)),
 })
 _PUBLIC_PANEL_GET = frozenset({
@@ -347,6 +349,8 @@ def create_panel(
         try:
             if operation == "scope":
                 result = await preview_scope(database, discovery, data)
+            elif operation == "storage":
+                result = await storage_settings(database, clock, data)
             elif operation == "reset":
                 if data is None:
                     policy = await discovery.effective_settings(include_admin=True)
@@ -1063,6 +1067,8 @@ def create_panel(
         web.post(f"{_CATALOG_PATH}/scope", catalog_admin),
         web.get(f"{_CATALOG_PATH}/reset", catalog_admin),
         web.post(f"{_CATALOG_PATH}/reset", catalog_admin),
+        web.get(f"{_CATALOG_PATH}/storage", catalog_admin),
+        web.post(f"{_CATALOG_PATH}/storage", catalog_admin),
         web.get(f"{_PRODUCTS_PATH}/cart", product_cart),
         web.post(f"{_PRODUCTS_PATH}/cart", product_cart),
         web.get(_WATCHES_PATH, product_watches),
