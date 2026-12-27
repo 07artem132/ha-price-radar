@@ -101,10 +101,16 @@ async def _tree(conn: 'Connection', version: int) -> tuple[Category, ...]:
         """, version))
 
 
-async def active_catalog_tree(conn: 'Connection', *, lock: bool = False) -> tuple[tuple[Category, ...], int]:
-    """Знімок дерева і ревізія; lock=True тримає активацію до завершення транзакції запису."""
+async def active_catalog_version(conn: 'Connection', *, lock: bool) -> tuple[int, int]:
+    """Під час перевірки вже завантаженого дерева достатньо його ревізії."""
     query = "SELECT active_version, revision FROM catalog_registry_state WHERE singleton"
     version, revision = await conn.fetchrow(query + " FOR SHARE" if lock else query)
+    return version, revision
+
+
+async def active_catalog_tree(conn: 'Connection', *, lock: bool = False) -> tuple[tuple[Category, ...], int]:
+    """Знімок дерева і ревізія; lock=True тримає активацію до завершення транзакції запису."""
+    version, revision = await active_catalog_version(conn, lock=lock)
     return await _tree(conn, version), revision
 
 
