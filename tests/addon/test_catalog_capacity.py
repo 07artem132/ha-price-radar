@@ -66,6 +66,27 @@ async def test_budget_deficit_and_missed_scheduler_with_historical_selection(cap
 
 
 @pytest.mark.asyncio
+async def test_coverage_keeps_snapshot_when_worker_finishes_after_report_started(capacity_db, clock):
+    now = clock.now()
+    end = now + timedelta(hours=1)
+    target = Target('shop', 'shared', now, end, 7, (Root(10, 10),))
+    schedule = (ScheduleWindow(now, end, 4, (target,)),)
+    async with capacity_db.acquire() as reader, capacity_db.acquire() as worker:
+        await record_schedule(worker, window_start=now, window_end=end, schedule_revision=4, targets=(target,))
+        async with reader.transaction(isolation='repeatable_read'):
+            # Знімок зафіксовано до завершення запису. Звіт має бачити попередній стан без спроб UPSERT.
+            assert await reader.fetchval('SELECT status FROM catalog_capacity_targets') == 'pending'
+            assert await record_target(worker, now, 'shop', attempts=1, pages=1, status='complete', fresh=10, now=now)
+            frozen = await report(reader, now=now, days=7, schedule=schedule)
+            before, = frozen['windows'][0]['targets']
+            assert (before['status'], before['attempts'], before['fresh']) == ('pending', 0, 0)
+        async with reader.transaction(isolation='repeatable_read', readonly=True):
+            current = await report(reader, now=now, days=7, schedule=schedule)
+            after, = current['windows'][0]['targets']
+            assert (after['status'], after['attempts'], after['fresh']) == ('complete', 1, 10)
+
+
+@pytest.mark.asyncio
 async def test_near_deadline_then_oldest_and_no_unreachable_work(capacity_db, clock):
     now = clock.now()
     end = now + timedelta(minutes=4)
