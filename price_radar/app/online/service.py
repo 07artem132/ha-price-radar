@@ -102,6 +102,66 @@ async def _snapshot(connection: Connection, *, lock: bool = False) -> _Snapshot:
                      registry_revision, scope)
 
 
+async def selection_diagnostics(conn: Connection, *, now: datetime, today: date, enabled: bool,
+                                include_windows: bool = False) -> dict:
+    """Діагностика з узгодженого знімка БД без клієнта HTTP."""
+    state = await _snapshot(conn)
+    reports = {}
+    coverage = []
+    freshness = []
+    windows = []
+    if state.targets:
+        oldest = today - timedelta(days=29)
+        token = (state.revision, state.policy_revision, CLASSIFICATION_VERSION, state.registry_revision)
+        projection = "" if include_windows else "DISTINCT ON (target_id)"
+        rows = await conn.fetch(f"""
+            SELECT {projection} target_id, source, window_day, finished_at, status, reason,
+                   requests, inspected, accepted, excluded, unselected, unclassified, unresolved
+            FROM online_runs WHERE target_id = ANY($1::text[]) AND window_day BETWEEN $2 AND $3
+                AND finished_at <= $4 AND selection_revision = $5 AND policy_revision = $6
+                AND classification_version = $7 AND registry_revision = $8
+            ORDER BY target_id, window_day DESC
+        """, [target.id for target in state.targets], oldest, today, now, *token)
+        for row in rows:
+            if row["target_id"] not in reports:
+                reports[row["target_id"]] = {key: value.isoformat() if isinstance(value, date) else value
+                                             for key, value in dict(row).items() if key not in {"target_id", "source"}}
+        coverage = [dict(row, mode="selection") for row in await conn.fetch("""
+            SELECT r.source, v.days, r.status, r.reason, count(*) AS completed_runs,
+                   sum(r.requests) AS requests, sum(r.inspected) AS inspected, sum(r.accepted) AS accepted,
+                   sum(r.excluded) AS excluded, sum(r.unselected) AS unselected,
+                   sum(r.unclassified) AS unclassified, sum(r.unresolved) AS unresolved
+            FROM online_runs r CROSS JOIN (VALUES (7), (30)) v(days)
+            WHERE r.window_day BETWEEN $1::date - (v.days - 1) AND $1::date AND r.finished_at <= $2
+            GROUP BY r.source, v.days, r.status, r.reason
+            ORDER BY r.source, v.days, r.status, r.reason
+        """, today, now)]
+        ids = [target.id for target in state.targets if state.allows(target)]
+        counts = {}
+        async for row in conn.cursor("""
+            SELECT source, native_category, closed_at, expires_at, quarantined, facts->>'availability' AS stock
+            FROM online_observations o WHERE EXISTS (
+                SELECT FROM online_target_observations t
+                WHERE t.product_key = o.product_key AND t.target_id = ANY($1::text[])
+            )
+        """, ids):
+            if state.scope.decide((state.scope.provider_category(row["source"], row["native_category"]),)) != "accepted":
+                continue
+            counts_row = counts.setdefault(row["source"], {"fresh": 0, "stale": 0, "unavailable": 0, "closed": 0})
+            status, _ = _offer_state(row, row["stock"], now)
+            counts_row[status] += 1
+        freshness = [dict(counts[source], source=source, mode="selection") for source in sorted(counts)]
+        if include_windows:
+            active = set(ids)
+            windows = [dict(row) for row in rows if row["target_id"] in active]
+    result = {"revision": state.revision, "enabled": enabled, "sources": source_status(),
+              "targets": [{**target.payload(), "latest": reports.get(target.id)} for target in state.targets],
+              "coverage": coverage, "freshness": freshness}
+    if include_windows:
+        result.update(windows=windows, active_targets=ids if state.targets else [])
+    return result
+
+
 def _offer_payload(item: OnlineObservation) -> dict:
     return {
         "product_key": item.product_key, "source": item.source, "seller_id": item.seller_id,
@@ -186,52 +246,8 @@ class OnlineService:
 
     async def selection(self) -> dict:
         async with self._db.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
-            state = await _snapshot(conn)
-            reports = {}
-            coverage = []
-            freshness = []
-            if state.targets:
-                oldest = self._clock.today() - timedelta(days=29)
-                token = (state.revision, state.policy_revision, CLASSIFICATION_VERSION, state.registry_revision)
-                rows = await conn.fetch("""
-                    SELECT DISTINCT ON (target_id) target_id, window_day, finished_at, status, reason,
-                           requests, inspected, accepted, excluded, unselected, unclassified, unresolved
-                    FROM online_runs WHERE target_id = ANY($1::text[]) AND window_day >= $2
-                        AND selection_revision = $3 AND policy_revision = $4 AND classification_version = $5
-                        AND registry_revision = $6
-                    ORDER BY target_id, window_day DESC
-                """, [target.id for target in state.targets], oldest, *token)
-                reports = {row["target_id"]: {key: value.isoformat() if isinstance(value, date) else value
-                                             for key, value in dict(row).items() if key != "target_id"} for row in rows}
-                coverage = [dict(row, mode="selection") for row in await conn.fetch("""
-                    SELECT r.source, v.days, r.status, r.reason, count(*) AS completed_runs,
-                           sum(r.requests) AS requests, sum(r.inspected) AS inspected, sum(r.accepted) AS accepted,
-                           sum(r.excluded) AS excluded, sum(r.unselected) AS unselected,
-                           sum(r.unclassified) AS unclassified, sum(r.unresolved) AS unresolved
-                    FROM online_runs r CROSS JOIN (VALUES (7), (30)) v(days)
-                    WHERE r.window_day BETWEEN $1::date - (v.days - 1) AND $1::date
-                    GROUP BY r.source, v.days, r.status, r.reason
-                    ORDER BY r.source, v.days, r.status, r.reason
-                """, self._clock.today())]
-                ids = [target.id for target in state.targets if state.allows(target)]
-                now = self._clock.now()
-                counts = {}
-                async for row in conn.cursor("""
-                    SELECT source, native_category, closed_at, expires_at, quarantined, facts->>'availability' AS stock
-                    FROM online_observations o WHERE EXISTS (
-                        SELECT FROM online_target_observations t
-                        WHERE t.product_key = o.product_key AND t.target_id = ANY($1::text[])
-                    )
-                """, ids):
-                    if state.scope.decide((state.scope.provider_category(row["source"], row["native_category"]),)) != "accepted":
-                        continue
-                    counts_row = counts.setdefault(row["source"], {"fresh": 0, "stale": 0, "unavailable": 0, "closed": 0})
-                    status, _ = _offer_state(row, row["stock"], now)
-                    counts_row[status] += 1
-                freshness = [dict(counts[source], source=source, mode="selection") for source in sorted(counts)]
-        return {"revision": state.revision, "enabled": self._enabled(), "sources": source_status(),
-                "targets": [{**target.payload(), "latest": reports.get(target.id)} for target in state.targets],
-                "coverage": coverage, "freshness": freshness}
+            return await selection_diagnostics(conn, now=self._clock.now(), today=self._clock.today(),
+                                               enabled=self._enabled())
 
     async def save_selection(self, data: dict) -> dict:
         if (data.keys() != {"revision", "targets"} or type(data["revision"]) is not int
