@@ -174,7 +174,7 @@ async def prices(open_client, postgres_dsn, clock, tmp_path):
 
         async def start():
             client = await open_client(postgres_dsn, transport=replay, scan_times=("01:00",), data_dir=tmp_path,
-                                       browser_fallback=False, silpo_base_url=base)
+                                       browser_fallback=False, silpo_base_url=base, reference_sources=())
             async with asyncio.timeout(10):
                 await client.app[DATABASE].wait_ready()
             return client
@@ -280,6 +280,36 @@ async def test_automatic_account_sync_respects_policy_and_persists_failed_attemp
     await run(prices.clock, exhausted())
     assert prices.replay.mcp_request_starts == calls
     assert (await account(prices.client))["last_sync"] == manual["last_sync"]
+
+
+async def test_scheduled_account_sync_does_not_fetch_global_promotions_for_excluded_manual_watch(prices, tmp_path):
+    from test_catalog_worker import choose, settings
+
+    prices.provider(price=64.90, stock=10)
+    await prices.scan()
+    assert await prices.history() == [64.90]
+    await prices.connect()
+    promos, _ = OFFER_TOOLS
+    prices.mcp.offer_payloads[promos] = {"items": [{"lagerId": int(PRODUCT_ID), "price": 1, "active": True}]}
+    await choose(prices.client, prices.clock, tmp_path, ['buckwheat'], ['pantry'])
+    await settings(prices.client, scan_times=["09:00"], account_sync_days=1)
+
+    next_morning = datetime.combine(
+        prices.clock.today() + timedelta(days=1), datetime.strptime("09:00", "%H:%M").time(), KYIV)
+    prices.clock.advance(next_morning - prices.clock.now())
+
+    async def completed():
+        await prices.wait_for_scan()
+        while not (await account(prices.client))["last_sync"]:
+            await asyncio.sleep(0.01)
+
+    await run(prices.clock, completed())
+    assert prices.mcp.order_attempts  # Чеки продовжують синхронізуватися за окремою згодою.
+    assert len(prices.mcp.searches) == 1  # Явне стеження зберігає збагачення точного SKU.
+    assert prices.mcp.offers == []
+    assert await prices.history() == [64.90, 64.90]
+    async with prices.client.app[DATABASE].acquire() as connection:
+        assert await connection.fetchval("SELECT count(*) FROM personal_offers") == 0
 
 
 async def test_price_gap_uses_only_same_product_and_branch_with_connected_account(prices):

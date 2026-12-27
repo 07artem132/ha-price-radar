@@ -237,3 +237,8 @@ def category_for(chain: str, native: str | None) -> str | None:
     if native and (mapping := _PROVIDER_CATEGORIES.get(chain)):
         return mapping.get(native)
     return None
+
+
+def native_categories_for(keys: set[str]) -> dict[str, list[str]]:
+    return {chain: [native for native, key in mapping.items() if key in keys]
+            for chain, mapping in _PROVIDER_CATEGORIES.items()}

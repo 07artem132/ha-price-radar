@@ -338,6 +338,8 @@ class CatalogWorker:
             await charge(host)
             if self._yields(work.selection):
                 raise StaleWork
+            async with self.runs.guarded(store, work):
+                pass
 
         params = {'excluded_roots': work.selection.scope.excluded_roots(store.chain)} if chain.catalog == 'zakaz' else {}
         if chain.catalog == 'atb':

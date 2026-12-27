@@ -1945,6 +1945,27 @@ async def test_catalog_options_link_to_ingress_without_editing_protected_scope(h
     assert not addon.policy_changes and not addon.catalog_filters
 
 
+async def test_empty_background_scope_keeps_explicit_watch_and_scan_available(hass, addon, frozen):
+    registry, watch_id = await install(hass)
+    last_scan = registry.async_get_entity_id("sensor", DOMAIN, "last_scan")
+    assert hass.states.get(watch_id).state == "90.0"
+
+    addon.health["catalog"] = golden("catalog-empty-scope")
+    await tick(hass, frozen, 30)
+    assert hass.states.get(watch_id).state == "90.0"
+
+    await hass.services.async_call(DOMAIN, "scan_now", blocking=True)
+    await hass.async_block_till_done()
+    assert addon.running
+    watch, = addon.watches
+    addon.watches = [{**watch, "best": {**watch["best"], "price": 80.0, "unit_price": 80.0}}]
+    addon.running = False
+    addon.health["last_scan"] = dt_util.utcnow().isoformat()
+    await tick(hass, frozen, 1)
+    assert hass.states.get(last_scan).state == addon.health["last_scan"]
+    assert hass.states.get(watch_id).state == "80.0"
+
+
 async def test_live_analysis_settings_show_bounds_and_inherit(hass, addon):
     addon.policy = golden("settings-policy")["policy"]
     await install(hass)

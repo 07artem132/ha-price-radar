@@ -17,6 +17,7 @@ from price_radar.app.panel import create_panel
 from price_radar.app.server import ACCOUNTS, DATABASE, DISCOVERY, MATCHING
 
 from test_product_panel import PREFIX, ready
+from test_prom_online import CATEGORY as PROM_STOREFRONT
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/providers"
 CATEGORY = "tualetnaya-bumaga/fs/kilkist-v-upakovtsi-32"
@@ -209,12 +210,46 @@ async def test_budget_and_policy_revision_are_checked_before_io_and_commit(open_
     assert (await service.read())["offers"] == []
     assert await service.run(job, budget=_budget) == {"status": "superseded", "reason": "policy_or_selection_changed"}
     assert replay.requests == [("GET", MAU_URL)]
-    clock.advance(timedelta(minutes=1))
-    replies[("GET", MAU_URL)] = _response("maudau/product.html")
-    restricted, = await service.jobs(day)
-    result = await service.run(restricted, budget=_budget)
-    assert (result["status"], result["accepted"], result["unclassified"]) == ("observed", 1, 0)
-    assert len((await service.read())["offers"]) == 1
+    assert await service.jobs(day) == ()
+    async with api.app[DATABASE].acquire() as conn:
+        assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM prices)")
+
+
+async def test_restricted_online_storefronts_do_not_fetch_unproved_listing_details(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    service, replay = _online(api, clock, {
+        ("GET", EPICENTR_URL): _response("epicentr_online/category.html"),
+        ("GET", PROM_STOREFRONT): _response("prom/category.html"),
+    })
+    await service.save_selection({"revision": 0, "targets": [
+        _target("epicentr_online", CATEGORY, kind="category"),
+        _target("prom", PROM_STOREFRONT, kind="category", zone="ukraine"),
+        _target("prom", PROM, kind="listing", zone="ukraine"),
+        _target("maudau", MAU),
+    ]})
+    async with api.app[DATABASE].acquire() as conn:
+        await conn.execute("""
+            INSERT INTO settings (key,value) VALUES ('policy_revision','1'),
+                ('policy.catalog_collection_mode','"selected"'),
+                ('policy.catalog_included_categories','["pantry","pets"]'),
+                ('policy.catalog_excluded_categories','["pets"]')
+            """)
+    jobs = await service.jobs(clock.today())
+    assert {job.selection.target.key for job in jobs} == {CATEGORY, PROM_STOREFRONT}
+    for job in jobs:
+        result = await service.run(job, budget=_budget)
+        assert (result["status"], result["accepted"], result["requests"]) == ("partial", 0, 1)
+        if job.selection.source == "epicentr_online":
+            # Одна сторінка містить три пропозиції двох продавців поза обраною групою.
+            assert (result["unselected"], result["reason"]) == (3, "collection_scope")
+        else:
+            assert result["unclassified"] > 0 and result["reason"] == "unclassified_category"
+    assert set(replay.requests) == {("GET", EPICENTR_URL), ("GET", PROM_STOREFRONT)}
+    assert (await service.read())["offers"] == []
+    async with api.app[DATABASE].acquire() as conn:
+        assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM prices)")
+        assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM online_observations)")
 
 
 async def test_admin_selection_is_confirmed_and_targets_are_bounded(open_client, postgres_dsn, clock, tmp_path):
