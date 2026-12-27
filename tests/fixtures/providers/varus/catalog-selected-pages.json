@@ -1,0 +1,95 @@
+{
+  "first": {
+    "timed_out": false,
+    "_shards": {"total": 3, "successful": 3, "failed": 0},
+    "hits": {"total": {"value": 467, "relation": "eq"}, "hits": [
+      {"_source": {
+        "id": 6, "sku": "2518041", "name": "Молоко Яготинське 3.2% ультрапастеризоване для дітей 500 г",
+        "url_path": "moloko-yagotinske-3-2-ultrapasterizovane-dlya-ditey-500-g",
+        "category": [
+          {"category_id": 2, "level": 1, "is_product_category": true},
+          {"category_id": 58819, "level": 2, "is_product_category": false},
+          {"category_id": 53036, "level": 2, "is_product_category": true},
+          {"category_id": 53047, "level": 3, "is_product_category": true}
+        ],
+        "sqpp_data_130723": {"price": 53.4, "qty": 55, "in_stock": true, "special_price": 41.9,
+          "special_price_from_date": "2026-12-22", "special_price_to_date": "2027-01-04"}
+      }},
+      {"_source": {
+        "id": 7, "sku": "2518042", "name": "Молоко Яготинське для дітей ультрапастеризоване 3.2% 950 г",
+        "url_path": "moloko-yagotinske-3-2-ultrapasterizovane-dlya-ditey-1-l",
+        "category": [
+          {"category_id": 2, "level": 1, "is_product_category": true},
+          {"category_id": 58819, "level": 2, "is_product_category": false},
+          {"category_id": 53036, "level": 2, "is_product_category": true},
+          {"category_id": 53047, "level": 3, "is_product_category": true}
+        ],
+        "sqpp_data_130723": {"price": 85.4, "qty": 3, "in_stock": true}
+      }}
+    ]}
+  },
+  "after_first": {
+    "timed_out": false,
+    "_shards": {"total": 3, "successful": 3, "failed": 0},
+    "hits": {"total": {"value": 465, "relation": "eq"}, "hits": [
+      {"_source": {
+        "id": 266, "sku": "2531362", "name": "Рис Art Foods Арбор шліфований круглозерністий 1 кг",
+        "url_path": "ris-art-foods-arbor-shlifovaniy-kruglozernistiy-1-kg",
+        "category": [
+          {"category_id": 2, "level": 1, "is_product_category": true},
+          {"category_id": 52876, "level": 2, "is_product_category": true},
+          {"category_id": 52892, "level": 3, "is_product_category": true},
+          {"category_id": 52902, "level": 4, "is_product_category": true}
+        ],
+        "sqpp_data_130723": {"price": 0, "qty": 0, "in_stock": false}
+      }},
+      {"_source": {
+        "id": 332, "sku": "2539172", "name": "Молоко Яготинське 2.6% 1.5 л",
+        "url_path": "moloko-yagotinske-velike-2-6-pasterizovane-1-5-l",
+        "category": [
+          {"category_id": 2, "level": 1, "is_product_category": true},
+          {"category_id": 53036, "level": 2, "is_product_category": true},
+          {"category_id": 53047, "level": 3, "is_product_category": true}
+        ],
+        "sqpp_data_130723": {"price": 0, "qty": 0, "in_stock": false}
+      }}
+    ]}
+  },
+  "pantry_hits": [
+    {"_source": {
+      "id": 102342, "sku": "2664694", "name": "Рис Сто пудів довгозернистий 1 кг",
+      "url_path": "rys-sto-pudiv-dovhozernystyi-1-kh",
+      "category": [
+        {"category_id": 2, "level": 1, "is_product_category": true},
+        {"category_id": 59856, "level": 2, "is_product_category": false},
+        {"category_id": 52876, "level": 2, "is_product_category": true},
+        {"category_id": 52892, "level": 3, "is_product_category": true},
+        {"category_id": 52902, "level": 4, "is_product_category": true}
+      ],
+      "sqpp_data_130723": {"price": 99.9, "qty": 0, "in_stock": false, "special_price": 64.9,
+        "special_price_from_date": "2026-12-17", "special_price_to_date": "2027-01-01"}
+    }},
+    {"_source": {
+      "id": 104679, "sku": "2667199", "name": "Суміш для випікання Otti Вівсяні млинці 205 г",
+      "url_path": "sumish-dlia-vypikannia-otti-vivsiani-mlyntsi-205-h",
+      "category": [
+        {"category_id": 2, "level": 1, "is_product_category": true},
+        {"category_id": 52876, "level": 2, "is_product_category": true},
+        {"category_id": 52911, "level": 3, "is_product_category": true},
+        {"category_id": 52913, "level": 4, "is_product_category": true}
+      ],
+      "sqpp_data_130723": {"price": 91.9, "qty": 12, "in_stock": true}
+    }},
+    {"_source": {
+      "id": 104687, "sku": "2667223", "name": "Локшина швидкого приготування Мівіна зі смаком подвійного сиру 95 г",
+      "url_path": "lokshyna-shvydkoho-pryhotuvannia-mivina-zi-smakom-podviinoho-syru-95-h",
+      "category": [
+        {"category_id": 2, "level": 1, "is_product_category": true},
+        {"category_id": 52876, "level": 2, "is_product_category": true},
+        {"category_id": 52941, "level": 3, "is_product_category": true},
+        {"category_id": 52944, "level": 4, "is_product_category": true}
+      ],
+      "sqpp_data_130723": {"price": 42.1, "qty": 16, "in_stock": true}
+    }}
+  ]
+}

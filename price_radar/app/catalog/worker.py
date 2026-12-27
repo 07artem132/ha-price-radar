@@ -347,12 +347,13 @@ class CatalogWorker:
                 pass
 
         params = {}
-        if chain.catalog == 'zakaz':
-            scope = work.selection.scope
-            params['excluded_roots'] = scope.excluded_roots(store.chain)
+        scope = work.selection.scope
+        if chain.catalog in ('zakaz', 'varus'):
             params['selected_categories'] = scope.selected_codes(store.chain)
+            if chain.catalog == 'zakaz':
+                params['excluded_roots'] = scope.excluded_roots(store.chain)
         elif chain.catalog == 'atb':
-            plan = select_atb_catalog(work.selection.policy, scope=work.selection.scope)
+            plan = select_atb_catalog(work.selection.policy, scope=scope)
             if not plan.roots:
                 raise StaleWork
             params['selected_roots'] = plan.roots
