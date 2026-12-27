@@ -98,6 +98,7 @@ class Discovery:
         self.registry = registry
         self.policy = policy
         self.on_settings_changed: Callable[[dict, dict], Awaitable[None]] | None = None
+        self.on_selection_changed: Callable[[], None] | None = None
         self._lock = asyncio.Lock()
         self._catalogs: dict[str, list[Chain]] = defaultdict(list)
         for chain in registry.values():
@@ -336,9 +337,11 @@ class Discovery:
 
             before = selected_ids(enabled if previous_enabled is None else previous_enabled)
             selections.update(updates)
+            stores_changed = before != selected_ids(enabled)
             await self._db.save_discovery(settings if store_settings else None, updates, self._clock.now(),
-                                          stores_changed=before != selected_ids(enabled),
-                                          policy=policy, previous_policy=previous_policy)
+                                          stores_changed=stores_changed, policy=policy, previous_policy=previous_policy)
+            if stores_changed and self.on_selection_changed is not None:
+                self.on_selection_changed()
 
         result = []
         missing = []

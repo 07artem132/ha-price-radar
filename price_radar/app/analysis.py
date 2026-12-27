@@ -26,6 +26,8 @@ class PricePoint(TypedDict):
     price: Decimal
     old_price: Decimal | None
     package: NotRequired[dict | None]
+    archive_source: NotRequired[str]
+    origin: NotRequired[str]
 
 
 @dataclass(frozen=True, slots=True)

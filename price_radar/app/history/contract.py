@@ -103,6 +103,7 @@ class DailyPoint:
     facts: DailyFacts
     watch_seen: bool
     catalog_seen: bool
+    archive_source: str | None = None
 
     @property
     def day(self) -> date:
@@ -133,7 +134,11 @@ def merge_daily(existing: DailyPoint | None, incoming: DailyPoint) -> DailyMerge
 
     old_rank, new_rank = daily_rank(existing.facts), daily_rank(incoming.facts)
     conflict = old_rank == new_rank and existing.facts != incoming.facts
-    winner = incoming if new_rank > old_rank else existing
+    local_duplicate = (
+        old_rank == new_rank and not conflict
+        and existing.archive_source is not None and incoming.archive_source is None
+    )
+    winner = incoming if new_rank > old_rank or local_duplicate else existing
     watch_seen = existing.watch_seen or incoming.watch_seen
     catalog_seen = existing.catalog_seen or incoming.catalog_seen
     if winner.watch_seen != watch_seen or winner.catalog_seen != catalog_seen:

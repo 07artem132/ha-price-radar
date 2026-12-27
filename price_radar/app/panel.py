@@ -26,7 +26,8 @@ from .catalog.food_panel import food_routes, is_food_path
 from .catalog.calendar import coverage
 from .catalog.runs import Runs
 from .catalog.storage_admin import storage_settings
-from . import catalog_query_panel
+from . import bootstrap_api, catalog_query_panel
+from .bootstrap_import import BootstrapService
 from .catalog.query_reader import CatalogQueries
 from .catalog_access import CatalogAccess
 from .online.checkout import add_basket_route
@@ -99,7 +100,7 @@ _CATALOG_PATHS = frozenset({
 _PUBLIC_PANEL_GET = frozenset({
     "/", "/panel.js", "/packages.js", "/products.js", "/product-priorities.js", "/cart.js", "/targets.js",
     "/plans.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
-    "/catalog-review.js", "/online-catalog.js", "/online-basket.js", PUBLIC_ONLINE_PATH,
+    f"{_PRODUCTS_PATH}/bootstrap", "/catalog-review.js", "/online-catalog.js", "/online-basket.js", PUBLIC_ONLINE_PATH,
 })
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
 RECIPE_CALCULATOR = web.AppKey("recipe_calculator", RecipeCalculator)
@@ -140,7 +141,7 @@ def create_panel(
     cart_api: CartApi | None = None, recipe_plans: RecipePlans | None = None,
     recipe_commands: RecipeCommands | None = None, recipe_suggestions: RecipeSuggestions | None = None,
     catalog_access: CatalogAccess | None = None,
-    online_service: OnlineService | None = None,
+    online_service: OnlineService | None = None, bootstrap: BootstrapService | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
@@ -1165,6 +1166,15 @@ def create_panel(
         web.delete("/api/accounts/{chain}", logout),
         web.get("/api/accounts/{chain}/login", login, allow_head=False),
     ])
+    async def bootstrap_status(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        if bootstrap is None or database.schema_version < bootstrap_api.SCHEMA_VERSION:
+            status = bootstrap_api.UNAVAILABLE
+        else:
+            status = bootstrap_api.health_fields(await bootstrap.status())
+        return web.json_response(status, headers={"Cache-Control": "no-store"})
+
+    app.router.add_get(f"{_PRODUCTS_PATH}/bootstrap", bootstrap_status)
     add_package_routes(app, database)
     if online_service is not None:
         add_online_routes(app, online_service, catalog_access)

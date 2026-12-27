@@ -2,6 +2,7 @@
 
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import replace
 from datetime import date
 
 from asyncpg import Connection
@@ -54,7 +55,7 @@ async def _prices(conn: Connection, records: list[Record], scope_hash: str, part
     if keys != stored.keys() or any(stored[entry.record['product_key']] != entry.category for entry in records):
         raise BootstrapError('missing_card_dependency')
     await lock_products_for_history(conn, sorted(keys))
-    points = (daily_point(entry.record) for entry in records)
+    points = (replace(daily_point(entry.record), archive_source=entry.source) for entry in records)
     return await write_prices(conn, points, retention_day=today)
 
 

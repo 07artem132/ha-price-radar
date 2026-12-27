@@ -20,7 +20,7 @@ PACKAGE_HISTORY_SQL = (
 )
 
 _DAILY_FACT_FIELDS = ("price", "old_price", "seen_at", "from_mcp", "winner_source", "conditional_offer", "unit_price_unit",
-                      "package", "public_quantity", "quantity_terms")
+                      "package", "public_quantity", "quantity_terms", "archive_source")
 _DAILY_FIELDS = (*_DAILY_FACT_FIELDS, "watch_seen", "catalog_seen")
 _DAILY_COLUMNS = ", ".join(_DAILY_FIELDS)
 _UNCHANGED_FACTS = (None,) * len(_DAILY_FACT_FIELDS)
@@ -66,7 +66,8 @@ def _daily_point(row) -> DailyPoint:
             unit=tier["unit"], pack_size=Decimal(tier["pack_size"]), price=Decimal(tier["price"]), mode=tier["mode"],
         ) for tier in document("quantity_terms")),
     )
-    return DailyPoint(row["product_key"], row["scope_id"], facts, row["watch_seen"], row["catalog_seen"])
+    return DailyPoint(row["product_key"], row["scope_id"], facts, row["watch_seen"], row["catalog_seen"],
+                      archive_source=row["archive_source"])
 
 
 def _daily_record(key: DailyKey, point: DailyPoint) -> tuple:
@@ -83,7 +84,7 @@ def _daily_record(key: DailyKey, point: DailyPoint) -> tuple:
         json.dumps([{"minimum": str(t.minimum), "maximum": str(t.maximum) if t.maximum is not None else None,
                      "step": str(t.step), "unit": t.unit, "pack_size": str(t.pack_size), "price": str(t.price),
                      "mode": t.mode} for t in facts.quantity_terms]) if facts.quantity_terms else "[]",
-        point.watch_seen, point.catalog_seen, True,
+        point.archive_source, point.watch_seen, point.catalog_seen, True,
     )
 
 
@@ -142,10 +143,11 @@ async def write_page(
     assignments = ", ".join(f"{field} = EXCLUDED.{field}" for field in _DAILY_FIELDS)
     expired = await connection.fetch(f"""
         WITH classified AS (
-            SELECT merged.*, {retained_sql('$17', row='merged')} AS retained
+            SELECT merged.*, {retained_sql('$18', row='merged')} AS retained
             FROM unnest($1::text[], $2::text[], $3::date[], $4::numeric[], $5::numeric[],
                         $6::timestamptz[], $7::boolean[], $8::text[], $9::text[], $10::text[],
-                        $11::jsonb[], $12::jsonb[], $13::text[]::jsonb[], $14::boolean[], $15::boolean[], $16::boolean[])
+                        $11::jsonb[], $12::jsonb[], $13::text[]::jsonb[], $14::text[],
+                        $15::boolean[], $16::boolean[], $17::boolean[])
                 AS merged(product_key, scope_id, day, {_DAILY_COLUMNS}, changed)
         ), saved AS (
             INSERT INTO prices (product_key, scope_id, day, {_DAILY_COLUMNS})

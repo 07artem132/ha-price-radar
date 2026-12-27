@@ -12,7 +12,9 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from . import bootstrap_api
 from .accounts import CHAINS
 from .accounts.adapters import CartMode, CartRejected
 from .accounts.browser_login import LoginBusy, LoginManager
@@ -26,6 +28,9 @@ from .accounts.sync import AccountSync
 from .accounts.vault import Vault
 from .analysis import history_read_days, history_window_start
 from .archive import SHARE_DIR, ArchiveApi, ReferenceArchive, ReferenceCsv
+from .bootstrap import MAX_MANIFEST, read_admissions
+from .bootstrap_import import BootstrapService, archive_plan
+from .bootstrap_store import LocalBootstrapStore
 from .browser import BrowserEngine, BrowserTransport
 from . import catalog_query_api
 from .catalog.query_reader import CatalogQueries
@@ -80,6 +85,7 @@ PORT = 8097
 DATABASE = web.AppKey("database", Database)
 REFERENCE = web.AppKey("reference", ReferenceSources)
 REFERENCE_SESSION = web.AppKey("reference_session", UUID)
+BOOTSTRAP = web.AppKey("bootstrap", BootstrapService)
 ACCOUNTS = web.AppKey("accounts", AccountStore)
 LOGIN_MANAGER = web.AppKey("login_manager", LoginManager)
 ACCOUNT_SYNC = web.AppKey("account_sync", AccountSync)
@@ -137,10 +143,25 @@ async def _scheduler_context(app: web.Application):
             await app[ACCOUNT_SYNC].close()
 
 
+async def _bootstrap_context(app: web.Application):
+    service = app[BOOTSTRAP]
+    task = asyncio.create_task(service.run())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            with suppress(asyncio.CancelledError):
+                await task
+        finally:
+            await service.close()
+
+
 async def _health(request: web.Request) -> web.Response:
     database = request.app[DATABASE]
     pauses, browser_hosts = {}, {}
     catalog = {"chains": {}}
+    bootstrap = bootstrap_api.UNAVAILABLE
     last_scan = None
     ready = await database.check_ready()
     if ready:
@@ -149,6 +170,9 @@ async def _health(request: web.Request) -> web.Response:
             browser_hosts = await database.browser_hosts()
             last_scan = await database.last_scan()
             catalog = await request.app[SCHEDULER].catalog.health()
+        if database.schema_version >= bootstrap_api.SCHEMA_VERSION:
+            with suppress(DatabaseUnavailable):
+                bootstrap = bootstrap_api.health_fields(await request.app[BOOTSTRAP].status())
     browser = request.app.get(BROWSER)
     provider_errors = request.app[DISCOVERY].errors
     for chain, diagnostics in request.app[SCHEDULER].price_diagnostics.items():
@@ -168,6 +192,7 @@ async def _health(request: web.Request) -> web.Response:
         "history_storage_reason": database.history_storage_reason,
         "last_scan": last_scan,
         "catalog": catalog,
+        "bootstrap": bootstrap,
         "providers": provider_errors,
         "reference": await request.app[REFERENCE].health(ready=ready),
         "host_pauses": {host: {"until": pause.until.isoformat(), "step": pause.step}
@@ -794,6 +819,7 @@ def create_app(
     policy_fields: tuple[PolicyField, ...] = (), archive_dir: Path = SHARE_DIR,
     reference_sources: Collection[str] = DEFAULT_REFERENCE_SOURCES,
     reference_archive: ReferenceArchive | None = None, reference_csv: ReferenceCsv | None = None,
+    bootstrap_store: LocalBootstrapStore | None = None,
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
@@ -859,8 +885,16 @@ def create_app(
             reference=reference, online=OnlineService(database, http, clock, storage_gate=storage_gate),
         )
 
+        chain_scopes = frozenset(chain.id for chain in registry.values() if chain.price_scope == "chain")
+        bootstrap = app[BOOTSTRAP] = BootstrapService(
+            database, clock, session_id=app[REFERENCE_SESSION],
+            plan=archive_plan(scheduler.catalog.runs, chain_scopes=chain_scopes), store=bootstrap_store,
+        )
+        discovery.on_selection_changed = bootstrap.selection_changed
+
         async def apply_settings(settings: dict, policy: dict) -> None:
             scheduler.apply_settings(settings, policy)
+            bootstrap.selection_changed()
             previous = recipes.current.search
             if recipes.publish(settings, policy) and recipes.current.search != previous:
                 recipe_search.settings_changed()
@@ -906,6 +940,7 @@ def create_app(
         app.cleanup_ctx.append(_transport_context)
     app.cleanup_ctx.append(_database_context)
     app.cleanup_ctx.append(_scheduler_context)
+    app.cleanup_ctx.append(_bootstrap_context)
 
     async def _recipe_context(app: web.Application):
         try:
@@ -924,7 +959,7 @@ def create_app(
                                  images=app[IMAGES], listex=Listex(app[HTTP], clock), cart_api=app[CART],
                                  recipe_plans=app[RECIPE_PLANS], recipe_commands=commands,
                                  recipe_suggestions=app[RECIPE_SUGGESTIONS], catalog_access=app[CATALOG_ACCESS],
-                                 online_service=app[SCHEDULER].catalog.online)
+                                 online_service=app[SCHEDULER].catalog.online, bootstrap=app[BOOTSTRAP])
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:
@@ -935,6 +970,7 @@ def create_app(
 
         app.cleanup_ctx.append(_panel_context)
         app.router.add_get(CALLBACK_PATH, _silpo_callback)
+    bootstrap_api.register(app, BOOTSTRAP)
     app.add_routes([
         web.get("/health", _health),
         web.post("/api/archive/export", archive.export),
@@ -980,6 +1016,27 @@ def create_app(
     return app
 
 
+def _local_bootstrap_store() -> LocalBootstrapStore | None:
+    root, key_file, admissions_file = (os.environ.get(f"PRICE_RADAR_BOOTSTRAP_{setting}") for setting in
+                                      ("DIRECTORY", "PUBLIC_KEY_FILE", "ADMISSIONS_FILE"))
+    if not any((root, key_file, admissions_file)):
+        return None
+    if root and key_file and admissions_file:
+        try:
+            with Path(key_file).open("rb") as stream:
+                key = Ed25519PublicKey.from_public_bytes(stream.read(33))
+            with Path(admissions_file).open("rb") as stream:
+                document = stream.read(MAX_MANIFEST + 1)
+            if len(document) > MAX_MANIFEST:
+                raise ValueError("admissions_limit")
+            return LocalBootstrapStore(Path(root), key=key, admissions=read_admissions(document),
+                                       staging=Path("/data/bootstrap"))
+        except (OSError, ValueError, RuntimeError):
+            pass
+    logging.getLogger(__name__).warning("Локальний стартовий архів недоступний: перевірте налаштування довіри.")
+    return None
+
+
 def main() -> None:
     logging.basicConfig(level=os.environ.get("PRICE_RADAR_LOG_LEVEL", "info").upper())
     host = os.environ.get("PRICE_RADAR_ABKIT_HOST")
@@ -990,6 +1047,7 @@ def main() -> None:
         scan_times=tuple(os.environ.get("PRICE_RADAR_SCAN_TIMES", "").split()),
         reference_sources=os.environ.get("PRICE_RADAR_REFERENCE_SOURCES", " ".join(DEFAULT_REFERENCE_SOURCES)).split(),
         panel_port=PANEL_PORT,
+        bootstrap_store=_local_bootstrap_store(),
     )
     # Порт не опублікований Supervisor; access log не зберігає запити з даними користувача.
     web.run_app(app, port=PORT, access_log=None)

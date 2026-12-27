@@ -1,5 +1,27 @@
 {
   "selector": {
+    "bootstrap_action": {"options": {
+      "keep": "Закрити без змін", "refresh": "Оновити стан", "stop": "Призупинити",
+      "resume": "Продовжити або повторити", "start": "Запустити з вибраним періодом"
+    }},
+    "bootstrap_value": {"options": {
+      "unknown": "невідомо", "none": "немає", "all": "вся доступна історія", "waiting": "Очікування",
+      "ready": "Випуск доступний", "importing": "Триває імпорт", "complete": "Завершено", "paused": "Призупинено",
+      "error": "Помилка імпорту", "unavailable": "Стан недоступний", "preview_unavailable": "Не вдалося отримати стан add-on’а",
+      "database_unavailable": "База даних недоступна", "choice_pending": "Ще не підтверджено вибір",
+      "user_skipped": "Імпорт пропущено", "user_paused": "Призупинено користувачем",
+      "no_archive": "Немає доступного авторизованого архіву", "repository_unavailable": "Сховище недоступне",
+      "no_selected_chains": "Немає підтверджених магазинів", "empty_scope": "Не вибрано категорій",
+      "taxonomy_incompatible": "Архів не відповідає чинній класифікації товарів",
+      "storage_unknown": "Невідомо, скільки місця в базі даних", "storage_insufficient": "Недостатньо місця",
+      "staging_disk_full": "Недостатньо місця для розпакування",
+      "selection_changed": "Змінився вибір мереж, магазинів або категорій", "concurrent_write": "Одночасна зміна даних",
+      "invalid_signature": "Не вдалося перевірити підпис архіву", "unsupported_schema": "Потрібна новіша версія add-on’а",
+      "invalid_dependencies": "Некоректні залежності випуску", "source_not_admitted": "Джерело архіву не дозволене",
+      "incompatible_data": "Дані випуску несумісні", "release_replay": "Випуск старіший за перевірений або відрізняється від нього",
+      "not_collected": "не зібрано", "partial": "зібрано частково", "source_unavailable": "джерело недоступне",
+      "other_error": "Не вдалося перевірити або імпортувати випуск"
+    }},
     "store_selection": {"options": {
       "nearest": "Найближчий у межах {radius_km} км",
       "nearest_unavailable": "Найближчий у межах {radius_km} км (немає магазинів)"
@@ -69,9 +91,16 @@
             "data": {"start": "Початок", "end": "Кінець"}
           }
         }
+      },
+      "bootstrap_archive": {
+        "title": "Початкове наповнення історії",
+        "description": "**{state}** · {reason}\n\nПеріод: {since}. Доступні місяці: {available}. Джерела: {sources}. Прогалини: {coverage}.\n\nВипуск: {revision} ({released_on}). Оцінка: {traffic} байт для передачі, {disk} байт після розпакування. Спочатку імпортуються останні {priority} днів, потім старші місяці. Панель відкривати не потрібно.",
+        "data": {"download": "Автоматично імпортувати у фоні", "since": "Імпортувати від дати"},
+        "data_description": {"download": "Вимкніть, щоб пропустити. Можна ввімкнути пізніше.", "since": "Порожнє поле — вся доступна історія. Після зміни дати перегляньте нову оцінку й підтвердьте ще раз."}
       }
     },
     "error": {
+      "invalid_bootstrap_since": "Вкажіть поточну або минулу дату.",
       "cannot_connect": "Не вдалося підключитися до add-on'а Ціновий радар.",
       "invalid_url": "Введіть дійсну адресу HTTP або HTTPS без облікових даних."
     },
@@ -152,8 +181,14 @@
         "menu_options": {"scanning": "Сканування", "discounts": "Аналіз знижок", "pickup_plan": "План самовивозу",
                          "notifications": "Сповіщення", "retention": "Зберігання", "catalog": "Каталог", "account_settings": "Акаунти",
                          "recipes": "Рецепти", "products_enabled": "Панель товарів", "price_targets_enabled": "Цілі ціни",
-                         "reset_settings": "Скинути до типових",
+                         "bootstrap_archive": "Початкове наповнення історії", "reset_settings": "Скинути до типових",
                          "settings_back": "До головного меню"}
+      },
+      "bootstrap_archive": {
+        "title": "Початкове наповнення історії",
+        "description": "**{state}** · {reason}\n\nВипуск: {revision} ({released_on}); завершена ревізія: {applied_revision}. Джерела: {sources}.\n\nПеріод: {since}; пріоритет: останні {priority} днів. Доступні місяці: {available}. Отримано: {received}. Прогалини: {coverage}.\n\nОцінка: {traffic} байт для передачі, {disk} байт після розпакування. Отримано: {bytes} байт. Записи: прийнято {accepted}, виключено {excluded}, не класифіковано {unclassified}.",
+        "data": {"action": "Дія", "since": "Імпортувати від дати"},
+        "data_description": {"since": "Лише для запуску з новим періодом. Порожнє поле — вся доступна історія."}
       },
       "catalog": {
         "title": "Каталог",
@@ -444,6 +479,7 @@
     },
     "error": {
       "cannot_connect": "Не вдалося підключитися до add-on'а Ціновий радар.",
+      "invalid_bootstrap_since": "Вкажіть поточну або минулу дату.",
       "invalid_query": "Введіть назву товару або потреби.",
       "invalid_receipt_input": "Заповніть лише одне поле: текст чека або посилання Checkbox.",
       "cannot_import_receipt": "Не вдалося імпортувати чек. Перевірте текст або посилання Checkbox і стан add-on'а.",

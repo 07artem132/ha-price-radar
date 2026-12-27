@@ -7,6 +7,15 @@ export PRICE_RADAR_SCAN_TIMES="$(bashio::config 'scan_times')"
 export PRICE_RADAR_BROWSER_FALLBACK="$(bashio::config 'browser_fallback')"
 export PRICE_RADAR_REFERENCE_SOURCES="$(bashio::config 'reference_sources')"
 export PRICE_RADAR_LOG_LEVEL="$(bashio::config 'log_level')"
+if bashio::config.has_value 'bootstrap_directory'; then
+  export PRICE_RADAR_BOOTSTRAP_DIRECTORY="$(bashio::config 'bootstrap_directory')"
+fi
+if bashio::config.has_value 'bootstrap_public_key_file'; then
+  export PRICE_RADAR_BOOTSTRAP_PUBLIC_KEY_FILE="$(bashio::config 'bootstrap_public_key_file')"
+fi
+if bashio::config.has_value 'bootstrap_admissions_file'; then
+  export PRICE_RADAR_BOOTSTRAP_ADMISSIONS_FILE="$(bashio::config 'bootstrap_admissions_file')"
+fi
 
 mkdir -p /share/price_radar
 
