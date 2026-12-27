@@ -3,7 +3,7 @@ FROM ${BUILD_FROM}
 
 ENV PYTHONUNBUFFERED=1
 
-RUN apk add --no-cache python3 py3-aiohttp py3-asyncpg py3-cryptography py3-pillow font-dejavu tzdata
+RUN apk add --no-cache python3 py3-aiohttp py3-asyncpg 'py3-cryptography>=42' py3-pillow font-dejavu tzdata
 
 COPY app /app
 COPY integration /integration
