@@ -16,7 +16,7 @@ from ..online.service import OnlineBudgetDenied, OnlineService
 from ..providers.atb_selection import select_atb_catalog
 from ..providers.base import ProviderError, Store
 from .calendar import Calendar
-from .capacity import HostLimit, Root, Target, plan_window, record_target, storage_gate
+from .capacity import HostLimit, Root, Target, plan_window, storage_gate
 from .pages import IncompletePage
 from .publication import read_publication
 from .runs import Runs, Selection, StaleWork, StoragePaused
@@ -300,37 +300,26 @@ class CatalogWorker:
         work = await self.runs.acquire(store, state.window_day, selection)
         if work is None:
             return self.clock.now() + _RECHECK
+        revision = self.calendar.revision
         try:
             if work.row['collected']:
-                await self.runs.finish(store, work)
-            elif not self._yields(selection):
-                page = await self._request_page(self._fetch(store, work, candidate.limit))
+                await self.runs.finish(store, work, schedule_revision=revision)
+            else:
+                page = None if self._yields(selection) else await self._request_page(
+                    self._fetch(store, work, candidate.limit))
                 if page is not None and not self._yields(selection):
-                    await self.runs.write(store, work, page)
+                    await self.runs.write(store, work, page, schedule_revision=revision)
+                else:
+                    await self.runs.interrupted(work, schedule_revision=revision)
         except CatalogAttemptDenied as denied:
-            await self.runs.failed(work, denied.state.reason, retry_at=denied.state.next_at)
+            await self.runs.failed(work, denied.state.reason, schedule_revision=revision, retry_at=denied.state.next_at)
         except ProviderError as error:
             retry = error.until
             if error.kind == 'unavailable':
                 retry = self.clock.now() + _RECHECK
-            await self.runs.failed(work, error.kind, retry_at=retry)
+            await self.runs.failed(work, error.kind, schedule_revision=revision, retry_at=retry)
         except IncompletePage as error:
-            await self.runs.failed(work, str(error))
-        await self._progress(candidate, selection, state.window_day)
-
-    async def _progress(self, candidate, selection, day):
-        async with self.db.acquire() as conn:
-            row = await self.runs.current(conn, candidate.store, day, selection)
-            if not row:
-                return
-            start, attempts = await conn.fetchrow('''
-                SELECT w.starts_at, c.attempts FROM catalog_windows w JOIN catalog_chain_windows c USING (window_day)
-                WHERE w.window_day=$1 AND c.chain=$2
-            ''', day, candidate.store.chain)
-            status = 'missed' if row['state'] == 'incomplete' else row['state']
-            await record_target(conn, start, candidate.key, attempts=attempts, pages=row['pages'], status=status,
-                                reason=row['reason'], schedule_revision=self.calendar.revision,
-                                fresh=row['accepted'] if status == 'complete' else 0, now=self.clock.now())
+            await self.runs.failed(work, str(error), schedule_revision=revision)
 
     async def _fetch(self, store, work, limit):
         chain = self.discovery.registry[store.chain]

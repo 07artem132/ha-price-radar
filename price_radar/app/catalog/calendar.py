@@ -127,7 +127,7 @@ class Calendar:
 async def coverage(database, now, days):
     """Відтворюємо не більше 30 діб і ніколи не поширюємо першу відому редакцію в минуле."""
     first = now.astimezone(KYIV).date() - (days - 1) * _DAY
-    async with database.acquire() as conn, conn.transaction(isolation='repeatable_read'):
+    async with database.acquire() as conn, conn.transaction(isolation='repeatable_read', readonly=True):
         changes = await conn.fetch('''
             WITH prior AS (
                 SELECT * FROM catalog_schedule_history WHERE valid_from < $1 ORDER BY valid_from DESC, revision DESC LIMIT 1
