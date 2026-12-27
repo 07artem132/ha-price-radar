@@ -1,8 +1,10 @@
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
+from io import BytesIO
 
 import pytest
+from PIL import Image
 
 from price_radar.app.reference.pereplata import parse_pereplata, pereplata_query
 from price_radar.app.reference.storage import (
@@ -11,10 +13,10 @@ from price_radar.app.reference.storage import (
 )
 from price_radar.app.server import DATABASE, REFERENCE_SESSION
 
-from test_price_collection import Catalogue, METRO, OTHER, request
-from test_product_history import offer_at
-from test_product_panel_search import configure
-from test_store_discovery import open_ready
+from test_price_collection import Catalogue, METRO, OTHER, read_png, request
+from test_product_history import offer_at, panel_history
+from test_product_panel_search import configure, ingress
+from test_store_discovery import drive, open_ready
 
 GTIN = "4823005209379"
 
@@ -108,6 +110,8 @@ async def test_reference_withdrawal_is_durable_and_fenced_after_restart(open_cli
     await db.record_observation(offer, clock.now())
     params = {"product_key": offer.product_key, "store_id": METRO}
     initial = await request(api, "GET", "/api/history", params=params)
+    chart_path = f"/api/chart/{offer.product_key}.png"
+    initial_png = await read_png(api, chart_path, (800, 400), params={"store_id": METRO})
     today = clock.today()
     point = ReferencePoint("pereplata", "metro", GTIN, "city:kyiv", "unknown", today, Decimal("39.99"),
                            source_url=pereplata_query(GTIN, "Київ").url, region="Київ", fetched_at=clock.now())
@@ -118,9 +122,11 @@ async def test_reference_withdrawal_is_durable_and_fenced_after_restart(open_cli
         async with db.acquire() as conn:
             await apply_release(conn, "pereplata", 1, (first, other), current_session=api.app[REFERENCE_SESSION])
         assert len((await request(api, "GET", "/api/history", params=params))["reference"]) == 2
+        assert await read_png(api, chart_path, (800, 400), params={"store_id": METRO}) != initial_png
     await api.close()
     api = await open_ready(open_client, postgres_dsn, catalogue.transport, scan_times=("01:00",))
     assert await request(api, "GET", "/api/history", params=params) == initial
+    assert await read_png(api, chart_path, (800, 400), params={"store_id": METRO}) == initial_png
     db = api.app[DATABASE]
     async with db.acquire() as conn:
         result = await apply_release(conn, "pereplata", 2, (tombstone, other) if snapshot else (tombstone,),
@@ -150,6 +156,94 @@ async def test_reference_withdrawal_is_durable_and_fenced_after_restart(open_cli
     restored, = fixed["reference"]
     assert restored["points"] == [{"day": today.isoformat(), "price": 4, "old_price": None, "promo": "unknown"}]
     assert fixed["points"] == initial["points"]
+
+
+async def test_reference_display_does_not_supply_checkout_price_or_own_history(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    catalogue = Catalogue()
+    api = await open_client(postgres_dsn, transport=catalogue.transport, scan_times=("01:00",), data_dir=tmp_path)
+    await configure(api, clock, catalogue, store_overrides={"metro": METRO})
+    gtin = catalogue.ean.removeprefix("0")
+    key = f"metro:{catalogue.ean}"
+    offer = replace(offer_at(clock), product_id=catalogue.ean, ean=gtin)
+    params = {"product_key": key, "store_id": METRO}
+    today = clock.today()
+    url = pereplata_query(gtin, "Київ").url
+
+    async def evaluated(path):
+        result = await drive(clock, request(api, "GET", path, params={"q": "гречка", "evaluate": "true"}))
+        row = next(row for row in result["offers"] if row["product_key"] == key)
+        return {field: row[field] for field in ("price", "old_price", "stock", "personal", "evaluation")}
+
+    async def plan_line():
+        result = await drive(clock, request(api, "POST", "/api/plan", json={
+            "items": [{"product_key": key, "amount": 1}], "criteria": {"chains": ["metro"]},
+        }))
+        store, = result["stores"]
+        item, = store["items"]
+        return item
+
+    async def chart(status=200, **kwargs):
+        async with api.get(f"/api/chart/{key}.png", params={**params, "days": "all", **kwargs}) as reply:
+            assert reply.status == status
+            assert reply.headers["Cache-Control"] == "no-store"
+            if status == 200:
+                with Image.open(BytesIO(await reply.read())) as png:
+                    assert (png.format, png.size) == ("PNG", (800, 400))
+                    assert png.info["Reference 1"] == f"Pereplata · МЕТРО (довідково)\n{url}"
+                    png.verify()
+
+    endpoints = ("/api/search", "/api/compare")
+    initial = [await evaluated(path) for path in endpoints]
+    baseline = await request(api, "GET", "/api/history", params=params)
+    assert baseline["points"] == baseline["reference"] == []
+    await chart(status=404)
+    original_item = await plan_line()
+
+    point = ReferencePoint("pereplata", "metro", gtin, "city:kyiv", "card", today, Decimal("2.50"),
+                           source_url=url, region="Київ", fetched_at=clock.now())
+    facts = tuple(VerifiedFact(replace(point, day=today - timedelta(days=age)), 1, "R1")
+                  for age in range(1, 15))
+    async with api.app[DATABASE].acquire() as conn:
+        assert (await apply_release(conn, "pereplata", 1, facts, current_session=api.app[REFERENCE_SESSION])).written == 14
+
+    await chart()
+    await chart(status=404, store_id=OTHER)
+    for path, before in zip(endpoints, initial, strict=True):
+        shown = await evaluated(path)
+        evaluation = shown["evaluation"]
+        assert evaluation.pop("reference") == {
+            "source": "pereplata", "chain": "metro", "region": "Київ", "source_scope": "city:kyiv",
+            "price_kind": "card", "median_90d": 2.5, "days": 14,
+        }
+        assert evaluation["reasons"].pop() == (
+            "Довідково: за даними Pereplata звична ціна в МЕТРО — 2.50 ₴ (Київ; ціна з карткою)"
+        )
+        assert shown == before
+    planned = await plan_line()
+    assert (planned["price"], planned["sum"], planned["verdict"]) == (
+        original_item["price"], original_item["sum"], original_item["verdict"],
+    )
+    history = await request(api, "GET", "/api/history", params=params)
+    row, = history.pop("reference")
+    assert history == {field: value for field, value in baseline.items() if field != "reference"}
+    assert row["source_url"] == url
+    async with ingress(api, clock, tmp_path) as panel:
+        result = await panel_history(panel, offer, "all")
+        assert result["points"] == [] and result["summary"]["ref_price"] is None
+        assert result["reference_from_day"] == (today - timedelta(days=14)).isoformat()
+        assert result["reference"] == [{**row, "label": "Pereplata · МЕТРО (довідково)"}]
+
+        tombstones = tuple(Tombstone(reference_key(fact.point), 2, "R2") for fact in facts)
+        async with api.app[DATABASE].acquire() as conn:
+            result = await apply_release(conn, "pereplata", 2, tombstones, base_revision=1,
+                                         current_session=api.app[REFERENCE_SESSION])
+            assert result.withdrawn == 14
+        await chart(status=404)
+        assert await request(api, "GET", "/api/history", params=params) == baseline
+        assert "reference" not in await panel_history(panel, offer, "all")
+    assert [await evaluated(path) for path in endpoints] == initial
 
 
 async def test_reference_index_refresh_keeps_completed_backfill_for_unchanged_mapping(open_client, postgres_dsn, clock):

@@ -1,6 +1,7 @@
 """Публічна проєкція власного архіву v1, незалежна від схеми PostgreSQL."""
 
 import json
+import re
 from base64 import urlsafe_b64decode
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -319,7 +320,13 @@ def read_price(row: dict) -> DailyPoint:
     scope = _text(row.get("scope_id"))
     if len(key.encode("utf-8")) + len(scope.encode("utf-8")) > _INDEX_TEXT_BYTES:
         raise ArchiveRowError("daily_key_too_long")
-    point = DailyPoint(key, scope, facts, watch, catalog)
+    source = row.get("archive_source")
+    if source is not None and (
+        not isinstance(source, str) or re.fullmatch(r"[a-z0-9][a-z0-9_.:-]{0,127}", source, re.ASCII) is None
+        or facts.from_mcp or facts.winner_source == "unknown"
+    ):
+        raise ArchiveRowError("invalid_archive_source")
+    point = DailyPoint(key, scope, facts, watch, catalog, archive_source=source)
     if _day(row.get("day")) != point.day:
         raise ArchiveRowError("day_timestamp_mismatch")
     return point
@@ -328,7 +335,7 @@ def read_price(row: dict) -> DailyPoint:
 def export_price(point: DailyPoint) -> dict:
     facts = point.facts
     quantity = facts.public_quantity
-    return {"type": "price", "product_key": point.product_key, "scope_id": point.scope_id, "day": point.day,
+    row = {"type": "price", "product_key": point.product_key, "scope_id": point.scope_id, "day": point.day,
             "watch_seen": point.watch_seen, "catalog_seen": point.catalog_seen, "price": facts.price,
             "old_price": facts.old_price, "seen_at": facts.seen_at, "from_mcp": facts.from_mcp,
             "winner_source": facts.winner_source, "conditional_offer": facts.conditional_offer,
@@ -339,3 +346,6 @@ def export_price(point: DailyPoint) -> dict:
             "quantity_terms": [{"minimum": tier.minimum, "maximum": tier.maximum, "step": tier.step,
                                 "unit": tier.unit, "pack_size": tier.pack_size, "price": tier.price, "mode": tier.mode}
                                for tier in facts.quantity_terms]}
+    if point.archive_source is not None:
+        row["archive_source"] = point.archive_source
+    return row

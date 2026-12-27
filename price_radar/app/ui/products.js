@@ -965,12 +965,12 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   const dayMs = 86_400_000;
   const dayFormat = new Intl.DateTimeFormat("uk-UA", { dateStyle: "medium", timeZone: "UTC" });
 
-  function historyChart({ points, from_day: from, to_day: to }) {
+  function historyChart({ points, from_day: from, reference_from_day: referenceFrom, to_day: to, reference = [] }) {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.classList.add("product-history-chart");
     svg.setAttribute("viewBox", "0 0 320 120");
     svg.setAttribute("aria-hidden", "true");
-    const start = Date.parse(from);
+    const start = Date.parse(referenceFrom ?? from);
     const span = Math.max(dayMs, Date.parse(to) - start);
     const columns = 304;
     const selected = [];
@@ -1006,29 +1006,66 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       }
     }
     flush();
-    let previous;
-    for (const { at, x: offset, price } of selected) {
-      const x = 8 + offset;
-      const y = high === low ? 60 : 112 - (price - low) * 104 / (high - low);
-      if (previous && at - previous.at === dayMs) {
-        const line = document.createElementNS(svg.namespaceURI, "line");
-        line.setAttribute("x1", previous.x);
-        line.setAttribute("y1", previous.y);
-        line.setAttribute("x2", x);
-        line.setAttribute("y2", y);
-        svg.append(line);
+    for (const row of reference) {
+      for (const { price } of row.points) {
+        low = Math.min(low, price);
+        high = Math.max(high, price);
       }
-      const point = document.createElementNS(svg.namespaceURI, "circle");
-      point.setAttribute("cx", x);
-      point.setAttribute("cy", y);
-      point.setAttribute("r", 3);
-      svg.append(point);
-      previous = { at, x, y };
     }
+    function drawSeries(values, style) {
+      let previous;
+      for (const { at, x: offset, price } of values) {
+        const x = 8 + offset;
+        const y = high === low ? 60 : 112 - (price - low) * 104 / (high - low);
+        if (previous && at - previous.at === dayMs) {
+          const line = document.createElementNS(svg.namespaceURI, "line");
+          line.setAttribute("x1", previous.x);
+          line.setAttribute("y1", previous.y);
+          line.setAttribute("x2", x);
+          line.setAttribute("y2", y);
+          if (style) line.classList.add(style);
+          svg.append(line);
+        }
+        const point = document.createElementNS(svg.namespaceURI, "circle");
+        point.setAttribute("cx", x);
+        point.setAttribute("cy", y);
+        point.setAttribute("r", style ? 1 : 3);
+        if (style) point.classList.add(style);
+        svg.append(point);
+        previous = { at, x, y };
+      }
+    }
+    reference.forEach((row, index) => drawSeries(row.points.map(({ day, price }) => {
+      const at = Date.parse(day);
+      return { at, price, x: (at - start) * columns / span };
+    }), `history-reference-${index}`));
+    drawSeries(selected);
     const figure = document.createElement("figure");
     const range = document.createElement("figcaption");
-    range.textContent = low === high ? `Ціна: ${currency.format(low)}` :
+    range.textContent = low === high ? `${reference.length ? "Шкала цін" : "Ціна"}: ${currency.format(low)}` :
       `Межі шкали цін: ${currency.format(low)} — ${currency.format(high)}`;
+    if (reference.length) {
+      const legend = document.createElement("ul");
+      legend.setAttribute("aria-label", "Довідкові ряди графіка");
+      for (const row of reference) {
+        const item = document.createElement("li");
+        if (row.source_url) {
+          const link = document.createElement("a");
+          link.href = row.source_url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = row.label;
+          item.append(link);
+        } else {
+          item.textContent = row.label;
+        }
+        if (row.via_match) item.append(" · за штрихкодом відповідника");
+        const last = row.points[row.points.length - 1];
+        item.append(` · днів із ціною: ${row.points.length} · остання точка ${last.day}: ${currency.format(last.price)}`);
+        legend.append(item);
+      }
+      range.append(legend);
+    }
     figure.append(svg, range);
     return figure;
   }
@@ -1041,7 +1078,9 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     const limit = data.retained_days == null ? "без обмеження строку" : `до ${data.retained_days} днів`;
     const retention = paragraph(`Зберігання: ${limit}. Джерело: локальні спостереження публічної ціни упаковки.`);
     if (!data.points.length) {
-      return [coverage, retention, paragraph("За цей період немає спостережень; ціну не можна відновити.")];
+      const result = [coverage, retention, paragraph("За цей період немає спостережень; ціну не можна відновити.")];
+      if (data.reference?.length) result.push(historyChart(data));
+      return result;
     }
     const gaps = paragraph(`Днів із ціною: ${data.points.length} з ${span}. Прогалини не заповнюються.`);
     const intro = [coverage, retention, gaps];

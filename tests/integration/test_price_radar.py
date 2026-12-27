@@ -70,6 +70,9 @@ class FakeAddonClient:
         self.recipe_summary_error = None
         self.recipe_summary_calls = 0
         self.catalog_filters = []
+        self.catalog_queries = []
+        self.catalog_query_result = {"version": 1, "items": [], "total": 0, "offer_total": 0, "next_cursor": None,
+                                     "filter_descriptions": []}
         self.watches = golden("watchlist")
         self.stores = golden("stores")
         self.deals = {"deals": [], "fakes": []}
@@ -141,6 +144,12 @@ class FakeAddonClient:
         self.catalog_filters.append(filters)
         return {"schema_version": 1, "enabled": True, "coverage": "known",
                 "offers": [{"title": "Молоко", "chain": "silpo"}]}
+
+    async def async_catalog_query(self, query):
+        self.catalog_queries.append(query)
+        if isinstance(self.catalog_query_result, Exception):
+            raise self.catalog_query_result
+        return self.catalog_query_result
 
     async def async_chains(self):
         return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"},
@@ -475,6 +484,109 @@ async def test_discovery_and_settings(hass, addon, source):
     duplicate = await hass.config_entries.flow.async_init(DOMAIN, context={"source": source}, data=info)
     assert duplicate["type"] is FlowResultType.ABORT
     assert duplicate["reason"] == "already_configured"
+
+
+@pytest.mark.parametrize("which", ["automatic", "skip", "period", "retry"])
+async def test_first_archive_choice_with_real_ha_client(hass, installation, socket_enabled, which):
+    status = {
+        "state": "waiting", "reason": "choice_pending", "enabled": False, "priority_days": 90,
+        "since": None, "available_periods": None, "download_bytes": None, "expanded_bytes": None, "sources": None,
+    }
+    routes = {
+        "/health": {"api_version": 1, "database": "ok", "bootstrap": status},
+        "/api/chains": [{"id": "silpo", "name": "Сільпо"}, {"id": "metro", "name": "METRO"}],
+        "/api/watchlist": golden("watchlist"), "/api/stores": golden("stores"),
+        "/api/deals": {"deals": [], "fakes": []}, "/api/accounts": [],
+    }
+    commands, previews = [], []
+    admitted = which != "retry"
+
+    async def get_data(request):
+        return web.json_response(routes[request.path])
+
+    async def settings(request):
+        commands.append(("settings", (await request.json())["chains"]))
+        return web.json_response(routes["/api/stores"])
+
+    async def preview(request):
+        assert request.query.getall("chain") == ["silpo"]
+        since = request.query.get("since")
+        previews.append(since)
+        return web.json_response({**status, "reason": "no_archive", "since": since})
+
+    async def archive_status(request):
+        return web.json_response(status)
+
+    async def archive(request):
+        action = request.match_info["action"]
+        body = await request.json() if request.can_read_body else None
+        commands.append((action, body))
+        if action == "choice":
+            if not admitted:
+                return web.json_response({"error": "database_unavailable"}, status=503)
+            if status["reason"] == "choice_pending":
+                status.update(
+                    since=body["since"], enabled=body["download"],
+                    state="waiting" if body["download"] else "paused",
+                    reason="no_archive" if body["download"] else "user_skipped",
+                )
+        elif action == "stop":
+            status.update(state="paused", reason="user_paused", enabled=False)
+        elif action == "resume":
+            status.update(state="waiting", reason="no_archive", enabled=True)
+        return web.json_response(status)
+
+    site = web.Application()
+    for path in routes:
+        site.router.add_get(path, get_data)
+    site.router.add_post("/api/settings", settings)
+    site.router.add_get("/api/bootstrap/preview", preview)
+    site.router.add_get("/api/bootstrap", archive_status)
+    site.router.add_post("/api/bootstrap/{action}", archive)
+    async with TestServer(site) as server:
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {CONF_URL: str(server.make_url("/"))})
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {**SETTINGS, "chains": ["silpo"]})
+        assert result["step_id"] == "bootstrap_archive"
+        shown = result["description_placeholders"]
+        assert shown["reason"] not in {"none", shown["state"]}
+        assert shown["traffic"] == shown["disk"] == shown["available"] and shown["traffic"] != "0"
+        assert commands == [] and previews == [None]
+        since = "2024-01-01" if which == "period" else None
+        if since:
+            result = await hass.config_entries.flow.async_configure(result["flow_id"], {"since": since})
+            assert result["type"] is FlowResultType.FORM and result["step_id"] == "bootstrap_archive"
+            assert result["description_placeholders"]["since"] == since
+            assert commands == [] and previews == [None, since]
+        form = {"download": False} if which == "skip" else ({"since": since} if since else {})
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], form)
+        await hass.async_block_till_done()
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        entry = result["result"]
+        expected = ("choice", {"download": which != "skip", "since": since})
+        assert commands[:2] == [("settings", ["silpo"]), expected]
+        assert ("bootstrap_pending" in entry.data) is (which == "retry")
+
+        admitted = True
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        confirmed = [command for command in commands if command[0] == "choice"]
+        assert confirmed == [expected] * (2 if which == "retry" else 1)
+        assert "bootstrap_pending" not in entry.data
+
+        menu = await open_options(hass, "settings")
+        form = await select_step(hass, menu, next_step_id="bootstrap_archive")
+        assert (form["description_placeholders"]["state"] != shown["state"]) is (which == "skip")
+        form = await select_step(hass, form, action="refresh")
+        assert form["type"] is FlowResultType.FORM and commands[-1] == ("refresh", None)
+        form = await select_step(hass, form, action="stop")
+        assert form["type"] is FlowResultType.FORM and commands[-1] == ("stop", None)
+        assert form["description_placeholders"]["state"] != shown["state"]
+        form = await select_step(hass, form, action="resume")
+        assert form["description_placeholders"]["state"] == shown["state"]
+        assert commands[-1] == ("resume", None)
+        assert (await select_step(hass, form, action="keep"))["type"] is FlowResultType.CREATE_ENTRY
 
 
 async def create_todo(hass, title):
@@ -2344,10 +2456,24 @@ async def test_persistent_media_signatures_and_assistant_url(
             assert response.status == status
             if status == 200:
                 assert await response.read() == PNG
+                expected_cache = "private, no-store" if "/media/chart/" in url else "private, max-age=3600"
+                assert response.headers["Cache-Control"] == expected_cache
 
     assistant_path = external.removeprefix("https://ha.example.com")
     for url in (card, chart, assistant_path):
         await expect(url, 200)
+
+    # Зовнішній клієнт (наприклад, Telegram) завантажує актуальний PNG за тим самим підписом.
+    addon_path = f"/api/chart/{quote(fake['offer']['product_key'], safe='')}.png"
+    latest = tiny_png()
+    addon.media[addon_path] = latest
+    async with client.get(assistant_path) as response:
+        assert response.status == 200 and await response.read() == latest
+        assert response.headers["Cache-Control"] == "private, no-store"
+    del addon.media[addon_path]
+    async with client.get(assistant_path) as response:
+        assert response.status == 404 and response.headers["Cache-Control"] == "private, no-store"
+    addon.media[addon_path] = PNG
     await expect(assistant_path.replace("days=60", "days=61"), 401)
     frozen.tick(timedelta(hours=24, seconds=1))
     await expect(assistant_path, 401)

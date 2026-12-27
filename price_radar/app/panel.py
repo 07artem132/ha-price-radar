@@ -26,9 +26,12 @@ from .catalog.food_panel import food_routes, is_food_path
 from .catalog.calendar import coverage
 from .catalog.runs import Runs
 from .catalog.storage_admin import storage_settings
+from . import bootstrap_api, catalog_query_panel
+from .bootstrap_import import BootstrapService
+from .catalog.query_reader import CatalogQueries
 from .catalog_access import CatalogAccess
 from .online.checkout import add_basket_route
-from .online.panel import PUBLIC_ONLINE_PATH, SELECTION_PATH, add_online_routes
+from .online.panel import HISTORY_PATH as ONLINE_HISTORY_PATH, PUBLIC_ONLINE_PATH, SELECTION_PATH, add_online_routes
 from .online.service import OnlineService
 from .catalog_registry import (
     activate_registry, check_registry_draft, registry_active, registry_draft, registry_history, registry_version,
@@ -81,7 +84,8 @@ _PRODUCTS_PATH = "/products"
 _PRIORITIES_PATH = f"{_PRODUCTS_PATH}/priorities"
 _SEARCH_PATH = f"{_PRODUCTS_PATH}/search"
 _SEARCH_REFRESH_PATH = f"{_SEARCH_PATH}/refresh"
-_PROFILE_PROJECTIONS = frozenset({_PRIORITIES_PATH, _SEARCH_PATH, _SEARCH_REFRESH_PATH})
+_CATALOG_QUERY_PATH = f"{_PRODUCTS_PATH}/catalog/query"
+_PROFILE_PROJECTIONS = frozenset({_PRIORITIES_PATH, _SEARCH_PATH, _SEARCH_REFRESH_PATH, _CATALOG_QUERY_PATH})
 _WATCHES_PATH = f"{_PRODUCTS_PATH}/watches"
 _CATALOG_PATH = f"{_PRODUCTS_PATH}/catalog"
 _REGISTRY_PATH = f"{_CATALOG_PATH}/registry"
@@ -96,7 +100,7 @@ _CATALOG_PATHS = frozenset({
 _PUBLIC_PANEL_GET = frozenset({
     "/", "/panel.js", "/packages.js", "/products.js", "/product-priorities.js", "/cart.js", "/targets.js",
     "/plans.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
-    "/catalog-review.js", "/online-catalog.js", "/online-basket.js", PUBLIC_ONLINE_PATH,
+    f"{_PRODUCTS_PATH}/bootstrap", "/catalog-review.js", "/online-catalog.js", "/online-basket.js", PUBLIC_ONLINE_PATH, ONLINE_HISTORY_PATH,
 })
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
 RECIPE_CALCULATOR = web.AppKey("recipe_calculator", RecipeCalculator)
@@ -137,7 +141,7 @@ def create_panel(
     cart_api: CartApi | None = None, recipe_plans: RecipePlans | None = None,
     recipe_commands: RecipeCommands | None = None, recipe_suggestions: RecipeSuggestions | None = None,
     catalog_access: CatalogAccess | None = None,
-    online_service: OnlineService | None = None,
+    online_service: OnlineService | None = None, reference_session: UUID | None = None, bootstrap: BootstrapService | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
@@ -166,7 +170,7 @@ def create_panel(
             if database.state != "ok" and (path.startswith("/api/") or _is_recipe_path(path)):
                 raise web.HTTPServiceUnavailable()
             if (catalog_access is not None and not profile_projection and path not in _CATALOG_PATHS
-                    and not is_food_path(path)
+                    and not is_food_path(path) and handler is not product_photo
                     and not (request.method in ("GET", "HEAD") and path in _PUBLIC_PANEL_GET)):
                 # Supervisor більше не обмежує всю панель адміністраторами.
                 # Старі API домогосподарства залишаються адміністративними.
@@ -179,7 +183,7 @@ def create_panel(
             if profile_projection:
                 error.headers["Cache-Control"] = "no-store"
             raise
-        if profile_projection:
+        if profile_projection and path != _CATALOG_QUERY_PATH:
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -555,7 +559,8 @@ def create_panel(
             if source not in await selected_product_stores(discovery):
                 raise InvalidSettings("selection_changed", status=409)
             days = parse_history_days(data["days"])
-            return await panel_product_history(request, database, discovery, clock, source, key, days)
+            return await panel_product_history(request, database, discovery, clock, source, key, days,
+                                               reference_session=reference_session)
         except InvalidSettings as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
 
@@ -1001,7 +1006,9 @@ def create_panel(
             raise web.HTTPForbidden(text="Рецепти вимкнено") from None
 
     async def prevent_data_caching(request: web.Request, response: web.StreamResponse) -> None:
-        if _is_product_path(request.path) or _is_recipe_path(request.path):
+        if request.path == _CATALOG_QUERY_PATH:
+            response.headers["Cache-Control"] = "private, no-store"
+        elif _is_product_path(request.path) or _is_recipe_path(request.path):
             response.headers["Cache-Control"] = "no-store"
 
     async def accounts(_: web.Request) -> web.Response:
@@ -1160,11 +1167,24 @@ def create_panel(
         web.delete("/api/accounts/{chain}", logout),
         web.get("/api/accounts/{chain}/login", login, allow_head=False),
     ])
+    async def bootstrap_status(request: web.Request) -> web.Response:
+        check_product_ingress(request)
+        if bootstrap is None or database.schema_version < bootstrap_api.SCHEMA_VERSION:
+            status = bootstrap_api.UNAVAILABLE
+        else:
+            status = bootstrap_api.health_fields(await bootstrap.status())
+        return web.json_response(status, headers={"Cache-Control": "no-store"})
+
+    app.router.add_get(f"{_PRODUCTS_PATH}/bootstrap", bootstrap_status)
     add_package_routes(app, database)
     if online_service is not None:
         add_online_routes(app, online_service, catalog_access)
     if discovery is not None and clock is not None:
         add_target_routes(app, database, discovery, clock)
+        catalog_query_panel.register(
+            app, CatalogQueries(database, discovery.policy, clock, registry=discovery.registry), catalog_access,
+            check_ingress=check_product_ingress, photos=photos,
+        )
         if online_service is not None:
             add_basket_route(app, database, discovery, clock, online_service,
                              check_ingress=check_product_ingress, product_search=product_search)

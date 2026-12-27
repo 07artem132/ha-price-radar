@@ -74,8 +74,45 @@ async def test_ha_catalog_projects_only_public_data_and_uses_native_ingress(
         async with client.get(path, headers=headers, params={'projection': 'panel'}) as response:
             assert await response.json() == {'panel_url': '/app/local_price_radar'}
         async with client.post(path, headers=headers, json={'user_id': hass_admin_user.id}) as response:
-            assert response.status == 405
+            assert response.status == 400
+    assert not addon.catalog_queries
     assert addon.catalog_filters == [{'chain': 'silpo'}, {'chain': 'silpo'}]
+
+
+async def test_ha_catalog_queries_forward_registry_filters_and_conflicts(
+    hass, addon, hass_client_no_auth, hass_read_only_access_token,
+):
+    await install(hass)
+    client = await hass_client_no_auth()
+    headers = {'Authorization': f'Bearer {hass_read_only_access_token}', 'X-Remote-User-Id': 'not-the-owner'}
+    path = '/api/price_radar/catalog'
+    query = {'version': 1, 'category': 'cheese', 'page_size': 1}
+    async with client.post(path, headers=headers, json=query) as response:
+        assert response.status == 200
+        assert (await response.json())['catalog']['filter_descriptions'] == []
+        assert response.headers['Cache-Control'] == 'no-store'
+    descriptor = {'key': 'ripening_days', 'title': 'Визрівання, дні', 'type': 'integer', 'operators': ['gte', 'lte']}
+    query['filters'] = [{'key': 'ripening_days', 'op': 'gte', 'value': 10}]
+    addon.catalog_query_result = {**addon.catalog_query_result, 'filter_descriptions': [descriptor],
+                                  'next_cursor': 'catalog_cursor', 'total': 2}
+    async with client.post(path, headers=headers, json=query) as response:
+        assert response.status == 200
+        assert (await response.json())['catalog'] == addon.catalog_query_result
+    assert addon.catalog_queries[-1] == query
+    for status, reason, changes in (
+        (409, 'selection_changed', {'cursor': 'catalog_cursor'}),
+        (400, 'unknown_catalog_filter', {'filters': [{'key': 'retired', 'op': 'eq', 'value': 10}]}),
+        (400, 'unknown_catalog_filter', {}),
+    ):
+        addon.catalog_query_result = addon.response_error(status, reason=reason)
+        async with client.post(path, headers=headers, json={**query, **changes}) as response:
+            assert response.status == status
+            assert (await response.json())['error'] == reason
+    public_calls = len(addon.catalog_queries)
+    async with client.post(path, headers=headers, params={'projection': 'personal'}, json=query) as response:
+        assert response.status == 503
+        assert (await response.json())['panel_url'] == '/app/local_price_radar'
+    assert len(addon.catalog_queries) == public_calls
 
 
 async def test_ha_and_panel_share_only_the_authenticated_users_postgres_profile(
@@ -132,13 +169,15 @@ async def test_ha_and_panel_share_only_the_authenticated_users_postgres_profile(
         if not ingress_enabled:
             raise web.HTTPFound(location='/other')
         payload = await request.json() if request.method == 'POST' else None
-        async with panel.request(request.method, panel_path, headers=panel_headers(owner), json=payload) as response:
+        ingress_path = request.path.removeprefix('/ingress/panel_token')
+        async with panel.request(request.method, ingress_path, headers=panel_headers(owner), json=payload) as response:
             return web.Response(status=response.status, body=await response.read(), content_type=response.content_type)
 
     supervisor = web.Application()
     supervisor.router.add_get('/addons/local_price_radar/info', info)
     supervisor.router.add_post('/ingress/session', session)
     supervisor.router.add_route('*', f'/ingress/panel_token{panel_path}', ingress)
+    supervisor.router.add_post('/ingress/panel_token/products/catalog/query', ingress)
 
     def headers(token, forged):
         return {'Authorization': f'Bearer {token}', 'X-Remote-User-Id': forged,
@@ -159,6 +198,14 @@ async def test_ha_and_panel_share_only_the_authenticated_users_postgres_profile(
             assert data['panel_url'] == '/app/local_price_radar'
             return data['priorities']
 
+    async def catalog(auth, status=200):
+        async with core.post('/api/price_radar/catalog', headers=auth, params={'projection': 'personal'},
+                             json={'version': 1}) as response:
+            assert response.status == status, await response.text()
+            assert response.headers['Cache-Control'] == 'no-store' and 'Set-Cookie' not in response.headers
+            data = await response.json()
+            return data['catalog'] if status == 200 else data
+
     async def write(auth, data, status=204):
         async with core.post(profile_path, headers=auth, json=data) as response:
             assert response.status == status, await response.text()
@@ -174,6 +221,9 @@ async def test_ha_and_panel_share_only_the_authenticated_users_postgres_profile(
     async with TestClient(TestServer(panel_app)) as panel, TestServer(supervisor) as server, ClientSession() as client:
         hass.data[DATA_COMPONENT] = HassIO(hass.loop, client, f'{server.host}:{server.port}')
         try:
+            before_profile = (await catalog(first))['filter_context']
+            bob_context = (await catalog(second))['filter_context']
+            assert before_profile != bob_context
             alice = await read(first)
             bob = await read(second)
             assert alice == {**bob, 'scope': alice['scope']} and alice['scope'] != bob['scope']
@@ -195,11 +245,16 @@ async def test_ha_and_panel_share_only_the_authenticated_users_postgres_profile(
                 assert response.status == 200
                 current = await response.json()
             assert current == {**scope, 'profile': profile, 'entries': {key: mark}, 'hidden_categories': ['pet_food']}
-            assert await read(await admin_device('https://second-device.invalid')) == current
+            second_device = await admin_device('https://second-device.invalid')
+            assert await read(second_device) == current
+            context = (await catalog(first))['filter_context']
+            assert context != before_profile and context == (await catalog(second_device))['filter_context']
+            assert (await catalog(second))['filter_context'] == bob_context
             assert await read(second) == bob
             assert set(sessions.values()) == {hass_admin_user.id, hass_read_only_user.id}
-            assert not addon.catalog_filters
+            assert not addon.catalog_filters and not addon.catalog_queries
             ingress_enabled = False
+            assert (await catalog(first, 503))['error'] == 'personal_ingress_required'
             async with core.get(profile_path, headers=first) as response:
                 assert response.status == 503
                 assert (await response.json())['error'] == 'personal_ingress_required'

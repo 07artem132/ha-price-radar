@@ -17,7 +17,7 @@ from .capacity import storage_gate
 from .pages import commit_page
 from .publication import analyze_batch, publish
 from .scope import CollectionScope
-from .taxonomy import CLASSIFICATION_VERSION
+from .taxonomy import Category
 from .windows import CatalogWindows
 
 FORMAT_VERSION = 1
@@ -30,6 +30,7 @@ class Selection:
     scope: CollectionScope
     registry_revision: int
     scope_hash: str
+    categories: tuple[Category, ...]
 
     def value(self, name: str, chain: str | None = None):
         return self.policy['chains'].get(chain, {}).get(name, self.policy['global'][name])['value']
@@ -76,12 +77,14 @@ class Runs:
         rules = [fields[k]['value'] for k in _RULES]
         if rules[0] == 'all':
             rules[1] = []  # Запам'ятаний список зараз не впливає на область.
-        identity = json.dumps([CLASSIFICATION_VERSION, revision, rules], separators=(',', ':'))
-        return Selection(policy, scope, revision, sha256(identity.encode()).hexdigest())
+        # Поля фільтрів можуть змінюватися без зміни складу вже зібраної публікації.
+        identity = json.dumps([scope.taxonomy_version, rules], separators=(',', ':'))
+        return Selection(policy, scope, revision, sha256(identity.encode()).hexdigest(), categories)
 
     async def _guard(self, conn, store: Store, day: date, expected: Selection):
         selection = await self.selection(conn, lock=True)
         if (selection.scope.empty or selection.scope_hash != expected.scope_hash
+                or selection.registry_revision != expected.registry_revision
                 or selection.policy['revision'] != expected.policy['revision']):
             raise StaleWork
         revision = await conn.fetchval("""
@@ -112,7 +115,8 @@ class Runs:
                     registry_revision, scope_hash, restricted, format_version, lease, state, started_at, updated_at)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,'running',$10,$10)
                 ON CONFLICT (chain, store_id, window_day, selection_revision, scope_hash, format_version)
-                DO UPDATE SET lease=r.lease+1, policy_revision=excluded.policy_revision, updated_at=$10,
+                DO UPDATE SET lease=r.lease+1, policy_revision=excluded.policy_revision,
+                              registry_revision=excluded.registry_revision, updated_at=$10,
                               state='running', retry_at=NULL, reason=NULL
                 WHERE (r.state IN ('running','paused') AND (r.retry_at IS NULL OR r.retry_at <= $10))
                    OR (r.state='incomplete' AND r.reason='superseded')

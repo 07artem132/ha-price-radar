@@ -1,7 +1,7 @@
 """Вердикти за історією цін у межах однієї цінової області."""
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal
 from statistics import median
@@ -10,6 +10,7 @@ from typing import NotRequired, TypedDict
 from .messages import comparison_reasons, evaluation_reasons
 from .providers.base import Offer
 from .purchases import PurchaseStats, regular_interval
+from .reference.presentation import ReferenceSeries, ReferenceSummary, summarize_reference
 
 DEFAULT_MIN_REAL_DISCOUNT = 15
 REFERENCE_DAYS = 90
@@ -26,6 +27,8 @@ class PricePoint(TypedDict):
     price: Decimal
     old_price: Decimal | None
     package: NotRequired[dict | None]
+    archive_source: NotRequired[str]
+    origin: NotRequired[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +44,19 @@ class Evaluation:
     claimed_pct: Decimal | None
     history_days: int
     promotion_evidence: dict | None = None
+    reference: ReferenceSummary | None = None
+
+
+def describe_reference(
+    evaluation: Evaluation, series: Sequence[ReferenceSeries], *, chain: str, today: date,
+    chain_names: Mapping[str, str] | None = None,
+) -> Evaluation:
+    """Додає лише довідкове пояснення до вже готової оцінки."""
+    if evaluation.history_days < 14:
+        if note := summarize_reference(series, chain=chain, today=today, chain_names=chain_names):
+            reference, reason = note
+            return replace(evaluation, reference=reference, reasons=(*evaluation.reasons, reason))
+    return evaluation
 
 
 def _in_window(point: PricePoint, end: date, days: int, *, after: int = 0) -> bool:

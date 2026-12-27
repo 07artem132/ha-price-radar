@@ -8,7 +8,7 @@ import pytest
 from price_radar.app.history.contract import QuantityTier
 from price_radar.app.online.basket import (
     BasketNeed, BasketOffer, BasketOrder, BasketPrice, CheckoutContext, DeliveryRate, FeeRule, ManualDelivery, OrderKey,
-    QuoteLine, SearchLimits, Shipment, basket_payload, compare_basket,
+    QuoteLine, SearchLimits, Shipment, basket_payload, compare_basket, tier_subtotal_cents,
 )
 
 NOW = datetime(2026, 12, 26, 10, tzinfo=UTC)
@@ -99,6 +99,14 @@ def test_incremental_rate_is_not_applied_to_the_first_eleven():
     result = run([("a", 12)], [offer("a", tiers, key=WEB)], [web(12_000)])
     assert modes(result)["online"].best.total_cents == (11 * 95 + 80 + 120) * 100
     assert not modes(result)["online"].alternatives
+
+
+def test_online_history_does_not_round_package_quantities_or_apply_next_tier_retroactively():
+    pack = {"pack": ".750", "step": ".750", "unit": "kg", "mode": "incremental"}
+    tiers = (tier(".750", "1.500", 100, **pack), tier("2.250", None, 60, **pack))
+    assert tier_subtotal_cents(tiers, D("2.250"), "kg") == 26000
+    assert tier_subtotal_cents(tiers, D("2.200"), "kg") is None
+    assert tier_subtotal_cents(tiers, D(3), "piece") is None
 
 
 def test_mixed_basket_recalculates_combined_and_split_orders():
