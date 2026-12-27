@@ -450,6 +450,28 @@ class Database:
                 self._mark_unavailable()
             raise DatabaseUnavailable from exc
 
+    @asynccontextmanager
+    async def archive_connection(self):
+        """Окремий сеанс тримає замок операції, не займаючи з'єднання сканів."""
+        if self.state != "ok":
+            raise DatabaseUnavailable
+        try:
+            connection = await asyncpg.connect(
+                self._dsn, timeout=CONNECT_TIMEOUT, command_timeout=COMMAND_TIMEOUT,
+                server_settings={"search_path": self._quoted_schema},
+            )
+        except (OSError, TimeoutError, asyncpg.InterfaceError, asyncpg.PostgresError) as exc:
+            raise DatabaseUnavailable from exc
+        try:
+            try:
+                await _configure_connection(connection)
+                yield connection
+            finally:
+                await connection.close(timeout=CLOSE_TIMEOUT)
+        except (*CONNECTION_ERRORS, asyncpg.InterfaceError) as exc:
+            # Втрата окремого сеансу сама собою не означає збій пулу сканування.
+            raise DatabaseUnavailable from exc
+
     async def _lock_price_targets(self, connection: asyncpg.Connection) -> None:
         await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('price_targets'))", self._schema)
 
