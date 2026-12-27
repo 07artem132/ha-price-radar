@@ -104,7 +104,7 @@ class AddonClient:
         self._url = url.rstrip("/")
 
     async def _request(self, method: str, path: str, *, payload: dict | None = None, timeout: int = 10,
-                       params: dict[str, str] | None = None, expected_status: int = 200,
+                       params: dict[str, str | list[str]] | None = None, expected_status: int = 200,
                        result_statuses: tuple[int, ...] = (), detail_statuses: tuple[int, ...] = ()) -> Any:
         try:
             async with self._session.request(
@@ -148,6 +148,36 @@ class AddonClient:
                 or not isinstance(health.get("database"), str)):
             raise AddonError("invalid_health")
         return health
+
+    async def _bootstrap(self, method: str, suffix: str = "", **kwargs) -> dict:
+        data = await self._request(method, f"/api/bootstrap{suffix}", **kwargs)
+        if not isinstance(data, dict) or not isinstance(data.get("state"), str):
+            raise AddonError("invalid_bootstrap")
+        return data
+
+    async def async_bootstrap_preview(self, chains: list[str], *, since: str | None = None) -> dict:
+        params: dict[str, str | list[str]] = {"chain": chains}
+        if since is not None:
+            params["since"] = since
+        return await self._bootstrap("GET", "/preview", params=params, timeout=3)
+
+    async def async_bootstrap_status(self) -> dict:
+        return await self._bootstrap("GET")
+
+    async def async_bootstrap_choose(self, *, download: bool, since: str | None = None) -> dict:
+        return await self._bootstrap("POST", "/choice", payload={"download": download, "since": since}, timeout=3)
+
+    async def async_bootstrap_start(self, since: str | None) -> dict:
+        return await self._bootstrap("POST", "/start", payload={"since": since}, detail_statuses=(400,))
+
+    async def async_bootstrap_stop(self) -> dict:
+        return await self._bootstrap("POST", "/stop")
+
+    async def async_bootstrap_resume(self) -> dict:
+        return await self._bootstrap("POST", "/resume")
+
+    async def async_bootstrap_refresh(self) -> dict:
+        return await self._bootstrap("POST", "/refresh")
 
     async def async_price_target_candidates(self) -> list[PriceTargetCandidate]:
         data = await self._request("GET", "/api/price-targets", params={"projection": "candidates"})

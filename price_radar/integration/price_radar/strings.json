@@ -3,7 +3,14 @@
   "config": {"step": {"settings": {"data_description": {
     "todo_entity": "Для запису з рецептів виберіть доступний Local to-do з підтримкою описів. Порожнє поле вимикає синхронізацію.",
     "pickup_todo_entity": "Для самовивозу виберіть доступний Local to-do з підтримкою описів. Порожнє поле вимикає запис самовивозу."
-  }}}},
+  }},
+    "bootstrap_archive": {
+      "title": "Початкове наповнення історії",
+      "description": "**{state}** · {reason}\n\nПеріод: {since}. Доступні місяці: {available}. Джерела: {sources}. Прогалини: {coverage}.\n\nВипуск: {revision} ({released_on}). Оцінка: {traffic} байт для передачі, {disk} байт після розпакування. Спочатку імпортуються останні {priority} днів, потім старші місяці. Панель відкривати не потрібно.",
+      "data": {"download": "Автоматично імпортувати у фоні", "since": "Імпортувати від дати"},
+      "data_description": {"download": "Вимкніть, щоб пропустити. Можна ввімкнути пізніше.", "since": "Порожнє поле — вся доступна історія. Після зміни дати перегляньте нову оцінку й підтвердьте ще раз."}
+    }
+  }, "error": {"invalid_bootstrap_since": "Вкажіть поточну або минулу дату."}},
   "options": {"step": {
     "init": {"menu_options": {"accounts": "Акаунти мереж"}},
     "local_lists": {
@@ -12,7 +19,13 @@
       "data": {"todo_entity": "Список покупок", "pickup_todo_entity": "Список самовивозу"},
       "data_description": {"todo_entity": "Порожнє поле вимикає синхронізацію.", "pickup_todo_entity": "Порожнє поле вимикає запис самовивозу."}
     },
-    "settings": {"menu_options": {"retention": "Зберігання", "catalog": "Каталог", "recipes": "Рецепти", "products_enabled": "Панель товарів", "price_targets_enabled": "Цілі ціни", "reset_settings": "Скинути до типових"}},
+    "settings": {"menu_options": {"retention": "Зберігання", "catalog": "Каталог", "recipes": "Рецепти", "products_enabled": "Панель товарів", "price_targets_enabled": "Цілі ціни", "bootstrap_archive": "Початкове наповнення історії", "reset_settings": "Скинути до типових"}},
+    "bootstrap_archive": {
+      "title": "Початкове наповнення історії",
+      "description": "**{state}** · {reason}\n\nВипуск: {revision} ({released_on}); завершена ревізія: {applied_revision}. Джерела: {sources}.\n\nПеріод: {since}; пріоритет: останні {priority} днів. Доступні місяці: {available}. Отримано: {received}. Прогалини: {coverage}.\n\nОцінка: {traffic} байт для передачі, {disk} байт після розпакування. Отримано: {bytes} байт. Записи: прийнято {accepted}, виключено {excluded}, не класифіковано {unclassified}.",
+      "data": {"action": "Дія", "since": "Імпортувати від дати"},
+      "data_description": {"since": "Лише для запуску з новим періодом. Порожнє поле — вся доступна історія."}
+    },
     "catalog": {
       "title": "Каталог",
       "menu_options": {"catalog_global": "Спільні параметри", "catalog_chain": "Параметри мережі",
@@ -189,6 +202,7 @@
     "todo_unsupported_features": "не підтримує створення пунктів з описом",
     "invalid_retention_days": "Введіть ціле число в межах, зазначених для цього поля.",
     "invalid_recipe_value": "Введіть значення зазначеного типу в межах поля.",
+    "invalid_bootstrap_since": "Вкажіть поточну або минулу дату.",
     "invalid_catalog_window": "Введіть дві різні межі у форматі ГГ:ХХ.",
     "invalid_catalog_retention": "Введіть 0 (безстроково) або ціле число днів від 91 до 3 652 059.",
     "catalog_rejected": "Add-on відхилив зміну. Причину наведено в описі форми.",
@@ -201,6 +215,28 @@
     "reset_hidden": "- Інші параметри політики (значення не показано)"
   }},
   "selector": {
+    "bootstrap_action": {"options": {
+      "keep": "Закрити без змін", "refresh": "Оновити стан", "stop": "Призупинити",
+      "resume": "Продовжити або повторити", "start": "Запустити з вибраним періодом"
+    }},
+    "bootstrap_value": {"options": {
+      "unknown": "невідомо", "none": "немає", "all": "вся доступна історія", "waiting": "Очікування",
+      "ready": "Випуск доступний", "importing": "Триває імпорт", "complete": "Завершено", "paused": "Призупинено",
+      "error": "Помилка імпорту", "unavailable": "Стан недоступний", "preview_unavailable": "Не вдалося отримати стан add-on’а",
+      "database_unavailable": "База даних недоступна", "choice_pending": "Ще не підтверджено вибір",
+      "user_skipped": "Імпорт пропущено", "user_paused": "Призупинено користувачем",
+      "no_archive": "Немає доступного авторизованого архіву", "repository_unavailable": "Сховище недоступне",
+      "no_selected_chains": "Немає підтверджених магазинів", "empty_scope": "Не вибрано категорій",
+      "taxonomy_incompatible": "Архів не відповідає чинній класифікації товарів",
+      "storage_unknown": "Невідомо, скільки місця в базі даних", "storage_insufficient": "Недостатньо місця",
+      "staging_disk_full": "Недостатньо місця для розпакування",
+      "selection_changed": "Змінився вибір мереж, магазинів або категорій", "concurrent_write": "Одночасна зміна даних",
+      "invalid_signature": "Не вдалося перевірити підпис архіву", "unsupported_schema": "Потрібна новіша версія add-on’а",
+      "invalid_dependencies": "Некоректні залежності випуску", "source_not_admitted": "Джерело архіву не дозволене",
+      "incompatible_data": "Дані випуску несумісні", "release_replay": "Випуск старіший за перевірений або відрізняється від нього",
+      "not_collected": "не зібрано", "partial": "зібрано частково", "source_unavailable": "джерело недоступне",
+      "other_error": "Не вдалося перевірити або імпортувати випуск"
+    }},
     "catalog_field": {"options": {
       "catalog_enabled": "Збір каталогу", "catalog_analysis_enabled": "Аналіз акцій каталогу",
       "catalog_show_enabled": "Показ результатів каталогу", "catalog_window": "Нічне вікно",

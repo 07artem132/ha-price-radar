@@ -12,6 +12,7 @@ from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .bootstrap_options import PENDING as BOOTSTRAP_PENDING
 from .client import AddonClient, AddonError
 from .const import (
     CONF_POLL_INTERVAL, CONF_RECIPE_SENSOR, CONF_TODO_ENTITY, DEFAULT_POLL_MINUTES,
@@ -294,6 +295,7 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
                 raise AddonError("incompatible_addon")
             if health["database"] != "ok":
                 raise AddonError("database_unavailable")
+            entry = self.config_entry
             if self._settings_pending:
                 sent = self._settings
                 payload = {**sent, "latitude": self.hass.config.latitude, "longitude": self.hass.config.longitude}
@@ -311,6 +313,17 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
                 self._settings_pending = not self._addon_owns_discovery and self._settings != sent
                 if scan_pending:
                     self.async_refresh_after_scan()
+            # Спочатку синхронізуємо вибір мереж: не запускати архів зі старою областю.
+            if (not self._settings_pending and isinstance(health.get("bootstrap"), dict)
+                    and (choice := entry.data.get(BOOTSTRAP_PENDING)) is not None):
+                try:
+                    await self.client.async_bootstrap_choose(download=choice["download"], since=choice["since"])
+                except AddonError:
+                    _LOGGER.debug("Не підтверджено вибір стартового архіву; повторимо під час наступного опитування.")
+                else:
+                    self.hass.config_entries.async_update_entry(
+                        entry, data={key: value for key, value in entry.data.items() if key != BOOTSTRAP_PENDING},
+                    )
             if self._shopping:
                 await self._shopping.async_sync()
             catalog_epoch, catalog_requested_at = self._catalog_epoch, dt_util.utcnow()

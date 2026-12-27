@@ -37,3 +37,6 @@ schema:
   reference_sources:
     - list(minfin|pereplata)
   log_level: list(debug|info|warning|error)
+  bootstrap_directory: str?
+  bootstrap_public_key_file: str?
+  bootstrap_admissions_file: str?
