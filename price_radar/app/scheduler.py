@@ -16,6 +16,7 @@ from .accounts.store import AccountStore
 from .accounts.sync import AccountSync, can_use_account
 from .analysis import Evaluation, best_offer
 from .catalog.capacity import measure_storage
+from .catalog.enrichment import CatalogEnrichment
 from .catalog.publication import prune_snapshots
 from .catalog.worker import CatalogWorker
 from .online.service import OnlineService
@@ -58,7 +59,8 @@ def next_runs(now: datetime, schedules: Mapping[str, Sequence[time]]) -> dict[st
 class Scheduler:
     def __init__(self, database: Database, discovery: Discovery, matching: Matching, clock: Clock,
                  accounts: AccountStore, sync: AccountSync, silpo_prices: SilpoMcp, renders: RenderCache, *,
-                 reference: ReferenceSources, online: OnlineService | None = None) -> None:
+                 reference: ReferenceSources, online: OnlineService | None = None,
+                 enrichment: CatalogEnrichment | None = None) -> None:
         self._db = database
         self._discovery = discovery
         self._matching = matching
@@ -80,6 +82,7 @@ class Scheduler:
         self._task: asyncio.Task[None] | None = None
         self._follow_up = False
         self.catalog = CatalogWorker(database, discovery, clock, scanning=lambda: self.running, online=online,
+                                     enrichment=enrichment,
                                      scheduled=lambda: min(next_runs(clock.now(), self._times).values(), default=None))
 
     def apply_settings(self, discovery: dict, policy: dict, *, initial: bool = False) -> None:

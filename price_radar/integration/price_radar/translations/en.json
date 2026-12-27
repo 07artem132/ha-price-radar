@@ -43,6 +43,8 @@
       "catalog_retention_days": "Catalog history, days (0 for unlimited, or at least 91)",
       "catalog_compression_enabled": "Compress catalog history",
       "catalog_compression_after_days": "Minimum age for compression, days (at least 1)",
+      "catalog_enrichment_enabled": "Check product ingredients and photos by barcode (Open Food Facts)",
+      "catalog_enrichment_daily_budget": "Daily ingredient and photo requests (0–40)",
       "catalog_publication_hours": "Publication freshness, h (1–36)",
       "catalog_sensor_limit": "Catalog entries in sensor attributes (0–20)"
     }},

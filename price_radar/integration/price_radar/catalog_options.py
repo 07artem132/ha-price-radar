@@ -15,7 +15,7 @@ CATALOG_CHAIN_FIELDS = (
 )
 CATALOG_FIELDS = (*CATALOG_CHAIN_FIELDS, "catalog_zakaz_host_budget", "catalog_scan_buffer_seconds", RETENTION,
                   "catalog_compression_enabled", "catalog_compression_after_days", "catalog_publication_hours",
-                  "catalog_sensor_limit")
+                  "catalog_sensor_limit", "catalog_enrichment_enabled", "catalog_enrichment_daily_budget")
 _LIMITS = {
     "catalog_request_interval_seconds": (1, None, "any"),
     "catalog_host_budget": (1, None, 1),
@@ -25,6 +25,7 @@ _LIMITS = {
     "catalog_compression_after_days": (1, date.max.toordinal(), 1),
     "catalog_publication_hours": (1, 36, 1),
     "catalog_sensor_limit": (0, 20, 1),
+    "catalog_enrichment_daily_budget": (0, 40, 1),
 }
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 _WINDOW_INPUTS = ("window_start", "window_end")

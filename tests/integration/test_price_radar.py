@@ -1864,12 +1864,24 @@ async def test_catalog_options_write_v1_and_display_server_refusal(hass, install
         form = await catalog_option(hass, "catalog_global", field="catalog_retention_days")
         assert form["description_placeholders"]["current"] == "365"
 
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_daily_budget")
+        assert (await select_step(hass, form, inherit=False, value=0))["type"] is FlowResultType.CREATE_ENTRY
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_enabled")
+        assert form["description_placeholders"]["current"] == "Вимкнено"
+        assert (await select_step(hass, form, inherit=False, value=True))["type"] is FlowResultType.CREATE_ENTRY
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_enabled")
+        assert form["description_placeholders"]["current"] == "Увімкнено"
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_daily_budget")
+        assert form["description_placeholders"]["current"] == "0"
+
     assert writes == [
         ({}, {"policy": {"schema_version": 1, "revision": 1, "values": {"catalog_window": ["00:30", "03:00"]}}}),
         ({}, {"policy": {"schema_version": 1, "revision": 1, "values": {"catalog_window": ["22:00", "03:00"]}}}),
         ({}, {"policy": {"schema_version": 1, "revision": 2, "values": {"catalog_show_enabled": False}}}),
         ({}, {"policy": {"schema_version": 1, "revision": 3, "values": {"catalog_retention_days": 365},
                          "confirm_retention": {"catalog_retention_days": 365}}}),
+        ({}, {"policy": {"schema_version": 1, "revision": 4, "values": {"catalog_enrichment_daily_budget": 0}}}),
+        ({}, {"policy": {"schema_version": 1, "revision": 5, "values": {"catalog_enrichment_enabled": True}}}),
     ]
 
 

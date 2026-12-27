@@ -16,6 +16,7 @@ from ..product_priorities import read_priority_context
 from ..providers.base import Offer, Registry, Stock
 from ..settings import PRODUCTS_ENABLED, PolicyRegistry
 
+from .enrichment import ENRICHMENT_SCHEMA, annotate_page
 from .query import CatalogField, CatalogPage, CatalogQuery, CatalogReadContext, CatalogRevisions, Order, catalog_query
 from .query_sources import CANDIDATE_SQL
 from .runs import Runs, Selection
@@ -130,7 +131,8 @@ class CatalogQueries:
             for category in categories:
                 scope[selection.scope.decide((category.key,))].append(category.key)
             archive_scope = _json({'restricted': selection.scope.restricted, 'allowed': scope['accepted'],
-                                   'blocked': scope['excluded']})
+                                   'blocked': scope['excluded'],
+                                   'enrich': selection.value('catalog_enrichment_enabled')})
             fingerprint = sha256(_json([enabled, selection.policy['revision'], selection.scope_hash,
                                        [(r['chain'], r['store_id'], r['name'], r['catalog_revision']) for r in selected],
                                        targets, sha256(evaluations.encode()).hexdigest()]).encode()).hexdigest()
@@ -147,5 +149,7 @@ class CatalogQueries:
                 (targets, source_stores, evaluations, _CATEGORY_MAP, archive_scope),
             )
             page = await catalog_query(query, snapshot, self._clock, now=now)
+            if selection.value('catalog_enrichment_enabled') and self._db.schema_version >= ENRICHMENT_SCHEMA:
+                await annotate_page(conn, selection, page['items'], now)
             return {**page, 'enabled': enabled, 'stores': stores,
                     'categories': [{'key': c.key, 'title': c.title, 'parent': c.parent} for c in categories]}

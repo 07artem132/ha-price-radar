@@ -58,7 +58,10 @@ SELECT chain, store_id, product_key, coalesce(variant_key, sku) AS variant_key,
        coalesce(confirmed_stock, stock) AS stock, price, unit_price, unit_price_unit,
        coalesce(verdict, ordinary_evaluation->>'verdict') AS verdict, true AS public_evidence,
        true AS collection_visible, categories AS category_keys,
-       coalesce(resolved_attributes, '{{}}'::jsonb) AS resolved_attributes, card,
+       coalesce(resolved_attributes, '{{}}'::jsonb) AS resolved_attributes,
+       CASE WHEN source = 'catalog' AND ($12::text::jsonb->>'enrich')::boolean THEN
+           card || jsonb_build_object('card_version', card_hash)
+           ELSE card END AS card,
        CASE WHEN review_at <= $1 AND review_at + interval '720 hours' > $1 THEN review END AS review,
        least(publication_until, published_at + interval '36 hours') AS publication_until,
        coalesce(evaluation, ordinary_evaluation) AS evaluation, old_price, scope_id,

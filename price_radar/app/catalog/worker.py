@@ -17,6 +17,7 @@ from ..providers.atb_selection import select_atb_catalog
 from ..providers.base import ProviderError, Store
 from .calendar import Calendar
 from .capacity import HostLimit, Root, Target, plan_window, record_target, storage_gate
+from .enrichment import CatalogEnrichment
 from .pages import IncompletePage
 from .publication import read_publication
 from .runs import Runs, Selection, StaleWork, StoragePaused
@@ -46,9 +47,10 @@ class _Candidate:
 class CatalogWorker:
     def __init__(self, db: Database, discovery: Discovery, clock: Clock, *,
                  scanning: Callable[[], bool], scheduled: Callable[[], datetime | None],
-                 online: OnlineService | None = None):
+                 online: OnlineService | None = None, enrichment: CatalogEnrichment | None = None):
         self.db, self.discovery, self.clock = db, discovery, clock
         self.online = online
+        self.enrichment = enrichment
         self._check_online_at = None
         self.scanning, self.scheduled = scanning, scheduled
         self.runs = Runs(db, discovery.policy, clock)
@@ -178,6 +180,9 @@ class CatalogWorker:
                 return None
             self._check_online_at = now + _RECHECK
         if not active:
+            if self.enrichment and selection.value('catalog_enrichment_enabled'):
+                if await self._request_page(self.enrichment.run_once(selection, permit=lambda: not self._yields(selection))):
+                    return None
             return deadline
         async with self.db.acquire() as conn:
             if reason := await storage_gate(conn):
