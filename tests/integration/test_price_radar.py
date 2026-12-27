@@ -3419,6 +3419,80 @@ async def test_assistant_api_lifetime_and_admin(hass, addon, hass_admin_user, ha
     assert api_id not in {api.id for api in llm.async_get_apis(hass)}
 
 
+async def test_assistant_choice_through_mcp_uses_public_catalog_without_receipts(hass, addon, hass_admin_user):
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    server = await create_server(hass, f"{DOMAIN}-{entry.entry_id}", assistant_context(hass_admin_user))
+    now = "2026-10-11T07:00:00+00:00"
+    review = {"mean": 4.6, "count": 32, "source": "silpo", "observed_at": now}
+    card = {"title": "Шпроти тестові 190 г", "brand": "Тестові", "size_value": 190, "size_unit": "g",
+            "price_scope": "store", "url": "https://silpo.ua/product/test-42", "image": "https://images.silpo.ua/test",
+            "content_hash": "PRIVATE"}
+    offer = {"product_key": "silpo:42", "store_id": "branch", "chain": "silpo", "status": "live", "card": card,
+             "stock": "in_stock", "reported_stock": "running_out", "source": "catalog", "observed_at": now,
+             "valid_until": "2026-10-12T07:00:00+00:00", "price": 149, "old_price": 279,
+             "unit_price": 784.21, "unit_price_unit": "kg", "review": {**review, "author": "PRIVATE"},
+             "promo_until": "2026-10-15", "conditional_offer": "від двох банок", "personal": "PRIVATE",
+             "attributes": {"sale_form": "packaged"},
+             "evaluation": {"verdict": "normal", "history_days": 32, "ref_price": 151, "claimed_pct": 46.59,
+                            "real_pct": 1.32, "receipt": "PRIVATE"}}
+    peer = {**offer, "store_id": "other", "chain": "atb", "product_key": "atb:44", "price": 155,
+            "unit_price": 815.79, "evaluation": None, "old_price": None, "review": None}
+    addon.catalog_query_result.update(enabled=True, observed_at=now, total=7, offer_total=8, next_cursor="following",
+        stores=[{"chain": "silpo", "store_id": "branch", "name": "Тестовий", "coordinates": "PRIVATE"}],
+        items=[{"variant_key": "same-tin", "offers": [offer, peer], "personal": "PRIVATE", "ranking": "PRIVATE"}])
+    arguments = {"query": "шпроти", "source": "catalog"}
+    async with create_connected_server_and_client_session(server) as session:
+        result = await session.call_tool("search_products", arguments)
+        assert not result.isError and "PRIVATE" not in result.content[0].text
+        page = json.loads(result.content[0].text)
+        assert page["variant_total"] == 7 and page["offer_total"] == 8 and page["next_cursor"] == "following"
+        rated, other = page["offers"]
+        assert rated["variant_key"] == other["variant_key"] == "same-tin"
+        assert (rated["price"], rated["price_per_100g"], other["price_per_100g"]) == ("149.00", "78.42", "81.58")
+        assert rated["review"] == {**review, "scale": 5} and other["review"] is None
+        assert (rated["store_name"], rated["stock"], rated["observed_at"]) == ("Тестовий", "running_out", now)
+        assert (rated["product_url"], rated["image_url"]) == (card["url"], card["image"])
+        assert rated["conditional_offer"] == "від двох банок" and rated["promo_until"] == "2026-10-15"
+        assert rated["evaluation"]["ref_price"] == "151.00"
+        assert rated["evaluation"]["real_pct"] == 1.32 and rated["evaluation"]["claimed_pct"] == 46.59
+        assert rated["verdict"] == "normal" and other["evaluation"] is None
+        assert rated["attributes"] == {"sale_form": "packaged"}
+        assert addon.catalog_queries == [{"version": 1, "mode": "recommendations", "text": "шпроти", "page_size": 6}]
+        addon.catalog_query_result.update(next_cursor=None, items=[{"variant_key": "unknown", "offers": [
+            {**peer, "unit_price": None, "unit_price_unit": None, "review": {**review, "count": 0}},
+            {**offer, "card": {"title": "Олія", "size_unit": "ml", "size_value": 750},
+             "price": 95, "unit_price": 126.67, "unit_price_unit": "l"},
+            {**peer, "card": {"title": "Яйця"}, "unit_price": 7.5, "unit_price_unit": "pcs"},
+        ]}])
+        tail = await session.call_tool("search_products", {**arguments, "cursor": page["next_cursor"]})
+        unknown, oil, eggs = json.loads(tail.content[0].text)["offers"]
+        assert oil["price_per_100ml"] == "12.67" and "price_per_100g" not in oil
+        assert not {"price_per_100g", "price_per_100ml"}.intersection(eggs)
+        assert not unknown.get("price_per_100g") and unknown["review"] is None
+        assert addon.catalog_queries[-1]["cursor"] == "following"
+
+
+async def test_assistant_catalog_empty_disabled_and_changed_are_distinct(hass, addon, hass_admin_user):
+    await install(hass)
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    api = await llm.async_get_api(hass, f"{DOMAIN}-{entry.entry_id}", assistant_context(hass_admin_user))
+    arguments = {"query": "шпроти", "source": "catalog", "chains": ["silpo"]}
+    addon.catalog_query_result["enabled"] = True
+    empty = await call_tool(api, "search_products", **arguments)
+    assert not empty.error and not empty.data["offers"] and empty.data["variant_total"] == 0
+    assert addon.catalog_queries[-1]["chain"] == "silpo"
+    addon.catalog_query_result["enabled"] = False
+    disabled = await call_tool(api, "search_products", **arguments)
+    assert disabled.error and "вимкнено" in disabled.data["message"]
+    addon.catalog_query_result = addon.response_error(409, reason="selection_changed")
+    changed = await call_tool(api, "search_products", **arguments, cursor="old")
+    assert changed.error and "зміни" in changed.data["message"]
+    assert (await call_tool(api, "search_products", query="шпроти", cursor="old")).error
+    assert (await call_tool(api, "search_products", **{**arguments, "chains": ["atb", "silpo"]})).error
+    assert (await call_tool(api, "compare_prices", query="шпроти", review_source="listex")).error
+
+
 def recipe_tool_policy(addon, enabled):
     addon.policy = golden("settings-policy")["policy"]
     addon.policy["global"]["recipes_enabled"] = {"value": enabled, "source": "addon"}
@@ -3581,7 +3655,9 @@ async def test_assistant_reads_live_addon_and_signs_chart(
     hass, installation, hass_admin_user, hass_client_no_auth, socket_enabled,
 ):
     deal, = golden("deals")["deals"]
-    offer = {**deal["offer"], "unit_price": 133.17, "evaluation": deal["evaluation"]}
+    offer = {**deal["offer"], "unit_price": 133.17, "unit_price_unit": "kg", "size_value": None,
+             "evaluation": deal["evaluation"],
+             "review": {"mean": 4.7, "count": 82, "source": "metro", "observed_at": "2026-10-11T09:00:00Z", "scale": 5}}
     key, store_id = offer["product_key"], offer["store_id"]
     store = {"chain": "metro", "store_id": store_id, "name": "METRO Київ",
              "address": "вул. Сержа Лифаря, 2А", "distance_km": 9.79, "pickup_mode": "shelf"}
@@ -3669,6 +3745,12 @@ async def test_assistant_reads_live_addon_and_signs_chart(
         )
         compared = await call_tool(api, "compare_prices", query="сир")
         assert [row["unit_price"] for row in compared.data["offers"]] == ["133.17", "150.50"]
+        assert found["review"] == offer["review"] and found["price_per_100g"] == "13.32"
+        assert compared.data["offers"][1]["price_per_100g"] == "15.05"
+        queries["/api/compare"] = {"product_key": key, "review_source": "listex"}
+        payloads["/api/compare"]["independent_review"] = {"for_product_key": key, "status": "no_rating"}
+        external = await call_tool(api, "compare_prices", product_key=key, review_source="listex")
+        assert external.data["independent_review"] == {"for_product_key": key, "status": "no_rating"}
         available, = (await call_tool(api, "check_availability", product_keys=[key])).data["items"]
         assert (available["stock"], available["stock_qty"], available["store_name"]) == ("in_stock", 3, store["name"])
         assert not (await call_tool(api, "get_deals", verdict="fake")).data["deals"]
