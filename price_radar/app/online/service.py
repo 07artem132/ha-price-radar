@@ -14,7 +14,7 @@ from asyncpg import Connection
 
 from ..analysis import DEFAULT_MIN_REAL_DISCOUNT, SUMMARY_HISTORY_DAYS, evaluate
 from ..catalog.scope import CollectionScope
-from ..catalog.taxonomy import CLASSIFICATION_VERSION, ROOT_COVERAGE, category_for
+from ..catalog.taxonomy import CLASSIFICATION_VERSION, ROOT_COVERAGE
 from ..catalog_registry import active_catalog_tree
 from ..clock import KYIV, Clock
 from ..db import Database
@@ -74,11 +74,6 @@ class _Snapshot:
     policy_revision: int
     registry_revision: int
     scope: CollectionScope
-    category_keys: frozenset[str]
-
-    def category(self, source: str, native: str | None) -> str | None:
-        key = category_for(source, native)
-        return key if key in self.category_keys else None
 
     def matches(self, job: OnlineJob) -> bool:
         return (job.selection_revision == self.revision and job.policy_revision == self.policy_revision
@@ -109,7 +104,7 @@ async def _snapshot(connection: Connection, *, lock: bool = False) -> _Snapshot:
         for name, default in zip(_POLICIES[1:], ("all", (), ()), strict=True)
     }}, tree)
     return _Snapshot(selected["revision"], parse_targets(selected["targets"]), rules.get("policy_revision", 0),
-                     registry_revision, scope, frozenset(node.key for node in tree))
+                     registry_revision, scope)
 
 
 def _offer_payload(item: OnlineObservation) -> dict:
@@ -233,7 +228,7 @@ class OnlineService:
                         WHERE t.product_key = o.product_key AND t.target_id = ANY($1::text[])
                     )
                 """, ids):
-                    if state.scope.decide((state.category(row["source"], row["native_category"]),)) != "accepted":
+                    if state.scope.decide((state.scope.provider_category(row["source"], row["native_category"]),)) != "accepted":
                         continue
                     counts_row = counts.setdefault(row["source"], {"fresh": 0, "stale": 0, "unavailable": 0, "closed": 0})
                     status, _ = _offer_state(row, row["stock"], now)
@@ -327,7 +322,8 @@ class OnlineService:
                 return {"status": "already_finished"}
             if self._storage_gate is not None and (blocked := await self._storage_gate(conn)) is not None:
                 return {"status": "unavailable", "reason": blocked}
-            rows = state.scope.select(result.observations, lambda item: (state.category(item.source, item.category),))
+            rows = state.scope.select(result.observations,
+                                      lambda item: (state.scope.provider_category(item.source, item.category),))
             now = self._clock.now()
             points = []
             if self._db.history_storage == 'timescaledb' and rows.items:
@@ -363,7 +359,8 @@ class OnlineService:
                 # 410 стосується раніше підтвердженої точної картки, не продавців із пошуку.
                 if len(previous) == 1:
                     row, = previous
-                    if state.scope.decide((state.category(job.selection.source, row["native_category"]),)) == "accepted":
+                    category = state.scope.provider_category(job.selection.source, row["native_category"])
+                    if state.scope.decide((category,)) == "accepted":
                         await conn.execute("UPDATE online_observations SET closed_at = $2 WHERE product_key = $1",
                                            row["product_key"], now)
             status = result.status
@@ -441,7 +438,7 @@ class OnlineService:
                 LEFT JOIN products p ON p.product_key = wanted.key
                 WHERE o.product_key IS NOT NULL OR p.product_key IS NOT NULL
             """, product_key, list(snapshot.selected_zones(source)))
-            if saved is None or snapshot.scope.decide((snapshot.category(source, saved["native_category"]),)) != "accepted":
+            if saved is None or snapshot.scope.decide((snapshot.scope.provider_category(source, saved["native_category"]),)) != "accepted":
                 yield None
                 return
             facts = saved["facts"]
@@ -555,7 +552,7 @@ def _offer_state(row, availability: str, now: datetime) -> tuple[str, str | None
 
 
 def _public_offer(row, state: _Snapshot, selected: dict[str, str], now: datetime) -> dict | None:
-    category = state.category(row["source"], row["native_category"])
+    category = state.scope.provider_category(row["source"], row["native_category"])
     if state.scope.decide((category,)) != "accepted":
         return None
     return dict(_read_offer(row, now), zones=sorted({selected[key] for key in row["targets"]}), category=category)

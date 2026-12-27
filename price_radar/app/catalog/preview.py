@@ -1,10 +1,11 @@
 """Адміністративний попередній перегляд без запису та без звернень до магазинів."""
 
+from ..catalog_registry import active_catalog_tree
 from ..db import Database
 from ..discovery import Discovery
 from ..settings import CATALOG_POLICY_FIELDS, SCHEMA_VERSION, InvalidSettings
 from .scope import CollectionScope
-from .taxonomy import CATEGORIES, CLASSIFICATION_VERSION, category_for
+from .taxonomy import CLASSIFICATION_VERSION
 
 SETTINGS = {field.key.removeprefix('catalog_'): field.key for field in CATALOG_POLICY_FIELDS}
 
@@ -18,27 +19,28 @@ def scope_patch(data: dict) -> dict:
 
 
 async def preview(database: Database, discovery: Discovery, data: dict) -> dict:
-    config, current = await database.settings_state()
-    projected = discovery.policy.patch(current, scope_patch(data), is_admin=True)
-    view = discovery.policy.response(projected, config, include_admin=True)
-    scope = CollectionScope.from_policy(view)
     chains = {store.chain for store in await discovery.selected_stores()}
     affected = set()
-    if scope.restricted and chains:
-        async with database.acquire() as connection:
+    async with database.acquire() as connection, connection.transaction(isolation='repeatable_read', readonly=True):
+        config, current = await database._settings_state(connection)
+        projected = discovery.policy.patch(current, scope_patch(data), is_admin=True)
+        view = discovery.policy.response(projected, config, include_admin=True)
+        tree, _ = await active_catalog_tree(connection)
+        scope = CollectionScope.from_policy(view, tree)
+        if scope.restricted and chains:
             rows = await connection.fetch('''
                 SELECT DISTINCT w.id, w.title, p.chain, p.category
                 FROM watch_products wp JOIN products p USING (product_key) JOIN watches w ON w.id = wp.watch_id
                 WHERE wp.role <> 'excluded' AND NOT w.dismissed AND p.chain = ANY($1::text[])
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
             ''', list(chains))
-        for row in rows:
-            if scope.decide((category_for(row['chain'], row['category']),)) != 'accepted':
-                affected.add((row['title'], row['id']))
+            for row in rows:
+                if scope.decide((scope.provider_category(row['chain'], row['category']),)) != 'accepted':
+                    affected.add((row['title'], row['id']))
     return {
         'classification_version': CLASSIFICATION_VERSION,
         'categories': [{'key': node.key, 'parent': node.parent, 'title': node.title,
-                        'outcome': scope.decide((node.key,))} for node in CATEGORIES],
+                        'outcome': scope.decide((node.key,))} for node in tree],
         'chains': sorted(discovery.registry[chain].name for chain in chains),
         'watches': [title for title, _ in sorted(affected)],
         'empty': scope.empty,
