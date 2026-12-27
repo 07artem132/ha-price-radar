@@ -282,7 +282,7 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
     };
   }
 
-  function breakdown(option, names, manualValidUntil) {
+  function breakdown(option, names, manualValidUntil, showSavings = true) {
     const content = element("div");
     const metric = (label, cents, fallback = "Не підтверджено") => element("p", `${label}: ${cents == null ? fallback : money(cents)}`);
     const name = id => names[id] ?? id;
@@ -308,7 +308,7 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
     if (option.estimated) content.append(metric("Ручна оцінка невідомих доставок", option.manual_delivery_cents));
     content.append(element("p", option.receives_at ? `Отримання до: ${stamp(option.receives_at)} (Київ)` : "Строк отримання не підтверджено."));
     const savings = option.savings_vs_local_cents;
-    if (savings != null && option.orders.some(order => order.channel === "online")) {
+    if (showSavings && savings != null && option.orders.some(order => order.channel === "online")) {
       const label = option.estimated ? "Орієнтовно" : "Порівняно з покупкою поруч";
       content.append(element("p", savings === 0 ? `${label}: рівність.` : `${label}: ${money(Math.abs(savings))} ${savings > 0 ? "дешевше" : "дорожче"}.`));
     }
@@ -461,15 +461,46 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
     return editor;
   }
 
+  function priceSummary(options, limited) {
+    const online = options.find(row => row.mode === "online")?.best;
+    const savings = online?.savings_vs_local_cents;
+    if (savings == null) return;
+    const label = online.estimated ? "За ручною оцінкою" : limited ? "Серед перевірених сум" : "За відомими сумами";
+    const difference = savings === 0 ? "онлайн і поруч однаково" :
+      `онлайн на ${money(Math.abs(savings))} ${savings > 0 ? "дешевше" : "дорожче"}, ніж поруч`;
+    const line = element("p");
+    line.append(element("strong", `${label}: ${difference}.`));
+    result.append(line);
+  }
+
+  function pendingCosts(options) {
+    const unknown = options.filter(row => row.unpriced);
+    if (!unknown.length) return "Немає повного кошика на потрібну кількість. Перевірте позиції нижче.";
+    const missing = new Map();
+    for (const { mode, unpriced } of unknown) {
+      const costs = [];
+      if (unpriced.unknown_fees) costs.push("обов’язкові платежі");
+      if (unpriced.unknown_deliveries) costs.push("доставку");
+      const key = costs.join(" і ");
+      if (!missing.has(key)) missing.set(key, []);
+      missing.get(key).push(`«${modes[mode]}»`);
+    }
+    const details = Array.from(missing, ([cost, names]) => `${cost} для ${names.join(", ")}`);
+    return `Щоб визначити найдешевший варіант, уточніть ${details.join("; ")}.`;
+  }
+
   function render({ comparison, items, manual_valid_until: manualValidUntil, checkout_quotes: candidates }) {
     const columns = element("div");
     columns.className = "online-results";
     const { cheapest, estimated, search_limited: limited, alternatives_limited: extraLimited } = comparison;
+    priceSummary(comparison.modes, limited);
     if (cheapest.length) {
       const label = limited ? "Найдешевше з перевірених" : cheapest.length === 1 ? "Найменша повна сума" : "Однакова найменша повна сума";
       result.append(element("p", `${label}: ${cheapest.map(mode => modes[mode]).join(" / ")}${estimated ? " (оцінка)" : ""}.`));
     } else if (limited) result.append(element("p", "Перебір обмежено. Не всі варіанти перевірено."));
-    else result.append(element("p", "Немає підтвердженого найдешевшого варіанта."));
+    else result.append(element("p", pendingCosts(comparison.modes)));
+    const quotesFirst = !cheapest.length && comparison.modes.some(row => row.unpriced);
+    if (quotesFirst && candidates?.length) result.append(checkoutEditor(candidates));
     if (extraLimited) result.append(element("p", "Перевірено не всі варіанти з надлишком."));
     for (const mode of comparison.modes) {
       const column = element("section");
@@ -477,7 +508,7 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
       column.dataset.mode = mode.mode;
       column.append(element("h3", modes[mode.mode]));
       for (const option of [mode.best, mode.unpriced, mode.manual]) {
-        if (option) column.append(breakdown(option, items, manualValidUntil));
+        if (option) column.append(breakdown(option, items, manualValidUntil, mode.mode !== "online" || option !== mode.best));
       }
       if (!mode.best && !mode.unpriced && !mode.manual) {
         const missing = mode.missing.map(row => `${items[row.item_id] ?? row.item_id} — ${row.quantity} ${units[row.unit]}`);
@@ -492,7 +523,7 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
       columns.append(column);
     }
     result.append(columns);
-    if (candidates?.length) result.append(checkoutEditor(candidates));
+    if (!quotesFirst && candidates?.length) result.append(checkoutEditor(candidates));
   }
 
   async function calculate(manual) {

@@ -162,6 +162,13 @@ async def test_product_and_saved_cart_compare_without_sending_purchase_or_invent
             return /Товари: 4.?176,00/.test(online) && online.includes('Повна сума: Не підтверджено') &&
                 online.includes('Непідтверджених доставок: 1') && !online.includes('Доставка: 0');
         })()""")
+        assert await page.js("""() => {
+            const result = document.querySelector('#product-online-result');
+            return result.querySelector('p').innerText.includes('уточніть обов’язкові платежі і доставку') &&
+                result.querySelector('p').innerText.includes('«Онлайн»') &&
+                result.querySelector('.online-panel').nextElementSibling.matches('.online-results') &&
+                !result.querySelector('p').innerText.includes('дешевше');
+        }""")
         await screenshot(page, width, "unknown-delivery", "#product-online-result")
         quote_selector = "#product-online-quotes"
         await page.click(quote_selector + " > summary")
@@ -182,6 +189,13 @@ async def test_product_and_saved_cart_compare_without_sending_purchase_or_invent
             const online = document.querySelector('#product-online-result [data-mode=online]')?.innerText;
             return /Повна сума: 4.?176,00/.test(online) && online.includes('Доставка: 0,00');
         })()""")
+        assert await page.js(r"""() => {
+            const result = document.querySelector('#product-online-result');
+            const first = result.querySelector('p');
+            return /онлайн на 624,00.₴ дешевше, ніж поруч/.test(first.innerText) &&
+                first.nextElementSibling.innerText.includes('«Разом»') &&
+                !result.innerText.includes('Найменша повна сума:');
+        }""")
         await screenshot(page, width, "confirmed-delivery", "#product-online-result")
 
         await fill_cart_input(page, "#cart-product-quantity", "12")
