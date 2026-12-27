@@ -5,7 +5,7 @@ from datetime import datetime
 from itertools import batched
 from typing import TYPE_CHECKING
 
-from .catalog.taxonomy import CATEGORIES, CLASSIFICATION_VERSION, Category
+from .catalog.taxonomy import INITIAL_CATEGORIES, TAXONOMY_V2_ADDITIONS, Category, provider_category_keys
 from .catalog_contracts import categories, example_results, fields, json_number, label
 from .settings import CATALOG_EXCLUSIONS, CATALOG_INCLUSIONS, InvalidSettings
 
@@ -89,11 +89,10 @@ async def _build_projection(conn: 'Connection', version: int, previous: int | No
 async def seed_catalog_registry(conn: 'Connection', now: datetime) -> None:
     """Запускається лише в транзакції міграції реєстру."""
     reason = "Початковий довідник категорій"
-    version = await _write_version(conn, CATEGORIES, {}, 0, "system", reason, now)
-    await _build_projection(conn, version, None, CATEGORIES, {})
-    await conn.execute("INSERT INTO catalog_registry_state (revision, active_version) VALUES ($1, $2)",
-                       CLASSIFICATION_VERSION, version)
-    await _audit(conn, "seed", CLASSIFICATION_VERSION, version, "system", reason, now)
+    version = await _write_version(conn, INITIAL_CATEGORIES, {}, 0, "system", reason, now)
+    await _build_projection(conn, version, None, INITIAL_CATEGORIES, {})
+    await conn.execute("INSERT INTO catalog_registry_state (revision, active_version) VALUES (1, $1)", version)
+    await _audit(conn, "seed", 1, version, "system", reason, now)
 
 
 async def _tree(conn: 'Connection', version: int) -> tuple[Category, ...]:
@@ -167,6 +166,54 @@ async def _state(conn: 'Connection', *, edit: bool = False):
     return await conn.fetchrow(query + " FOR UPDATE" if edit else query)
 
 
+async def upgrade_catalog_taxonomy(conn: 'Connection', now: datetime) -> None:
+    """0054: доповнює реєстр один раз, не переписуючи опубліковані описи чи правила."""
+    state = await _state(conn, edit=True)
+    active, draft, revision = state["active_version"], state["draft_version"], state["revision"]
+    tree = await _tree(conn, active)
+    draft_tree = await _tree(conn, draft) if draft is not None else ()
+    parents = {node.key: node.parent for node in tree}
+    draft_parents = {node.key: node.parent for node in draft_tree}
+    published = {row["key"] for row in await conn.fetch("""
+        SELECT DISTINCT c.key FROM catalog_registry_categories c WHERE c.key = ANY($1::text[])
+          AND EXISTS (SELECT FROM catalog_registry_audit a
+                      WHERE a.version = c.version AND a.action IN ('seed', 'activate', 'taxonomy'))
+        """, [node.key for node in TAXONOMY_V2_ADDITIONS])}
+
+    compatible = provider_category_keys(parents)
+    additions = []
+    for node in TAXONOMY_V2_ADDITIONS:
+        # Не відновлюємо відкочений вузол і не привласнюємо ключ із власною семантикою.
+        if (node.key in parents or node.key in published
+                or draft_parents.get(node.key, node.parent) != node.parent
+                or (node.parent is not None and node.parent not in compatible)):
+            continue
+        additions.append(node)
+        compatible.add(node.key)
+    if not additions:
+        return
+
+    reason = "Розширення довідника за перевіреними категоріями магазинів"
+    tree += tuple(additions)
+    descriptors = await _descriptors(conn, active)
+    version = await _write_version(conn, tree, descriptors, revision, "system", reason, now)
+    await _build_projection(conn, version, active, tree, descriptors)
+    revision += 1
+    await _audit(conn, "taxonomy", revision, version, "system", reason, now)
+
+    if draft is not None:
+        meta = await conn.fetchrow("SELECT author, reason FROM catalog_registry_versions WHERE version = $1", draft)
+        draft_tree += tuple(node for node in additions if node.key not in draft_parents)
+        draft = await _write_version(conn, draft_tree, await _descriptors(conn, draft),
+                                     revision, meta["author"], meta["reason"], now)
+        await _audit(conn, "draft", revision, draft, "system", reason, now)
+
+    await conn.execute("""
+        UPDATE catalog_registry_state SET revision = $1, active_version = $2, draft_version = $3,
+            draft_revision = draft_revision + 1 WHERE singleton
+        """, revision, version, draft)
+
+
 async def _report(conn: 'Connection', version: int) -> dict | None:
     return await conn.fetchval("""
         SELECT report FROM catalog_registry_audit WHERE version = $1 AND action = 'check' ORDER BY id DESC LIMIT 1
@@ -214,21 +261,22 @@ async def _compatible(conn: 'Connection', active: int, tree: tuple[Category, ...
     # Ключі чинного дерева не можна прибрати під час публікації; старі ключі після відкату не можна перевизначити.
     for key, parent, current in await conn.fetch("""
         SELECT DISTINCT c.key, c.parent, c.version = $1 AS is_active FROM catalog_registry_categories c
-        WHERE EXISTS (SELECT FROM catalog_registry_audit a WHERE a.version = c.version AND a.action IN ('seed', 'activate'))
+        WHERE EXISTS (SELECT FROM catalog_registry_audit a
+                      WHERE a.version = c.version AND a.action IN ('seed', 'activate', 'taxonomy'))
         """, active):
         if (current and key not in parents) or (key in parents and parent != parents[key]):
             raise InvalidSettings("incompatible_catalog_category", field=key)
     for row in await conn.fetch("""
         SELECT DISTINCT f.key, f.category, f.kind, f.unit, f.basis, f.multiple, f.matching_role, f.handler
         FROM catalog_registry_fields f WHERE f.key = ANY($1::text[]) AND EXISTS (
-            SELECT FROM catalog_registry_audit a WHERE a.version = f.version AND a.action = 'activate')
+            SELECT FROM catalog_registry_audit a WHERE a.version = f.version AND a.action IN ('activate', 'taxonomy'))
         """, list(descriptors)):
         field = descriptors[row["key"]]
         if any(field[attr] != row[attr] for attr in _IDENTITY):
             raise InvalidSettings("incompatible_catalog_field", field=row["key"])
     for key, option in await conn.fetch("""
         SELECT DISTINCT v.field, v.key FROM catalog_registry_values v WHERE v.field = ANY($1::text[]) AND EXISTS (
-            SELECT FROM catalog_registry_audit a WHERE a.version = v.version AND a.action = 'activate')
+            SELECT FROM catalog_registry_audit a WHERE a.version = v.version AND a.action IN ('activate', 'taxonomy'))
         """, list(descriptors)):
         if option not in descriptors[key]["values"]:
             raise InvalidSettings("incompatible_catalog_value", field=key)

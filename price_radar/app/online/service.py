@@ -2,7 +2,8 @@
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -11,16 +12,21 @@ from urllib.parse import urlsplit
 import aiohttp
 from asyncpg import Connection
 
+from ..analysis import DEFAULT_MIN_REAL_DISCOUNT, SUMMARY_HISTORY_DAYS, evaluate
 from ..catalog.scope import CollectionScope
-from ..catalog.taxonomy import CLASSIFICATION_VERSION, ROOT_COVERAGE, category_for
+from ..catalog.taxonomy import CLASSIFICATION_VERSION, ROOT_COVERAGE
 from ..catalog_registry import active_catalog_tree
-from ..clock import Clock
+from ..clock import KYIV, Clock
 from ..db import Database
 from ..history import storage
-from ..history.contract import DailyFacts, DailyPoint, QuantityTier
+from ..history.contract import DailyFacts, DailyPoint
 from ..http import HostPaused, HttpClient, HttpResponse
+from ..providers.base import Offer
+from ..quantity_offers import Unit
 from ..settings import InvalidSettings
 from .basket import BasketOffer, BasketPrice, OrderKey
+from .history import OnlineHistory, decode_tiers, merchandise_price, no_points, quantity_points
+from .prom import PromOnlineSource
 from .selection import READERS, Selection, known_source, parse_targets, source_status
 from .sources import OnlineObservation, OnlineSelection
 
@@ -69,11 +75,6 @@ class _Snapshot:
     policy_revision: int
     registry_revision: int
     scope: CollectionScope
-    category_keys: frozenset[str]
-
-    def category(self, source: str, native: str | None) -> str | None:
-        key = category_for(source, native)
-        return key if key in self.category_keys else None
 
     def matches(self, job: OnlineJob) -> bool:
         return (job.selection_revision == self.revision and job.policy_revision == self.policy_revision
@@ -87,6 +88,10 @@ class _Snapshot:
     def allows(self, selection: Selection) -> bool:
         target = selection.target
         native = target.key if target.kind == "category" else target.category
+        if self.scope.restricted and (selection.source == "maudau" or
+                                      (selection.source == "prom" and native is None)):
+            # Точна URL сама по собі не підтверджує категорію до запиту деталей.
+            return False
         return self.scope.request_part(ROOT_COVERAGE.get(selection.source, {}).get(native, ()))
 
 
@@ -104,7 +109,67 @@ async def _snapshot(connection: Connection, *, lock: bool = False) -> _Snapshot:
         for name, default in zip(_POLICIES[1:], ("all", (), ()), strict=True)
     }}, tree)
     return _Snapshot(selected["revision"], parse_targets(selected["targets"]), rules.get("policy_revision", 0),
-                     registry_revision, scope, frozenset(node.key for node in tree))
+                     registry_revision, scope)
+
+
+async def selection_diagnostics(conn: Connection, *, now: datetime, today: date, enabled: bool,
+                                include_windows: bool = False) -> dict:
+    """Діагностика з узгодженого знімка БД без клієнта HTTP."""
+    state = await _snapshot(conn)
+    reports = {}
+    coverage = []
+    freshness = []
+    windows = []
+    if state.targets:
+        oldest = today - timedelta(days=29)
+        token = (state.revision, state.policy_revision, CLASSIFICATION_VERSION, state.registry_revision)
+        projection = "" if include_windows else "DISTINCT ON (target_id)"
+        rows = await conn.fetch(f"""
+            SELECT {projection} target_id, source, window_day, finished_at, status, reason,
+                   requests, inspected, accepted, excluded, unselected, unclassified, unresolved
+            FROM online_runs WHERE target_id = ANY($1::text[]) AND window_day BETWEEN $2 AND $3
+                AND finished_at <= $4 AND selection_revision = $5 AND policy_revision = $6
+                AND classification_version = $7 AND registry_revision = $8
+            ORDER BY target_id, window_day DESC
+        """, [target.id for target in state.targets], oldest, today, now, *token)
+        for row in rows:
+            if row["target_id"] not in reports:
+                reports[row["target_id"]] = {key: value.isoformat() if isinstance(value, date) else value
+                                             for key, value in dict(row).items() if key not in {"target_id", "source"}}
+        coverage = [dict(row, mode="selection") for row in await conn.fetch("""
+            SELECT r.source, v.days, r.status, r.reason, count(*) AS completed_runs,
+                   sum(r.requests) AS requests, sum(r.inspected) AS inspected, sum(r.accepted) AS accepted,
+                   sum(r.excluded) AS excluded, sum(r.unselected) AS unselected,
+                   sum(r.unclassified) AS unclassified, sum(r.unresolved) AS unresolved
+            FROM online_runs r CROSS JOIN (VALUES (7), (30)) v(days)
+            WHERE r.window_day BETWEEN $1::date - (v.days - 1) AND $1::date AND r.finished_at <= $2
+            GROUP BY r.source, v.days, r.status, r.reason
+            ORDER BY r.source, v.days, r.status, r.reason
+        """, today, now)]
+        ids = [target.id for target in state.targets if state.allows(target)]
+        counts = {}
+        async for row in conn.cursor("""
+            SELECT source, native_category, closed_at, expires_at, quarantined, facts->>'availability' AS stock
+            FROM online_observations o WHERE EXISTS (
+                SELECT FROM online_target_observations t
+                WHERE t.product_key = o.product_key AND t.target_id = ANY($1::text[])
+            )
+        """, ids):
+            if state.scope.decide((state.scope.provider_category(row["source"], row["native_category"]),)) != "accepted":
+                continue
+            counts_row = counts.setdefault(row["source"], {"fresh": 0, "stale": 0, "unavailable": 0, "closed": 0})
+            status, _ = _offer_state(row, row["stock"], now)
+            counts_row[status] += 1
+        freshness = [dict(counts[source], source=source, mode="selection") for source in sorted(counts)]
+        if include_windows:
+            active = set(ids)
+            windows = [dict(row) for row in rows if row["target_id"] in active]
+    result = {"revision": state.revision, "enabled": enabled, "sources": source_status(),
+              "targets": [{**target.payload(), "latest": reports.get(target.id)} for target in state.targets],
+              "coverage": coverage, "freshness": freshness}
+    if include_windows:
+        result.update(windows=windows, active_targets=ids if state.targets else [])
+    return result
 
 
 def _offer_payload(item: OnlineObservation) -> dict:
@@ -141,7 +206,7 @@ async def _read_page(response: aiohttp.ClientResponse) -> bytes:
 
 
 class _RunHttp:
-    def __init__(self, http: HttpClient, check: Callable[[], Awaitable[None]], budget: OnlineBudget) -> None:
+    def __init__(self, http: HttpClient, check: Callable[[], Awaitable[_Snapshot]], budget: OnlineBudget) -> None:
         self._http = http
         self._check = check
         self._budget = budget
@@ -191,52 +256,8 @@ class OnlineService:
 
     async def selection(self) -> dict:
         async with self._db.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
-            state = await _snapshot(conn)
-            reports = {}
-            coverage = []
-            freshness = []
-            if state.targets:
-                oldest = self._clock.today() - timedelta(days=29)
-                token = (state.revision, state.policy_revision, CLASSIFICATION_VERSION, state.registry_revision)
-                rows = await conn.fetch("""
-                    SELECT DISTINCT ON (target_id) target_id, window_day, finished_at, status, reason,
-                           requests, inspected, accepted, excluded, unselected, unclassified, unresolved
-                    FROM online_runs WHERE target_id = ANY($1::text[]) AND window_day >= $2
-                        AND selection_revision = $3 AND policy_revision = $4 AND classification_version = $5
-                        AND registry_revision = $6
-                    ORDER BY target_id, window_day DESC
-                """, [target.id for target in state.targets], oldest, *token)
-                reports = {row["target_id"]: {key: value.isoformat() if isinstance(value, date) else value
-                                             for key, value in dict(row).items() if key != "target_id"} for row in rows}
-                coverage = [dict(row, mode="selection") for row in await conn.fetch("""
-                    SELECT r.source, v.days, r.status, r.reason, count(*) AS completed_runs,
-                           sum(r.requests) AS requests, sum(r.inspected) AS inspected, sum(r.accepted) AS accepted,
-                           sum(r.excluded) AS excluded, sum(r.unselected) AS unselected,
-                           sum(r.unclassified) AS unclassified, sum(r.unresolved) AS unresolved
-                    FROM online_runs r CROSS JOIN (VALUES (7), (30)) v(days)
-                    WHERE r.window_day BETWEEN $1::date - (v.days - 1) AND $1::date
-                    GROUP BY r.source, v.days, r.status, r.reason
-                    ORDER BY r.source, v.days, r.status, r.reason
-                """, self._clock.today())]
-                ids = [target.id for target in state.targets if state.allows(target)]
-                now = self._clock.now()
-                counts = {}
-                async for row in conn.cursor("""
-                    SELECT source, native_category, closed_at, expires_at, quarantined, facts->>'availability' AS stock
-                    FROM online_observations o WHERE EXISTS (
-                        SELECT FROM online_target_observations t
-                        WHERE t.product_key = o.product_key AND t.target_id = ANY($1::text[])
-                    )
-                """, ids):
-                    if state.scope.decide((state.category(row["source"], row["native_category"]),)) != "accepted":
-                        continue
-                    counts_row = counts.setdefault(row["source"], {"fresh": 0, "stale": 0, "unavailable": 0, "closed": 0})
-                    status, _ = _offer_state(row, row["stock"], now)
-                    counts_row[status] += 1
-                freshness = [dict(counts[source], source=source, mode="selection") for source in sorted(counts)]
-        return {"revision": state.revision, "enabled": self._enabled(), "sources": source_status(),
-                "targets": [{**target.payload(), "latest": reports.get(target.id)} for target in state.targets],
-                "coverage": coverage, "freshness": freshness}
+            return await selection_diagnostics(conn, now=self._clock.now(), today=self._clock.today(),
+                                               enabled=self._enabled())
 
     async def save_selection(self, data: dict) -> dict:
         if (data.keys() != {"revision", "targets"} or type(data["revision"]) is not int
@@ -275,7 +296,7 @@ class OnlineService:
         """Один цільовий зріз. `budget(host)` — резерв кожної спроби спільного нічного бюджету."""
         async with self._run_lock:
             try:
-                await self._check(job)
+                state = await self._check(job)
                 async with self._db.acquire() as conn:
                     if await self._done(conn, job):
                         return {"status": "already_finished"}
@@ -284,8 +305,12 @@ class OnlineService:
                 request = _RunHttp(self._http, lambda: self._check(job), budget)
                 selection = job.selection
                 try:
-                    result = await READERS[selection.source](request, self._clock).observe(selection.target)
-                    reason = request.reason or _REASONS.get(result.status)
+                    reader = READERS[selection.source]
+                    source = (PromOnlineSource(request, self._clock, classify_detail=lambda native:
+                                               state.scope.decide((state.scope.provider_category(selection.source, native),)))
+                              if reader is PromOnlineSource and state.scope.restricted else reader(request, self._clock))
+                    result = await source.observe(selection.target)
+                    reason = request.reason or (None if result.skipped else _REASONS.get(result.status))
                 except HostPaused as exc:
                     result = OnlineSelection(selection.target, "unavailable")
                     reason = f"http_{exc.status}" if exc.status is not None else "host_paused"
@@ -296,13 +321,14 @@ class OnlineService:
             except _Superseded:
                 return {"status": "superseded", "reason": "policy_or_selection_changed"}
 
-    async def _check(self, job: OnlineJob) -> None:
+    async def _check(self, job: OnlineJob) -> _Snapshot:
         if not self._enabled():
             raise _Superseded
         async with self._db.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             state = await _snapshot(conn)
         if not state.matches(job) or not state.allows(job.selection):
             raise _Superseded
+        return state
 
     @staticmethod
     async def _done(conn: Connection, job: OnlineJob) -> bool:
@@ -322,7 +348,8 @@ class OnlineService:
                 return {"status": "already_finished"}
             if self._storage_gate is not None and (blocked := await self._storage_gate(conn)) is not None:
                 return {"status": "unavailable", "reason": blocked}
-            rows = state.scope.select(result.observations, lambda item: (state.category(item.source, item.category),))
+            rows = state.scope.select(result.observations,
+                                      lambda item: (state.scope.provider_category(item.source, item.category),))
             now = self._clock.now()
             points = []
             accepted = failed = 0
@@ -356,16 +383,20 @@ class OnlineService:
                 # 410 стосується раніше підтвердженої точної картки, не продавців із пошуку.
                 if len(previous) == 1:
                     row, = previous
-                    if state.scope.decide((state.category(job.selection.source, row["native_category"]),)) == "accepted":
+                    category = state.scope.provider_category(job.selection.source, row["native_category"])
+                    if state.scope.decide((category,)) == "accepted":
                         await conn.execute("UPDATE online_observations SET closed_at = $2 WHERE product_key = $1",
                                            row["product_key"], now)
             status = result.status
-            if rows.unclassified or rows.excluded or rows.unselected or failed:
+            excluded = rows.excluded + result.skipped.count("excluded")
+            unselected = rows.unselected + result.skipped.count("unselected")
+            unclassified = rows.unclassified + result.skipped.count("unclassified")
+            if unclassified or excluded or unselected or failed:
                 status = "partial"
-                reason = reason or ("unclassified_category" if rows.unclassified else "collection_scope")
+                reason = reason or ("unclassified_category" if unclassified else "collection_scope")
             data = {"status": status, "reason": reason, "requests": requests, "inspected": result.inspected,
-                    "accepted": accepted, "excluded": rows.excluded, "unselected": rows.unselected,
-                    "unclassified": rows.unclassified, "unresolved": result.unresolved + failed}
+                    "accepted": accepted, "excluded": excluded, "unselected": unselected,
+                    "unclassified": unclassified, "unresolved": result.unresolved + failed}
             await conn.execute("""
                 INSERT INTO online_runs (window_day, selection_revision, policy_revision, classification_version,
                     registry_revision, target_id, source, finished_at, status, reason, requests, inspected, accepted,
@@ -407,6 +438,61 @@ class OnlineService:
                         raise InvalidSettings("online_basket_offer_limit")
                     items.append(item)
         return items
+
+    @asynccontextmanager
+    async def history(self, product_key: str, days: int | None, *, quantity: Decimal = Decimal(1),
+                      unit: Unit = "piece", min_real_discount: int | float = DEFAULT_MIN_REAL_DISCOUNT
+                      ) -> AsyncIterator[OnlineHistory | None]:
+        """Поточна оцінка й потокові ціни партії без доставки, за одним ключем продавця/оголошення/варіанта."""
+        source, _, product_id = product_key.partition(":")
+        if (source not in READERS or not product_id.startswith("v1.") or len(product_key) > 2400
+                or _INVALID_PG_TEXT.search(product_key) or (days is not None and days < 1)
+                or unit not in ("piece", "kg") or not quantity.is_finite() or not 0 < quantity <= 10**9
+                or (unit == "piece" and quantity != quantity.to_integral_value())):
+            raise InvalidSettings("invalid_online_history_query")
+        now = self._clock.now()
+        today = now.astimezone(KYIV).date()
+        async with self._db.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+            snapshot = await _snapshot(conn)
+            saved = await conn.fetchrow("""
+                SELECT o.facts, o.observed_at, o.closed_at, o.expires_at, o.quarantined, o.native_category,
+                       p.title, p.url, p.image, EXISTS (
+                           SELECT FROM online_target_observations t
+                           WHERE t.product_key = wanted.key AND t.target_id = ANY($2::text[])
+                       ) AS selected
+                FROM (VALUES ($1::text)) wanted(key)
+                LEFT JOIN online_observations o ON o.product_key = wanted.key
+                LEFT JOIN products p ON p.product_key = wanted.key
+                WHERE o.product_key IS NOT NULL OR p.product_key IS NOT NULL
+            """, product_key, list(snapshot.selected_zones(source)))
+            if saved is None or snapshot.scope.decide((snapshot.scope.provider_category(source, saved["native_category"]),)) != "accepted":
+                yield None
+                return
+            facts = saved["facts"]
+            metadata = facts if facts is not None else saved
+            title, url, image = metadata["title"], metadata["url"], metadata["image"]
+            state, reason = _offer_state(saved, facts["availability"], now) if facts else ("stale", "archive_only")
+            current_price = verdict = None
+            if state == "fresh" and not (self._enabled() and saved["selected"] and saved["observed_at"] <= now):
+                state, reason = "stale", "not_currently_selected"
+            if state == "fresh":
+                if facts["stock_qty"] is None or quantity <= facts["stock_qty"]:
+                    current_price = merchandise_price(Decimal(facts["price_kop"]).scaleb(-2), facts["quantity_terms"],
+                                                      quantity, unit)
+                if current_price is None:
+                    reason = "quantity_not_confirmed"
+                else:
+                    offer = Offer(source, "*", "chain", product_id, title, current_price, url,
+                                  "in_stock", saved["observed_at"])
+                    baseline = [point async for point in quantity_points(
+                        conn, product_key, today, SUMMARY_HISTORY_DAYS, now=now, quantity=quantity, unit=unit
+                    ) if point["day"] < today]
+                    verdict = evaluate(offer, baseline, today=today, min_real_discount=min_real_discount)
+            points = no_points() if reason == "identity_conflict" else quantity_points(
+                conn, product_key, today, days, now=now, quantity=quantity, unit=unit,
+            )
+            yield OnlineHistory(product_key, today, title, url, image, quantity, unit, state, reason,
+                                current_price, verdict, points)
 
     async def read(self, *, source: str | None = None, after: str = "", limit: int = 50) -> dict:
         if ((source is not None and not known_source(source)) or not 1 <= limit <= 100
@@ -467,11 +553,7 @@ def as_basket_offer(offer: dict, *, item_id: str, order: OrderKey, confirmed_mat
     """Адаптер D14 для публічного запису онлайн. Тариф і склад відправлення не є фактами ціни."""
     if offer["state"] != "fresh" or (order.source, order.seller_id) != (offer["source"], offer["seller_id"]):
         return None
-    tiers = tuple(QuantityTier(
-        minimum=Decimal(term["minimum"]), maximum=None if term["maximum"] is None else Decimal(term["maximum"]),
-        step=Decimal(term["step"]), unit=term["unit"], pack_size=Decimal(term["pack_size"]),
-        price=Decimal(term["price"]), mode=term["mode"],
-    ) for term in offer["quantity_terms"])
+    tiers = decode_tiers(offer["quantity_terms"])
     stock = offer["stock_qty"]
     return BasketOffer(item_id=item_id, order=order, offer_id=offer["product_key"],
                        price=tiers or BasketPrice(price=Decimal(offer["price_kop"]).scaleb(-2)),
@@ -497,7 +579,7 @@ def _offer_state(row, availability: str, now: datetime) -> tuple[str, str | None
 
 
 def _public_offer(row, state: _Snapshot, selected: dict[str, str], now: datetime) -> dict | None:
-    category = state.category(row["source"], row["native_category"])
+    category = state.scope.provider_category(row["source"], row["native_category"])
     if state.scope.decide((category,)) != "accepted":
         return None
     return dict(_read_offer(row, now), zones=sorted({selected[key] for key in row["targets"]}), category=category)

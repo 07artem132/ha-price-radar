@@ -1,0 +1,19 @@
+{
+  "count": 309,
+  "categories": [
+    {"id":"for-animals-metro","title":"Товари для тварин","count":309,"children":[
+      {"id":"for-cats-metro","title":"Корм для котів","count":187,"children":[
+        {"id":"food-cat-metro","title":"Сухий корм для котів","count":45,"children":[]}
+      ]},
+      {"id":"for-dogs-metro","title":"Корм для собак","count":61,"children":[
+        {"id":"food-dog-metro","title":"Сухий корм для собак","count":23,"children":[]}
+      ]},
+      {"id":"filler-animals-metro","title":"Наповнювач туалетів для тварин","count":21,"children":[]}
+    ]}
+  ],
+  "results": [
+    {"ean":"04820284565424","title":"Корм вологий Fine Life Шматочки в соусі з яловичиною для дорослих собак 1240г","price":10700,"currency":"uah","category_id":"for-animals-metro","parent_category_id":"for-animals-metro","unit":"pcs","weight":1240.0,"discount":{"status":false},"in_stock":true,"available_for_cart":true,"verbose_stock":"in_stock","web_url":"https://metro.zakaz.ua/uk/products/korm-dlia-sobak-fain-laif-1240g-ukrayina--04820284565424/"},
+    {"ean":"04820284560788","title":"Корм Fine Life Шматочки в соусі з яловичиною для дорослих котів 415г","price":4990,"currency":"uah","category_id":"for-animals-metro","parent_category_id":"for-animals-metro","unit":"pcs","weight":415.0,"discount":{"status":false},"in_stock":true,"available_for_cart":true,"verbose_stock":"in_stock","web_url":"https://metro.zakaz.ua/uk/products/korm-dlia-kotiv-fain-laif-415g-ukrayina--04820284560788/"},
+    {"ean":"04820284560733","title":"Корм Fine Life Шматочки в соусі з куркою для дорослих котів 415г","price":4990,"currency":"uah","category_id":"for-animals-metro","parent_category_id":"for-animals-metro","unit":"pcs","weight":415.0,"discount":{"status":false},"in_stock":true,"available_for_cart":true,"verbose_stock":"in_stock","web_url":"https://metro.zakaz.ua/uk/products/korm-dlia-sobak-fain-laif-415g--04820284560733/"}
+  ]
+}

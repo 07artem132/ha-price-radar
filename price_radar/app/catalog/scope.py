@@ -6,7 +6,10 @@ from hashlib import sha256
 import json
 from typing import Generic, Literal, TypeVar
 
-from .taxonomy import CATEGORIES, CLASSIFICATION_VERSION, ROOT_COVERAGE, Category
+from .taxonomy import (
+    CATEGORIES, CLASSIFICATION_VERSION, ROOT_COVERAGE, Category, category_for,
+    native_categories_for, provider_category_keys,
+)
 
 Decision = Literal['accepted', 'excluded', 'unselected', 'unclassified']
 T = TypeVar('T')
@@ -41,6 +44,7 @@ class CollectionScope:
         parents = {category.key: category.parent for category in categories}
         self.taxonomy_version = taxonomy_version(parents)
         self._known = parents.keys()
+        self._provider_keys = provider_category_keys(parents)
         allowed, blocked, possible, partial = set(), set(), set(), set()
         for key in parents:
             path = {key}
@@ -69,6 +73,10 @@ class CollectionScope:
                    included=values['catalog_included_categories']['value'],
                    excluded=values['catalog_excluded_categories']['value'])
 
+    def provider_category(self, chain: str, native: str | None) -> str | None:
+        key = category_for(chain, native)
+        return key if key in self._provider_keys else None
+
     def decide(self, keys: Iterable[str | None]) -> Decision:
         """Лише предметні категорії товару. Порожня/неоднозначна класифікація не є дозволом."""
         if not self.restricted:
@@ -85,6 +93,12 @@ class CollectionScope:
             return 'accepted'
         return 'unselected' if outside else 'unclassified'
 
+    def includes_native(self, source: str, native: str | None) -> bool:
+        return not self.restricted or self.provider_category(source, native) in self._allowed
+
+    def native_categories(self) -> dict[str, list[str]] | None:
+        return native_categories_for(self._allowed & self._provider_keys) if self.restricted else None
+
     def request_part(self, coverage: Iterable[str], *, compatible: bool = True) -> bool:
         """Пропускаємо цілу частину лише за повного доказу, що вона не перетинає вибір."""
         if self.empty:
@@ -93,7 +107,7 @@ class CollectionScope:
             return True
         known = False
         for key in coverage:
-            if key not in self._known or key in self._possible:
+            if key not in self._provider_keys or key in self._possible:
                 return True
             known = True
         return not known

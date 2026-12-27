@@ -58,13 +58,15 @@ class CatalogNavigation:
     """Збирається тим самим HTMLParser, що й картки; довільні href не виконуємо."""
 
     roots: list[str] = field(default_factory=list)
-    filters: set[tuple[str | None, str | None, str | None]] = field(default_factory=set)
+    filters: list[tuple[str | None, str | None, str | None]] = field(default_factory=list)
     _menu_depth: int = 0
     _menus: int = 0
     _inside_nav: bool = False
     _navs: int = 0
     _item: str | None = None
+    _items: set[str] = field(default_factory=set)
     _links: dict[str, str] = field(default_factory=dict)
+    _counts: int = 0
     _counting: bool = False
     _count: list[str] = field(default_factory=list)
     _lists: int = 0
@@ -82,19 +84,26 @@ class CatalogNavigation:
             if match[1] not in _COLLECTIONS:
                 self.roots.append(match[1])
         elif tag == "form" and "catalog-filter" in classes:
-            self.filters.add((attrs.get("action"), attrs.get("data-store"), attrs.get("data-cat")))
+            self.filters.append((attrs.get("action"), attrs.get("data-store"), attrs.get("data-cat")))
         elif tag == "div" and "catalog-list" in classes:
             self._lists += 1
         elif tag == "div" and "product-search-count-bottom" in classes:
+            self._counts += 1
             self._counting = True
         elif tag == "nav" and "product-pagination__nav" in classes:
             self._navs += 1
             self._inside_nav = True
         elif self._inside_nav and tag == "li":
             if "active" in classes:
+                if "next" in classes:
+                    raise ProviderError("format_changed")
                 self._item = "active"
             elif "next" in classes:
                 self._item = "disabled" if "disabled" in classes else "next"
+            if self._item is not None:
+                if self._item in self._items:
+                    raise ProviderError("format_changed")
+                self._items.add(self._item)
         elif self._inside_nav and self._item and tag == "a":
             if self._item in self._links:
                 raise ProviderError("format_changed")
@@ -130,8 +139,9 @@ class CatalogNavigation:
         roots = self.selected(selected)
         path = "/catalog/" + state.root
         if (state.root not in roots or state.menu != _digest(self.roots)
-                or self.filters != {(path, store_id, _BRANCH_IDS[state.root])}
-                or self._lists != 1 or self._navs != 1 or self._inside_nav or self._counting):
+                or self.filters != [(path, store_id, _BRANCH_IDS[state.root])]
+                or self._lists != 1 or self._navs != 1 or self._inside_nav
+                or self._counts != 1 or self._counting or self._items != self._links.keys()):
             raise ProviderError("format_changed")
         count = re.fullmatch(r"Показано ([0-9]{1,4}) з ([0-9]{1,9})", " ".join("".join(self._count).split()))
         if not count or int(count[1]) != rows:
