@@ -27,7 +27,8 @@ from homeassistant.const import ATTR_SUPPORTED_FEATURES, CONF_URL, STATE_UNAVAIL
 from homeassistant.core import Context, callback
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from homeassistant.exceptions import HomeAssistantError, ServiceNotFound, ServiceValidationError, Unauthorized
-from homeassistant.helpers import entity_registry, issue_registry, llm, translation
+from homeassistant.helpers import config_validation as ha_cv, entity_registry, issue_registry, llm, translation
+from homeassistant.helpers.script import Script
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from homeassistant.helpers.storage import Store
 from homeassistant.setup import async_setup_component
@@ -848,6 +849,144 @@ async def test_scan_wait_timeout_returns_to_regular_polling(hass, addon, frozen)
     addon.running = False
     await tick(hass, frozen, 1)
     assert hass.states.get(last_scan_id).state != addon.health["last_scan"]
+
+
+@pytest.fixture
+def archive_addon(socket_enabled):
+    """Підробка add-on'а на межі HTTP, клієнт і реєстр дій HA справжні."""
+    watch, = golden("watchlist")
+    state = {
+        "watch": watch, "reads": 0, "calls": [],
+        "export": (200, {"file": "price-radar-20261226-120000-2.jsonl.gz", "products": 120,
+                         "prices": 9000, "reference": 0}),
+        "import": (200, {"kind": "archive", "products": 1, "prices": 1, "reference": 0, "skipped": 1,
+                         "errors": [{"line": 5, "reason": "invalid_day"}]}),
+    }
+
+    async def response(request):
+        if request.path == "/api/watchlist":
+            state["reads"] += 1
+            return web.json_response([state["watch"]])
+        return web.json_response({
+            "/health": {"api_version": 1, "database": "ok"},
+            "/api/stores": golden("stores"),
+            "/api/settings": golden("stores"),
+            "/api/deals": {"deals": [], "fakes": []},
+        }[request.path])
+
+    async def archive(request):
+        action = request.match_info["action"]
+        payload = await request.json() if request.can_read_body else None
+        state["calls"].append((action, payload))
+        status, result = state[action]
+        return web.json_response(result, status=status)
+
+    app = web.Application()
+    app.add_routes([
+        web.get("/health", response), web.get("/api/watchlist", response),
+        web.get("/api/stores", response), web.get("/api/deals", response), web.post("/api/settings", response),
+        web.post("/api/archive/{action:export|import}", archive),
+    ])
+    return app, state
+
+
+async def test_archive_actions_are_explicit_admin_actions_and_return_summaries(
+    hass, installation, archive_addon, frozen, hass_admin_user, hass_read_only_user,
+):
+    app, state = archive_addon
+    async with TestServer(app) as endpoint:
+        _, watch_id = await install(hass, str(endpoint.make_url("/")))
+        reads = state["reads"]
+        assert state["calls"] == []
+        context = Context(user_id=hass_admin_user.id)
+
+        for action, data in (("export_archive", {}), ("import_archive", {"file": "restore.jsonl.gz"})):
+            with pytest.raises(Unauthorized):
+                await hass.services.async_call(
+                    DOMAIN, action, data, blocking=True, return_response=True,
+                    context=Context(user_id=hass_read_only_user.id),
+                )
+        with pytest.raises(vol.Invalid):
+            await hass.services.async_call(
+                DOMAIN, "export_archive", {"file": "chosen.jsonl.gz"}, blocking=True, context=context,
+            )
+        for data in ({}, {"file": 1}, {"file": "../other.csv"}, {"file": "/share/price_radar/other.csv"},
+                     {"file": r"C:\other.csv"}, {"file": "export.csv:alternate.csv"}, {"file": "bad\x00.csv"},
+                     {"file": "bad.csv\n"}, {"file": "backup.jsonl"}, {"file": "я" * 126 + ".csv"}):
+            with pytest.raises(vol.Invalid):
+                await hass.services.async_call(DOMAIN, "import_archive", data, blocking=True, context=context)
+        assert state["calls"] == []
+
+        script = Script(hass, ha_cv.SCRIPT_SCHEMA([
+            {"action": f"{DOMAIN}.export_archive", "response_variable": "backup"},
+        ]), "Резервна копія", "script")
+        assert (await script.async_run()).variables["backup"] == state["export"][1]
+        assert await hass.services.async_call(DOMAIN, "export_archive", blocking=True, context=context) is None
+        await tick(hass, frozen, 1)
+        assert state["reads"] == reads
+
+        watch = state["watch"]
+        state["watch"] = {**watch, "best": {**watch["best"], "price": 79.0}}
+        assert await hass.services.async_call(
+            DOMAIN, "import_archive", {"file": "restore.jsonl.gz"}, blocking=True, return_response=True,
+            context=context,
+        ) == state["import"][1]
+        await tick(hass, frozen, 1)
+        assert hass.states.get(watch_id).state == "79.0"
+
+        csv_name = "я" * 125 + "x.csv"
+        state["import"] = (200, {"kind": "reference", "products": 0, "prices": 0, "reference": 1, "skipped": 0,
+                                 "errors": []})
+        assert await hass.services.async_call(
+            DOMAIN, "import_archive", {"file": csv_name}, blocking=True, context=context,
+        ) is None
+        assert state["calls"] == [
+            ("export", None), ("export", None), ("import", {"file": "restore.jsonl.gz"}),
+            ("import", {"file": csv_name}),
+        ]
+
+
+async def test_archive_actions_surface_safe_errors_without_refresh(hass, installation, archive_addon, frozen):
+    app, state = archive_addon
+    async with TestServer(app) as endpoint:
+        _, watch_id = await install(hass, str(endpoint.make_url("/")))
+        reads = state["reads"]
+        initial_price = hass.states.get(watch_id).state
+        private_path = "/data/private.csv"
+
+        async def call(action):
+            data = {"file": "nope.jsonl.gz"} if action == "import" else {}
+            return await hass.services.async_call(
+                DOMAIN, f"{action}_archive", data, blocking=True, return_response=True,
+            )
+
+        for status, message in (
+            (404, "Файл архіву не знайдено."),
+            (400, "Невідомий формат або версія архіву."),
+            (409, "Імпорт уже триває."),
+        ):
+            state["import"] = (status, {"error": message, "path": private_path})
+            with pytest.raises(HomeAssistantError) as error:
+                await call("import")
+            assert str(error.value) == message
+
+        import_result = {"kind": "archive", "products": 0, "prices": 0, "reference": 0, "skipped": 1,
+                         "errors": [{"line": 2, "reason": private_path}]}
+        export_result = {**state["export"][1], "file": private_path}
+        for action, response in (
+            ("import", (400, {"error": f"Не вдалося прочитати {private_path}"})),
+            ("import", (200, import_result)),
+            ("export", (200, export_result)),
+        ):
+            state[action] = response
+            with pytest.raises(HomeAssistantError) as error:
+                await call(action)
+            assert error.value.translation_key == "action_failed"
+            assert private_path not in str(error.value)
+
+        await tick(hass, frozen, 1)
+        assert state["reads"] == reads
+        assert hass.states.get(watch_id).state == initial_price
 
 
 async def test_automation_actions_use_addon_and_refresh_sensors(hass, installation, socket_enabled, frozen):
