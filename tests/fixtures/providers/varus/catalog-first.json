@@ -1,0 +1,17 @@
+{
+  "timed_out": false,
+  "_shards": {"failed": 0},
+  "hits": {"total": {"value": 76604, "relation": "eq"}, "hits": [
+    {"_source": {
+      "id": 1, "sku": "2517825", "name": "Засіб для миття посуду Gala Паризький аромат, 500 мл",
+      "url_path": "ridina-d-mit-pos-parizk-arom-gala-500g", "barCode": "5410076397969",
+      "sqpp_data_130723": {"qty": 0, "in_stock": false, "price": 0}
+    }},
+    {"_source": {
+      "id": 2, "sku": "2517896", "name": "Фарба для волосся L'Orеal Preference 74 Дуже інтенсивний мідний",
+      "url_path": "farba-dlya-volossya-l-oreal-preference-74-duzhe-intensivniy-midniy", "barCode": "3600521434734",
+      "sqpp_data_130723": {"qty": 0, "in_stock": false, "price": 469, "special_price": 369.7,
+                           "special_price_from_date": "2026-12-17", "special_price_to_date": "2027-01-01"}
+    }}
+  ]}
+}

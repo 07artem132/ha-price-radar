@@ -1,0 +1,17 @@
+{
+  "timed_out": false,
+  "_shards": {"failed": 0},
+  "hits": {"total": {"value": 66604, "relation": "eq"}, "hits": [
+    {"_source": {
+      "id": 10827, "sku": "351909", "name": "Філе куряче Знатна курка охолоджене фасоване ",
+      "url_path": "file-kurinoe-znatnaya-kurica-fasovannoe",
+      "sqpp_data_130723": {"qty": 0, "in_stock": false, "price": 252.9, "special_price": 219.9,
+                           "special_price_from_date": "2026-12-25", "special_price_to_date": "2026-12-27"}
+    }},
+    {"_source": {
+      "id": 10828, "sku": "351911", "name": "Бройлер Знатна курка фасований ",
+      "url_path": "broyler-znatnaya-kurica-fasovannyy",
+      "sqpp_data_130723": {"qty": 0, "in_stock": false, "price": 0}
+    }}
+  ]}
+}

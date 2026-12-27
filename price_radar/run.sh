@@ -7,6 +7,8 @@ export PRICE_RADAR_SCAN_TIMES="$(bashio::config 'scan_times')"
 export PRICE_RADAR_BROWSER_FALLBACK="$(bashio::config 'browser_fallback')"
 export PRICE_RADAR_LOG_LEVEL="$(bashio::config 'log_level')"
 
+mkdir -p /share/price_radar
+
 restart_required=0
 if bashio::config.true 'install_integration'; then
   src=/integration/price_radar

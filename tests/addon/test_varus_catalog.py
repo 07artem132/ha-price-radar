@@ -1,0 +1,189 @@
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+from price_radar.app.clock import ManualClock
+from price_radar.app.http import HttpClient, MemoryPauseStore, ReplayTransport
+from price_radar.app.providers.registry import create_registry
+from price_radar.app.providers.base import ProviderError
+from price_radar.app.providers.catalog import CatalogSource
+from test_providers import replay_json, run_with_clock
+from test_varus import STORE, catalog_route, document
+
+SHOP = "sqpp_data_130723"
+
+
+def page_route(size, after=None):
+    query = f"_exists_:{SHOP}"
+    if after is not None:
+        query += f" AND id:>{after}"
+    return catalog_route(
+        "product_v2", q=query, sort="id:asc", size=size, track_total_hits="true",
+        _source_include=f"id,sku,name,url_path,brand_data.name,barCode,fv_image_timestamp,{SHOP}",
+    )
+
+
+def catalog_for(responses):
+    # 26 грудня в Києві, ще 25 грудня за UTC.
+    clock = ManualClock(datetime(2026, 12, 25, 22, 10, tzinfo=UTC))
+    transport = ReplayTransport(responses)
+    provider = create_registry(HttpClient(transport, clock, MemoryPauseStore()), clock)[STORE.chain].provider
+    assert isinstance(provider, CatalogSource)
+    return provider, clock, transport
+
+
+def page_response(rows, remaining):
+    return replay_json(200, {"hits": {"total": {"value": remaining, "relation": "eq"}, "hits": rows}})
+
+
+def unpriced_hit(product_id):
+    return {"_source": {"id": product_id, SHOP: {}}}
+
+
+async def test_varus_catalog_reads_through_ten_thousand_rows_by_id():
+    first = document("catalog-first")["hits"]
+    total = first["total"]["value"]
+    before = document("catalog-before-10k")["hits"]["hits"]
+    responses = {}
+    # Середину представляють мінімальні ReplayTransport-рядки, не повний дамп каталогу.
+    for seen in range(0, 10000, 500):
+        rows = [unpriced_hit(product_id) for product_id in range(seen + 1, seen + 501)]
+        if seen == 0:
+            rows[:2] = first["hits"]
+        if seen == 9500:
+            rows[-2:] = before
+        responses[page_route(500, seen or None)] = page_response(rows, total - seen)
+    responses[page_route(2, 10826)] = replay_json(200, document("catalog-after-10k"))
+    provider, clock, transport = catalog_for(responses)
+
+    cursor = None
+    seen = 0
+    for _ in range(20):
+        page = await run_with_clock(provider.catalog_page(STORE, cursor, 500), clock)
+        assert page.total == 76604
+        seen += page.row_count
+        cursor = page.next_cursor
+    assert seen == 10000
+    assert [(offer.product_id, offer.price, offer.old_price) for offer in page.offers] == [
+        ("10825", Decimal("14.2"), None), ("10826", Decimal("119.9"), Decimal("134.9")),
+    ]
+
+    assert cursor is not None
+    next_page = await run_with_clock(provider.catalog_page(STORE, cursor, 2), clock)
+    assert (next_page.total, next_page.row_count) == (76604, 2)
+    offer, = next_page.offers
+    assert (offer.product_key, offer.scope_id, offer.price, offer.old_price, offer.stock) == (
+        "varus:10827", "130723", Decimal("219.9"), Decimal("252.9"), "out_of_stock",
+    )
+    assert (offer.promo_from, offer.promo_until) == (date(2026, 12, 25), date(2026, 12, 27))
+    skipped, = next_page.skipped
+    assert (skipped.product_id, skipped.reason) == ("10828", "no_price")
+    assert transport.requests == list(responses)
+
+
+async def test_varus_catalog_last_page_finishes_without_extra_request():
+    responses = {
+        page_route(2): page_response([unpriced_hit(107764), unpriced_hit(107765)], 3),
+        page_route(2, 107765): replay_json(200, document("catalog-last")),
+    }
+    provider, clock, transport = catalog_for(responses)
+    first = await run_with_clock(provider.catalog_page(STORE, None, 2), clock)
+    assert first.next_cursor is not None
+    final = await run_with_clock(provider.catalog_page(STORE, first.next_cursor, 2), clock)
+    assert (final.chain, final.store_id, final.total, final.next_cursor) == ("varus", "130723", 3, None)
+    offer, = final.offers
+    assert (offer.product_id, offer.price, offer.stock) == ("107766", Decimal("465"), "out_of_stock")
+    assert transport.requests == list(responses)
+
+
+@pytest.mark.parametrize("bad_price", [-1, "NaN", "невідомо"])
+async def test_varus_catalog_skips_invalid_price_and_uses_only_branch_special(bad_price):
+    data = document("catalog-first")
+    bad, valid = (hit["_source"] for hit in data["hits"]["hits"])
+    bad[SHOP]["price"] = bad_price
+    for row in (bad, valid):
+        row["sqpp_data_region_default"] = {"price": 1, "in_stock": True}
+        row["sqpp_data_130724"] = {"price": 2, "in_stock": True}
+    response = page_route(2)
+    provider, clock, transport = catalog_for({response: replay_json(200, data)})
+
+    page = await run_with_clock(provider.catalog_page(STORE, None, 2), clock)
+    skipped, = page.skipped
+    assert (skipped.product_id, skipped.reason) == ("1", "invalid_price")
+    offer, = page.offers
+    assert (offer.product_id, offer.price, offer.old_price, offer.stock) == (
+        "2", Decimal("369.7"), Decimal("469"), "out_of_stock",
+    )
+    assert (offer.promo_from, offer.promo_until) == (date(2026, 12, 17), date(2027, 1, 1))
+    clock.advance(timedelta(days=7))
+    expired = await run_with_clock(provider.catalog_page(STORE, None, 2), clock)
+    offer, = expired.offers
+    assert (offer.price, offer.old_price) == (Decimal("469"), None)
+    assert offer.promo_from is offer.promo_until is None
+    assert transport.requests == [response, response]
+
+
+@pytest.mark.parametrize("change", [
+    "missing_total", "inexact", "dropped_total", "grown_total", "short", "empty",
+    "repeat_boundary", "reversed_ids", "wrong_branch", "timeout", "failed_shard",
+])
+async def test_varus_catalog_refuses_unproven_continuation(change):
+    data = document("catalog-after-10k")
+    hits = data["hits"]
+    hits["total"]["value"] = 76602
+    if change == "missing_total":
+        del hits["total"]
+    elif change == "inexact":
+        hits["total"]["relation"] = "gte"
+    elif change == "dropped_total":
+        hits["total"]["value"] -= 1
+    elif change == "grown_total":
+        hits["total"]["value"] += 1
+    elif change == "short":
+        hits["hits"].pop()
+    elif change == "empty":
+        hits["hits"].clear()
+    elif change == "repeat_boundary":
+        hits["hits"][0]["_source"]["id"] = 2
+    elif change == "reversed_ids":
+        hits["hits"].reverse()
+    elif change == "wrong_branch":
+        row = hits["hits"][1]["_source"]
+        row["sqpp_data_130724"] = row.pop(SHOP)
+    elif change == "timeout":
+        data["timed_out"] = True
+    elif change == "failed_shard":
+        data["_shards"]["failed"] = 1
+    responses = {
+        page_route(2): replay_json(200, document("catalog-first")),
+        page_route(2, 2): replay_json(200, data),
+    }
+    provider, clock, transport = catalog_for(responses)
+    first = await run_with_clock(provider.catalog_page(STORE, None, 2), clock)
+    assert first.next_cursor is not None
+    with pytest.raises(ProviderError, match="format_changed"):
+        await run_with_clock(provider.catalog_page(STORE, first.next_cursor, 2), clock)
+    assert transport.requests == list(responses)
+
+
+async def test_varus_catalog_cursor_cannot_move_to_another_branch():
+    route = page_route(2)
+    provider, clock, transport = catalog_for({route: replay_json(200, document("catalog-first"))})
+    first = await run_with_clock(provider.catalog_page(STORE, None, 2), clock)
+    assert first.next_cursor is not None
+    with pytest.raises(ProviderError, match="format_changed"):
+        await provider.catalog_page(replace(STORE, store_id="130724"), first.next_cursor, 2)
+    assert transport.requests == [route]
+
+
+@pytest.mark.parametrize("status", [403, 429])
+async def test_varus_catalog_obeys_host_pause(status):
+    route = page_route(2)
+    provider, clock, transport = catalog_for({route: replay_json(status, {})})
+    with pytest.raises(ProviderError, match="paused"):
+        await run_with_clock(provider.catalog_page(STORE, None, 2), clock)
+    with pytest.raises(ProviderError, match="paused"):
+        await run_with_clock(provider.catalog_page(STORE, None, 2), clock)
+    assert transport.requests == [route]
