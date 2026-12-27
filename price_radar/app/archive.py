@@ -538,6 +538,7 @@ class ArchiveApi:
         async def apply() -> dict:
             result = _ImportResult(skipped=validation.skipped, errors=validation.errors.copy())
             job.progress("products")
+            await self._database.prepare_price_write(connection)
             await _lock_and_restore_products(connection, result, job)
             job.progress("prices")
             await _apply_prices(connection, today=today, result=result, job=job)

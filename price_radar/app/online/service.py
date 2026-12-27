@@ -336,6 +336,8 @@ class OnlineService:
                                       lambda item: (state.scope.provider_category(item.source, item.category),))
             now = self._clock.now()
             points = []
+            if self._db.history_storage == 'timescaledb' and rows.items:
+                await self._db.prepare_price_write(conn, {item.observed_at.astimezone(KYIV).date() for item in rows.items})
             accepted = failed = 0
             for item in rows.items:
                 point, rejected = await _save_offer(conn, job.selection.id, item)

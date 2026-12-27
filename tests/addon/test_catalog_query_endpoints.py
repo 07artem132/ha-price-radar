@@ -208,3 +208,29 @@ async def test_real_archive_card_can_be_found_without_promoting_history_to_live_
     assert (entry['price'], entry['reference_price'], entry['review']) == (None, None, None)
     history = await body(api, 'GET', '/api/history', params={'product_key': entry['product_key']})
     assert [(point['day'], point['price']) for point in history['points']] == [('2025-01-18', 100)]
+
+
+async def test_assistant_recommendations_keep_only_current_sprat_offers_and_verified_votes(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    def tin(sku, stock, count):
+        return product(sku, title=f'Шпроти тестові {sku} в олії 190 г', displayRatio='190г', weighted=False,
+                       ratio='шт', price=149, oldPrice=189, stock=stock, guestProductRating=4.6,
+                       guestProductRatingCount=count)
+
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): page(tin(41, 3, 40), tin(42, 0, 20), tin(43, None, 50), tin(44, 5, 0),
+                      product(45, title='Мед липовий 100 г', stock=5)),
+    })
+    await enable(api)
+    await until(api, clock, lambda state: state['state'] == 'complete')
+    request = {'version': 1, 'mode': 'recommendations', 'text': 'шпроти', 'page_size': 6}
+    before = list(transport.requests)
+    result = await body(api, 'POST', API, json=request)
+    rows = offers(result)
+    assert result['offer_total'] == 2 and set(rows) == {'silpo:41', 'silpo:44'}
+    rated = rows['silpo:41']
+    assert (rated['status'], rated['card']['size_value'], rated['unit_price_unit']) == ('live', 190, 'kg')
+    assert rated['review']['mean'] == 4.6 and rated['review']['count'] == 40
+    assert rows['silpo:44']['review'] is None
+    assert transport.requests == before

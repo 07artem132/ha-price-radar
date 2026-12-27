@@ -20,6 +20,7 @@ from .accounts.cart import CartApi
 from .accounts.flows import LoginNeedsLogout, LoginResult
 from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
+from .accounts.sync import AccountSync
 from .catalog.approval import REVIEW_PATH, review_routes
 from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_scope, scope_patch
 from .catalog.food_panel import food_routes, is_food_path
@@ -38,6 +39,7 @@ from .catalog_registry import (
     rollback_registry, save_registry_draft,
 )
 from .clock import Clock
+from .http import HttpClient
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
 from .listex import Listex, ListexUnavailable
@@ -59,6 +61,7 @@ from .product_photos import ProductPhotos
 from .product_priorities import read_priorities, save_priorities
 from .product_search import ProductSearch
 from .providers.base import Store
+from .receipt_panel import add_receipt_routes
 from .recipe_calculator import RecipeCalculator
 from .recipe_commands import RecipeCommandError, RecipeCommands
 from .recipe_inputs import RecipeNeed
@@ -99,7 +102,7 @@ _CATALOG_PATHS = frozenset({
 })
 _PUBLIC_PANEL_GET = frozenset({
     "/", "/panel.js", "/packages.js", "/products.js", "/product-priorities.js", "/cart.js", "/targets.js",
-    "/plans.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
+    "/plans.js", "/receipts.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
     f"{_PRODUCTS_PATH}/bootstrap", "/catalog-review.js", "/online-catalog.js", "/online-basket.js", PUBLIC_ONLINE_PATH, ONLINE_HISTORY_PATH,
 })
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
@@ -141,6 +144,7 @@ def create_panel(
     cart_api: CartApi | None = None, recipe_plans: RecipePlans | None = None,
     recipe_commands: RecipeCommands | None = None, recipe_suggestions: RecipeSuggestions | None = None,
     catalog_access: CatalogAccess | None = None,
+    account_sync: AccountSync | None = None, receipt_http: HttpClient | None = None,
     online_service: OnlineService | None = None, reference_session: UUID | None = None, bootstrap: BootstrapService | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
@@ -235,6 +239,9 @@ def create_panel(
 
     async def plans_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "plans.js")
+
+    async def receipt_javascript(_: web.Request) -> web.StreamResponse:
+        return web.FileResponse(_UI / "receipts.js")
 
     async def saved_plan(request: web.Request) -> web.Response:
         if not _PREFIX.fullmatch(request.headers.get("X-Ingress-Path", "")):
@@ -1008,7 +1015,7 @@ def create_panel(
     async def prevent_data_caching(request: web.Request, response: web.StreamResponse) -> None:
         if request.path == _CATALOG_QUERY_PATH:
             response.headers["Cache-Control"] = "private, no-store"
-        elif _is_product_path(request.path) or _is_recipe_path(request.path):
+        elif request.path.startswith("/api/") or _is_product_path(request.path) or _is_recipe_path(request.path):
             response.headers["Cache-Control"] = "no-store"
 
     async def accounts(_: web.Request) -> web.Response:
@@ -1098,6 +1105,7 @@ def create_panel(
         web.get("/cart.js", cart_javascript),
         web.get("/targets.js", targets_javascript),
         web.get("/plans.js", plans_javascript),
+        web.get("/receipts.js", receipt_javascript),
         web.get("/catalog.js", catalog_javascript),
         web.get("/catalog-review.js", review_javascript),
         web.get("/online-catalog.js", online_catalog_javascript),
@@ -1177,6 +1185,11 @@ def create_panel(
 
     app.router.add_get(f"{_PRODUCTS_PATH}/bootstrap", bootstrap_status)
     add_package_routes(app, database)
+    if catalog_access is not None and account_sync is not None and receipt_http is not None:
+        add_receipt_routes(
+            app, database, pantry_clock, receipt_http, account_sync, check_ingress=check_product_ingress,
+            read_body=partial(json_object, message="Некоректний запит чека", loads=_load_unique_json),
+        )
     if online_service is not None:
         add_online_routes(app, online_service, catalog_access)
     if discovery is not None and clock is not None:
