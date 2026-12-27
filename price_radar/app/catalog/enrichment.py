@@ -70,7 +70,7 @@ def _eligible(card, selection: Selection) -> bool:
             and selection.scope.decide(card['category_keys']) == 'accepted')
 
 
-async def annotate_page(conn, selection: Selection, items, now) -> None:
+async def annotate_page(conn, selection: Selection, items, now, *, labels: bool) -> None:
     """Позначаємо лише підтверджені картки готової сторінки, без мережі й окремих запитів на SKU."""
     offers = [o for item in items for o in item['offers'] if o['source'] == 'catalog' and o['card'].get('card_version')]
     if not offers:
@@ -89,12 +89,34 @@ async def annotate_page(conn, selection: Selection, items, now) -> None:
             by_subject.setdefault(subject, []).append(offer['card'])
     if not by_subject:
         return
-    for row in await conn.fetch('''
-        SELECT DISTINCT subject FROM catalog_enrichment_evidence
-        WHERE subject=ANY($1::text[]) AND field='photo' AND valid_until>$2
-    ''', list(by_subject), now):
-        for card in by_subject[row['subject']]:
-            card['catalog_photo'] = True
+    if not labels:
+        for row in await conn.fetch('''
+            SELECT DISTINCT subject FROM catalog_enrichment_evidence
+            WHERE subject=ANY($1::text[]) AND field='photo' AND valid_until>$2
+        ''', list(by_subject), now):
+            for card in by_subject[row['subject']]:
+                card['catalog_photo'] = True
+        return
+    records = await conn.fetch('''
+        SELECT subject, source, field, value, url, confidence, observed_at, source_updated_at, valid_until
+        FROM catalog_enrichment_evidence
+        WHERE subject=ANY($1::text[]) AND valid_until>$2
+            AND field IN ('photo', 'ingredients', 'allergens')
+        ORDER BY subject, field, source, observed_at DESC, value_hash
+    ''', list(by_subject), now)
+    by_label = {}
+    for row in records:
+        subject = row['subject']
+        if row['field'] == 'photo':
+            for card in by_subject[subject]:
+                card['catalog_photo'] = True
+        else:
+            fields = by_label.setdefault(subject, {})
+            fields.setdefault(row['field'], []).append(_public(row, row['value']))
+    for subject, fields in by_label.items():
+        evidence = _field_states(fields)
+        for card in by_subject[subject]:
+            card['label_evidence'] = evidence
 
 
 class CatalogEnrichment:
@@ -337,10 +359,14 @@ class CatalogEnrichment:
             fields['rating'] = [{'source': review['source'], 'observed_at': review['observed_at'],
                                  'confidence': 'public_card', 'url': card['url'],
                                  'value': {'mean': review['mean'], 'count': review['count'], 'scale': 5}}]
-        return {'card_version': card_version, 'price_checks': checks, 'fields': {
-            field: {'state': 'conflict' if len({_encode(entry.get('value')) for entry in entries}) > 1 else 'known',
-                    'evidence': entries} for field, entries in fields.items()
-        }}
+        return {'card_version': card_version, 'price_checks': checks, 'fields': _field_states(fields)}
+
+
+def _field_states(fields):
+    return {
+        field: {'state': 'conflict' if len({_encode(entry['value']) for entry in entries}) > 1 else 'known',
+                'evidence': entries} for field, entries in fields.items()
+    }
 
 
 def _public(row, value):
