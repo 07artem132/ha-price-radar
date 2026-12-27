@@ -154,6 +154,33 @@ async def chunk_status(connection, schema, day):
 
 
 @pytest.mark.parametrize("storage_case", ["plain", "timescale"], indirect=True)
+async def test_replay_and_cleanup_keep_new_membership_on_compressed_history(storage_case):
+    dsn, schema, connection, clock, open_app = storage_case
+    async with open_app() as client:
+        await expect_database(client, "ok")
+        db = client.app[DATABASE]
+        older, recent = (point(clock, age, watch=False, catalog=True) for age in (245, 244))
+        await seed(client, clock, older, recent)
+        if urlsplit(dsn).path == "/radar_ts_storage":
+            job = (await jobs(connection, schema))["policy_compression"]
+            await connection.execute(f"CALL radar_ts_api.run_job({job['job_id']})")
+            assert await chunk_status(connection, schema, older.day) == 1
+        await write(client, clock, older, recent)
+        await patch(client, {CATALOG: 91}, confirmation={CATALOG: 91})
+        await db.prune(clock.now(), PolicyRegistry(("metro",), {}), activate=True)
+        shared = replace(older, watch_seen=True)
+        async with connection.transaction():
+            result = await write_page(connection, [shared], retention_day=clock.today())
+            assert not result.expired and not result.conflicts
+            # Інша транзакція ще бачить старе членство, але вже не має права видаляти точку.
+            async with asyncio.timeout(5):
+                assert await db.prune_history_batch(clock.now(), batch_size=1) == (0, 0)
+        assert await db.prune_history_batch(clock.now(), batch_size=1) == (1, 0)
+        assert await history(client) == expected_history(shared)
+        assert await connection.fetchval("SELECT count(*) FROM prices") == 1
+
+
+@pytest.mark.parametrize("storage_case", ["plain", "timescale"], indirect=True)
 async def test_migrates_populated_prices_and_keeps_active_policies(storage_case, tmp_path):
     dsn, schema, connection, clock, open_app = storage_case
     plain = urlsplit(dsn).path == "/radar_plain_storage"
