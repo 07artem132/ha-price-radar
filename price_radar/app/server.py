@@ -822,15 +822,18 @@ def create_app(
     if transport is None or panel_port is not None:
         async def _transport_context(app: web.Application):
             async with AsyncExitStack() as stack:
-                session = await stack.enter_async_context(ClientSession(timeout=ClientTimeout(total=10),
-                                                                       cookie_jar=DummyCookieJar()))
                 engine = None
                 use_fallback = transport is None and browser is None and browser_fallback
                 if panel_port is not None or use_fallback:
-                    engine = BrowserEngine(data_dir / "abkit", session, host=abkit_host)
+                    # Завантаження ABKit не є запитом до магазину й не ділить налаштування його спроб.
+                    downloads = await stack.enter_async_context(ClientSession(timeout=ClientTimeout(total=10),
+                                                                              cookie_jar=DummyCookieJar()))
+                    engine = BrowserEngine(data_dir / "abkit", downloads, host=abkit_host)
                 engine_browser = browser
                 if use_fallback:
                     engine_browser = BrowserTransport(engine, data_dir / "abkit-profile")
+                session = await stack.enter_async_context(ClientSession(timeout=ClientTimeout(total=10),
+                                                                        cookie_jar=DummyCookieJar()))
                 if transport is None:
                     recipe_session = await stack.enter_async_context(public_https_session())
                     configure(app, AiohttpTransport(session), engine_browser, AiohttpTransport(recipe_session))

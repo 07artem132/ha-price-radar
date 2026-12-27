@@ -29,6 +29,7 @@ BROWSER_TTL = timedelta(hours=24)
 _LOGGER = logging.getLogger(__name__)
 
 _attempt_budget: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("http_attempt_budget", default=None)
+_catalog_budget: ContextVar[Callable[[str], Awaitable[None]] | None] = ContextVar("catalog_attempt_budget", default=None)
 
 
 @contextmanager
@@ -38,6 +39,16 @@ def http_attempt_budget(charge: Callable[[], Awaitable[None]]):
         yield
     finally:
         _attempt_budget.reset(token)
+
+
+@contextmanager
+def catalog_attempt_budget(charge: Callable[[str], Awaitable[None]]):
+    """Перед кожною каталожною спробою перевіряє та списує бюджет хоста."""
+    token = _catalog_budget.set(charge)
+    try:
+        yield
+    finally:
+        _catalog_budget.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,19 +122,23 @@ def public_https_session() -> aiohttp.ClientSession:
     # Без проксі, DNS-кешу та повторного використання сокета: кожне підключення
     # проходить ту саму перевірку; TLS звіряє ім’я з URL, а не числову адресу.
     connector = aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False, force_close=True, ssl=True)
-    session = aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=RECIPE_TIMEOUT),
-                                    cookie_jar=aiohttp.DummyCookieJar(), trust_env=False, auto_decompress=False,
-                                    headers={"Accept-Encoding": "gzip, deflate"})
-    # aiohttp може повторити ідемпотентний запит навіть без пулу.
-    session._retry_connection = False
-    return session
+    return aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=RECIPE_TIMEOUT),
+                                 cookie_jar=aiohttp.DummyCookieJar(), trust_env=False, auto_decompress=False,
+                                 headers={"Accept-Encoding": "gzip, deflate"})
 
 
 class AiohttpTransport:
     def __init__(self, session: aiohttp.ClientSession) -> None:
+        # aiohttp 3.11 (Alpine 3.22) та 3.14 повторюють ідемпотентні
+        # запити після розриву, зокрема на сокеті з пулу. Без цього
+        # перемикача не можна гарантувати одну відправку на дозвіл.
+        if not hasattr(session, "_retry_connection"):
+            raise RuntimeError("aiohttp не дозволяє вимкнути приховані повтори HTTP")
+        session._retry_connection = False
         self._session = session
 
     async def request(self, method, url, *, headers, data=None, read_body=None) -> HttpResponse:
+        # Перехід має бути окремим викликом HttpClient для хоста призначення.
         async with self._session.request(method, url, headers=headers, data=data, allow_redirects=False) as response:
             body = await response.read() if read_body is None else await read_body(response)
             return HttpResponse(response.status, body, response.headers, response.cookies)
@@ -408,12 +423,14 @@ class HttpClient:
         state = self._host(host)
         method, url = method.upper(), str(target)
         headers = {"User-Agent": USER_AGENT, **(headers or {})}
+        charge_catalog = _catalog_budget.get()
         async with state.lock:
             pause = await self._pauses.get(host)
             if pause is not None and pause.until > self._clock.now():
                 raise HostPaused(pause.until)
             browser = False
-            may_use_browser = browser_fallback and self._browser is not None
+            # ABKit може створювати власні навігації та повтори поза обліком.
+            may_use_browser = charge_catalog is None and browser_fallback and self._browser is not None
             if may_use_browser:
                 browser_until = await self._pauses.browser_until(host)
                 browser = browser_until is not None and browser_until > self._clock.now()
@@ -429,6 +446,8 @@ class HttpClient:
                     before_start()
                 if before_send is not None:
                     await before_send()
+                if charge_catalog is not None:
+                    await charge_catalog(host)
                 state.last_start = self._clock.now()
                 transport = self._browser if browser else plain_transport
                 request_headers = headers
