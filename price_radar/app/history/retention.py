@@ -26,6 +26,10 @@ def _limit_sql(field: PolicyField) -> str:
             f"FROM settings WHERE key = 'policy.{field.key}')")
 
 
+# Один ключ для запису й очищення. TimescaleDB не блокує стиснені рядки через FOR UPDATE.
+DAILY_LOCK_SQL = """hashtextextended(jsonb_build_array('daily_history', current_schema(),
+                                    product_key, scope_id, day - DATE '0001-01-01')::text, 0)"""
+
 HISTORY_DAYS_SQL = _limit_sql(HISTORY_RETENTION)
 CATALOG_DAYS_SQL = _limit_sql(CATALOG_RETENTION)
 
@@ -47,7 +51,7 @@ def _expired_candidates_sql(membership: str, bound: str, limit: str) -> str:
     return f"""
         SELECT p.product_key, p.scope_id, p.day FROM prices p
         WHERE {membership} AND p.day < {bound} AND NOT {retained_sql('$1', row='p')}
-        ORDER BY p.day LIMIT ({limit}) FOR UPDATE OF p SKIP LOCKED
+        ORDER BY p.day LIMIT ({limit})
         """
 
 
@@ -65,17 +69,26 @@ _EXPIRED_SHARED_SQL = _expired_candidates_sql(
 
 
 async def _prune_prices(connection: Connection, today: date, size: int) -> int:
-    result = await connection.execute(f"""
-        WITH watch_expired AS MATERIALIZED ({_EXPIRED_WATCH_SQL}),
-             catalog_expired AS MATERIALIZED ({_EXPIRED_CATALOG_SQL}),
-             shared_expired AS ({_EXPIRED_SHARED_SQL}),
-             expired AS (
-                 SELECT * FROM watch_expired UNION ALL SELECT * FROM catalog_expired
-                 UNION ALL SELECT * FROM shared_expired
-             )
-        DELETE FROM prices p USING expired e
-        WHERE (p.product_key, p.scope_id, p.day) = (e.product_key, e.scope_id, e.day)
-        """, today, size)
+    async with connection.transaction():
+        keys = await connection.fetch(f"""
+            WITH watch_expired AS MATERIALIZED ({_EXPIRED_WATCH_SQL}),
+                 catalog_expired AS MATERIALIZED ({_EXPIRED_CATALOG_SQL}),
+                 shared_expired AS ({_EXPIRED_SHARED_SQL}),
+                 expired AS MATERIALIZED (
+                     SELECT * FROM watch_expired UNION ALL SELECT * FROM catalog_expired
+                     UNION ALL SELECT * FROM shared_expired
+                 )
+            SELECT * FROM expired WHERE pg_try_advisory_xact_lock({DAILY_LOCK_SQL})
+            """, today, size)
+        if not keys:
+            return 0
+        # Після вибору кандидата й до захоплення ключа точка могла отримати
+        # нове членство. Перевіряємо обидва строки на свіжому знімку READ COMMITTED.
+        result = await connection.execute(f"""
+            DELETE FROM prices p USING unnest($2::text[], $3::text[], $4::date[]) e(product_key, scope_id, day)
+            WHERE (p.product_key, p.scope_id, p.day) = (e.product_key, e.scope_id, e.day)
+                AND NOT {retained_sql('$1', row='p')}
+            """, today, *zip(*keys, strict=True))
     return int(result.rsplit(" ", 1)[1])
 
 
