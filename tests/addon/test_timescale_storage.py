@@ -154,6 +154,40 @@ async def chunk_status(connection, schema, day):
         """, schema, day)
 
 
+async def test_archive_replay_reopens_compressed_prices_but_not_another_hypertable(storage_case):
+    from price_radar.app.archive_collector import ARCHIVE_REPLAY_SCHEMA, ArchiveReplayError
+    from test_archive_collector import EXAMPLE, collect_to, complete, facts
+
+    dsn, _, conn, _, _ = storage_case
+    clock = ManualClock(datetime(2025, 1, 20, 8, tzinfo=KYIV))
+    data = EXAMPLE.read_bytes()
+    schema = ARCHIVE_REPLAY_SCHEMA
+    # Збирач має фіксовану схему. Не використовувати і не видаляти чужу за збігу.
+    await conn.execute(f'CREATE SCHEMA "{schema}"')
+    try:
+        before = await collect_to(dsn, clock, data, complete)
+        original, = await facts(dsn, clock)
+        assert before['pages'] == 1 and before['remaining'] == 0
+        assert await conn.fetchval("""
+            SELECT radar_ts_api.compress_chunk(format('%I.%I', chunk_schema, chunk_name)::regclass)
+            FROM timescaledb_information.chunks WHERE hypertable_schema = $1 AND hypertable_name = 'prices'
+            """, schema)
+        clock.advance(timedelta(minutes=1))
+        assert await collect_to(dsn, clock, data, complete) == before
+        assert await facts(dsn, clock) == [original]
+
+        # Та сама службова схема TimescaleDB не доводить належності тижня цінам збирача.
+        await conn.execute(f"""
+            CREATE TABLE {schema}.unrelated(day date NOT NULL);
+            SELECT radar_ts_api.create_hypertable('{schema}.unrelated', 'day');
+            INSERT INTO {schema}.unrelated VALUES ('2025-01-01')
+        """)
+        with pytest.raises(ArchiveReplayError, match='^archive_database_not_dedicated$'):
+            await collect_to(dsn, clock, data, complete)
+    finally:
+        await conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
 async def test_concurrent_first_watch_prices_share_chunk_and_warm_writes_remain_parallel(storage_case):
     _, _, blocker, clock, open_app = storage_case
     async with open_app() as client:
