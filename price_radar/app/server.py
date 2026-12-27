@@ -24,7 +24,7 @@ from .accounts.silpo_oauth import CALLBACK_PATH, SILPO_BASE_URL, SilpoLoginFlow,
 from .accounts.store import AccountStore
 from .accounts.sync import AccountSync
 from .accounts.vault import Vault
-from .analysis import history_read_days
+from .analysis import history_read_days, history_window_start
 from .archive import SHARE_DIR, ArchiveApi, ReferenceArchive, ReferenceCsv
 from .browser import BrowserEngine, BrowserTransport
 from .catalog_access import CatalogAccess
@@ -58,6 +58,7 @@ from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchSetti
 from .recipe_settings import RecipePolicies, recipe_policy_fields
 from .recipe_sitemap_jobs import SitemapJobs
 from .recipe_suggestions import RecipeSuggestions, SeasonalSnapshot
+from .reference.public import read_history as read_reference_history
 from .render_cache import RenderCache
 from .product_panel import read_catalog
 from .scheduler import Scheduler
@@ -70,6 +71,7 @@ from .watchlist import Watchlist
 API_VERSION = 1
 PORT = 8097
 DATABASE = web.AppKey("database", Database)
+REFERENCE_SESSION = web.AppKey("reference_session", UUID)
 ACCOUNTS = web.AppKey("accounts", AccountStore)
 LOGIN_MANAGER = web.AppKey("login_manager", LoginManager)
 ACCOUNT_SYNC = web.AppKey("account_sync", AccountSync)
@@ -532,8 +534,15 @@ async def _history(request: web.Request) -> web.StreamResponse:
     include_package = await database.package_history_enabled()
     product = (await database.products_by_key([product_key])).get(product_key)
     metadata = {"product_key": product_key, "price_scope": price_scope, "scope_id": scope_id}
+    metadata["reference"] = []
     if product:
         metadata.update((key, product[key]) for key in ("title", "url", "image"))
+        if request.method != "HEAD":
+            async with database.acquire() as connection:
+                metadata["reference"] = await read_reference_history(
+                    connection, product_key, chain, scope_id if price_scope == "store" else None,
+                    history_window_start(today, days), today, session_id=request.app[REFERENCE_SESSION],
+                )
     history = database.iter_history(product_key, scope_id, today, history_read_days(days),
                                     include_package=include_package, include_facts=True)
     return await stream_history(request, history, today, days, lambda _: metadata, include_package=include_package)
@@ -755,6 +764,7 @@ def create_app(
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
+    app[REFERENCE_SESSION] = uuid4()
     database = app[DATABASE] = Database(database_url, clock, schema=schema, migrations=migrations)
     archive = ArchiveApi(database, clock, archive_dir, reference=reference_archive, reference_csv=reference_csv)
     accounts = app[ACCOUNTS] = AccountStore(database, Vault(data_dir / "accounts.key"), clock, data_dir)

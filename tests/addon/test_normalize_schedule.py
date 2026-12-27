@@ -33,6 +33,10 @@ def test_normalizes_size_and_price(title, options, expected):
 @pytest.mark.parametrize(("value", "expected"), [
     ("04820086630382", "4820086630382"),
     (" 0123456789012 ", "0123456789012"),
+    (" 036000291452 ", "0036000291452"),
+    ("036000291453", None),
+    ("000000000000", None),
+    ("０36000291452", None),
     ("24820086630382", None),
     ("482008663038X", None),
 ])
