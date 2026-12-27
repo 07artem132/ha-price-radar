@@ -55,7 +55,9 @@ _PROVIDER_CATEGORIES = {
         'Норі і Паніровка': 'japanese_food', 'Васабі, Імбир, Оцет': 'japanese_food',
     },
     'silpo': {
+        # Реальні sectionSlug з офіційних catalog-first.json і search.json.
         'krem-syry-5005': 'cream_cheese', 'syry-rozsilni-feta-motsarela-inshi-5006': 'brined_cheese',
+        'vytrymani-parmezan-gauda-chedder-inshi-5011': 'hard_cheese',
         'syrov-ialena-syrokopchena-kovbasa-4738': 'sausage', 'slabosolena-ryba-4441': 'fish',
         'tsytrusovi-4804': 'citrus', 'maslo-4980': 'butter', 'med-4922': 'honey', 'grechka-4872': 'buckwheat',
     },
