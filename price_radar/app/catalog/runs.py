@@ -54,7 +54,13 @@ class Runs:
         self.db = database
         self.policy = policy
         self.clock = clock
-        self.windows = CatalogWindows(clock, database, self._policy)
+        self.windows = CatalogWindows(clock, database, self._window_policy)
+
+    async def _window_policy(self, conn):
+        # Інтернет-магазини мають спільне глобальне вікно, але окремі бюджети хостів.
+        policy = await self._policy(conn)
+        policy['chains']['online'] = {}
+        return policy
 
     async def _policy(self, conn):
         settings, raw = await self.db._settings_state(conn)

@@ -1,0 +1,256 @@
+import asyncio
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from price_radar.app.accounts.browser_login import LoginManager
+from price_radar.app.browser import BrowserEngine
+from price_radar.app.catalog_access import CatalogAccess
+from price_radar.app.http import HttpClient, HttpResponse, MemoryPauseStore, ReplayTransport
+from price_radar.app.online.basket import OrderKey
+from price_radar.app.online.panel import PUBLIC_ONLINE_PATH, SELECTION_PATH
+from price_radar.app.online.service import OnlineBudgetDenied, OnlineService, as_basket_offer
+from price_radar.app.panel import create_panel
+from price_radar.app.server import ACCOUNTS, DATABASE, DISCOVERY, MATCHING
+
+from test_product_panel import PREFIX, ready
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/providers"
+CATEGORY = "tualetnaya-bumaga/fs/kilkist-v-upakovtsi-32"
+MAU = "tualetnyi-papir-smarahd-2-sharovi-bilyi-96-110-mm-32-v-upakovtsi"
+PROM = "https://prom.ua/ua/p1357829570-kontsentrirovannyj-fruktovyj-chaj.html"
+EPICENTR_URL = f"https://epicentrk.ua/ua/shop/{CATEGORY}/"
+MAU_URL = f"https://maudau.com.ua/product/{MAU}"
+ROLE = ("POST", "http://supervisor/core/api/price_radar/catalog/access")
+ADMIN = {**PREFIX, "X-Remote-User-Id": "a" * 32}
+MEMBER = {**PREFIX, "X-Remote-User-Id": "b" * 32, "X-Remote-User-Admin": "true"}
+
+
+def _target(source, key, *, kind="product", zone="kyiv", **fields):
+    return {"source": source, "zone": zone, "kind": kind, "key": key, **fields}
+
+
+def _response(relative):
+    return HttpResponse(200, (FIXTURES / relative).read_bytes(), {})
+
+
+def _online(api, clock, responses, *, browser=None):
+    replay = ReplayTransport(responses)
+    return OnlineService(api.app[DATABASE], HttpClient(replay, clock, MemoryPauseStore(), browser=browser), clock), replay
+
+
+async def _budget(_host):
+    pass
+
+
+async def test_selected_sources_preserve_identity_and_daily_price(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    service, replay = _online(api, clock, {
+        ("GET", EPICENTR_URL): _response("epicentr_online/category.html"),
+        ("GET", MAU_URL): _response("maudau/product.html"),
+        ("GET", PROM): _response("prom/retail-and-wholesale.html"),
+    })
+    targets = [_target("epicentr_online", CATEGORY, kind="category"), _target("maudau", MAU),
+               _target("prom", PROM, kind="listing", zone="ukraine")]
+    await service.save_selection({"revision": 0, "targets": targets})
+    for job in await service.jobs(clock.today() - timedelta(days=1)):
+        result = await service.run(job, budget=_budget)
+        assert result["status"] == "observed"
+    assert replay.requests == [("GET", EPICENTR_URL), ("GET", MAU_URL), ("GET", PROM)]
+
+    # A new service reads durable data and doesn't enqueue the same completed window again.
+    reader, _ = _online(api, clock, {})
+    assert await reader.jobs(clock.today() - timedelta(days=1)) == ()
+    view = await reader.read(limit=2)
+    next_view = await reader.read(after=view["next"])
+    items = view["offers"] + next_view["offers"]
+    assert {(item["seller_id"], item["listing_id"], item["price_kop"]) for item in items
+            if item["source"] == "epicentr_online"} == {
+        ("epicentrk", "9141339", 63000), ("de58bcd6-73ef-4c7c-b1c5-3f8bb4a45405", "39340748", 69900),
+        ("epicentrk", "9300069", 90700)}
+    prom, = (await reader.read(source="prom"))["offers"]
+    assert prom["price_kop"] == 60000
+    assert [(term["minimum"], Decimal(term["price"])) for term in prom["quantity_terms"]] == [
+        ("1", Decimal(600)), ("14", Decimal(348))]
+    assert prom["zones"] == ["ukraine"] and prom["category"] is None
+    matched, = await reader.basket_offers(gtins={"4820000000000"}, product_keys={prom["product_key"]})
+    assert matched["product_key"] == prom["product_key"] and matched["price_kop"] == 60000
+    assert await reader.basket_offers(gtins={"4820000000000"}) == []
+    offer = as_basket_offer(prom, item_id="tea", order=OrderKey("prom", "3325549", "online-order"),
+                            confirmed_match=True)
+    assert (offer.price[-1].minimum, offer.price[-1].price, offer.stock, offer.shipment_id, offer.fee_cents) == (
+        Decimal(14), Decimal(348), None, None, None)
+    assert not offer.new and not offer.complete
+    assert as_basket_offer(prom, item_id="tea", order=OrderKey("prom", "another-seller", "online-order"),
+                           confirmed_match=True) is None
+    report = await reader.selection()
+    reports = report["coverage"]
+    assert {(row["source"], row["days"], row["mode"], row["requests"]) for row in reports} == {
+        (source, days, "selection", 1) for source in ("prom", "maudau", "epicentr_online") for days in (7, 30)}
+    assert {row["source"]: row["fresh"] for row in report["freshness"]} == {
+        "prom": 1, "maudau": 1, "epicentr_online": 3}
+    async with api.app[DATABASE].acquire() as conn:
+        rows = await conn.fetch("SELECT product_key, scope_id, price, day, catalog_seen, watch_seen FROM prices")
+        assert {row["product_key"]: row["price"] for row in rows} == {
+            item["product_key"]: Decimal(item["price_kop"]) / 100 for item in items}
+        assert all(row["scope_id"] == "*" and row["day"] == clock.today() and row["catalog_seen"]
+                   and not row["watch_seen"] for row in rows)
+        assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM offers)")
+    clock.advance(timedelta(hours=24))
+    expired_view = await reader.read()
+    assert expired_view["checked_at"] == clock.now().isoformat()
+    expired = expired_view["offers"]
+    assert all((item["state"], item["availability"], item["price_kop"], item["reason"]) ==
+               ("stale", "unknown", None, "confirmation_expired") for item in expired)
+    assert {item["product_key"]: item["archive_price_kop"] for item in expired} == {
+        item["product_key"]: item["price_kop"] for item in items}
+    assert {item["archive_day"] for item in expired} == {(clock.today() - timedelta(days=1)).isoformat()}
+    archived_prom, = (item for item in expired if item["source"] == "prom")
+    assert archived_prom["archive_quantity_terms"] == prom["quantity_terms"] and not archived_prom["quantity_terms"]
+    assert await reader.basket_offers(gtins=(), product_keys={prom["product_key"]}) == []
+
+
+async def test_same_title_variants_are_independent_and_reused_id_is_quarantined(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    first, second = "1360539710", "1360555424"
+    urls = {key: f"https://prom.ua/ua/p{key}-kontsentrirovannyj-fruktovyj-chaj.html" for key in (first, second)}
+    replies = {("GET", url): _response(f"prom/{key}.html") for key, url in urls.items()}
+    service, _ = _online(api, clock, replies)
+    await service.save_selection({"revision": 0, "targets": [_target("prom", url) for url in urls.values()]})
+    for job in await service.jobs(clock.today()):
+        # Restarting uses the same data; separate clients here avoid advancing time for the host cadence.
+        reader, _ = _online(api, clock, replies)
+        assert (await reader.run(job, budget=_budget))["accepted"] == 1
+    items = {item["listing_id"]: item for item in (await service.read())["offers"]}
+    assert items[first]["title"] == items[second]["title"]
+    assert items[first]["product_key"] != items[second]["product_key"]
+    key = ("GET", urls[first])
+    changed = replies[key].body.replace(items[first]["title"].encode(), b"Another verified product")
+    assert changed != replies[key].body
+    replies[key] = HttpResponse(200, changed, {})
+    clock.advance(timedelta(minutes=1))
+    reader, _ = _online(api, clock, replies)
+    job = next(job for job in await reader.jobs(clock.today() + timedelta(days=1))
+               if job.selection.target.key == urls[first])
+    result = await reader.run(job, budget=_budget)
+    assert (result["status"], result["accepted"]) == ("partial", 0)
+    items = {item["listing_id"]: item for item in (await service.read())["offers"]}
+    assert (items[first]["reason"], items[first]["price_kop"], items[first]["archive_price_kop"]) == (
+        "identity_conflict", None, None)
+    assert items[second]["state"] == "fresh"
+
+
+@pytest.mark.parametrize("code, status, state", [(404, "not_seen", "fresh"), (410, "closed", "closed"),
+                                                (403, "unavailable", "fresh"), (429, "unavailable", "fresh")])
+async def test_gone_requires_exact_evidence(open_client, postgres_dsn, clock, code, status, state):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    replies = {("GET", MAU_URL): _response("maudau/product.html")}
+    browser = ReplayTransport({})
+    service, _ = _online(api, clock, replies, browser=browser)
+    day = clock.today()
+    await service.save_selection({"revision": 0, "targets": [_target("maudau", MAU)]})
+    initial, = await service.jobs(day - timedelta(days=1))
+    await service.run(initial, budget=_budget)
+    clock.advance(timedelta(minutes=1))
+    replies[("GET", MAU_URL)] = HttpResponse(code, b"", {"cf-mitigated": "challenge"} if code == 403 else {})
+    refreshed, = await service.jobs(day)
+    result = await service.run(refreshed, budget=_budget)
+    assert result["status"] == status and result["reason"] == f"http_{code}"
+    public = await service.read()
+    item, = public["offers"]
+    assert item["state"] == state and item["price_kop"] == (79000 if state == "fresh" else None)
+    maudau = next(source for source in public["sources"] if source["source"] == "maudau")
+    assert maudau["last_attempt"]["reason"] == f"http_{code}"
+    assert not browser.requests
+
+
+async def test_budget_and_policy_revision_are_checked_before_io_and_commit(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def delayed():
+        entered.set()
+        await resume.wait()
+        return _response("maudau/product.html")
+
+    replies = {("GET", MAU_URL): _response("maudau/product.html")}
+    service, replay = _online(api, clock, replies)
+    day = clock.today()
+    await service.save_selection({"revision": 0, "targets": [_target("maudau", MAU)]})
+    denied, = await service.jobs(day - timedelta(days=1))
+
+    async def exhausted(host):
+        assert host == "maudau.com.ua"
+        raise OnlineBudgetDenied("host_budget_exhausted")
+
+    result = await service.run(denied, budget=exhausted)
+    assert (result["reason"], result["requests"], replay.requests) == ("host_budget_exhausted", 0, [])
+    job, = await service.jobs(day)
+    replies[("GET", MAU_URL)] = delayed()
+    task = asyncio.create_task(service.run(job, budget=_budget))
+    await asyncio.wait_for(entered.wait(), 2)
+    try:
+        async with api.app[DATABASE].acquire() as conn, conn.transaction():
+            await conn.execute("""
+                INSERT INTO settings (key,value) VALUES ('policy_revision','1'),
+                    ('policy.catalog_excluded_categories','["dairy"]')
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """)
+    finally:
+        resume.set()
+    assert await task == {"status": "superseded", "reason": "policy_or_selection_changed"}
+    assert (await service.read())["offers"] == []
+    assert await service.run(job, budget=_budget) == {"status": "superseded", "reason": "policy_or_selection_changed"}
+    assert replay.requests == [("GET", MAU_URL)]
+    clock.advance(timedelta(minutes=1))
+    replies[("GET", MAU_URL)] = _response("maudau/product.html")
+    restricted, = await service.jobs(day)
+    result = await service.run(restricted, budget=_budget)
+    assert (result["status"], result["reason"], result["unclassified"]) == ("partial", "unclassified_category", 1)
+    async with api.app[DATABASE].acquire() as conn:
+        assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM prices)")
+
+
+async def test_admin_selection_is_confirmed_and_targets_are_bounded(open_client, postgres_dsn, clock, tmp_path):
+    api = await open_client(postgres_dsn, data_dir=tmp_path)
+    await ready(api)
+    service, replay = _online(api, clock, {})
+    replies = {ROLE: HttpResponse(403, b"", {})}
+    roles = ReplayTransport(replies)
+    app = api.app
+    accounts = app[ACCOUNTS]
+    manager = LoginManager(BrowserEngine(tmp_path, api.session), accounts, clock, tmp_path)
+    async with TestClient(TestServer(create_panel(
+        manager, accounts, app[DATABASE], allowed_peer="127.0.0.1", discovery=app[DISCOVERY],
+        matching=app[MATCHING], clock=clock, online_service=service, catalog_access=CatalogAccess(roles, "token"),
+    ))) as panel:
+        public = await panel.get(PUBLIC_ONLINE_PATH, headers=PREFIX)
+        assert public.status == 200 and not roles.requests
+        sources = {item["source"]: item for item in (await public.json())["sources"]}
+        assert sources["rozetka"]["reason"] == "public_card_http_403_and_no_confirmed_public_feed"
+        assert sources["olx"]["reason"] == "partner_api_only_own_ads_and_public_collection_permission_unconfirmed"
+        assert not any(source["full_supported"] for source in sources.values())
+        assert (await panel.get(SELECTION_PATH, headers=PREFIX)).status == 403
+        body = {"revision": 0, "targets": [_target("maudau", MAU)]}
+        assert (await panel.put(SELECTION_PATH, headers=MEMBER, json=body)).status == 403
+        replies[ROLE] = HttpResponse(204, b"", {})
+        for target, reason in [(_target("prom", "https://prom.ua.evil.example/ua/p123-x.html"),
+                                "unsupported_online_target"),
+                               (_target("rozetka", "123"), sources["rozetka"]["reason"])]:
+            reply = await panel.put(SELECTION_PATH, headers=ADMIN, json={**body, "targets": [target]})
+            assert reply.status == 400 and (await reply.json())["error"] == reason
+        over = await panel.put(SELECTION_PATH, headers=ADMIN, json={**body, "targets": body["targets"] * 101})
+        assert (await over.json())["error"] == "online_target_limit"
+        saved = await panel.put(SELECTION_PATH, headers=ADMIN, json=body)
+        assert (await saved.json())["revision"] == 1
+        assert (await panel.put(SELECTION_PATH, headers=ADMIN, json=body)).status == 409
+        selected = await panel.get(SELECTION_PATH, headers=ADMIN)
+        assert (await selected.json())["targets"] == [dict(body["targets"][0], latest=None)]
+    assert not replay.requests

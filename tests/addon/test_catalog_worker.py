@@ -264,6 +264,30 @@ async def test_duplicate_filtered_sku_cannot_prove_completeness(open_client, pos
     assert await rows(api, "SELECT product_key FROM products WHERE product_id IN ('1', '102')") == []
 
 
+async def test_selected_online_target_uses_night_budget_and_does_not_replace_store(open_client, postgres_dsn,
+                                                                                  clock, tmp_path):
+    from test_online_service import MAU, MAU_URL, _response, _target
+
+    request = ('GET', MAU_URL)
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): page(product(71)), request: _response('maudau/product.html'),
+    })
+    service = api.app[SCHEDULER].catalog.online
+    await service.save_selection({'revision': 0, 'targets': [_target('maudau', MAU)]})
+    assert request not in transport.requests
+    await enable(api, catalog_host_budget=1)
+    report = await until(api, clock, lambda state: state['state'] == 'complete')
+    assert report['accepted'] == 1 and report['remaining'] == 0
+    assert await rows(api, 'SELECT host, attempts FROM catalog_host_attempts ORDER BY host') == [
+        ('maudau.com.ua', 1), ('sf-ecom-api.silpo.ua', 1),
+    ]
+    assert transport.requests.count(request) == 1
+    item, = (await service.read(source='maudau'))['offers']
+    assert item['source'] == 'maudau' and item['price_kop'] > 0
+    assert await rows(api, 'SELECT chain FROM catalog_publications') == [('silpo',)]
+    assert await rows(api, 'SELECT status, requests FROM online_runs') == [('observed', 1)]
+
+
 async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(open_client, postgres_dsn,
                                                                               clock, tmp_path):
     from test_atb import ROOT, replay
