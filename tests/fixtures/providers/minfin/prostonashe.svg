@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+<g id="hintbox"><rect x="0" y="0" width="147" height="76" style="stroke:#505050; stroke-width:1px; fill:rgba(255,255,255,0.87);" /><text id="hint0" x="4" y="14"> </text><text x="7" y="28">средняя</text><text id="hint1" x="143" y="28" style="text-anchor:end;"> </text><text x="7" y="42">Megamarket</text><text id="hint2" x="143" y="42" style="text-anchor:end;"> </text><text x="7" y="56">Metro</text><text id="hint3" x="143" y="56" style="text-anchor:end;"> </text><text x="7" y="70">Novus</text><text id="hint4" x="143" y="70" style="text-anchor:end;"> </text></g>
+<rect x="0" y="-240" width="8" height="240" class="bg" onmouseover="sh(4,9,-246,'01.01.2025 47,19 48,00 46,38 ');" onmouseout="hh();" />
+</svg>

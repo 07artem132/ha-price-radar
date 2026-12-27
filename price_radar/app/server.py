@@ -25,6 +25,7 @@ from .accounts.store import AccountStore
 from .accounts.sync import AccountSync
 from .accounts.vault import Vault
 from .analysis import history_read_days
+from .archive import SHARE_DIR, ArchiveApi, ReferenceArchive, ReferenceCsv
 from .browser import BrowserEngine, BrowserTransport
 from .catalog_access import CatalogAccess
 from .catalog.capacity import storage_gate
@@ -749,11 +750,13 @@ def create_app(
     browser_fallback: bool = True, data_dir: Path = Path("/data"), abkit_host: Path | None = None,
     scan_times: tuple[str, ...] = (), panel_port: int | None = None, silpo_base_url: str = SILPO_BASE_URL,
     recipe_settings: Callable[[], RecipeSearchSettings] | None = None,
-    policy_fields: tuple[PolicyField, ...] = (),
+    policy_fields: tuple[PolicyField, ...] = (), archive_dir: Path = SHARE_DIR,
+    reference_archive: ReferenceArchive | None = None, reference_csv: ReferenceCsv | None = None,
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
     database = app[DATABASE] = Database(database_url, clock, schema=schema, migrations=migrations)
+    archive = ArchiveApi(database, clock, archive_dir, reference=reference_archive, reference_csv=reference_csv)
     accounts = app[ACCOUNTS] = AccountStore(database, Vault(data_dir / "accounts.key"), clock, data_dir)
 
     async def validate_recipe_cart(plan: dict, chain: str, mode: CartMode | None) -> None:
@@ -888,6 +891,8 @@ def create_app(
         app.router.add_get(CALLBACK_PATH, _silpo_callback)
     app.add_routes([
         web.get("/health", _health),
+        web.post("/api/archive/export", archive.export),
+        web.post("/api/archive/import", archive.import_),
         web.get("/api/chains", _chains),
         web.get("/api/catalog", _catalog),
         web.get("/api/accounts", _accounts),
