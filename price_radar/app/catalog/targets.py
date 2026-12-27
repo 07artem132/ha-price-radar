@@ -26,7 +26,7 @@ async def publication_targets(conn: Connection, selection: Selection, now: datet
             continue
         targets.append({
             'chain': chain, 'store_id': row['store_id'], 'selection_revision': row['catalog_revision'],
-            'registry_revision': selection.registry_revision, 'scope_hash': selection.scope_hash,
+            'scope_hash': selection.scope_hash,
             'format_version': FORMAT_VERSION, 'analysis_enabled': selection.value('catalog_analysis_enabled', chain),
             'publication_hours': ttl,
         })

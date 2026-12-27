@@ -27,6 +27,8 @@ from .accounts.vault import Vault
 from .analysis import history_read_days, history_window_start
 from .archive import SHARE_DIR, ArchiveApi, ReferenceArchive, ReferenceCsv
 from .browser import BrowserEngine, BrowserTransport
+from . import catalog_query_api
+from .catalog.query_reader import CatalogQueries
 from .catalog_access import CatalogAccess
 from .catalog.capacity import storage_gate
 from .catalog.deals import read_catalog_fakes
@@ -844,6 +846,7 @@ def create_app(
                                 zakaz_chains={slug for slug, chain in registry.items() if chain.catalog == "zakaz"})
         recipes = app[RECIPE_POLICIES] = RecipePolicies(policy)
         discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
+        catalog_query_api.register(app, CatalogQueries(database, policy, clock, registry=registry))
         app[RECIPE_PLANS] = RecipePlans(database, discovery, clock, recipe_search)
         app[RECIPE_SUGGESTIONS] = RecipeSuggestions(database, discovery, clock, recipe_search, recipes,
                                                     seasonal=lambda: app.get(RECIPE_SEASONAL))

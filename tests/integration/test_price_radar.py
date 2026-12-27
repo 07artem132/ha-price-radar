@@ -70,6 +70,9 @@ class FakeAddonClient:
         self.recipe_summary_error = None
         self.recipe_summary_calls = 0
         self.catalog_filters = []
+        self.catalog_queries = []
+        self.catalog_query_result = {"version": 1, "items": [], "total": 0, "offer_total": 0, "next_cursor": None,
+                                     "filter_descriptions": []}
         self.watches = golden("watchlist")
         self.stores = golden("stores")
         self.deals = {"deals": [], "fakes": []}
@@ -141,6 +144,12 @@ class FakeAddonClient:
         self.catalog_filters.append(filters)
         return {"schema_version": 1, "enabled": True, "coverage": "known",
                 "offers": [{"title": "Молоко", "chain": "silpo"}]}
+
+    async def async_catalog_query(self, query):
+        self.catalog_queries.append(query)
+        if isinstance(self.catalog_query_result, Exception):
+            raise self.catalog_query_result
+        return self.catalog_query_result
 
     async def async_chains(self):
         return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"},
