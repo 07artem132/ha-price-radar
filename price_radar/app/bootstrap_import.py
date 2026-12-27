@@ -413,8 +413,8 @@ class BootstrapService:
         cancellation = Event()
         try:
             path = await _thread(self.store.part, manifest, part)
-            rows = await _thread(stack.enter_context, verify_part(path, manifest, part, staging_dir=self.store.staging,
-                                                                  cancelled=cancellation.is_set), cancel=cancellation)
+            verified = verify_part(path, manifest, part, staging_dir=self.store.staging, cancelled=cancellation.is_set)
+            checked = await _thread(stack.enter_context, verified, cancel=cancellation)
             async with self.db.acquire() as conn, conn.transaction():
                 plan = await self._guard(conn, expected, scope_hash, priority, since, snapshot)
                 if await conn.fetchval('SELECT 1 FROM bootstrap_parts WHERE scope_hash=$1 AND sha256=$2',
@@ -425,8 +425,11 @@ class BootstrapService:
                     SELECT categories ?& $2::text[] FROM bootstrap_dictionary WHERE taxonomy_version=$1
                     ''', manifest.taxonomy_version, part.categories):
                     raise BootstrapError('missing_dictionary_dependency')
+                # Один порядок блокувань до першого SKU всієї частини, не кожного пакета окремо.
+                if checked.price_days:
+                    await self.db.prepare_price_write(conn, checked.price_days)
                 counts = Counter()
-                while batch := await _thread(tuple, islice(rows, _BATCH)):
+                while batch := await _thread(tuple, islice(checked.rows, _BATCH)):
                     await apply_batch(conn, batch, manifest, part, plan, scope_hash, since, today, counts,
                                       release_id=snapshot.sha256)
                 await conn.execute('''
