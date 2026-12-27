@@ -29,7 +29,7 @@ async def setup(open_client, postgres_dsn, clock, tmp_path, responses, *, panel_
     replies = {**catalog(), control(LOCAL): catalog_ready(LOCAL), control(OTHER): catalog_ready(OTHER), **responses}
     transport = ReplayTransport(replies)
     api = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
-                           panel_port=panel_port)
+                           panel_port=panel_port, reference_sources=())
     result = await drive(clock, body(api, 'POST', '/api/settings', json={**CENTER, 'chains': ['silpo']}))
     assert result['stores'][0]['store_id'] == LOCAL
     await wait_for_scan(api, clock=clock, timeout=15)
