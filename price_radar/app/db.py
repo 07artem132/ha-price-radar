@@ -321,6 +321,11 @@ class Database:
                         raise
         return True
 
+    async def prepare_price_write(self, connection: asyncpg.Connection, days: Collection[date] | None = None) -> None:
+        """Викликати у транзакції перед записом чи блокуванням products; None — відновлення архіву."""
+        if self.history_storage == "timescaledb":
+            await history_timescale.reserve_chunks(connection, days)
+
     async def maintain_history_storage(self) -> None:
         """Обслуговування Timescale незалежно від скану і без обходу товарів."""
         if self.history_storage != "timescaledb":
@@ -1123,6 +1128,7 @@ class Database:
             # Однаковий із нічним записом порядок: реєстр → продукти → ціни → проєкція.
             registry = await pin_food_registry(connection) if classified else None
             package = await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
+            await self.prepare_price_write(connection, (now.astimezone(KYIV).date(),))
             await connection.executemany(_PRODUCT_UPSERT, (_product_values(offer, now, complete=True)
                                                            for offer in ordered))
             offer_values = (_offer_values(offer, now, origin="public") for offer in ordered)
@@ -1150,6 +1156,7 @@ class Database:
             package = await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
             point = history_storage.watch_observation(offer, now, from_mcp=True, package=package)
             offer = replace(offer, public_quantity=None, review=None, promo_from=None, promo_until=None)
+            await self.prepare_price_write(connection, (point.day,))
             # Серіалізуємо резерв із публічною сторінкою, яка спочатку пише products.
             await connection.fetchval("SELECT 1 FROM products WHERE product_key = $1 FOR UPDATE", offer.product_key)
             public = await connection.fetchrow(f"""

@@ -405,6 +405,7 @@ class ArchiveApi:
                 await connection.execute(f"ANALYZE pg_temp.{_STAGE}")
             LOGGER.info("Імпорт власного архіву %s: застосування %d рядків.", operation, lines)
             async with connection.transaction():
+                await self._database.prepare_price_write(connection)
                 await _lock_and_restore_products(connection, result)
                 await _apply_prices(connection, today=today, result=result)
                 if self._reference is not None:
