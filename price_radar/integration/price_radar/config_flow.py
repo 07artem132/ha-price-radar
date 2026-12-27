@@ -14,6 +14,7 @@ from homeassistant.helpers import selector, translation
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from yarl import URL
 
+from . import catalog_options
 from .accounts import ACCOUNT_CHAINS, CONF_ADDON_SLUG, account_panel_url
 from .client import AddonClient, AddonError, AddonResponseError, addon_url, async_get_client
 from .const import (
@@ -162,6 +163,7 @@ SETTINGS_GROUPS = {
     "pickup_plan": _PLAN_STEPS,
     "notifications": (),
     "retention": (),
+    "catalog": ("catalog_global", "catalog_chain", "catalog_scope"),
     "account_settings": ("account_sync_global", "account_sync_chain", "accounts"),
     "recipes": (*RECIPE_POLICY_FIELDS, CONF_RECIPE_SENSOR, "recipe_panel"),
 }
@@ -269,6 +271,149 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_menu(step_id="settings", menu_options=[
             *SETTINGS_GROUPS, "products_enabled", "price_targets_enabled", "reset_settings", "settings_back",
         ])
+
+    _catalog_policy = None
+
+    async def async_step_catalog(self, user_input=None):
+        return self.async_show_menu(step_id="catalog", menu_options=[*SETTINGS_GROUPS["catalog"], "settings"])
+
+    async def async_step_catalog_scope(self, user_input=None):
+        if user_input is not None:
+            return await self.async_step_catalog()
+        return self.async_show_form(
+            step_id="catalog_scope", description_placeholders={"panel_url": account_panel_url(self.config_entry)},
+        )
+
+    async def async_step_catalog_chain(self, user_input=None):
+        if user_input is not None:
+            self._catalog_chain = user_input["chain"]
+            return await self.async_step_catalog_chain_field()
+        try:
+            chains = await self._client.async_chains()
+        except AddonError:
+            return self.async_abort(reason="cannot_connect")
+        return self._select("catalog_chain", "chain", [_choice(chain["id"], chain["name"]) for chain in chains])
+
+    async def async_step_catalog_chain_field(self, user_input=None):
+        return await self._catalog_choose_field(
+            "catalog_chain_field", catalog_options.CATALOG_CHAIN_FIELDS, self._catalog_chain, user_input,
+        )
+
+    async def async_step_catalog_global(self, user_input=None):
+        return await self._catalog_choose_field("catalog_global", catalog_options.CATALOG_FIELDS, None, user_input)
+
+    async def _catalog_choose_field(self, step, keys, chain, user_input):
+        if user_input is None:
+            return self.async_show_form(step_id=step, data_schema=vol.Schema({
+                vol.Required("field"): selector.SelectSelector(selector.SelectSelectorConfig(
+                    options=list(keys), translation_key="catalog_field", mode=selector.SelectSelectorMode.DROPDOWN,
+                )),
+            }))
+        self._catalog_field = user_input["field"]
+        self._catalog_chain = chain
+        return await self._catalog_edit_form()
+
+    def _catalog_current(self):
+        policy = self._catalog_policy
+        if policy is None:
+            return None
+        owner = policy["global"] if self._catalog_chain is None else policy["chains"].get(self._catalog_chain, {})
+        return owner.get(self._catalog_field)
+
+    async def _catalog_edit_form(self, errors=None, *, submitted=None, rejection=None, refresh=True):
+        errors = dict(errors or {})
+        if refresh:
+            try:
+                self._catalog_policy = await self._client.async_settings()
+            except AddonError as error:
+                self._catalog_policy = None
+                errors.setdefault("base", ("unsupported_settings" if str(error) == "unsupported_settings"
+                                           else "cannot_confirm_settings"))
+        key, chain = self._catalog_field, self._catalog_chain
+        strings = await translation.async_get_translations(self.hass, self.hass.config.language, "selector", [DOMAIN])
+        prefix = f"component.{DOMAIN}.selector"
+        schema = None
+        current, source = "—", "—"
+        if effective := self._catalog_current():
+            values = self._catalog_policy["values"]
+            explicit = values.get(key) if chain is None else values.get(f"{key}_overrides", {}).get(chain)
+            value = effective["value"]
+            inherit = explicit is None if submitted is None else submitted.get("inherit", False)
+            schema = catalog_options.edit_schema(key, value, inherit, submitted)
+            source = strings[f"{prefix}.settings_source.options.{effective['source']}"]
+            if key == catalog_options.WINDOW:
+                current = "–".join(value)
+            elif type(value) is bool:
+                current = strings[f"{prefix}.recipe_value.options.{'on' if value else 'off'}"]
+            elif key == catalog_options.RETENTION:
+                current = self._retention_display(value)
+            else:
+                current = str(value)
+        else:
+            errors.setdefault("base", "unsupported_settings")
+        refusal = ""
+        if rejection:
+            reason = strings.get(f"{prefix}.catalog_refusal.options.{rejection.reason}", rejection.reason)
+            label = strings.get(f"{prefix}.catalog_field.options.{rejection.field.removesuffix('_overrides')}",
+                                rejection.field)
+            refusal = ": ".join(part for part in (label, reason) if part)
+        return self.async_show_form(
+            step_id="catalog_edit", data_schema=schema, errors=errors,
+            description_placeholders={
+                "field": strings[f"{prefix}.catalog_field.options.{key}"], "chain": chain or "—",
+                "current": current, "source": source, "refusal": refusal,
+            },
+        )
+
+    async def async_step_catalog_edit(self, user_input=None):
+        if user_input is None:
+            return await self._catalog_edit_form()
+        if not (effective := self._catalog_current()):
+            return await self.async_step_catalog()
+        key = self._catalog_field
+        try:
+            value = catalog_options.edit_value(key, user_input)
+        except ValueError as error:
+            return await self._catalog_edit_form({"base": str(error)}, submitted=user_input, refresh=False)
+        changes = catalog_options.policy_patch(self._catalog_policy, key, self._catalog_chain, value)
+        if not changes:
+            return self.async_create_entry(data=None)
+        current = effective["value"]
+        if key == catalog_options.RETENTION and type(value) is int and (current == "unlimited" or value < current):
+            self._catalog_preview = (changes, current, value, user_input)
+            return await self.async_step_catalog_retention_confirm()
+        return await self._save_catalog(changes, user_input)
+
+    async def async_step_catalog_retention_confirm(self, user_input=None):
+        changes, current, target, submitted = self._catalog_preview
+        if user_input is not None:
+            self._catalog_preview = None
+            if user_input["confirm"]:
+                return await self._save_catalog(changes, submitted, {catalog_options.RETENTION: target})
+            return await self._catalog_edit_form(submitted=submitted, refresh=False)
+        return self.async_show_form(
+            step_id="catalog_retention_confirm",
+            data_schema=vol.Schema({vol.Required("confirm", default=False): selector.BooleanSelector()}),
+            description_placeholders={"current": self._retention_display(current), "target": str(target)},
+        )
+
+    async def _save_catalog(self, changes, submitted, confirmation=None):
+        try:
+            await self._client.async_write_policy(self._catalog_policy, changes, confirm_retention=confirmation)
+        except AddonResponseError as error:
+            if error.status == 409:
+                return await self._catalog_edit_form({"base": "stale_settings"})
+            if error.status == 400 and (error.reason or error.field):
+                return await self._catalog_edit_form(
+                    {"base": "catalog_rejected"}, submitted=submitted, rejection=error, refresh=False,
+                )
+            return await self._catalog_edit_form({"base": "cannot_confirm_settings"})
+        except AddonError:
+            return await self._catalog_edit_form({"base": "cannot_confirm_settings"})
+        if self._catalog_field in ("catalog_enabled", "catalog_show_enabled", "catalog_publication_hours",
+                                   "catalog_sensor_limit"):
+            await self._refresh_data()
+        return self.async_create_entry(data=None)
 
     async def async_step_products_enabled(self, user_input=None):
         return await self._policy_form("products_enabled", "products_enabled", user_input)

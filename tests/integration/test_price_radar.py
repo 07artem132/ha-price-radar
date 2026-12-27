@@ -1420,6 +1420,171 @@ async def test_retention_preview_cancel_confirm_and_refresh_stale_revision(hass,
     assert entry.runtime_data is coordinator
 
 
+async def catalog_option(hass, step, *, field=None, chain=None):
+    menu = await open_options(hass, "settings")
+    menu = await select_step(hass, menu, next_step_id="catalog")
+    form = await select_step(hass, menu, next_step_id=step)
+    if chain is not None:
+        form = await select_step(hass, form, chain=chain)
+    return form if field is None else await select_step(hass, form, field=field)
+
+
+async def test_catalog_options_write_v1_and_display_server_refusal(hass, installation, socket_enabled):
+    hass.config.language = "uk"
+    policy = golden("catalog-settings-policy")["policy"]
+    writes = []
+    refuse = True
+    deal_reads = 0
+
+    responses = {
+        "/health": {"api_version": 1, "database": "ok", "last_scan": None},
+        "/api/watchlist": golden("watchlist"),
+        "/api/stores": golden("stores"),
+        "/api/deals": {"deals": [], "fakes": []},
+        "/api/settings": {"policy": policy},
+    }
+
+    async def read(request):
+        nonlocal deal_reads
+        if request.path == "/api/deals":
+            deal_reads += 1
+        return web.json_response(responses[request.path])
+
+    async def write(request):
+        nonlocal refuse
+        payload = await request.json()
+        if "policy" not in payload:
+            return web.json_response({"settings_schema_version": 1})
+        writes.append((dict(request.query), payload))
+        if refuse:
+            refuse = False
+            return web.json_response(
+                {"field": "catalog_window_overrides", "error": "catalog_window_outside_global"}, status=400,
+            )
+        policy["revision"] += 1
+        for key, value in payload["policy"]["values"].items():
+            policy["values"][key] = value
+            policy["global"][key] = {"value": value, "source": "ha_global"}
+        return web.json_response({"policy": policy})
+
+    server = web.Application()
+    server.add_routes([web.get(path, read) for path in responses])
+    server.router.add_post("/api/settings", write)
+    async with TestServer(server) as endpoint:
+        await install(hass, str(endpoint.make_url("/")))
+        entry, = hass.config_entries.async_entries(DOMAIN)
+        coordinator, original_options = entry.runtime_data, entry.options.copy()
+        form = await catalog_option(hass, "catalog_global", field="catalog_window")
+        invalid = await select_step(hass, form, inherit=False, window_start="01:30", window_end="01:30")
+        assert invalid["errors"] == {"base": "invalid_catalog_window"}
+        assert not writes
+        refused = await select_step(hass, invalid, inherit=False, window_start="00:30", window_end="03:00")
+        assert refused["errors"] == {"base": "catalog_rejected"}
+        assert "Нічне вікно" in refused["description_placeholders"]["refusal"]
+        assert "має повністю вкладатися" in refused["description_placeholders"]["refusal"]
+        assert refused["description_placeholders"]["current"] == "23:00–02:00"
+
+        saved = await select_step(hass, refused, inherit=False, window_start="22:00", window_end="03:00")
+        assert saved["type"] is FlowResultType.CREATE_ENTRY
+        form = await catalog_option(hass, "catalog_global", field="catalog_window")
+        assert form["description_placeholders"]["current"] == "22:00–03:00"
+        form = await catalog_option(hass, "catalog_global", field="catalog_show_enabled")
+        baseline_reads = deal_reads
+        assert (await select_step(hass, form, inherit=False, value=False))["type"] is FlowResultType.CREATE_ENTRY
+        form = await catalog_option(hass, "catalog_global", field="catalog_show_enabled")
+        assert form["description_placeholders"]["current"] == "Вимкнено"
+        assert policy["global"]["catalog_enabled"]["value"] is True
+        assert entry.runtime_data is coordinator
+        assert entry.options == original_options
+        assert deal_reads > baseline_reads
+
+        form = await catalog_option(hass, "catalog_global", field="catalog_retention_days")
+        preview = await select_step(hass, form, inherit=False, value=365)
+        assert (await select_step(hass, preview, confirm=True))["type"] is FlowResultType.CREATE_ENTRY
+        form = await catalog_option(hass, "catalog_global", field="catalog_retention_days")
+        assert form["description_placeholders"]["current"] == "365"
+
+    assert writes == [
+        ({}, {"policy": {"schema_version": 1, "revision": 1, "values": {"catalog_window": ["00:30", "03:00"]}}}),
+        ({}, {"policy": {"schema_version": 1, "revision": 1, "values": {"catalog_window": ["22:00", "03:00"]}}}),
+        ({}, {"policy": {"schema_version": 1, "revision": 2, "values": {"catalog_show_enabled": False}}}),
+        ({}, {"policy": {"schema_version": 1, "revision": 3, "values": {"catalog_retention_days": 365},
+                         "confirm_retention": {"catalog_retention_days": 365}}}),
+    ]
+
+
+async def test_catalog_options_inherit_without_overwriting_other_chains(hass, addon):
+    hass.config.language = "uk"
+    addon.policy = golden("catalog-settings-policy")["policy"]
+    addon.policy["values"]["catalog_window_overrides"]["silpo"] = ["00:30", "01:00"]
+    await install(hass)
+
+    form = await catalog_option(hass, "catalog_chain", chain="metro", field="catalog_window")
+    assert form["description_placeholders"]["current"] == "00:00–01:30"
+    assert form["description_placeholders"]["source"] == "мережеве HA"
+    assert (await select_step(hass, form, inherit=True))["type"] is FlowResultType.CREATE_ENTRY
+
+    form = await catalog_option(hass, "catalog_chain", chain="eva", field="catalog_enabled")
+    assert (await select_step(hass, form, inherit=True))["type"] is FlowResultType.CREATE_ENTRY
+
+    form = await catalog_option(hass, "catalog_global", field="catalog_request_interval_seconds")
+    assert (await select_step(hass, form, inherit=True))["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes == [
+        {"catalog_window_overrides": {"silpo": ["00:30", "01:00"]}},
+        {"catalog_enabled_overrides": None},
+        {"catalog_request_interval_seconds": None},
+    ]
+
+
+async def test_catalog_retention_requires_fresh_exact_confirmation(hass, addon):
+    addon.policy = golden("catalog-settings-policy")["policy"]
+    await install(hass)
+    field = "catalog_retention_days"
+    form = await catalog_option(hass, "catalog_global", field=field)
+    invalid = await select_step(hass, form, inherit=False, value=90)
+    assert invalid["errors"] == {"base": "invalid_catalog_retention"}
+    preview = await select_step(hass, invalid, inherit=False, value=365)
+    assert preview["step_id"] == "catalog_retention_confirm"
+    assert preview["description_placeholders"] == {"current": "∞", "target": "365"}
+    form = await select_step(hass, preview, confirm=False)
+    assert form["step_id"] == "catalog_edit"
+    assert not addon.policy_changes
+
+    preview = await select_step(hass, form, inherit=False, value=365)
+    addon.policy = {**addon.policy, "revision": 2, "global": {
+        **addon.policy["global"], field: {"value": 500, "source": "ha_global"},
+    }, "values": {**addon.policy["values"], field: 500}}
+    stale = await select_step(hass, preview, confirm=True)
+    assert stale["errors"] == {"base": "stale_settings"}
+    assert stale["description_placeholders"]["current"] == "500"
+
+    preview = await select_step(hass, stale, inherit=False, value=300)
+    assert preview["description_placeholders"] == {"current": "500", "target": "300"}
+    assert (await select_step(hass, preview, confirm=True))["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == ({field: 300}, {field: 300})
+
+    form = await catalog_option(hass, "catalog_global", field=field)
+    assert (await select_step(hass, form, inherit=False, value=0))["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.policy_changes[-1] == {field: "unlimited"}
+
+
+async def test_catalog_options_link_to_ingress_without_editing_protected_scope(hass, addon):
+    hass.config.language = "uk"
+    addon.policy = golden("catalog-settings-policy")["policy"]
+    await install(hass)
+    form = await catalog_option(hass, "catalog_global")
+    with pytest.raises(InvalidData):
+        await select_step(hass, form, field="catalog_included_categories")
+    scope = await catalog_option(hass, "catalog_scope")
+    strings = await translation.async_get_translations(hass, "uk", "options", [DOMAIN])
+    description = strings[f"component.{DOMAIN}.options.step.catalog_scope.description"].format(
+        **scope["description_placeholders"],
+    )
+    assert "(/app/local_price_radar)" in description
+    assert "Товари → Фоновий збір цін" in description
+    assert not addon.policy_changes and not addon.catalog_filters
+
+
 async def test_live_analysis_settings_show_bounds_and_inherit(hass, addon):
     addon.policy = golden("settings-policy")["policy"]
     await install(hass)

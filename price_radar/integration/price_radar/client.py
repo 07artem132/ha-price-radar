@@ -22,9 +22,11 @@ class AddonError(Exception):
 class AddonResponseError(AddonError):
     """Add-on відхилив запит."""
 
-    def __init__(self, status: int) -> None:
+    def __init__(self, status: int, *, reason: str = "", field: str = "") -> None:
         super().__init__(f"HTTP {status}")
         self.status = status
+        self.reason = reason
+        self.field = field
 
 
 PRICE_TARGET_LIFETIME = timedelta(hours=24)
@@ -77,13 +79,23 @@ class AddonClient:
 
     async def _request(self, method: str, path: str, *, payload: dict | None = None, timeout: int = 10,
                        params: dict[str, str] | None = None, expected_status: int = 200,
-                       result_statuses: tuple[int, ...] = ()) -> Any:
+                       result_statuses: tuple[int, ...] = (), policy_errors: bool = False) -> Any:
         try:
             async with self._session.request(
                 method, self._url + path, json=payload, params=params, timeout=ClientTimeout(total=timeout),
                 allow_redirects=False,
             ) as response:
                 if response.status != expected_status and response.status not in result_statuses:
+                    if policy_errors and response.status == 400:
+                        try:
+                            details = await response.json()
+                        except (ClientError, ValueError):
+                            details = None
+                        if isinstance(details, dict):
+                            reason, field = details.get("error"), details.get("field")
+                            raise AddonResponseError(response.status,
+                                                     reason=reason if isinstance(reason, str) else "",
+                                                     field=field if isinstance(field, str) else "")
                     raise AddonResponseError(response.status)
                 return None if response.status == 204 else await response.json()
         except (ClientError, TimeoutError, ValueError) as error:
@@ -226,7 +238,7 @@ class AddonClient:
         if reset:
             section["reset"] = True
         try:
-            await self._request("POST", "/api/settings", payload={"policy": section}, timeout=60)
+            await self._request("POST", "/api/settings", payload={"policy": section}, timeout=60, policy_errors=True)
         except AddonResponseError as error:
             if error.status in (400, 403, 404, 405, 409):
                 raise
