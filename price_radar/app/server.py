@@ -832,9 +832,9 @@ def create_app(
                 engine_browser = browser
                 if use_fallback:
                     engine_browser = BrowserTransport(engine, data_dir / "abkit-profile")
+                session = await stack.enter_async_context(ClientSession(timeout=ClientTimeout(total=10),
+                                                                        cookie_jar=DummyCookieJar()))
                 if transport is None:
-                    session = await stack.enter_async_context(ClientSession(timeout=ClientTimeout(total=10),
-                                                                            cookie_jar=DummyCookieJar()))
                     recipe_session = await stack.enter_async_context(public_https_session())
                     configure(app, AiohttpTransport(session), engine_browser, AiohttpTransport(recipe_session))
                 if panel_port is not None:
