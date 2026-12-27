@@ -20,6 +20,8 @@ from ..providers.base import Offer, Stock
 # від початку акції; горизонт збігається зі звичайним сканом (180 днів).
 _HISTORY_DAYS = REFERENCE_DAYS * 2
 _ACTIVE_STATES = ("running", "paused")
+QUARANTINE_REASONS = ("quarantine_sku_drop", "quarantine_valid_price_share_drop")
+QUARANTINE_REJECTED = "quarantine_rejected"
 
 
 async def analyze_batch(
@@ -149,7 +151,8 @@ async def _publish(conn: Connection, run_id: int, now: datetime, *, manually: bo
     if run is None:
         raise LookupError(run_id)
     if manually:
-        eligible = run["state"] == "incomplete" and run["quarantine_basis"] is not None
+        eligible = (run["state"] == "incomplete" and run["quarantine_basis"] is not None
+                    and run["reason"] in QUARANTINE_REASONS)
     else:
         eligible = run["state"] in _ACTIVE_STATES
     if not eligible or not run["collected"] or not run["analysis_ready"]:
@@ -197,9 +200,10 @@ async def _publish(conn: Connection, run_id: int, now: datetime, *, manually: bo
 async def _quarantine(conn: Connection, run: Record, skus: int, valid: int) -> tuple[str | None, int | None]:
     baseline = await conn.fetchrow("""
         SELECT id, publication_skus, publication_valid_prices FROM catalog_runs
-        WHERE chain = $1 AND store_id = $2 AND scope_hash = $3 AND format_version = $4 AND state = 'complete'
+        WHERE chain = $1 AND store_id = $2 AND scope_hash = $3 AND format_version = $4
+            AND selection_revision = $5 AND state = 'complete'
         ORDER BY window_day DESC, id DESC LIMIT 1
-        """, run["chain"], run["store_id"], run["scope_hash"], run["format_version"])
+        """, run["chain"], run["store_id"], run["scope_hash"], run["format_version"], run["selection_revision"])
     if baseline is None:
         return None, None
     if skus == 0 and baseline["publication_skus"] > 0:
@@ -208,11 +212,12 @@ async def _quarantine(conn: Connection, run: Record, skus: int, valid: int) -> t
     if reason is None:
         return None, None
     suspect = await conn.fetchrow("""
-        SELECT publication_skus, publication_valid_prices FROM catalog_runs
+        SELECT reason, publication_skus, publication_valid_prices FROM catalog_runs
         WHERE quarantine_basis = $1 AND state = 'incomplete' AND window_day < $2
         ORDER BY window_day DESC, id DESC LIMIT 1
         """, baseline["id"], run["window_day"])
-    if suspect is not None and (suspect["publication_skus"], suspect["publication_valid_prices"]) == (skus, valid):
+    if (suspect is not None and suspect["reason"] in QUARANTINE_REASONS
+            and (suspect["publication_skus"], suspect["publication_valid_prices"]) == (skus, valid)):
         return None, None
     return f"quarantine_{reason}", baseline["id"]
 

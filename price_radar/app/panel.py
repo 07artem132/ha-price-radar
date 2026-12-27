@@ -20,9 +20,11 @@ from .accounts.cart import CartApi
 from .accounts.flows import LoginNeedsLogout, LoginResult
 from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
+from .catalog.approval import REVIEW_PATH, review_routes
 from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_scope, scope_patch
 from .catalog.food_panel import food_routes, is_food_path
 from .catalog.calendar import coverage
+from .catalog.runs import Runs
 from .catalog.storage_admin import storage_settings
 from .catalog_access import CatalogAccess
 from .online.checkout import add_basket_route
@@ -84,13 +86,13 @@ _REGISTRY_WRITES = {"check": check_registry_draft, "activate": activate_registry
 _CATALOG_PATHS = frozenset({
     f"{_CATALOG_PATH}/settings", f"{_CATALOG_PATH}/reset", f"{_CATALOG_PATH}/scope", _REGISTRY_PATH, f"{_REGISTRY_PATH}/version",
     f"{_CATALOG_PATH}/storage", f"{_CATALOG_PATH}/coverage",
-    SELECTION_PATH,
+    SELECTION_PATH, REVIEW_PATH,
     *(_REGISTRY_PATH + "/" + name for name in (*_REGISTRY_READS, *_REGISTRY_WRITES)),
 })
 _PUBLIC_PANEL_GET = frozenset({
     "/", "/panel.js", "/packages.js", "/products.js", "/product-priorities.js", "/cart.js", "/targets.js",
     "/plans.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
-    "/online-catalog.js", "/online-basket.js", PUBLIC_ONLINE_PATH,
+    "/catalog-review.js", "/online-catalog.js", "/online-basket.js", PUBLIC_ONLINE_PATH,
 })
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
 RECIPE_CALCULATOR = web.AppKey("recipe_calculator", RecipeCalculator)
@@ -198,6 +200,9 @@ def create_panel(
 
     async def catalog_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "catalog.js")
+
+    async def review_javascript(_: web.Request) -> web.FileResponse:
+        return web.FileResponse(_UI / "catalog-review.js")
 
     async def online_catalog_javascript(_: web.Request) -> web.FileResponse:
         return web.FileResponse(_UI / "online-catalog.js")
@@ -1056,6 +1061,8 @@ def create_panel(
     app.on_shutdown.append(shutdown)
     app.add_routes([
         *food_routes(database, catalog_access, clock, loads=_load_unique_json, check_ingress=check_product_ingress),
+        *review_routes(Runs(database, discovery.policy, clock) if discovery is not None and clock is not None else None,
+                       catalog_access, loads=_load_unique_json, check_ingress=check_product_ingress),
         web.get("/", index),
         web.get("/panel.js", javascript),
         web.get("/packages.js", package_javascript),
@@ -1065,6 +1072,7 @@ def create_panel(
         web.get("/targets.js", targets_javascript),
         web.get("/plans.js", plans_javascript),
         web.get("/catalog.js", catalog_javascript),
+        web.get("/catalog-review.js", review_javascript),
         web.get("/online-catalog.js", online_catalog_javascript),
         web.get("/online-basket.js", online_basket_javascript),
         web.get("/api/plans/{plan_id}", saved_plan),

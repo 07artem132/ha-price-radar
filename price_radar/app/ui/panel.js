@@ -3138,6 +3138,9 @@ document.getElementById("skip-panel").addEventListener("click", event => {
   event.preventDefault();
   panelMain.focus();
 });
+document.addEventListener("catalog-review-decided", ({ detail }) => {
+  if (detail.decision === "approve" && currentEntry.route === "products") void products.load();
+});
 window.addEventListener("focus", () => {
   if (currentEntry.route === "products" || showProducts.hidden) void products.load();
   else if (currentEntry.route === "saved") void products[currentEntry.savedView].load();

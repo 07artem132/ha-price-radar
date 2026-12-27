@@ -10,6 +10,10 @@ from .windows import window_bounds
 _DAY = timedelta(days=1)
 
 
+def target_revision(scope_hash: str, selection_revision: int) -> int:
+    return int(sha256(f'{scope_hash}:{selection_revision}'.encode()).hexdigest()[:15], 16)
+
+
 def _window(day, revision, schedule, booked=()):
     hours = schedule['hours']
     night = window_bounds(day, hours)
@@ -62,12 +66,11 @@ class Calendar:
                     if key not in selected:
                         # Вибір змінився між читанням магазину та початком транзакції.
                         return False
-                    identity = f'{selection.scope_hash}:{selected[key]}'
                     host = routes.get(chain)
                     items.append({'id': key, 'hours': list(selection.value('catalog_window', chain)),
                                   'host': host or '', 'supported': host is not None,
                                   'mode': 'sample' if chain == 'atb' or selection.scope.restricted else 'full',
-                                  'revision': int(sha256(identity.encode()).hexdigest()[:15], 16)})
+                                  'revision': target_revision(selection.scope_hash, selected[key])})
                 if items or not stores:
                     schedule = {'policy': selection.policy['revision'], 'hours': list(selection.value('catalog_window')),
                                 'targets': sorted(items, key=lambda t: t['id']) if items else None}
