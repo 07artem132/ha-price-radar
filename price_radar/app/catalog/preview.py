@@ -3,6 +3,7 @@
 from ..catalog_registry import active_catalog_tree
 from ..db import Database
 from ..discovery import Discovery
+from ..online.selection import parse_targets, selection_impact
 from ..providers.atb_selection import select_atb_catalog
 from ..settings import CATALOG_POLICY_FIELDS, SCHEMA_VERSION, InvalidSettings
 from .eligibility import unsupported_reason
@@ -52,6 +53,7 @@ async def preview(database: Database, discovery: Discovery, data: dict) -> dict:
         view = discovery.policy.response(projected, config, include_admin=True)
         tree, _ = await active_catalog_tree(connection)
         scope = CollectionScope.from_policy(view, tree)
+        online = parse_targets(await connection.fetchval('SELECT targets FROM online_selection'))
         if scope.restricted and chains:
             rows = await connection.fetch('''
                 SELECT DISTINCT w.id, w.title, p.chain, p.category
@@ -67,6 +69,7 @@ async def preview(database: Database, discovery: Discovery, data: dict) -> dict:
         'categories': [{'key': node.key, 'parent': node.parent, 'title': node.title,
                         'outcome': scope.decide((node.key,))} for node in tree],
         'chains': _chain_impact(discovery, chains, view, scope, tree),
+        'online': {'enabled': view['global']['catalog_enabled']['value'], 'sources': selection_impact(online, scope)},
         'watches': [title for title, _ in sorted(affected)],
         'empty': scope.empty,
         'restricted': scope.restricted,

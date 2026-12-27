@@ -166,6 +166,25 @@ if (!document.body.classList.contains("public-catalog")) {
     }
   }
 
+  function showOnline({ enabled, sources }) {
+    const panel = document.getElementById("scope-online");
+    panel.hidden = !sources.length;
+    panel.querySelector(".scope-off").hidden = enabled;
+    const list = panel.querySelector("dl");
+    list.replaceChildren();
+    for (const source of sources) {
+      const row = document.createElement("div");
+      addLine(row, "dt", source.title);
+      const total = source.eligible + source.outside_scope + source.missing_category + source.empty_scope;
+      const details = [`До перевірки: ${source.eligible} з ${total}`];
+      if (source.outside_scope) details.push(`Поза вибором: ${source.outside_scope}`);
+      if (source.missing_category) details.push(`Без підтвердженої категорії: ${source.missing_category}`);
+      if (source.empty_scope) details.push("Немає дозволених категорій");
+      addLine(row, "dd", details.join(" · "));
+      list.append(row);
+    }
+  }
+
   function showChains(view, names) {
     const messages = {
       full_store_inventory_unverified: "Весь магазин не підтверджено. Скористайтеся режимом «Збирати лише вибране».",
@@ -174,8 +193,11 @@ if (!document.body.classList.contains("public-catalog")) {
     };
     const chains = document.getElementById("scope-chains");
     document.getElementById("scope-no-stores").hidden = !!view.chains.length;
-    document.getElementById("scope-off").hidden = !view.chains.some(source => !source.enabled && !source.reason);
-    document.getElementById("scope-limit").hidden = !view.restricted || !view.chains.some(source => !source.reason);
+    showOnline(view.online);
+    document.getElementById("scope-off").hidden = !view.chains.some(source => !source.enabled && !source.reason)
+      && (!view.online.sources.length || view.online.enabled);
+    document.getElementById("scope-limit").hidden = !view.restricted || !(view.chains.some(source => !source.reason)
+      || view.online.sources.some(source => source.eligible));
     chains.replaceChildren(...view.chains.map(source => {
       const row = document.createElement("div");
       const heading = document.createElement("dt");
@@ -384,6 +406,9 @@ if (!document.body.classList.contains("public-catalog")) {
   range.addEventListener("change", showCoverage);
   document.getElementById("catalog-coverage-refresh").addEventListener("click", showCoverage);
   document.addEventListener("catalog-review-decided", showCoverage);
+  document.addEventListener("online-selection-changed", () => {
+    if (catalogAdmin.open && settings && !busy) void preview();
+  });
 
   catalogAdmin.addEventListener("toggle", () => {
     if (catalogAdmin.open) void perform(load);

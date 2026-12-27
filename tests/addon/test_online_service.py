@@ -378,5 +378,5 @@ async def test_admin_selection_is_confirmed_and_targets_are_bounded(open_client,
         assert (await saved.json())["revision"] == 1
         assert (await panel.put(SELECTION_PATH, headers=ADMIN, json=body)).status == 409
         selected = await panel.get(SELECTION_PATH, headers=ADMIN)
-        assert (await selected.json())["targets"] == [dict(body["targets"][0], latest=None)]
+        assert (await selected.json())["targets"] == [dict(body["targets"][0], latest=None, scope_reason=None)]
     assert not replay.requests

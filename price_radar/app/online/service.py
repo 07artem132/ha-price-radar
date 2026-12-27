@@ -14,7 +14,7 @@ from asyncpg import Connection
 
 from ..analysis import DEFAULT_MIN_REAL_DISCOUNT, SUMMARY_HISTORY_DAYS, evaluate
 from ..catalog.scope import CollectionScope
-from ..catalog.taxonomy import CLASSIFICATION_VERSION, ROOT_COVERAGE
+from ..catalog.taxonomy import CLASSIFICATION_VERSION, Category
 from ..catalog_registry import active_catalog_tree
 from ..clock import KYIV, Clock
 from ..db import Database
@@ -75,6 +75,7 @@ class _Snapshot:
     policy_revision: int
     registry_revision: int
     scope: CollectionScope
+    tree: tuple[Category, ...]
 
     def matches(self, job: OnlineJob) -> bool:
         return (job.selection_revision == self.revision and job.policy_revision == self.policy_revision
@@ -86,13 +87,20 @@ class _Snapshot:
                 if (source is None or target.source == source) and self.allows(target)}
 
     def allows(self, selection: Selection) -> bool:
-        target = selection.target
-        native = target.key if target.kind == "category" else target.category
-        if self.scope.restricted and (selection.source == "maudau" or
-                                      (selection.source == "prom" and native is None)):
-            # Точна URL сама по собі не підтверджує категорію до запиту деталей.
-            return False
-        return self.scope.request_part(ROOT_COVERAGE.get(selection.source, {}).get(native, ()))
+        return selection.scope_reason(self.scope) is None
+
+
+async def _policy_scope(connection: Connection, tree: tuple[Category, ...]) -> tuple[int, CollectionScope]:
+    rules = dict(await connection.fetch("SELECT key, value FROM settings WHERE key = ANY($1::text[])", _POLICIES))
+    scope = CollectionScope.from_policy({"global": {
+        name.removeprefix("policy."): {"value": rules.get(name, default)}
+        for name, default in zip(_POLICIES[1:], ("all", (), ()), strict=True)
+    }}, tree)
+    return rules.get("policy_revision", 0), scope
+
+
+def _target_report(target: Selection, scope: CollectionScope, latest: dict | None = None) -> dict:
+    return dict(target.payload(), latest=latest, scope_reason=target.scope_reason(scope))
 
 
 async def _snapshot(connection: Connection, *, lock: bool = False) -> _Snapshot:
@@ -103,13 +111,8 @@ async def _snapshot(connection: Connection, *, lock: bool = False) -> _Snapshot:
             # На чистій інсталяції перший запис політики ще може вставити рядок.
             await connection.execute("LOCK TABLE settings IN SHARE MODE")
     selected = await connection.fetchrow("SELECT revision, targets FROM online_selection" + (" FOR UPDATE" if lock else ""))
-    rules = dict(await connection.fetch("SELECT key, value FROM settings WHERE key = ANY($1::text[])", _POLICIES))
-    scope = CollectionScope.from_policy({"global": {
-        name.removeprefix("policy."): {"value": rules.get(name, default)}
-        for name, default in zip(_POLICIES[1:], ("all", (), ()), strict=True)
-    }}, tree)
-    return _Snapshot(selected["revision"], parse_targets(selected["targets"]), rules.get("policy_revision", 0),
-                     registry_revision, scope)
+    policy_revision, scope = await _policy_scope(connection, tree)
+    return _Snapshot(selected["revision"], parse_targets(selected["targets"]), policy_revision, registry_revision, scope, tree)
 
 
 async def selection_diagnostics(conn: Connection, *, now: datetime, today: date, enabled: bool,
@@ -165,7 +168,7 @@ async def selection_diagnostics(conn: Connection, *, now: datetime, today: date,
             active = set(ids)
             windows = [dict(row) for row in rows if row["target_id"] in active]
     result = {"revision": state.revision, "enabled": enabled, "sources": source_status(),
-              "targets": [{**target.payload(), "latest": reports.get(target.id)} for target in state.targets],
+              "targets": [_target_report(target, state.scope, reports.get(target.id)) for target in state.targets],
               "coverage": coverage, "freshness": freshness}
     if include_windows:
         result.update(windows=windows, active_targets=ids if state.targets else [])
@@ -263,16 +266,18 @@ class OnlineService:
         if (data.keys() != {"revision", "targets"} or type(data["revision"]) is not int
                 or not 0 <= data["revision"] < 2**63 - 1):
             raise InvalidSettings("invalid_online_selection")
-        targets = [target.payload() for target in parse_targets(data["targets"])]
-        async with self._db.acquire() as conn:
+        targets = parse_targets(data["targets"])
+        async with self._db.acquire() as conn, conn.transaction():
             changed = await conn.fetchval("""
                 UPDATE online_selection SET revision = revision + 1, targets = $2
                 WHERE revision = $1 RETURNING revision
-            """, data["revision"], targets)
-        if changed is None:
-            raise InvalidSettings("stale_online_selection", status=409)
+            """, data["revision"], [target.payload() for target in targets])
+            if changed is None:
+                raise InvalidSettings("stale_online_selection", status=409)
+            tree, _ = await active_catalog_tree(conn)
+            _, scope = await _policy_scope(conn, tree)
         return {"revision": changed, "enabled": self._enabled(), "sources": source_status(),
-                "targets": [dict(target, latest=None) for target in targets], "coverage": [], "freshness": []}
+                "targets": [_target_report(target, scope) for target in targets], "coverage": [], "freshness": []}
 
     async def jobs(self, day: date) -> tuple[OnlineJob, ...]:
         """Поточний вибір для дня нічного вікна (може початися до півночі)."""
@@ -543,6 +548,10 @@ class OnlineService:
                         items.append(item)
                         if len(items) > limit:
                             break
+        if items:
+            titles = {node.key: node.title for node in state.tree}
+            for item in items:
+                item["category_title"] = titles.get(item["category"])
         return {"version": 1, "mode": "selection", "enabled": enabled, "checked_at": now.isoformat(),
                 "sources": capabilities, "offers": items[:limit],
                 "next": items[limit - 1]["product_key"] if len(items) > limit else None}

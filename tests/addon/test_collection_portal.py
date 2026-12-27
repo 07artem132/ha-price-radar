@@ -6,6 +6,7 @@ from price_radar.app.server import DISCOVERY
 from test_atb import replay as atb_replay
 from test_catalog_worker import settings
 from test_catalog_access import ADMIN, MEMBER, ROLE, SETTINGS, _panel
+from test_online_service import CATEGORY, MAU, PROM, PROM_STOREFRONT, _online, _target
 from test_price_collection import Catalogue, METRO, wait_for_scan
 from test_product_panel import ready
 from test_product_panel_browser import open_panel, open_products
@@ -59,6 +60,46 @@ async def test_scope_preview_never_writes_or_exposes_watch_names_to_members(open
         assert await (await panel.get(SETTINGS, headers=ADMIN)).json() == changed
         assert (await (await panel.post(PREVIEW, headers=ADMIN, json=changed)).json())['watches'] == preview['watches']
     assert catalog.transport.requests == calls
+
+
+async def test_online_scope_preview_hides_links_and_matches_the_saved_worker_policy(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    api = await open_client(postgres_dsn, data_dir=tmp_path)
+    await ready(api)
+    service, replay = _online(api, clock, {})
+    saved = await service.save_selection({"revision": 0, "targets": [
+        _target("prom", "1357829570", category=PROM_STOREFRONT, zone="ua"),
+        _target("prom", PROM, kind="listing"),
+        _target("maudau", MAU),
+        _target("epicentr_online", CATEGORY, kind="category"),
+    ]})
+    replies = {ROLE: HttpResponse(204, b"", {})}
+    async with _panel(api, clock, tmp_path, ReplayTransport(replies)) as panel:
+        initial = await (await panel.get(SETTINGS, headers=ADMIN)).json()
+        draft = {**initial, 'collection_mode': 'selected', 'included_categories': ['tea']}
+        view = await (await panel.post(PREVIEW, headers=ADMIN, json=draft)).json()
+        online = view['online']
+        assert not online['enabled']
+        summary = {row['source']: (row['eligible'], row['outside_scope'], row['missing_category'])
+                   for row in online['sources']}
+        assert summary == {'prom': (1, 0, 1), 'epicentr_online': (0, 1, 0), 'maudau': (0, 0, 1)}
+        assert all(private not in str(view) for private in [PROM_STOREFRONT, PROM, MAU, '1357829570', CATEGORY])
+        assert await (await panel.get(SETTINGS, headers=ADMIN)).json() == initial
+        assert (await service.selection())['targets'] == saved['targets']
+        assert len(await service.jobs(clock.today())) == 4
+        applied = await panel.post(SETTINGS, headers=ADMIN, json=draft)
+        assert applied.status == 200
+        job, = await service.jobs(clock.today())
+        assert job.selection.target.key == '1357829570'
+        assert [target['scope_reason'] for target in (await service.selection())['targets']] == [
+            None, 'missing_category', 'missing_category', 'outside_scope']
+        paused = await service.save_selection({'revision': 1, 'targets': [_target('maudau', MAU)]})
+        assert paused['targets'][0]['scope_reason'] == 'missing_category'
+        assert paused['targets'] == (await service.selection())['targets']
+        replies[ROLE] = HttpResponse(403, b'', {})
+        assert (await panel.post(PREVIEW, headers=MEMBER, json=await applied.json())).status == 403
+    assert not replay.requests
 
 
 async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requests(

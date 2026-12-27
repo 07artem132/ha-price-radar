@@ -231,7 +231,7 @@
     }
     if (offer.observed_at) item.append(node("p", `Перевірено: ${date.format(new Date(offer.observed_at))}`));
     if (offer.zones?.length) item.append(node("p", `Зона збору: ${offer.zones.join(", ")}`));
-    if (offer.category) item.append(node("p", `Категорія: ${offer.category}`));
+    if (offer.category_title) item.append(node("p", `Категорія: ${offer.category_title}`));
     if (offer.reason !== "identity_conflict") item.append(quantityHistory(item, offer));
     return item;
   }
@@ -327,17 +327,32 @@
     kind.replaceChildren(...kindsForSource.map(value => new Option(kinds[value], value)));
     if (kindsForSource.includes(previous)) kind.value = previous;
     const needsCategory = source.value === "epicentr_online" && kind.value !== "category";
-    byId("online-target-category").hidden = category.disabled = !needsCategory;
+    const promCategory = source.value === "prom" && kind.value !== "category";
+    const field = byId("online-target-category");
+    field.hidden = category.disabled = !needsCategory && !promCategory;
+    field.querySelector("span").textContent = promCategory ? "Категорія продавця на Prom" : "Категорія магазину";
     category.required = needsCategory;
+    if (category.disabled) category.value = "";
     byId("online-target-hint").textContent = ({
       epicentr_online: needsCategory ? "Вкажіть код пропозиції та посилання на її категорію в Епіцентрі." : "Вставте посилання на категорію Епіцентру або її код.",
       maudau: "Вставте посилання на товар MAUDAU або частину адреси після /product/.",
-      prom: kind.value === "category" ? "Вкажіть канонічне HTTPS-посилання на категорію магазину на Prom." : "Вкажіть канонічне HTTPS-посилання на товар на Prom.",
+      prom: kind.value === "category" ? "Вкажіть канонічне HTTPS-посилання на категорію магазину на Prom."
+        : "Вставте посилання на товар або номер оголошення. Для номера або за обмеження категорій потрібне також посилання на категорію цього продавця.",
     })[source.value] ?? "";
   }
   function counters(row) {
     return [`Запитів: ${row.requests}`, `Оглянуто: ${row.inspected}`, `Прийнято: ${row.accepted}`, `Виключено: ${row.excluded}`,
       `Поза вибором: ${row.unselected}`, `Без категорії: ${row.unclassified}`, `Не з’ясовано: ${row.unresolved}`].join(" · ");
+  }
+  function scopeNote(target) {
+    if (target.scope_reason === "missing_category") {
+      return target.source === "prom"
+        ? "На паузі. Додайте оголошення з посиланням на категорію продавця, щоб перевірити його до запиту картки."
+        : "На паузі. У цій картці не можна перевірити категорію до запиту. Обмеження категорій діють і для онлайн-збору.";
+    }
+    if (target.scope_reason === "empty_scope") return "На паузі. Немає дозволених категорій.";
+    if (target.scope_reason === "outside_scope") return "На паузі. Розділ поза вибором категорій цієї інсталяції.";
+    return "";
   }
   function renderTargets() {
     targets.replaceChildren(...draft.map((target, index) => {
@@ -346,7 +361,9 @@
       const name = `${title(target.source)} · ${kinds[target.kind]} · ${target.key}`;
       row.append(node("h3", name), node("p", `Зона збору: ${target.zone}${target.category ? ` · Категорія джерела: ${target.category}` : ""}`));
       const latest = target.latest;
-      row.append(node("p", latest
+      const note = scopeNote(target);
+      if (note) row.append(node("p", note));
+      if (!note || latest) row.append(node("p", latest
         ? [states[latest.status] ?? "Спостереження записано", latest.window_day, explain(latest.reason)].filter(Boolean).join(" · ")
         : settings.targets.some(item => sameTarget(item, target)) ? "Ще немає результатів для цього вибору." : "Ціль ще не збережена."));
       if (latest) row.append(node("p", counters(latest)));
@@ -400,7 +417,10 @@
       renderTargets();
       selectionStatus.textContent = [body ? "Цілі збережено в Home Assistant." : settings.targets.length ? "Завантажено збережені цілі." : "Цілей ще немає.",
         settings.enabled ? "" : "Фоновий збір вимкнено; вибір не запускає обхід."].filter(Boolean).join(" ");
-      if (body) void loadOffers();
+      if (body) {
+        document.dispatchEvent(new Event("online-selection-changed"));
+        void loadOffers();
+      }
     } catch (error) {
       if (error.status === 409) conflict = true;
       reload.hidden = body ? !conflict : false;
@@ -442,13 +462,17 @@
   editor.addEventListener("toggle", syncEditor);
   if (editor.open) syncEditor();
   reload.addEventListener("click", () => void readSelection());
-  source.addEventListener("change", updateKinds);
+  source.addEventListener("change", () => {
+    category.value = "";
+    updateKinds();
+  });
   kind.addEventListener("change", updateKinds);
   form.addEventListener("submit", event => {
     event.preventDefault();
     const target = targetValue({ source: source.value, zone: zone.value.trim(), kind: kind.value, key: publicKey(key.value.trim()),
-      category: category.disabled ? undefined : publicKey(category.value.trim(), true) });
-    if (!target.key || (category.required && !target.category)) {
+      category: category.disabled || !category.value.trim() ? undefined : publicKey(category.value.trim(), true) });
+    const needsGroup = source.value === "prom" && /^\d+$/.test(target.key);
+    if (!target.key || ((category.required || needsGroup) && !target.category)) {
       selectionStatus.textContent = "Перевірте адресу або код і потрібну категорію вибраного магазину.";
       return;
     }
@@ -463,6 +487,7 @@
     draft.push(target);
     renderTargets();
     key.value = "";
+    category.value = "";
     key.focus();
     selectionStatus.textContent = "Ціль додано до чернетки. Збережіть зміни.";
   });

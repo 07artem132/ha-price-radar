@@ -9,7 +9,7 @@ from price_radar.app.http import HttpClient, HttpResponse, MemoryPauseStore, Rep
 from price_radar.app.online.service import OnlineService
 from price_radar.app.server import DATABASE
 
-from test_online_service import MAU, MAU_URL, PROM, ROLE, _response, _target
+from test_online_service import MAU, MAU_URL, PROM, PROM_STOREFRONT, ROLE, _response, _target
 from test_price_collection import Catalogue
 from test_product_panel_browser import (
     cart_count, fill_cart_input, local_offer, open_cart, open_panel, open_products, select_search_stores,
@@ -21,13 +21,71 @@ BASKET = "/products/catalog/online/basket"
 
 
 async def permit_public_host(host):
-    assert host in {"maudau.com.ua", "prom.ua"}
+    assert host in {"maudau.com.ua", "prom.ua", "welvart.prom.ua"}
 
 
 async def screenshot(page, width, name, selector):
     await page.js("selector => document.querySelector(selector).scrollIntoView({block: 'start'})", selector)
     assert await page.js("width => innerWidth === width && document.documentElement.scrollWidth === width", width)
     await page.capture(name, width, 720, slice_="catalog-online")
+
+
+@pytest.mark.parametrize("width", [320, 1280])
+async def test_prom_listing_category_and_scope_draft_survive_each_other(open_panel, postgres_dsn, clock, width):
+    catalog = Catalogue()
+    transport = ReplayTransport({
+        ("GET", PROM_STOREFRONT): _response("prom/category.html"),
+        ("GET", PROM): _response("prom/retail-and-wholesale.html"),
+    })
+    roles = ReplayTransport({ROLE: HttpResponse(204, b"", {})})
+    service = None
+
+    def options(app):
+        nonlocal service
+        service = OnlineService(app[DATABASE], HttpClient(transport, clock, MemoryPauseStore()), clock)
+        return {"catalog_access": CatalogAccess(roles, "synthetic-token"), "online_service": service}
+
+    async with open_panel(postgres_dsn, catalog, width=width, panel_options=options) as (_, ingress, page):
+        await open_products(page, ingress, 0)
+        await page.click("#catalog-admin > summary")
+        await page.until("document.getElementById('scope-summary').textContent === 'Усі категорії'")
+        await page.click('#catalog-scope input[value=selected]')
+        await page.until("document.getElementById('scope-summary').textContent.includes('немає дозволених')")
+        await page.click('#scope-tree button', 'Чай та кава')
+        await page.choose('#scope-tea', 'include', 'Чай')
+        await page.until("!document.getElementById('scope-save').disabled")
+        await page.click("#online-catalog > summary")
+        await page.click("#online-selection > summary")
+        await page.until("!document.querySelector('#online-target-fields').disabled")
+        await page.choose("#online-target-form select[name=source]", "prom", "Джерело")
+        await page.choose("#online-target-form select[name=kind]", "listing", "Тип цілі")
+        await fill_cart_input(page, "#online-target-form input[name=key]", "1357829570")
+        await page.click("#online-target-form button[type=submit]")
+        await page.until("document.querySelector('#online-selection-status').innerText.includes('Перевірте адресу')")
+        await fill_cart_input(page, "#online-target-form input[name=category]", PROM_STOREFRONT)
+        await screenshot(page, width, "prom-group", "#online-target-form")
+        await page.click("#online-target-form button[type=submit]")
+        await page.until("document.querySelector('.online-target-row')?.innerText.includes('1357829570')")
+        await fill_cart_input(page, "#online-target-form input[name=key]", PROM)
+        await page.click("#online-target-form button[type=submit]")
+        await page.until("document.querySelectorAll('.online-target-row').length === 2")
+        await page.click("#online-selection-save")
+        await page.until("document.querySelector('#scope-online')?.innerText.includes('До перевірки: 1 з 2')")
+        assert await page.js("() => document.querySelector('#scope-online').innerText.includes('Без підтвердженої категорії: 1')")
+        assert await page.js("() => document.querySelector('#scope-tea').value === 'include' && !document.querySelector('#scope-save').disabled")
+        await screenshot(page, width, "scope-online", "#scope-impact")
+        assert len(await service.jobs(clock.today())) == 2
+        await page.click("#scope-save")
+        await page.until("document.getElementById('scope-save-status').textContent.includes('збережено')")
+        await page.until("document.querySelector('#online-targets').innerText.includes('На паузі. Додайте оголошення')")
+        assert not transport.requests
+        job, = await service.jobs(clock.today())
+        assert job.selection.target.category == PROM_STOREFRONT
+        assert (await service.run(job, budget=permit_public_host))["accepted"] == 1
+        await page.click("#online-refresh")
+        await page.until("document.querySelector('#online-offers').innerText.includes('Категорія: Чай')")
+        assert transport.requests == [("GET", PROM_STOREFRONT), ("GET", PROM)]
+        await screenshot(page, width, "scope-saved", "#online-targets")
 
 
 @pytest.mark.parametrize("width", [320, 1280])
