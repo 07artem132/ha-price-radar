@@ -8,7 +8,7 @@ from hashlib import sha256
 
 from asyncpg import Record
 
-from ..catalog_registry import active_catalog_tree
+from ..catalog_registry import active_catalog_tree, active_catalog_version
 from ..clock import Clock
 from ..db import Database
 from ..http import http_collection_admission
@@ -61,7 +61,12 @@ class CollectionWork:
         return self.selection.scope
 
     async def _guard(self, conn) -> None:
-        await self.runs.guard_scope(conn, self.selection)
+        # Скан завершує роботу за старим розкладом і строками. Лише зміна D8/D13
+        # робить його відповідь недійсною; оренда нічного обходу має окрему перевірку.
+        _, revision = await active_catalog_version(conn, lock=True)
+        if (revision != self.selection.registry_revision
+                or await self.runs.db.collection_scope_changed(conn, self.selection.policy['revision'])):
+            raise StaleWork
 
     def transaction(self):
         return self.runs.db.collection_transaction(self._guard)

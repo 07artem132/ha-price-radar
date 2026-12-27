@@ -493,6 +493,11 @@ class Database:
     async def _lock_price_targets(self, connection: asyncpg.Connection) -> None:
         await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('price_targets'))", self._schema)
 
+    async def collection_scope_changed(self, connection: asyncpg.Connection, since: int) -> bool:
+        await self._lock_price_targets(connection)
+        changed_at = await connection.fetchval("SELECT value FROM settings WHERE key = 'catalog_scope_revision'")
+        return changed_at is not None and changed_at > since
+
     @staticmethod
     async def _price_target_references(
         connection: asyncpg.Connection, definitions: Sequence[dict],
@@ -794,6 +799,11 @@ class Database:
                 for key in ('catalog_collection_mode', 'catalog_included_categories', 'catalog_excluded_categories')
             )
             if scope_changed:
+                # Не скидаємо мітку після повернення попереднього вибору (A → B → A).
+                await connection.execute("""
+                    INSERT INTO settings (key, value) VALUES ('catalog_scope_revision', $1)
+                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                    """, policy["revision"])
                 await connection.execute("DELETE FROM product_match_checks")
             if stores_changed or scope_changed:
                 await self._lock_watch_lifecycle(connection)
