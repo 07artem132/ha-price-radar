@@ -92,6 +92,25 @@ async def test_eva_store_offer_and_shipping_contract(clock):
             assert headers["Referer"] == "https://eva.ua/"
 
 
+async def test_eva_switching_pickup_points_keeps_online_offer_scope(clock):
+    eva, _ = provider(clock, {**locations(),
+                              ("GET", PRODUCT): replay_json(200, fixture("product")),
+                              ("GET", SHIPPING): replay_json(200, fixture("shipping"))})
+    stores = await run_with_clock(eva.stores(HOME, "Київ"), clock)
+    stores_by_id = {store.store_id: store for store in stores}
+    for store_id in ("eva-329", "eva-305a"):
+        store = stores_by_id[store_id]
+        offer = await run_with_clock(eva.fetch_offer(store, "1354171"), clock)
+        assert offer is not None
+        assert (offer.store_id, offer.pickup_mode, offer.price_scope, offer.scope_id) == (
+            store_id, "online_pickup", "chain", "*")
+        assert (offer.price, offer.stock, offer.stock_qty) == (Decimal("247"), "in_stock", Decimal("1293"))
+
+        terms = await run_with_clock(eva.pickup_terms(store, offer.product_id), clock)
+        assert terms is not None
+        assert (terms.fee, terms.free_from) == (Decimal("69"), Decimal("499"))
+
+
 async def test_eva_stock_and_empty_responses_are_not_format_errors(clock):
     product = fixture("product")
     row = product["data"]["product"]
