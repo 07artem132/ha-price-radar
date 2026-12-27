@@ -213,9 +213,8 @@ async def test_budget_and_policy_revision_are_checked_before_io_and_commit(open_
     replies[("GET", MAU_URL)] = _response("maudau/product.html")
     restricted, = await service.jobs(day)
     result = await service.run(restricted, budget=_budget)
-    assert (result["status"], result["reason"], result["unclassified"]) == ("partial", "unclassified_category", 1)
-    async with api.app[DATABASE].acquire() as conn:
-        assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM prices)")
+    assert (result["status"], result["accepted"], result["unclassified"]) == ("observed", 1, 0)
+    assert len((await service.read())["offers"]) == 1
 
 
 async def test_admin_selection_is_confirmed_and_targets_are_bounded(open_client, postgres_dsn, clock, tmp_path):

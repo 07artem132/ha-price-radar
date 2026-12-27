@@ -1,11 +1,17 @@
 import asyncio
 import json
 from dataclasses import asdict
+from shutil import copyfile
 
-from price_radar.app.catalog.taxonomy import CATEGORIES
+from price_radar.app.catalog.food_store import confirm_food_feature, read_food_state
+from price_radar.app.catalog.scope import CollectionScope
+from price_radar.app.catalog.taxonomy import CATEGORIES, INITIAL_CATEGORIES, Category
+from price_radar.app.db import MIGRATIONS
 from price_radar.app.http import HttpResponse, ReplayTransport
+from price_radar.app.server import DATABASE
 
 from test_catalog_access import ADMIN, MEMBER, PREFIX, REGISTRY, ROLE, SETTINGS, _panel
+from test_catalog_food_contracts import milk
 from test_product_panel import ready
 
 
@@ -51,6 +57,7 @@ async def test_registry_checks_examples_and_activates_at_most_one_concurrent_req
         before = (await _get(panel, REGISTRY + '/history'))['events']
         assert before[0]['version'] == initial['version'] and before[-1]['action'] == 'seed'
         assert initial['categories'] == [asdict(node) for node in CATEGORIES]
+        assert before[0]['action'] == 'taxonomy'
         base = await _get(panel, REGISTRY)
         assert base['categories'] == initial['categories'] and base['version'] is None
         # Другий пакет проєкції також успадковує контракт категорії «Сири».
@@ -254,3 +261,108 @@ async def test_registry_rollback_never_loses_selected_or_excluded_categories(ope
         else:
             assert results[0].status == 409 and results[1].status == 200 and NEW_CATEGORY in active['categories']
             assert settings['included_categories'] == [key]
+
+
+async def test_taxonomy_upgrade_preserves_published_tree_checked_draft_policy_and_food_state(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    previous = tmp_path / 'before-0054'
+    previous.mkdir()
+    for migration in MIGRATIONS.glob('*.sql'):
+        if int(migration.name[:4]) < 54:
+            copyfile(migration, previous / migration.name)
+    api = await open_client(postgres_dsn, data_dir=tmp_path, migrations=previous)
+    await ready(api)
+    roles = ReplayTransport({ROLE: HttpResponse(204, b'', {})})
+    custom = {'key': 'soft_cheese', 'title': 'Власна категорія', 'parent': 'meat'}
+    draft_only = {'key': 'bakery', 'title': 'Власний розділ чернетки', 'parent': 'meat'}
+    preview_url = '/products/catalog/scope'
+
+    async with _panel(api, clock, tmp_path, roles) as panel:
+        base = await _get(panel, REGISTRY)
+        assert base['categories'] == [asdict(node) for node in INITIAL_CATEGORIES]
+        draft = await _post(panel, REGISTRY, _draft(
+            base, tree=[*base['categories'], NEW_CATEGORY, custom], fields=(*base['fields'], AGE),
+        ))
+        await _post(panel, REGISTRY + '/check', {'revision': draft['revision'], 'examples': [AGE_EXAMPLE]})
+        await _post(panel, REGISTRY + '/activate', _publish(draft))
+        old = await _get(panel, REGISTRY + '/active')
+        settings = await _post(panel, SETTINGS, {'revision': 0, 'collection_mode': 'selected',
+                                                 'included_categories': ['cheese', 'aged_cheese'],
+                                                 'excluded_categories': ['soft_cheese']})
+        draft = await _post(panel, REGISTRY, _draft(await _get(panel, REGISTRY),
+                            tree=[*old['categories'], draft_only], fields=(*old['fields'], TYPE)))
+        report = await _post(panel, REGISTRY + '/check', {
+            'revision': draft['revision'], 'examples': [{**EMPTY_EXAMPLE, 'values': {'cheese_type': 'hard'}}],
+        })
+        assert report['passed']
+        old_draft = await _get(panel, REGISTRY + '/version', params={'version': draft['version']})
+        old_events = (await _get(panel, REGISTRY + '/history'))['events']
+
+    offer = milk(clock.now())
+    await api.app[DATABASE].record_observation_page((offer,), clock.now())
+    async with api.app[DATABASE].acquire() as connection, connection.transaction():
+        card = await connection.fetchval('SELECT card_hash FROM offers WHERE product_key = $1', offer.product_key)
+        evidence = await read_food_state(connection, offer.product_key, card)
+        await confirm_food_feature(connection, product_key=offer.product_key, card_hash=card,
+                                   registry_version=old['version'], revision=evidence['revision'],
+                                   field='milk_fat_pct', state='value', value=0, raw='0%', locator='label/front',
+                                   reason='Перевірено з етикетки', owner=ADMIN['X-Remote-User-Id'], now=clock.now())
+        confirmed = await read_food_state(connection, offer.product_key, card, include_evidence=True)
+        fat = confirmed['fields']['milk_fat_pct']
+        assert (fat['state'], fat['source'], fat['value']) == ('known', 'editor', 0)
+    await api.close()
+
+    upgraded = await open_client(postgres_dsn, data_dir=tmp_path)
+    await ready(upgraded)
+    async with _panel(upgraded, clock, tmp_path, roles) as panel:
+        active = await _get(panel, REGISTRY + '/active')
+        nodes = {node['key']: node for node in active['categories']}
+        assert active['revision'] == old['revision'] + 1 and active['version'] != old['version']
+        assert nodes['soft_cheese'] == custom
+        assert not {'bakery', 'bread'} & nodes.keys()
+        assert 'frankfurters' in nodes and 'processed_cheese' in nodes
+        assert 'age_days' in active['category_fields']['processed_cheese']
+        assert active['fields'] == old['fields']
+        archived = await _get(panel, REGISTRY + '/version', params={'version': old['version']})
+        assert archived == {key: value for key, value in old.items() if key != 'revision'}
+        assert await _get(panel, REGISTRY + '/version', params={'version': draft['version']}) == old_draft
+        rebased = await _get(panel, REGISTRY)
+        assert (rebased['base_revision'], rebased['revision']) == (active['revision'], draft['revision'] + 1)
+        assert rebased['version'] != draft['version'] and rebased['report'] is None
+        assert draft_only in rebased['categories'] and rebased['fields'] == draft['fields']
+        assert nodes['frankfurters'] in rebased['categories']
+        assert (await _post(panel, REGISTRY + '/activate', _publish(rebased), status=409))['error'] == 'unchecked_registry_draft'
+        assert (await _post(panel, REGISTRY + '/activate', _publish(draft), status=409))['error'] == 'stale_catalog_revision'
+        events = (await _get(panel, REGISTRY + '/history'))['events']
+        assert [(row['action'], row['version']) for row in events[:2]] == [
+            ('draft', rebased['version']), ('taxonomy', active['version']),
+        ]
+        assert events[2:] == old_events
+        assert await _get(panel, SETTINGS) == settings
+
+        preview = await _post(panel, preview_url, settings)
+        assert preview['classification_version'] == 2
+        outcomes = {node['key']: node['outcome'] for node in preview['categories']}
+        assert outcomes['aged_cheese'] == 'accepted' and outcomes['soft_cheese'] == 'excluded'
+        assert outcomes['frankfurters'] == 'unselected'
+        scope = CollectionScope((Category(**node) for node in active['categories']), mode='selected',
+                                included=('cheese', 'meat'), excluded=())
+        assert scope.provider_category('atb', "Сири м'які") is None
+
+        async with upgraded.app[DATABASE].acquire() as connection:
+            assert await read_food_state(connection, offer.product_key, card, registry_version=old['version'],
+                                         include_evidence=True) == confirmed
+
+        rollback = await _post(panel, REGISTRY + '/rollback',
+                               {'revision': active['revision'], 'reason': 'Повернути попередню класифікацію'})
+        assert rollback == {'revision': active['revision'] + 1, 'version': old['version']}
+    await upgraded.close()
+
+    restarted = await open_client(postgres_dsn, data_dir=tmp_path)
+    await ready(restarted)
+    async with _panel(restarted, clock, tmp_path, roles) as panel:
+        assert await _get(panel, REGISTRY + '/active') == {**old, 'revision': rollback['revision']}
+        assert await _get(panel, SETTINGS) == settings
+        events = (await _get(panel, REGISTRY + '/history'))['events']
+        assert sum(event['action'] == 'taxonomy' for event in events) == 1

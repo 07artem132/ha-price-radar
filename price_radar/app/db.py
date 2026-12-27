@@ -22,7 +22,7 @@ from .catalog.offer_projection import (
     clear_public_absences, record_public_absence, record_public_availability, remember_public_display_keys,
 )
 from .catalog.taxonomy import category_for
-from .catalog_registry import seed_catalog_registry, validate_collection_keys
+from .catalog_registry import seed_catalog_registry, upgrade_catalog_taxonomy, validate_collection_keys
 from .clock import KYIV, Clock
 from .history import reader as history_reader, retention as history_retention, storage as history_storage
 from .history.reader import PriceClass, ScopeKey
@@ -294,6 +294,8 @@ class Database:
                     applied_at = self._clock.now()
                     if path.name == "0038_catalog_registry.sql":
                         await seed_catalog_registry(connection, applied_at)
+                    if path.name == "0054_catalog_taxonomy.sql":
+                        await upgrade_catalog_taxonomy(connection, applied_at)
                     if version == history_timescale.MIGRATION:
                         try:
                             api, reason = await history_timescale.eligibility(connection)

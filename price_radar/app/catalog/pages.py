@@ -16,7 +16,6 @@ from ..providers.catalog import CatalogPage
 from .food_store import pin_food_registry, remember_offer_features
 from .offer_projection import remember_public_display_keys
 from .scope import CollectionScope
-from .taxonomy import category_for
 
 
 class IncompletePage(Exception):
@@ -141,7 +140,7 @@ async def commit_page(conn: Connection, run: Record, page: CatalogPage, scope: C
     accepted = []
     for rows in (page.offers, page.skipped):
         for row in rows:
-            category = category_for(page.chain, row.category)
+            category = scope.provider_category(page.chain, row.category)
             decision = scope.decide((category,))
             if decision != 'accepted':
                 counts[decision] += 1

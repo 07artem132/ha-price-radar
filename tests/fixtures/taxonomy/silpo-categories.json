@@ -1,0 +1,19 @@
+{
+  "source": "https://sf-ecom-api.silpo.ua/v1/uk/branches/1edb6b38-214b-66d6-a8e0-7f2fdd178564/categories",
+  "items": [
+    {"id":"1edb13bf-5d61-64d4-992b-53f89724fa3a","parentId":null,"slug":"molochni-produkty-ta-iaitsia-234","title":"Молочні продукти та яйця"},
+    {"id":"1edb13bf-5d7a-6808-8e07-53f89724fa3a","parentId":"1edb13bf-5d61-64d4-992b-53f89724fa3a","slug":"moloko-vershky-237","title":"Молоко, вершки"},
+    {"id":"1edb13c1-3b4f-627c-9f68-53f89724fa3a","parentId":"1edb13bf-5d7a-6808-8e07-53f89724fa3a","slug":"moloko-253","title":"Молоко"},
+    {"id":"1edb13bf-5d85-6898-bde5-53f89724fa3a","parentId":"1edb13bf-5d7a-6808-8e07-53f89724fa3a","slug":"vershky-257","title":"Вершки"},
+    {"id":"1f15a793-e81b-60dc-9980-8d3d11ad9cfa","parentId":"1f15a792-66b8-66c6-80af-8d3d11ad9cfa","slug":"syry-tverdi-i-napivtverdi-5478","title":"Сири тверді і напівтверді"},
+    {"id":"1ef18f75-0647-6e1c-aef8-b5a8433e872d","parentId":"1edb13c0-03cb-695a-9a0b-53f89724fa3a","slug":"syry-plavleni-5007","title":"Сири плавлені"},
+    {"id":"1eee2208-bf69-6270-932d-9b64942aaecd","parentId":null,"slug":"kovbasni-vyroby-i-m-iasni-delikatesy-4731","title":"Ковбаси і м'ясні делікатеси"},
+    {"id":"1eee220b-1219-6bee-b155-279c30bfca2f","parentId":"1eee2208-bf69-6270-932d-9b64942aaecd","slug":"kovbasy-4735","title":"Ковбаси"},
+    {"id":"1edb13bf-1f75-635a-9c3b-53f89724fa3a","parentId":null,"slug":"dlia-tvaryn-653","title":"Сільпо PETS"},
+    {"id":"1eedb89f-b6ac-63a8-87bf-61a4a9131703","parentId":"1edb13bf-1f75-635a-9c3b-53f89724fa3a","slug":"dlia-kotiv-4710","title":"Для котів"},
+    {"id":"1eedb8a0-640e-6e92-9a75-b78ef6733cce","parentId":"1eedb89f-b6ac-63a8-87bf-61a4a9131703","slug":"korm-dlia-kotiv-4711","title":"Корм для котів"},
+    {"id":"1eedb8a0-cd2b-638a-9b24-9bde4269a4b0","parentId":"1eedb89f-b6ac-63a8-87bf-61a4a9131703","slug":"napovniuvachi-i-kotiachi-tualety-4712","title":"Наповнювачі і котячі туалети"},
+    {"id":"1eedb8a2-658d-6654-8810-678dc3bc9d3d","parentId":"1edb13bf-1f75-635a-9c3b-53f89724fa3a","slug":"dlia-sobak-4714","title":"Для собак"},
+    {"id":"1eedb8a2-ffb6-608c-863e-61a4a9131703","parentId":"1eedb8a2-658d-6654-8810-678dc3bc9d3d","slug":"korm-dlia-sobak-4715","title":"Корм для собак"}
+  ]
+}
