@@ -141,7 +141,7 @@ def create_panel(
     cart_api: CartApi | None = None, recipe_plans: RecipePlans | None = None,
     recipe_commands: RecipeCommands | None = None, recipe_suggestions: RecipeSuggestions | None = None,
     catalog_access: CatalogAccess | None = None,
-    online_service: OnlineService | None = None, bootstrap: BootstrapService | None = None,
+    online_service: OnlineService | None = None, reference_session: UUID | None = None, bootstrap: BootstrapService | None = None,
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
@@ -559,7 +559,8 @@ def create_panel(
             if source not in await selected_product_stores(discovery):
                 raise InvalidSettings("selection_changed", status=409)
             days = parse_history_days(data["days"])
-            return await panel_product_history(request, database, discovery, clock, source, key, days)
+            return await panel_product_history(request, database, discovery, clock, source, key, days,
+                                               reference_session=reference_session)
         except InvalidSettings as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
 

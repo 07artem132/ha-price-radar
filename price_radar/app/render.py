@@ -5,10 +5,12 @@ from datetime import date, timedelta
 from decimal import Decimal
 from functools import lru_cache
 from io import BytesIO
+from math import hypot
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
 from .analysis import PricePoint, history_window_start
+from .reference.presentation import ChartReference, ReferenceSeries, chart_reference
 
 _INK = "#172534"
 _MUTED = "#526273"
@@ -24,6 +26,7 @@ _CHART_SIZE = (800, 400)
 _CHART_BOUNDS = (86, 82, 744, 326)
 CHART_COLUMNS = _CHART_BOUNDS[2] - _CHART_BOUNDS[0]
 _CARD_SIZE = (800, 420)
+_EXTERNAL = ("#647386", "#807146")
 
 
 @lru_cache(maxsize=16)
@@ -31,9 +34,9 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size)
 
 
-def _png(image: Image.Image) -> bytes:
+def _png(image: Image.Image, metadata: PngImagePlugin.PngInfo | None = None) -> bytes:
     with BytesIO() as output:
-        image.save(output, "PNG")
+        image.save(output, "PNG", pnginfo=metadata)
         return output.getvalue()
 
 
@@ -43,13 +46,28 @@ def _dash(draw: ImageDraw.ImageDraw, start: float, end: float, y: float, color: 
         start += 10
 
 
+def _external_segment(draw, x1, y1, x2, y2, color, *, dash: int) -> None:
+    dx, dy = x2 - x1, y2 - y1
+    length = hypot(dx, dy)
+    for offset in range(0, int(length), dash + 3):
+        a, b = offset / length, min(offset + dash, length) / length
+        draw.line((x1 + a * dx, y1 + a * dy, x1 + b * dx, y1 + b * dy), fill=color)
+
+
 def _plot(draw: ImageDraw.ImageDraw, points: Sequence[PricePoint], start: date, days: int,
           bounds: tuple[int, int, int, int], *, full: bool = False,
-          ref_price: Decimal | None = None, pre_promo_min: Decimal | None = None) -> None:
+          ref_price: Decimal | None = None, pre_promo_min: Decimal | None = None,
+          external: Sequence[ChartReference] = ()) -> None:
     left, top, right, bottom = bounds
     day_width = (right - left) / days
-    low = min(point["price"] for point in points)
-    high = max(point["price"] for point in points)
+    if points:
+        low = min(point["price"] for point in points)
+        high = max(point["price"] for point in points)
+    else:
+        low = high = external[0].points[0][1]
+    for row in external:
+        for _, price in row.points:
+            low, high = min(low, price), max(high, price)
     references = ((ref_price, _REF, "звична ціна"), (pre_promo_min, _MIN, "мінімум 30 днів до акції"))
     for point in points:
         if (old := point["old_price"]) is not None:
@@ -100,6 +118,23 @@ def _plot(draw: ImageDraw.ImageDraw, points: Sequence[PricePoint], start: date, 
         draw.text((legend_x + 29, 369), label, anchor="lm", font=axis_font, fill=_INK)
         legend_x += 48 + round(draw.textlength(label, font=axis_font))
 
+    for index, row in enumerate(external):
+        color, dash = _EXTERNAL[index], 5 - 2 * index
+        previous = None
+        for day, price in row.points:
+            px, py = x(day) + day_width / 2, y(price)
+            if previous is not None and (day - previous[0]).days == 1:
+                _external_segment(draw, previous[1], previous[2], px, py, color, dash=dash)
+            draw.ellipse((px - 1, py - 1, px + 1, py + 1), fill=color)
+            previous = day, px, py
+        level = 351 + 36 * index
+        _external_segment(draw, left, level, left + 22, level, color, dash=dash)
+        text = f"{row.label} · за зіставленням" if row.series.get("via_match") else row.label
+        label = _ellipsize(draw, text, right - left - 29, axis_font)
+        draw.text((left + 29, level), label, anchor="lm", font=axis_font, fill=color)
+    if not points:
+        return
+
     # Пунктир об'єднує суміжні дні лише там, де справді спостерігали ту саму стару ціну.
     old = None
     old_start = old_end = x(start)
@@ -138,8 +173,17 @@ def _window(history: Sequence[PricePoint], today: date, days: int) -> tuple[date
 
 
 def render_chart(history: Sequence[PricePoint], *, today: date, days: int, ref_price: Decimal | None,
-                 pre_promo_min: Decimal | None, observed_days: int | None = None) -> bytes:
-    """Малює графік для непорожнього вікна спостережень."""
+                 pre_promo_min: Decimal | None, observed_days: int | None = None,
+                 reference: Sequence[ReferenceSeries] = (), chain: str | None = None) -> bytes:
+    """Малює власні ціни та до двох незалежних довідкових рядів."""
+    external = chart_reference(reference, chain=chain, start=history_window_start(today, days), end=today)
+    return render_history_chart(history, today=today, days=days, ref_price=ref_price, pre_promo_min=pre_promo_min,
+                                observed_days=observed_days, external=external)
+
+
+def render_history_chart(history: Sequence[PricePoint], *, today: date, days: int, ref_price: Decimal | None,
+                         pre_promo_min: Decimal | None, observed_days: int | None = None,
+                         external: Sequence[ChartReference] = ()) -> bytes:
     start, points = _window(history, today, days)
     with Image.new("RGB", _CHART_SIZE, "white") as image:
         draw = ImageDraw.Draw(image)
@@ -148,9 +192,16 @@ def render_chart(history: Sequence[PricePoint], *, today: date, days: int, ref_p
         count = len(points) if observed_days is None else observed_days
         if count < 14:
             draw.text((772, 29), f"Історія лише {count} днів", anchor="rm", font=_font(13), fill=_MUTED)
-        _plot(draw, points, start, days, _CHART_BOUNDS, full=True,
-              ref_price=ref_price, pre_promo_min=pre_promo_min)
-        return _png(image)
+        if points or external:
+            _plot(draw, points, start, days, _CHART_BOUNDS, full=True, external=external,
+                  ref_price=ref_price, pre_promo_min=pre_promo_min)
+        metadata = None
+        for index, row in enumerate(external, 1):
+            if url := row.series.get("source_url"):
+                if metadata is None:
+                    metadata = PngImagePlugin.PngInfo()
+                metadata.add_itxt(f"Reference {index}", f"{row.label}\n{url}")
+        return _png(image, metadata)
 
 
 def _fitting_prefix(draw: ImageDraw.ImageDraw, text: str, width: int, font: ImageFont.FreeTypeFont) -> int:

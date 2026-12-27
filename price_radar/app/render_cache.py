@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha1
@@ -14,7 +14,8 @@ from .analysis import SUMMARY_HISTORY_DAYS, PricePoint, history_read_days, histo
 from .clock import KYIV, Clock
 from .db import Database
 from .media import ImageCache
-from .render import CHART_COLUMNS, render_card, render_chart
+from .reference.presentation import ChartReference, ReferenceSeries, chart_reference
+from .render import CHART_COLUMNS, render_card, render_history_chart
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,7 +26,7 @@ def _keep_column(points: list[PricePoint], *extrema: PricePoint | None) -> None:
 
 
 async def _chart_points(
-    history: AsyncIterator[PricePoint], today: date, days: int | None,
+    history: AsyncIterator[PricePoint], today: date, days: int | None, reference_start: date | None,
 ) -> tuple[int, int, list[PricePoint], list[PricePoint]]:
     start = history_window_start(today, days) if days is not None else None
     span = (today - start).days + 1 if start is not None else 0
@@ -40,7 +41,8 @@ async def _chart_points(
         if day >= recent_start:
             recent.append(point)
         if start is None:
-            start, span = day, (today - day).days + 1
+            start = min(day, reference_start) if reference_start is not None else day
+            span = (today - start).days + 1
         if day < start:
             continue
         observed_days += 1
@@ -68,6 +70,8 @@ async def _chart_points(
                     old_high = point
     if column != -1:
         _keep_column(points, first, last, low, high, old_low, old_high)
+    if not span and reference_start is not None:
+        span = (today - reference_start).days + 1
     return span, observed_days, points, recent
 
 
@@ -79,21 +83,29 @@ class RenderCache:
         self._render_lock = Lock()
         self._card_locks = tuple(asyncio.Lock() for _ in range(16))
 
-    async def chart(self, product_key: str, scope_id: str, days: int | None) -> bytes | None:
-        today = self._clock.today()
+    async def chart(
+        self, product_key: str, scope_id: str, today: date, days: int | None, *,
+        reference: Sequence[ReferenceSeries], chain_names: dict[str, str],
+    ) -> bytes | None:
+        chain = product_key.partition(":")[0]
+        external = chart_reference(reference, chain=chain, start=history_window_start(today, days), end=today,
+                                   chain_names=chain_names)
+        oldest = min((row.points[0][0] for row in external), default=None) if days is None else None
         async with self._database.iter_history(product_key, scope_id, today, history_read_days(days)) as history:
-            span, observed_days, points, recent = await _chart_points(history, today, days)
-        if not points:
+            span, observed_days, points, recent = await _chart_points(history, today, days, oldest)
+        if not points and not external:
             return None
-        return await asyncio.to_thread(self._draw_chart, points, recent, today, span, observed_days)
+        return await asyncio.to_thread(self._draw_chart, points, recent, today, span, observed_days, external)
 
     def _draw_chart(
         self, points: list[PricePoint], recent: list[PricePoint], today: date, days: int, observed_days: int,
+        external: Sequence[ChartReference],
     ) -> bytes:
         summary = history_summary(recent, today)
         with self._render_lock:
-            return render_chart(points, today=today, days=days, ref_price=summary["ref_price"],
-                                pre_promo_min=summary["pre_promo_min"], observed_days=observed_days)
+            return render_history_chart(points, today=today, days=days, ref_price=summary["ref_price"],
+                                        pre_promo_min=summary["pre_promo_min"], observed_days=observed_days,
+                                        external=external)
 
     async def card(self, deal_id: str, images: ImageCache) -> bytes | None:
         async with self._card_locks[hash(deal_id) % len(self._card_locks)]:

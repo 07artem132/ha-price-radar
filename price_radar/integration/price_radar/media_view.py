@@ -38,6 +38,9 @@ class MediaView(HomeAssistantView):
                     status, body = await client.async_media(path, content_type, params=params)
         except AddonError as error:
             raise web.HTTPBadGateway from error
+        headers = {"Cache-Control": "private, no-store"} if kind == "chart" else {}
         if status != 200:
-            return web.Response(status=status)
-        return web.Response(body=body, content_type=content_type, headers={"Cache-Control": "private, max-age=3600"})
+            return web.Response(status=status, headers=headers)
+        if kind != "chart":
+            headers["Cache-Control"] = "private, max-age=3600"
+        return web.Response(body=body, content_type=content_type, headers=headers)
