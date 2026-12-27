@@ -251,6 +251,7 @@ if (!document.body.classList.contains("public-catalog")) {
       });
       showStorage();
       status.textContent = "Квоту та резерв збережено.";
+      document.dispatchEvent(new Event("catalog-storage-changed"));
     });
   });
 
@@ -283,6 +284,9 @@ if (!document.body.classList.contains("public-catalog")) {
     time_budget: "недостатньо часу", count_unknown: "обсяг невідомий", deadline: "вікно завершилося",
     host_budget_exhausted: "спроби хоста вичерпано", chain_budget_exhausted: "спроби мережі вичерпано",
     storage_unknown: "квоту БД не підтверджено", storage_insufficient: "недостатньо місця в БД",
+    quarantine_sku_drop: "підозріле зменшення кількості товарів",
+    quarantine_valid_price_share_drop: "підозріле зменшення частки дійсних цін",
+    quarantine_rejected: "обхід у карантині відхилено адміністратором",
     completion_after_deadline: "завершено запізно", host_paused: "джерело на паузі",
     unavailable: "джерело недоступне", unsupported: "обхід не підтверджено",
   };
@@ -333,6 +337,7 @@ if (!document.body.classList.contains("public-catalog")) {
   coverage.addEventListener("toggle", showCoverage);
   range.addEventListener("change", showCoverage);
   document.getElementById("catalog-coverage-refresh").addEventListener("click", showCoverage);
+  document.addEventListener("catalog-review-decided", showCoverage);
 
   catalogAdmin.addEventListener("toggle", () => {
     if (catalogAdmin.open) void perform(load);
