@@ -6,7 +6,10 @@ from hashlib import sha256
 import json
 from typing import Generic, Literal, TypeVar
 
-from .taxonomy import CATEGORIES, CLASSIFICATION_VERSION, ROOT_COVERAGE, Category, category_for, provider_category_keys
+from .taxonomy import (
+    CATEGORIES, CLASSIFICATION_VERSION, ROOT_COVERAGE, Category, category_for,
+    native_categories_for, provider_category_keys,
+)
 
 Decision = Literal['accepted', 'excluded', 'unselected', 'unclassified']
 T = TypeVar('T')
@@ -89,6 +92,12 @@ class CollectionScope:
         if accepted:
             return 'accepted'
         return 'unselected' if outside else 'unclassified'
+
+    def includes_native(self, source: str, native: str | None) -> bool:
+        return not self.restricted or self.provider_category(source, native) in self._allowed
+
+    def native_categories(self) -> dict[str, list[str]] | None:
+        return native_categories_for(self._allowed & self._provider_keys) if self.restricted else None
 
     def request_part(self, coverage: Iterable[str], *, compatible: bool = True) -> bool:
         """Пропускаємо цілу частину лише за повного доказу, що вона не перетинає вибір."""

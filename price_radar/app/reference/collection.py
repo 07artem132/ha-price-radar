@@ -12,8 +12,7 @@ from aiohttp import ClientError
 from yarl import URL
 
 from ..catalog.capacity import storage_gate
-from ..catalog.runs import Runs, Selection
-from ..catalog.taxonomy import category_for
+from ..catalog.runs import Runs, Selection, StaleWork
 from ..clock import KYIV, Clock
 from ..db import Database, DatabaseUnavailable
 from ..geo import home_city
@@ -72,7 +71,7 @@ async def _targets(
         if len(ean) not in (12, 13, 14) or chains and chain not in chains:
             continue
         if (gtin := checked_gtin(ean.zfill(13))) and gtin != '0000000000000':
-            targets[chain, gtin].add(category_for(chain, category))
+            targets[chain, gtin].add(selection.scope.provider_category(chain, category))
     return targets
 
 
@@ -80,8 +79,7 @@ def _minfin_eligible(selection: Selection, targets: TargetCategories, key: str, 
     chain, gtin = key.split(':', 1)
     if not (categories := targets.get((chain, gtin))):
         return False
-    native = categories - {None}
-    return selection.scope.decide(native or (product_category(entry.ref['page_url']),)) == 'accepted'
+    return selection.scope.decide((*categories, product_category(entry.ref['page_url']))) == 'accepted'
 
 
 def _pereplata_eligible(selection: Selection, targets: TargetCategories) -> set[str]:
@@ -143,6 +141,8 @@ class ReferenceSources:
                 continue
             except _Exhausted:
                 reason = 'budget_exhausted'
+            except StaleWork:
+                state, reason = 'paused', 'scope_changed'
             except _Paused as exc:
                 state, reason = 'paused', str(exc)
             except HostPaused:
@@ -167,10 +167,8 @@ class ReferenceSources:
                         """, source, state, started, reason or next(iter(diagnostics), None), dict(diagnostics))
 
     async def _guard(self, conn: asyncpg.Connection, expected: Selection | None = None) -> Selection:
-        current = await self._runs.selection(conn, lock=True)
-        if expected and (current.scope_hash != expected.scope_hash
-                         or current.policy['revision'] != expected.policy['revision']):
-            raise _Paused('scope_changed')
+        current = (await self._runs.selection(conn, lock=True) if expected is None
+                   else await self._runs.guard_scope(conn, expected))
         if current.scope.empty:
             raise _Paused('empty_scope')
         if reason := await storage_gate(conn):
@@ -239,7 +237,7 @@ class ReferenceSources:
                 """, now, selection.scope_hash)
 
     async def _minfin(self, selection: Selection, _diagnostics: Counter) -> None:
-        index = MinfinSource(self._http, self._clock, browser_fallback=True,
+        index = MinfinSource(self._http, self._clock, browser_fallback=not selection.scope.restricted,
                              before_send=partial(self._before_minfin_index, selection))
         async with self._db.acquire() as conn:
             refreshed = await conn.fetchrow("""
@@ -317,7 +315,8 @@ class ReferenceSources:
             async with self._db.acquire() as conn, conn.transaction():
                 await eligible(conn)
 
-        minfin = MinfinSource(self._http, self._clock, browser_fallback=True, before_send=before_send)
+        minfin = MinfinSource(self._http, self._clock, browser_fallback=not selection.scope.restricted,
+                              before_send=before_send)
         rows = await minfin.daily(MinfinProduct(next(iter(entries.values())).ref['page_url'], URL(url, encoded=True), {}),
                                   month=month)
         async with self._db.acquire() as conn, conn.transaction():
@@ -375,6 +374,7 @@ class ReferenceSources:
                         entry = await conn.fetchval("SELECT checked_at FROM reference_index WHERE source='pereplata' AND key=$1", code)
                         if entry and entry.astimezone(KYIV).date() >= day:
                             raise _NoLongerEligible
+                        # Денний резерв, а не результат відповіді; зберігається після зміни обсягу.
                         await write_index(conn, 'pereplata', [IndexEntry(code, {}, now)])
                     await conn.execute("""
                         UPDATE reference_collection SET budget_day=$1, requests=$2 WHERE source='pereplata'
@@ -382,8 +382,9 @@ class ReferenceSources:
                 reservation_day = day
 
             try:
-                result = await fetch_pereplata(self._http, self._clock, query, browser_fallback=True,
-                                                before_send=before_send)
+                result = await fetch_pereplata(self._http, self._clock, query,
+                                               browser_fallback=not selection.scope.restricted,
+                                               before_send=before_send)
                 async with self._db.acquire() as conn, conn.transaction():
                     await self._pereplata_guard(conn, selection, query)
                     written = await write_page(conn, result.points)

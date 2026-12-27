@@ -4,7 +4,7 @@ from urllib.parse import urlencode
 
 from price_radar.app.http import HttpResponse, ReplayTransport
 from price_radar.app.reference.storage import ReferencePoint, write_page
-from price_radar.app.server import DATABASE
+from price_radar.app.server import DATABASE, SCHEDULER
 from test_atb import FIXTURES as ATB_FIXTURES, replay as atb_replay, search_url as atb_search_url
 from test_price_collection import fixture as zakaz_fixture
 from test_price_collection import request, scan, wait_for_scan
@@ -159,7 +159,9 @@ async def test_atb_without_ean_matches_compatible_packs_and_changes_verdict(open
     await request(client, "DELETE", f"/api/watchlist/{watch['id']}", status=204)
     watch = await body(client, "POST", "/api/watchlist", json={"product_key": "atb:97606"})
     db = client.app[DATABASE]
-    await db.sync_watch_matches()
+    work = await client.app[SCHEDULER].catalog.runs.collection_work()
+    async with work.transaction():
+        await db.sync_watch_matches(work.scope)
     evaluations = [row["evaluation"] for row in await compared()]
     async with db.acquire() as conn:
         result = await write_page(conn, (ReferencePoint(
