@@ -1187,7 +1187,23 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     }
     const cancelCompare = publicOnly ? null : action("compare", "Порівняти в магазинах", data => [comparisonRows(data.rows)]);
     const cancelHistory = action("history", "Історія ціни", historyRows);
-    releaseDetails = () => { cancelCompare?.(); cancelHistory(); };
+    const unit = ({ piece: "шт.", packaged: "уп.", weighted: "кг" })[offer.sale_kind];
+    const online = unit && !publicOnly ? createOnlineBasket({
+      scope: "product", unit, title: offer.title,
+      item: { chain: offer.chain, store_id: offer.store_id, product_key: offer.product_key, search_token: searched?.refreshToken },
+    }) : null;
+    if (online) {
+      container.append(online.node);
+      document.addEventListener("catalog-scope-changed", online.clearOnline);
+    }
+    releaseDetails = () => {
+      cancelCompare?.();
+      cancelHistory();
+      if (online) {
+        document.removeEventListener("catalog-scope-changed", online.clearOnline);
+        online.release();
+      }
+    };
     return container;
   }
 

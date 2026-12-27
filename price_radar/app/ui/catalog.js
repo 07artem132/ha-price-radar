@@ -281,6 +281,7 @@ if (!document.body.classList.contains("public-catalog")) {
     if (save.disabled) return;
     void perform(async () => {
       settings = await request("settings", draft());
+      document.dispatchEvent(new Event("catalog-scope-changed"));
       save.disabled = revert.disabled = true;
       saveStatus.textContent = "Вибір збережено в Home Assistant.";
       status.textContent = "";
@@ -307,6 +308,7 @@ if (!document.body.classList.contains("public-catalog")) {
     if (!resetForm.elements.confirm.checked) return;
     void perform(async () => {
       await request("reset", { revision: reset.revision, confirm_retention: reset.shortenings });
+      document.dispatchEvent(new Event("catalog-scope-changed"));
       await load();
       status.textContent = "Загальні налаштування add-on скинуто.";
     });

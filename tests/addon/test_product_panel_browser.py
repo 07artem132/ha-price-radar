@@ -269,7 +269,7 @@ class Page:
 @pytest.fixture
 async def open_panel(open_client, clock, abkit_host, tmp_path):
     @asynccontextmanager
-    async def open_(dsn, catalog, *, width=1280, silpo_base_url=None, hold_products=False):
+    async def open_(dsn, catalog, *, width=1280, silpo_base_url=None, hold_products=False, panel_options=None):
         extra = {} if silpo_base_url is None else {"silpo_base_url": silpo_base_url}
         api = await open_client(dsn, transport=catalog.transport, panel_port=0,
                                 data_dir=tmp_path, abkit_host=abkit_host, scan_times=("01:00",),
@@ -283,7 +283,8 @@ async def open_panel(open_client, clock, abkit_host, tmp_path):
         panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], app[DATABASE], allowed_peer="127.0.0.1",
                              recipe_search=app[RECIPE_SEARCH], recipe_policies=app[RECIPE_POLICIES],
                              matching=app[MATCHING], discovery=app[DISCOVERY], clock=clock, images=app[IMAGES],
-                             listex=Listex(app[HTTP], clock), catalog_access=CatalogAccess(roles, "test-supervisor-token"))
+                             listex=Listex(app[HTTP], clock), **(panel_options(app) if panel_options else {
+                                 "catalog_access": CatalogAccess(roles, "test-supervisor-token")}))
         ingress = Ingress()
         if hold_products:
             ingress.hold_products = asyncio.Event()
