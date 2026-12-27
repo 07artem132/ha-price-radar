@@ -75,9 +75,10 @@ async def morning(api, clock, source, *, hours=24):
             await asyncio.sleep(0.01)
 
 
-async def configure(open_client, dsn, clock, tmp_path, catalog, *, sources, browser=None):
+async def configure(open_client, dsn, clock, tmp_path, catalog, *, sources=None, browser=None):
+    options = {} if sources is None else {'reference_sources': sources}
     api = await open_ready(open_client, dsn, catalog.transport, data_dir=tmp_path, scan_times=('09:00',),
-                           reference_sources=sources, browser=browser)
+                           browser=browser, **options)
     await drive(clock, catalog.settings(api))
     await wait_for_scan(api, clock=clock, timeout=10)
     return api
@@ -141,7 +142,7 @@ async def test_reference_gate_checks_storage_then_effective_scope(open_client, p
     catalog = Catalogue()
     minfin_routes(catalog)
     watch_offer(catalog, METRO_EAN)
-    api = await configure(open_client, postgres_dsn, clock, tmp_path, catalog, sources=('minfin', 'pereplata'))
+    api = await configure(open_client, postgres_dsn, clock, tmp_path, catalog)
     await drive(clock, catalog.watch(api, clock))
     assert (await morning(api, clock, 'pereplata', hours=1))['reason'] == 'storage_unknown'
     await quota(api, clock, tmp_path)
