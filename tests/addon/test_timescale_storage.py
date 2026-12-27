@@ -20,6 +20,7 @@ from price_radar.app.clock import KYIV, ManualClock
 from price_radar.app.db import MIGRATIONS
 from price_radar.app.history.contract import DailyFacts, DailyPoint
 from price_radar.app.history.storage import write_page
+from price_radar.app.providers.base import Offer
 from price_radar.app.server import DATABASE, create_app
 from price_radar.app.settings import PolicyRegistry
 from test_archive import _EXPORT, _archive, _import, _rows, four_offer_records, sample
@@ -151,6 +152,74 @@ async def chunk_status(connection, schema, day):
             AND (v.range_start AT TIME ZONE 'UTC')::date <= $2::date
             AND (v.range_end AT TIME ZONE 'UTC')::date > $2::date
         """, schema, day)
+
+
+async def test_archive_replay_reopens_compressed_prices_but_not_another_hypertable(storage_case):
+    from price_radar.app.archive_collector import ARCHIVE_REPLAY_SCHEMA, ArchiveReplayError
+    from test_archive_collector import EXAMPLE, collect_to, complete, facts
+
+    dsn, _, conn, _, _ = storage_case
+    clock = ManualClock(datetime(2025, 1, 20, 8, tzinfo=KYIV))
+    data = EXAMPLE.read_bytes()
+    schema = ARCHIVE_REPLAY_SCHEMA
+    # Збирач має фіксовану схему. Не використовувати і не видаляти чужу за збігу.
+    await conn.execute(f'CREATE SCHEMA "{schema}"')
+    try:
+        before = await collect_to(dsn, clock, data, complete)
+        original, = await facts(dsn, clock)
+        assert before['pages'] == 1 and before['remaining'] == 0
+        assert await conn.fetchval("""
+            SELECT radar_ts_api.compress_chunk(format('%I.%I', chunk_schema, chunk_name)::regclass)
+            FROM timescaledb_information.chunks WHERE hypertable_schema = $1 AND hypertable_name = 'prices'
+            """, schema)
+        clock.advance(timedelta(minutes=1))
+        assert await collect_to(dsn, clock, data, complete) == before
+        assert await facts(dsn, clock) == [original]
+
+        # Та сама службова схема TimescaleDB не доводить належності тижня цінам збирача.
+        await conn.execute(f"""
+            CREATE TABLE {schema}.unrelated(day date NOT NULL);
+            SELECT radar_ts_api.create_hypertable('{schema}.unrelated', 'day');
+            INSERT INTO {schema}.unrelated VALUES ('2025-01-01')
+        """)
+        with pytest.raises(ArchiveReplayError, match='^archive_database_not_dedicated$'):
+            await collect_to(dsn, clock, data, complete)
+    finally:
+        await conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+async def test_concurrent_first_watch_prices_share_chunk_and_warm_writes_remain_parallel(storage_case):
+    _, _, blocker, clock, open_app = storage_case
+    async with open_app() as client:
+        await expect_database(client, "ok")
+        db = client.app[DATABASE]
+        assert db.history_storage == "timescaledb"
+        first = Offer(chain="metro", product_id="cold-a", title="Молоко", price=Decimal("43.25"),
+                      store_id=METRO, price_scope="store", stock="in_stock", seen_at=clock.now(),
+                      url="https://example.org/cold-a")
+        second = replace(first, store_id=OTHER, product_id="cold-b", price=Decimal("44.30"))
+        async with asyncio.TaskGroup() as tasks:
+            async with blocker.transaction():
+                # Запускаємо обох дописувачів до завершення створення першого тижня.
+                await blocker.execute("LOCK TABLE ONLY prices IN SHARE UPDATE EXCLUSIVE MODE")
+                for offer in (first, second):
+                    tasks.create_task(db.record_observation(offer, clock.now()))
+                async with asyncio.timeout(8):
+                    while await blocker.fetchval("""
+                        SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted
+                            AND relation IN ('products'::regclass, 'prices'::regclass)
+                        """) < 2:
+                        await asyncio.sleep(0.02)
+
+        async with blocker.transaction(), asyncio.timeout(5):
+            # На готовому тижні чужий запис незалежного товару не затримує скан.
+            await blocker.execute("LOCK TABLE products IN ROW EXCLUSIVE MODE")
+            await db.record_observation(replace(second, price=Decimal("42.50")), clock.now() + timedelta(minutes=5))
+        saved = await blocker.fetch("SELECT product_key, scope_id, day, price FROM prices ORDER BY product_key")
+        assert [tuple(row) for row in saved] == [
+            (first.product_key, METRO, clock.today(), Decimal("43.25")),
+            (second.product_key, OTHER, clock.today(), Decimal("42.50")),
+        ]
 
 
 @pytest.mark.parametrize("storage_case", ["plain", "timescale"], indirect=True)
