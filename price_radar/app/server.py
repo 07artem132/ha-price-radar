@@ -8,6 +8,7 @@ from collections.abc import Callable, Collection, Sequence
 from contextlib import AsyncExitStack, suppress
 from datetime import date, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -114,12 +115,13 @@ SITEMAP_JOBS = web.AppKey("sitemap_jobs", SitemapJobs)
 RENDERS = web.AppKey("renders", RenderCache)
 
 
-async def _database_context(app: web.Application):
+async def _database_context(app: web.Application, *, archive: ArchiveApi):
     database = app[DATABASE]
 
     async def before_ready() -> None:
         await app[ACCOUNTS].reconcile_key()
         app[RECIPE_POLICIES].publish(*await database.settings_state(initializing=True))
+        await archive.open()
 
     task = asyncio.create_task(database.run(before_ready=before_ready))
     try:
@@ -876,7 +878,7 @@ def create_app(
     reference_restore = reference_archive if reference_archive is not None else LocalReferenceArchive(
         session_id=app[REFERENCE_SESSION], verify=verify_references,
     )
-    archive = ArchiveApi(database, clock, archive_dir, reference=reference_restore,
+    archive = ArchiveApi(database, clock, archive_dir, scheduler=lambda: app[SCHEDULER], reference=reference_restore,
                          reference_csv=reference_csv if reference_csv is not None else local_csv)
     accounts = app[ACCOUNTS] = AccountStore(database, Vault(data_dir / "accounts.key"), clock, data_dir)
 
@@ -990,8 +992,9 @@ def create_app(
                         await engine_browser.aclose()
 
         app.cleanup_ctx.append(_transport_context)
-    app.cleanup_ctx.append(_database_context)
+    app.cleanup_ctx.append(partial(_database_context, archive=archive))
     app.cleanup_ctx.append(_scheduler_context)
+    app.cleanup_ctx.append(archive.context)
     app.cleanup_ctx.append(_bootstrap_context)
 
     async def _recipe_context(app: web.Application):
@@ -1024,10 +1027,13 @@ def create_app(
         app.cleanup_ctx.append(_panel_context)
         app.router.add_get(CALLBACK_PATH, _silpo_callback)
     bootstrap_api.register(app, BOOTSTRAP)
+    archive_operation = r"/api/archive/jobs/{id:[0-9a-f]{32}}"
     app.add_routes([
         web.get("/health", _health),
         web.post("/api/archive/export", archive.export),
         web.post("/api/archive/import", archive.import_),
+        web.get(archive_operation, archive.status),
+        web.delete(archive_operation, archive.cancel),
         web.get("/api/chains", _chains),
         web.get("/api/catalog", _catalog),
         web.get("/api/accounts", _accounts),

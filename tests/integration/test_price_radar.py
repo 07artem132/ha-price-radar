@@ -107,6 +107,31 @@ class FakeAddonClient:
         self.receipt_error = None
         self.media = {}
         self.media_reads = []
+        self.archive_operations = {}
+        self.archive_finished = asyncio.Event()
+
+    async def async_import_archive(self, name, *, background=False):
+        operation = self.archive_operations[name]
+        if background:
+            return operation
+        return await self.async_wait_archive(operation)
+
+    async def async_archive_status(self, job_id):
+        return next(operation for operation in self.archive_operations.values() if operation["id"] == job_id)
+
+    async def async_cancel_archive(self, job_id):
+        operation = await self.async_archive_status(job_id)
+        if operation["state"] == "running":
+            operation.update(state="cancelled", error="Операцію архіву скасовано.", http_status=409)
+            self.archive_finished.set()
+        return operation.copy()
+
+    async def async_wait_archive(self, operation):
+        await self.archive_finished.wait()
+        result = await self.async_archive_status(operation["id"])
+        if result["state"] == "completed":
+            return result["result"]
+        raise self.response_error(result["http_status"], reason=result["error"])
 
     async def async_health(self):
         # Як і HTTP-запит, опитування віддає керування перед читанням відповіді.
@@ -990,14 +1015,22 @@ def archive_addon(socket_enabled):
         action = request.match_info["action"]
         payload = await request.json() if request.can_read_body else None
         state["calls"].append((action, payload))
+        assert request.query.get("background") == "1"
         status, result = state[action]
         return web.json_response(result, status=status)
+
+    async def status(request):
+        job = state.get("job")
+        if job is None or request.match_info["id"] != state.get("requested_job_id", job["id"]):
+            return web.json_response({"error": "Операцію архіву не знайдено."}, status=404)
+        return web.json_response(job)
 
     app = web.Application()
     app.add_routes([
         web.get("/health", response), web.get("/api/watchlist", response),
         web.get("/api/stores", response), web.get("/api/deals", response), web.post("/api/settings", response),
         web.post("/api/archive/{action:export|import}", archive),
+        web.get("/api/archive/jobs/{id}", status),
     ])
     return app, state
 
@@ -1056,6 +1089,82 @@ async def test_archive_actions_are_explicit_admin_actions_and_return_summaries(
             ("export", None), ("export", None), ("import", {"file": "restore.jsonl.gz"}),
             ("import", {"file": csv_name}),
         ]
+
+
+async def test_archive_background_reports_exact_result_and_refreshes_after_import(
+    hass, addon, frozen, hass_admin_user, hass_read_only_user,
+):
+    _, watch_id = await install(hass)
+    job_id = uuid4().hex
+    baseline = hass.states.get(watch_id).state
+    watch, = addon.watches
+    addon.watches = [{**watch, "best": {**watch["best"], "price": 78.0}}]
+    start = {"id": job_id, "action": "import", "state": "running", "phase": "validating",
+             "processed": 32, "total": None}
+    addon.archive_operations["long.jsonl.gz"] = start
+
+    async def call(action, data, *, user=hass_admin_user, response=True):
+        return await hass.services.async_call(
+            DOMAIN, action, data, blocking=True, return_response=response, context=Context(user_id=user.id),
+        )
+
+    for action in ("archive_status", "archive_cancel"):
+        with pytest.raises(Unauthorized):
+            await call(action, {"id": job_id}, user=hass_read_only_user)
+        with pytest.raises(vol.Invalid):
+            await call(action, {"id": "../other"})
+    with pytest.raises(ServiceValidationError):
+        await call("import_archive", {"file": "long.jsonl.gz", "background": True}, response=False)
+    assert await call("import_archive", {"file": "long.jsonl.gz", "background": True}) == start
+    assert await call("archive_status", {"id": job_id}) == start
+    assert hass.states.get(watch_id).state == baseline
+
+    summary = {"kind": "archive", "products": 14, "prices": 367, "reference": 9, "skipped": 3,
+               "errors": [{"line": 73, "reason": "invalid_day"}]}
+    completed = {**start, "state": "completed", "phase": "prices", "processed": 367, "total": 367, "result": summary}
+    addon.archive_operations["long.jsonl.gz"] = completed
+    addon.archive_finished.set()
+    await tick(hass, frozen, 1)
+    assert hass.states.get(watch_id).state == "78.0"
+    assert await call("archive_status", {"id": job_id}) == completed
+
+    cancelled_id = uuid4().hex
+    addon.archive_operations["cancel.jsonl.gz"] = {**start, "id": cancelled_id}
+    cancelled = await call("archive_cancel", {"id": cancelled_id})
+    assert cancelled["state"] == "cancelled"
+    assert (await call("archive_status", {"id": cancelled_id})) == cancelled
+
+
+async def test_archive_http_status_rejects_mismatched_jobs_and_invalid_results(
+    hass, installation, archive_addon, hass_admin_user,
+):
+    app, state = archive_addon
+    async with TestServer(app) as endpoint:
+        await install(hass, str(endpoint.make_url("/")))
+        job = {"id": uuid4().hex, "action": "import", "state": "completed", "phase": "prices",
+               "processed": 1, "total": 1, "result": state["import"][1]}
+
+        async def status():
+            return await hass.services.async_call(
+                DOMAIN, "archive_status", {"id": job["id"]}, blocking=True, return_response=True,
+                context=Context(user_id=hass_admin_user.id),
+            )
+
+        state["job"] = job
+        assert (await status())["result"] == job["result"]
+        state["job"] = {**job, "result": {**job["result"], "prices": True}}
+        with pytest.raises(HomeAssistantError):
+            await status()
+        state["requested_job_id"] = job["id"]
+        state["job"] = {**job, "id": uuid4().hex}
+        with pytest.raises(HomeAssistantError):
+            await status()
+        state["import"] = (202, {**job, "action": "export", "state": "running"})
+        with pytest.raises(HomeAssistantError):
+            await hass.services.async_call(
+                DOMAIN, "import_archive", {"file": "archive.jsonl.gz", "background": True},
+                blocking=True, return_response=True, context=Context(user_id=hass_admin_user.id),
+            )
 
 
 async def test_archive_actions_surface_safe_errors_without_refresh(hass, installation, archive_addon, frozen):
