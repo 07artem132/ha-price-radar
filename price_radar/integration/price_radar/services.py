@@ -4,21 +4,47 @@ import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.service import async_register_admin_service
 
-from .client import AddonError
+from .client import AddonError, AddonResponseError, safe_archive_text, valid_archive_filename
 from .const import DOMAIN
 
 _TEXT = vol.All(str, str.strip, vol.Length(min=1))
 _WATCH_ID = vol.All(vol.Coerce(int), vol.Range(min=1, max=2**63 - 1))
 
 
+def _archive_filename(name: object) -> str:
+    if not valid_archive_filename(name):
+        raise vol.Invalid("Потрібне базове ім’я файлу .jsonl.gz або .csv.")
+    return name
+
+
 @callback
 def async_register_services(hass: HomeAssistant) -> None:
-    async def handle(call: ServiceCall) -> ServiceResponse:
+    def loaded_coordinator():
         entries = hass.config_entries.async_loaded_entries(DOMAIN)
         if not entries:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="integration_not_loaded")
-        coordinator = entries[0].runtime_data
+        return entries[0].runtime_data
+
+    async def handle_archive(call: ServiceCall) -> ServiceResponse:
+        coordinator = loaded_coordinator()
+        importing = call.service == "import_archive"
+        try:
+            if importing:
+                result = await coordinator.client.async_import_archive(call.data["file"])
+            else:
+                result = await coordinator.client.async_export_archive()
+        except AddonError as error:
+            if isinstance(error, AddonResponseError) and safe_archive_text(error.reason):
+                raise HomeAssistantError(error.reason) from None
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="action_failed") from None
+        if importing:
+            await coordinator.async_request_refresh()
+        return result if call.return_response else None
+
+    async def handle(call: ServiceCall) -> ServiceResponse:
+        coordinator = loaded_coordinator()
         client = coordinator.client
         data = call.data
         result = None
@@ -65,3 +91,11 @@ def async_register_services(hass: HomeAssistant) -> None:
         supports_response=SupportsResponse.OPTIONAL,
     )
     hass.services.async_register(DOMAIN, "scan_now", handle, schema=vol.Schema({}))
+    async_register_admin_service(
+        hass, DOMAIN, "export_archive", handle_archive, schema=vol.Schema({}),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    async_register_admin_service(
+        hass, DOMAIN, "import_archive", handle_archive, schema=vol.Schema({vol.Required("file"): _archive_filename}),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
