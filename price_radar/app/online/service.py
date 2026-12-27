@@ -2,7 +2,8 @@
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -11,16 +12,20 @@ from urllib.parse import urlsplit
 import aiohttp
 from asyncpg import Connection
 
+from ..analysis import DEFAULT_MIN_REAL_DISCOUNT, SUMMARY_HISTORY_DAYS, evaluate
 from ..catalog.scope import CollectionScope
 from ..catalog.taxonomy import CLASSIFICATION_VERSION, ROOT_COVERAGE
 from ..catalog_registry import active_catalog_tree
-from ..clock import Clock
+from ..clock import KYIV, Clock
 from ..db import Database
 from ..history import storage
-from ..history.contract import DailyFacts, DailyPoint, QuantityTier
+from ..history.contract import DailyFacts, DailyPoint
 from ..http import HostPaused, HttpClient, HttpResponse
+from ..providers.base import Offer
+from ..quantity_offers import Unit
 from ..settings import InvalidSettings
 from .basket import BasketOffer, BasketPrice, OrderKey
+from .history import OnlineHistory, decode_tiers, merchandise_price, no_points, quantity_points
 from .selection import READERS, Selection, known_source, parse_targets, source_status
 from .sources import OnlineObservation, OnlineSelection
 
@@ -405,6 +410,61 @@ class OnlineService:
                     items.append(item)
         return items
 
+    @asynccontextmanager
+    async def history(self, product_key: str, days: int | None, *, quantity: Decimal = Decimal(1),
+                      unit: Unit = "piece", min_real_discount: int | float = DEFAULT_MIN_REAL_DISCOUNT
+                      ) -> AsyncIterator[OnlineHistory | None]:
+        """Поточна оцінка й потокові ціни партії без доставки, за одним ключем продавця/оголошення/варіанта."""
+        source, _, product_id = product_key.partition(":")
+        if (source not in READERS or not product_id.startswith("v1.") or len(product_key) > 2400
+                or _INVALID_PG_TEXT.search(product_key) or (days is not None and days < 1)
+                or unit not in ("piece", "kg") or not quantity.is_finite() or not 0 < quantity <= 10**9
+                or (unit == "piece" and quantity != quantity.to_integral_value())):
+            raise InvalidSettings("invalid_online_history_query")
+        now = self._clock.now()
+        today = now.astimezone(KYIV).date()
+        async with self._db.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+            snapshot = await _snapshot(conn)
+            saved = await conn.fetchrow("""
+                SELECT o.facts, o.observed_at, o.closed_at, o.expires_at, o.quarantined, o.native_category,
+                       p.title, p.url, p.image, EXISTS (
+                           SELECT FROM online_target_observations t
+                           WHERE t.product_key = wanted.key AND t.target_id = ANY($2::text[])
+                       ) AS selected
+                FROM (VALUES ($1::text)) wanted(key)
+                LEFT JOIN online_observations o ON o.product_key = wanted.key
+                LEFT JOIN products p ON p.product_key = wanted.key
+                WHERE o.product_key IS NOT NULL OR p.product_key IS NOT NULL
+            """, product_key, list(snapshot.selected_zones(source)))
+            if saved is None or snapshot.scope.decide((snapshot.scope.provider_category(source, saved["native_category"]),)) != "accepted":
+                yield None
+                return
+            facts = saved["facts"]
+            metadata = facts if facts is not None else saved
+            title, url, image = metadata["title"], metadata["url"], metadata["image"]
+            state, reason = _offer_state(saved, facts["availability"], now) if facts else ("stale", "archive_only")
+            current_price = verdict = None
+            if state == "fresh" and not (self._enabled() and saved["selected"] and saved["observed_at"] <= now):
+                state, reason = "stale", "not_currently_selected"
+            if state == "fresh":
+                if facts["stock_qty"] is None or quantity <= facts["stock_qty"]:
+                    current_price = merchandise_price(Decimal(facts["price_kop"]).scaleb(-2), facts["quantity_terms"],
+                                                      quantity, unit)
+                if current_price is None:
+                    reason = "quantity_not_confirmed"
+                else:
+                    offer = Offer(source, "*", "chain", product_id, title, current_price, url,
+                                  "in_stock", saved["observed_at"])
+                    baseline = [point async for point in quantity_points(
+                        conn, product_key, today, SUMMARY_HISTORY_DAYS, now=now, quantity=quantity, unit=unit
+                    ) if point["day"] < today]
+                    verdict = evaluate(offer, baseline, today=today, min_real_discount=min_real_discount)
+            points = no_points() if reason == "identity_conflict" else quantity_points(
+                conn, product_key, today, days, now=now, quantity=quantity, unit=unit,
+            )
+            yield OnlineHistory(product_key, today, title, url, image, quantity, unit, state, reason,
+                                current_price, verdict, points)
+
     async def read(self, *, source: str | None = None, after: str = "", limit: int = 50) -> dict:
         if ((source is not None and not known_source(source)) or not 1 <= limit <= 100
                 or len(after) > 2700 or _INVALID_PG_TEXT.search(after)):
@@ -464,11 +524,7 @@ def as_basket_offer(offer: dict, *, item_id: str, order: OrderKey, confirmed_mat
     """Адаптер D14 для публічного запису онлайн. Тариф і склад відправлення не є фактами ціни."""
     if offer["state"] != "fresh" or (order.source, order.seller_id) != (offer["source"], offer["seller_id"]):
         return None
-    tiers = tuple(QuantityTier(
-        minimum=Decimal(term["minimum"]), maximum=None if term["maximum"] is None else Decimal(term["maximum"]),
-        step=Decimal(term["step"]), unit=term["unit"], pack_size=Decimal(term["pack_size"]),
-        price=Decimal(term["price"]), mode=term["mode"],
-    ) for term in offer["quantity_terms"])
+    tiers = decode_tiers(offer["quantity_terms"])
     stock = offer["stock_qty"]
     return BasketOffer(item_id=item_id, order=order, offer_id=offer["product_key"],
                        price=tiers or BasketPrice(price=Decimal(offer["price_kop"]).scaleb(-2)),
