@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import asyncpg
 
-from price_radar.app.catalog.calendar import coverage
+from price_radar.app.catalog.calendar import coverage, measured_volumes
 from price_radar.app.catalog.capacity import HostLimit, Root, ScheduleWindow, Target, forecast_window
 from price_radar.app.clock import KYIV
 from price_radar.app.db import read_active_host_pauses
@@ -56,6 +56,11 @@ _HELP = '''
     Синтетичні контрольні заміри не доводять квоту зовнішнього диска.
   --database: тільки локальна вже мігрована БД через PRICE_RADAR_PILOT_DSN.
     Використовуйте роль читання й копію БД. Працює лише на поточний момент.
+    На етапах 4.5, 5.2, 5.4 використовує фактичні сторінки останнього
+    вікна до відсіву й об’єднання. Поля roots, overhead_attempts і retry_attempts
+    у файлі можна пропустити. Сума двох лімітів службових і повторних спроб
+    не знижує виміряного навантаження. Суперечність ручних і фактичних обсягів
+    не дає прийняти результат. Незавершена філія не отримує вчорашніх цифр.
     Ім’я localhost не приймається:
     лише 127.0.0.1, ::1 або абсолютний каталог Unix-сокета (?host=/…).
   --measurements: об'єкт JSON version=1 з вимірами того самого середовища.
@@ -191,17 +196,21 @@ class ReadConnection:
         yield self.conn
 
 
-async def read_database(dsn, schema, now):
+async def read_database(dsn, schema, now, *, include_volumes=False):
     conn = await asyncpg.connect(**local_connection(dsn, schema))
     try:
         await conn.set_type_codec('jsonb', schema='pg_catalog', encoder=json.dumps, decoder=json.loads)
         async with conn.transaction(isolation='repeatable_read', readonly=True):
             database = ReadConnection(conn)
             reports = [await coverage(database, now, days) for days in (7, 30)]
+            volumes = None
+            if include_volumes:
+                windows = reports[-1]['windows']
+                volumes = await measured_volumes(conn, windows[-1], now) if windows else {}
             online = await selection_diagnostics(conn, now=now, today=now.astimezone(KYIV).date(), enabled=True,
                                                  include_windows=True)
             pauses = await read_active_host_pauses(conn, now)
-        return reports, online, len(pauses)
+        return reports, online, len(pauses), volumes
     finally:
         await conn.close()
 
@@ -445,7 +454,37 @@ def online_report(data):
     return reports, freshness
 
 
-def measured_capacity(data, stage, catalog):
+def resolve_volumes(measured_targets, volumes):
+    """Підставляємо докази з локальної БД; вручну можна збільшити лише запас спроб."""
+    confirmed = True
+    planned = []
+    for raw in measured_targets:
+        if not raw['supported'] or volumes is None:
+            planned.append(raw)
+            continue
+        name = _CHAINS.get(chain_key(raw), 'Інша мережа')
+        observed = volumes.get(raw['target_id'])
+        if observed is None:
+            print(f'  {name}: немає повного набору сторінок для чинного вибору.')
+            planned.append(dict(raw, roots=None, overhead_attempts=0, retry_attempts=0))
+            confirmed = False
+            continue
+        actual = observed['roots']
+        extra = observed['extra_attempts']
+        print(f"  {name}: коренів {len(actual)}, до об’єднання {sum(r['count'] for r in actual)} позицій, "
+              f'службових і повторних спроб {extra}.')
+        if raw.get('roots') is not None:
+            def counts(roots):
+                return Counter((count(r['count']), count(r['page_size'])) for r in rows(roots))
+            if counts(raw['roots']) != counts(actual):
+                print('    Задані вручну обсяги відрізняються від нічного обходу. Розрахунок за БД.')
+                confirmed = False
+        extras = count(raw.get('overhead_attempts', 0)) + count(raw.get('retry_attempts', 0))
+        planned.append(dict(raw, roots=actual, overhead_attempts=max(extra, extras), retry_attempts=0))
+    return planned, confirmed
+
+
+def measured_capacity(data, stage, catalog, *, volumes=None):
     if data is None:
         print('Прогноз: немає фактичних обсягів до дедуплікації, затримок, бюджетів і квоти.')
         return False
@@ -477,7 +516,8 @@ def measured_capacity(data, stage, catalog):
     current_targets = {t.get('target_id'): (t.get('supported'), t.get('target_revision')) for t in expected}
     disk = mapping(data.get('disk', {}))
     used, quota = (reading(disk.get(k), integer=True) for k in ('database_bytes', 'quota_bytes'))
-    valid = bool(raw_targets) and quota is not None and quota > 0
+    raw_targets, complete = resolve_volumes(raw_targets, volumes)
+    valid = complete and bool(raw_targets) and quota is not None and quota > 0
     if stage != '3.8' and (not expected or len(expected) != len(current_targets) or current_targets != measured_targets):
         print('  Фактичні розміри не охоплюють увесь чинний вибір у локальному звіті.')
         valid = False
@@ -636,15 +676,20 @@ def run(args):
     print(f'Офлайн-звіт етапу {stage}, станом на {now.astimezone(KYIV).isoformat(timespec="seconds")} (Київ).')
     online = diagnostic_report(data for path in args.diagnostics for data in objects(path))
     if args.database:
-        inputs, online, pauses = asyncio.run(read_database(os.environ.get('PRICE_RADAR_PILOT_DSN', ''), args.schema, now))
+        inputs, online, pauses, volumes = asyncio.run(read_database(
+            os.environ.get('PRICE_RADAR_PILOT_DSN', ''), args.schema, now,
+            include_volumes=stage in ('4.5', '5.2', '5.4'),
+        ))
         print(f'Поточні паузи за локальною БД: {pauses}.')
     else:
+        volumes = None
         inputs = (data for path in args.coverage for data in objects(path))
     reports, catalog = coverage_report(inputs, now)
     storage_report((data for path in args.storage_peak for data in objects(path)), reports)
     online_coverage, freshness = online_report(online)
     failures = []
-    if stage in ('3.8', '4.5', '5.2', '5.4') and not measured_capacity(measurements.get('capacity'), stage, catalog):
+    if stage in ('3.8', '4.5', '5.2', '5.4') and not measured_capacity(
+            measurements.get('capacity'), stage, catalog, volumes=volumes):
         failures.append('немає підтвердженого запасу часу, спроб і диска для цільового обсягу')
     checks = mapping(measurements.get('checks', {}))
     needed_checks = _CHECKS_BY_STAGE[stage] + (('varus_accepted',) if args.expansion == 'zakaz' else ())

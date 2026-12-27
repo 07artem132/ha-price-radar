@@ -7,9 +7,8 @@ import json
 import pytest
 
 from price_radar.app.catalog.capacity import (
-    HostLimit, Root, Target, configure_storage, measure_storage, plan_window, storage_gate,
+    PAGE_ROUTES, HostLimit, Root, Target, configure_storage, measure_storage, plan_window, storage_gate,
 )
-from price_radar.app.catalog.worker import _ROUTES
 from price_radar.app.online.selection import source_status
 from price_radar.app.providers.zakaz import ZAKAZ_CHAINS
 
@@ -52,7 +51,7 @@ async def test_offline_observed_provider_capacity(capacity_db, clock):
     }
     online = {source['source']: source for source in source_status()}
     unavailable = {
-        'atb:full': (_ROUTES['atb'][0], 'full_store_inventory_unverified'),
+        'atb:full': (PAGE_ROUTES['atb'][0], 'full_store_inventory_unverified'),
         'avrora:2771': ('avrora.ua', 'branch_availability_requires_product_requests'),
         'eva:eva-329': ('eva.ua', 'search_is_bounded_and_branch_inventory_unavailable'),
         **{source: (f'{source}.ua', capability['reason']) for source, capability in online.items()
@@ -61,8 +60,8 @@ async def test_offline_observed_provider_capacity(capacity_db, clock):
     # Independently stress time and attempts. These are deterministic assumptions,
     # not an estimate of production HA latency or measured overnight windows.
     host_limits = {host: HostLimit(1, remaining_attempts=3600 if route == 'zakaz' else 900)
-                   for route, (host, _) in _ROUTES.items()}
-    short_window_limits = {**host_limits, _ROUTES['varus'][0]: HostLimit(1, remaining_attempts=200)}
+                   for route, (host, _) in PAGE_ROUTES.items()}
+    short_window_limits = {**host_limits, PAGE_ROUTES['varus'][0]: HostLimit(1, remaining_attempts=200)}
     fixture = zakaz_fixture('catalog-pages')
     exact_zakaz_roots = {
         'metro': fixture['metro']['first']['count'],
@@ -85,13 +84,13 @@ async def test_offline_observed_provider_capacity(capacity_db, clock):
             revision = growth * 3
             targets = []
             for key, (route, counts, overhead, mode) in known.items():
-                host, width = _ROUTES[route]
+                host, width = PAGE_ROUTES[route]
                 targets.append(Target(key, host, now, end, revision,
                                       tuple(Root(count * growth, width) for count in counts),
                                       mode=mode, overhead_attempts=overhead, attempt_limit=900))
             for key, (host, _) in unavailable.items():
                 targets.append(Target(key, host, now, end, revision, None, supported=False))
-            host, width = _ROUTES['zakaz']
+            host, width = PAGE_ROUTES['zakaz']
             bounded = []
             for chain in ZAKAZ_CHAINS:
                 recorded = _ZAKAZ_LOWER_BOUNDS.get(chain)

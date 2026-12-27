@@ -558,6 +558,17 @@ async def test_zakaz_shared_allowance_finishes_one_store_and_prioritizes_the_oth
         ('megamarket', True), ('metro', False),
     ]
     assert await rows(api, 'SELECT chain FROM catalog_publications') == [('megamarket',)]
+    # У першому вікні незавершений корінь не представляє весь магазин.
+    from price_radar.app.catalog.calendar import coverage, measured_volumes
+
+    async def receipts():
+        db = api.app[DATABASE]
+        latest = (await coverage(db, clock.now(), 7))['windows'][-1]
+        async with db.acquire() as conn:
+            return await measured_volumes(conn, latest, clock.now())
+
+    one_root = {'count': 1, 'page_size': 100}
+    assert await receipts() == {f'megamarket:{MEGAMARKET}': {'roots': [one_root], 'extra_attempts': 1}}
     boundary = len(transport.requests)
     clock.advance(timedelta(days=1))
     async with asyncio.timeout(20):
@@ -576,6 +587,8 @@ async def test_zakaz_shared_allowance_finishes_one_store_and_prioritizes_the_oth
     assert later['metro']['pages'] == 2 and later['metro']['last_complete']
     assert later['megamarket']['last_complete'] == tonight['megamarket']['last_complete']
     assert await rows(api, 'SELECT attempts FROM catalog_host_attempts ORDER BY window_day') == [(4,), (3,)]
+    # За інший день потрібні обидва корені, а не вчорашній обсяг сусідньої філії.
+    assert await receipts() == {f'metro:{METRO}': {'roots': [one_root, one_root], 'extra_attempts': 1}}
 
 
 async def test_missed_nights_use_their_own_selection_even_after_restart(open_client, postgres_dsn, clock, tmp_path):
