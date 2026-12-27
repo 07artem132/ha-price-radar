@@ -568,13 +568,31 @@
     },
     "export_archive": {
       "name": "Export price archive",
-      "description": "Writes your price archive to /share/price_radar/. Returns the file name and record counts when a response is requested. Administrator only."
+      "description": "Writes your price archive to /share/price_radar/. Returns the file name and record counts when a response is requested. Administrator only.",
+      "fields": {
+        "background": {"name": "Run in the background", "description": "Returns an ID for the Archive operation status action. Requires a response variable."}
+      }
     },
     "import_archive": {
       "name": "Import price archive",
       "description": "Imports the specified file from /share/price_radar/. Returns the import summary when a response is requested. Administrator only.",
       "fields": {
-        "file": {"name": "File name", "description": "A .jsonl.gz or .csv file name without a path."}
+        "file": {"name": "File name", "description": "A .jsonl.gz or .csv file name without a path."},
+        "background": {"name": "Run in the background", "description": "Returns an ID for the Archive operation status action. Requires a response variable."}
+      }
+    },
+    "archive_status": {
+      "name": "Archive operation status",
+      "description": "Returns the progress or outcome of an export or import. Administrator only.",
+      "fields": {
+        "id": {"name": "Operation ID", "description": "The ID returned by a background export or import action."}
+      }
+    },
+    "archive_cancel": {
+      "name": "Cancel archive operation",
+      "description": "Stops an export or import that has not committed. Returns the outcome. Administrator only.",
+      "fields": {
+        "id": {"name": "Operation ID", "description": "The ID returned by a background export or import action."}
       }
     },
     "scan_now": {"name": "Scan now", "description": "Starts an extra scan unless one is already running."}

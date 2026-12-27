@@ -1,23 +1,30 @@
 import asyncio
 import gzip
 import json
+import shutil
+import tracemalloc
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import asyncpg
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 
 from price_radar.app.analysis import evaluate
+from price_radar.app.archive_format import ROW_BYTES
 from price_radar.app.clock import KYIV
+from price_radar.app.db import MIGRATIONS
 from price_radar.app.history.contract import DailyFacts, DailyPoint, online_product_id
 from price_radar.app.history.storage import write_page
 from price_radar.app.http import ReplayTransport
 from price_radar.app.providers.base import Offer
-from price_radar.app.server import DATABASE
+from price_radar.app.server import DATABASE, create_app
 
 from test_online_service import PROM, _budget, _online, _response, _target
-from test_price_collection import request
+from test_price_collection import METRO, Catalogue, request, wait_for_scan
 from test_product_panel import ready
+from test_storage import DatabaseProxy, expect_database
 
 
 _IMPORT = "/api/archive/import"
@@ -69,7 +76,7 @@ async def test_archive_canonical_round_trip_and_legacy_rows(open_client, postgre
                     {**card, "url": "https://example.invalid/p?token=private-only", "provider_data": {"private": 9}}])
     network = transport.requests.copy()
     assert await _import(api, name) == {
-        "kind": "archive", "products": 1, "prices": 5, "reference": 0, "skipped": 1, "errors": [],
+        "kind": "archive", "products": 1, "prices": 5, "reference": 1, "skipped": 0, "errors": [],
     }
     async with api.app[DATABASE].acquire() as conn:
         await conn.execute("""
@@ -82,13 +89,13 @@ async def test_archive_canonical_round_trip_and_legacy_rows(open_client, postgre
             """, card["product_key"], clock.now())
     first, second = await asyncio.gather(request(api, "POST", _EXPORT), request(api, "POST", _EXPORT))
     assert {first["file"], second["file"]} == {"price-radar-20261220-100000.jsonl.gz", "price-radar-20261220-100000-2.jsonl.gz"}
-    assert (first["products"], first["prices"], first["reference"]) == (1, 5, 0)
+    assert (first["products"], first["prices"], first["reference"]) == (1, 5, 1)
     exported = _rows(share, first["file"])
     assert exported == _rows(share, second["file"])
     assert exported[0] == {**header, "schema_version": api.app[DATABASE].schema_version}
     assert exported[1]["size_value"] == "850.000"
     assert exported[1]["url"] == "https://example.invalid/p"
-    prices = {(row["scope_id"], row["day"]): row for row in exported[2:]}
+    prices = {(row["scope_id"], row["day"]): row for row in exported[2:] if row["type"] == "price"}
     assert prices[own["scope_id"], own["day"]] == {**own, "quantity_terms": []}
     for row in (old, watch_old, absent_old):
         restored = prices[row["scope_id"], row["day"]]
@@ -166,6 +173,10 @@ async def test_archive_rejects_bad_container_without_partial_import(open_client,
     for invalid in ("../../data/options.json", "a\\sub.jsonl.gz", "C:alt.jsonl.gz", "/a.jsonl.gz", "a.json"):
         await _import(api, invalid, 400)
     await _import(api, "nonexistent.jsonl.gz", 404)
+    (share / "not-a-file.jsonl.gz").mkdir()
+    await _import(api, "not-a-file.jsonl.gz", 400)
+    (share / "reference.csv").write_text("reference\n", encoding="utf-8")
+    assert await _import(api, "reference.csv", 400) == {"error": "Невалідний заголовок довідкового CSV."}
     outside = _archive(tmp_path, "escape.jsonl.gz", [header, card, point])
     (share / outside).symlink_to(tmp_path / outside)
     await _import(api, outside, 400)
@@ -277,6 +288,312 @@ async def test_archive_batch_preserves_duplicate_memberships_and_atomic_visibili
     assert conflict["prices"] == 0 and [error["line"] for error in conflict["errors"]] == [2]
     new_output = await request(api, "POST", _EXPORT)
     assert _rows(share, new_output["file"]) == rows
+
+
+async def _wait_job(api, job, condition, *, timeout=5):
+    async with asyncio.timeout(timeout):
+        while True:
+            status = await request(api, "GET", f"/api/archive/jobs/{job['id']}")
+            if condition(status):
+                return status
+            assert status["state"] == "running", status
+            await asyncio.sleep(0.01)
+
+
+async def test_background_archive_gives_manual_scan_priority_and_publishes_after_commit(
+    open_client, postgres_dsn, clock, tmp_path, sample,
+):
+    clock.advance(datetime.fromisoformat("2026-12-20T08:00:00+00:00") - clock.now())
+    catalog = Catalogue()
+    share = tmp_path / "share"
+    share.mkdir()
+    api = await open_client(postgres_dsn, transport=catalog.transport, data_dir=tmp_path, archive_dir=share,
+                            scan_times=("01:00",))
+    await ready(api)
+    await catalog.settings(api)
+    last_scan = await wait_for_scan(api)
+    watch = await catalog.watch(api, clock)
+    db = api.app[DATABASE]
+    local = await request(api, "POST", _EXPORT)
+    header, metro, *_ = _rows(share, local["file"])
+    assert metro["product_key"] == watch["product_key"]
+    card = sample["archive_rows"][1]
+    tail = {**card, "product_id": "zzz", "product_key": "silpo:zzz"}
+    await _import(api, _archive(share, "tail.jsonl.gz", [header, tail]))
+    records = [{**card, "product_id": f"batch-{n}", "product_key": f"silpo:batch-{n}"} for n in range(65)]
+    name = _archive(share, "background.jsonl.gz", [header, metro, *records, tail])
+    async with db.acquire() as conn, conn.transaction():
+        await conn.fetchval("SELECT product_key FROM products WHERE product_key=$1 FOR UPDATE", tail["product_key"])
+        job = await request(api, "POST", _IMPORT, params={"background": "1"}, json={"file": name}, status=202)
+        await _wait_job(api, job, lambda status: status["phase"] == "products" and status["processed"] >= 64)
+        assert await conn.fetchval("SELECT count(*) FROM products WHERE product_key LIKE 'silpo:batch-%'") == 0
+        catalog.offer(METRO, price=9200)
+        assert await request(api, "POST", "/api/scan") == {"started": True}
+        # Скан має завершитися до зняття блокування хвоста: імпорт вже тримає рядок METRO.
+        await wait_for_scan(api, last_scan, clock=clock)
+        watchlist = await request(api, "GET", "/api/watchlist")
+        assert watchlist[0]["best"]["price"] == 92.0
+        assert await conn.fetchval("SELECT count(*) FROM products WHERE product_key LIKE 'silpo:batch-%'") == 0
+    imported = await _wait_job(api, job, lambda status: status["state"] != "running")
+    assert imported["state"] == "completed", imported
+    assert imported["result"] == {"kind": "archive", "products": 65, "prices": 0,
+                                  "reference": 0, "skipped": 2, "errors": []}
+    export = await request(api, "POST", _EXPORT, params={"background": "1"}, status=202)
+    exported = await _wait_job(api, export, lambda status: status["state"] != "running")
+    assert exported["state"] == "completed", exported
+    result = exported["result"]
+    with gzip.open(share / result["file"], "rt", encoding="utf-8") as stream:
+        assert sum(json.loads(line).get("type") == "product" for line in stream) == result["products"] == 67
+    assert not list(share.glob("*.part"))
+
+
+async def test_background_import_does_not_buffer_decompressed_file(
+    open_client, postgres_dsn, clock, tmp_path, sample,
+):
+    api, share, _ = await _client(open_client, postgres_dsn, tmp_path)
+    clock.advance(datetime.fromisoformat("2026-12-20T08:00:00+00:00") - clock.now())
+    header, card, price, *_ = sample["archive_rows"]
+    name = "many-records.jsonl.gz"
+    # Понад 40 МіБ після декомпресії, хоча допустима проєкція кожного рядка дуже мала.
+    filler = "A" * (ROW_BYTES - 4096)
+    with gzip.open(share / name, "wb", compresslevel=1) as stream:
+        stream.write((json.dumps(header) + "\n" + json.dumps(card) + "\n").encode("utf-8"))
+        for index in range(400):
+            row = {**price, "scope_id": f"scope-{index}", "ignored": filler}
+            stream.write((json.dumps(row) + "\n").encode("utf-8"))
+    del row
+    tracemalloc.start()
+    try:
+        job = await request(api, "POST", _IMPORT, params={"background": "1"}, json={"file": name}, status=202)
+        result = await _wait_job(api, job, lambda status: status["state"] != "running", timeout=12)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result["state"] == "completed", result
+    assert (result["result"]["products"], result["result"]["prices"], result["result"]["errors"]) == (1, 400, [])
+    assert peak < 16 * 1024 * 1024
+
+    export = await request(api, "POST", _EXPORT, params={"background": "1"}, status=202)
+    terminal = await _wait_job(api, export, lambda status: status["state"] != "running")
+    assert terminal["state"] == "completed", terminal
+    assert terminal["result"]["prices"] == 400
+    expected = {f"scope-{n}" for n in range(400)}
+    with gzip.open(share / terminal["result"]["file"], "rt", encoding="utf-8") as stream:
+        assert json.loads(next(stream))["format"] == "price-radar-archive"
+        for line in stream:
+            row = json.loads(line)
+            if row["type"] == "price":
+                expected.remove(row["scope_id"])
+                assert row["day"] == price["day"]
+                assert Decimal(row["price"]) == Decimal(price["price"])
+                assert row["public_quantity"] == price["public_quantity"]
+    assert not expected
+
+
+async def test_archive_cancel_rolls_back_and_persists_terminal_result(
+    open_client, postgres_dsn, clock, tmp_path, sample,
+):
+    api, share, _ = await _client(open_client, postgres_dsn, tmp_path)
+    clock.advance(datetime.fromisoformat("2026-12-20T08:00:00+00:00") - clock.now())
+    header, card, point, *_ = sample["archive_rows"]
+    await _import(api, _archive(share, "card.jsonl.gz", [header, card]))
+    source = _archive(share, "point.jsonl.gz", [header, card, point])
+    async with api.app[DATABASE].acquire() as conn, conn.transaction():
+        await conn.fetchval("SELECT product_key FROM products WHERE product_key=$1 FOR UPDATE", card["product_key"])
+        job = await request(api, "POST", _IMPORT, params={"background": "1"}, json={"file": source}, status=202)
+        await _wait_job(api, job, lambda status: status["phase"] == "products")
+        path = f"/api/archive/jobs/{job['id']}"
+        terminal = await request(api, "DELETE", path)
+        assert (terminal["id"], terminal["state"]) == (job["id"], "cancelled")
+        assert await request(api, "GET", path) == terminal
+        assert await request(api, "DELETE", path) == terminal
+    assert (await request(api, "POST", _EXPORT))["prices"] == 0
+    assert (await _import(api, source))["prices"] == 1
+    assert await request(api, "GET", path) == terminal
+
+
+async def test_background_archive_records_interruption_and_can_retry(
+    open_client, postgres_dsn, schema, clock, tmp_path, sample,
+):
+    api, share, transport = await _client(open_client, postgres_dsn, tmp_path)
+    clock.advance(datetime.fromisoformat("2026-12-20T08:00:00+00:00") - clock.now())
+    header, card, point, *_ = sample["archive_rows"]
+    await _import(api, _archive(share, "original.jsonl.gz", [header, card]))
+    source = _archive(share, "retry.jsonl.gz", [header, card, point])
+    blocker = await asyncpg.connect(postgres_dsn, server_settings={"search_path": schema})
+    try:
+        async with blocker.transaction():
+            await blocker.fetchval("SELECT product_key FROM products WHERE product_key=$1 FOR UPDATE", card["product_key"])
+            job = await request(api, "POST", _IMPORT, params={"background": "1"}, json={"file": source}, status=202)
+            await _wait_job(api, job, lambda status: status["phase"] == "products")
+            async with asyncio.timeout(5):
+                await api.close()
+    finally:
+        await blocker.close()
+    restored = await open_client(postgres_dsn, transport=ReplayTransport({}), data_dir=tmp_path, archive_dir=share,
+                                 scan_times=("01:00",))
+    await ready(restored)
+    status = await request(restored, "GET", f"/api/archive/jobs/{job['id']}")
+    assert status["state"] == "interrupted" and "перезапущено" in status["error"]
+    empty = await request(restored, "POST", _EXPORT)
+    assert (empty["products"], empty["prices"]) == (1, 0)
+    assert (await _import(restored, source))["prices"] == 1
+
+
+async def test_live_archive_survives_peer_start_and_concurrent_result_reads(
+    open_client, postgres_dsn, schema, clock, tmp_path, sample,
+):
+    api, share, transport = await _client(open_client, postgres_dsn, tmp_path)
+    clock.advance(datetime.fromisoformat("2026-12-20T08:00:00+00:00") - clock.now())
+    header, card, point, *_ = sample["archive_rows"]
+    await _import(api, _archive(share, "card.jsonl.gz", [header, card]))
+    source = _archive(share, "point.jsonl.gz", [header, card, point])
+    async with api.app[DATABASE].acquire() as conn, conn.transaction():
+        await conn.fetchval("SELECT product_key FROM products WHERE product_key=$1 FOR UPDATE", card["product_key"])
+        job = await request(api, "POST", _IMPORT, params={"background": "1"}, json={"file": source}, status=202)
+        path = f"/api/archive/jobs/{job['id']}"
+        await _wait_job(api, job, lambda status: status["phase"] == "products")
+        peer = await open_client(postgres_dsn, transport=transport, data_dir=tmp_path, archive_dir=share,
+                                 scan_times=("01:00",))
+        await ready(peer)
+        assert (await request(peer, "GET", path))["state"] == "running"
+        await _import(peer, source, status=409)
+
+    first, second = await asyncio.gather(*(
+        _wait_job(client, job, lambda status: status["state"] != "running") for client in (api, peer)
+    ))
+    assert first == second
+    assert first["state"] == "completed"
+    assert first["result"] == {"kind": "archive", "products": 0, "prices": 1,
+                               "reference": 0, "skipped": 1, "errors": []}
+
+    other_schema = schema + "_other"
+    try:
+        async with TestClient(TestServer(create_app(
+            postgres_dsn, schema=other_schema, clock=clock, transport=transport, data_dir=tmp_path, archive_dir=share,
+            scan_times=("01:00",),
+        ))) as other:
+            await ready(other)
+            await request(other, "GET", path, status=404)
+    finally:
+        async with api.app[DATABASE].acquire() as conn:
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{other_schema}" CASCADE')
+
+
+async def test_background_archive_reconnects_and_reads_prior_results(
+    open_client, postgres_dsn, clock, tmp_path, caplog,
+):
+    api, share, transport = await _client(open_client, postgres_dsn, tmp_path)
+    job = await request(api, "POST", _EXPORT, params={"background": "1"}, status=202)
+    done = await _wait_job(api, job, lambda status: status["state"] != "running")
+    assert done["state"] == "completed" and (share / done["result"]["file"]).is_file()
+
+    failed = await request(api, "POST", _IMPORT, params={"background": "1"},
+                           json={"file": "missing.jsonl.gz"}, status=202)
+    error = await _wait_job(api, failed, lambda status: status["state"] != "running")
+    assert error["state"] == "failed" and error["http_status"] == 404
+    await api.close()
+    caplog.clear()
+    async with DatabaseProxy(postgres_dsn) as proxy:
+        restored = await open_client(proxy.dsn, transport=transport, data_dir=tmp_path / "fresh", archive_dir=share,
+                                     scan_times=("01:00",))
+        async with asyncio.timeout(3):
+            while "PostgreSQL недоступний" not in caplog.text:
+                await asyncio.sleep(0.01)
+        await expect_database(restored, "unavailable", version=0)
+        path = f"/api/archive/jobs/{job['id']}"
+        await request(restored, "GET", path, status=503)
+        await request(restored, "POST", _EXPORT, params={"background": "1"}, status=503)
+        proxy.available = True
+        clock.advance(timedelta(seconds=5))
+        await ready(restored)
+        assert await request(restored, "GET", path) == done
+        assert await request(restored, "GET", f"/api/archive/jobs/{failed['id']}") == error
+        resumed = await request(restored, "POST", _EXPORT, params={"background": "1"}, status=202)
+        assert (await _wait_job(restored, resumed, lambda status: status["state"] != "running"))["state"] == "completed"
+        await restored.close()
+
+
+async def test_archive_recovers_abandoned_partial_without_touching_live_export(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    api, share, transport = await _client(open_client, postgres_dsn, tmp_path)
+    async with api.app[DATABASE].acquire() as conn, conn.transaction():
+        await conn.execute("LOCK TABLE products IN ACCESS EXCLUSIVE MODE")
+        job = await request(api, "POST", _EXPORT, params={"background": "1"}, status=202)
+        part = share / f".archive-{job['id']}.part"
+        await _wait_job(api, job, lambda status: status["phase"] == "writing" and part.is_file())
+        peer = await open_client(postgres_dsn, transport=transport, data_dir=tmp_path, archive_dir=share,
+                                 scan_times=("01:00",))
+        await ready(peer)
+        path = f"/api/archive/jobs/{job['id']}"
+        assert (await request(peer, "GET", path))["state"] == "running" and part.is_file()
+        assert await conn.fetchval("""
+            SELECT pg_terminate_backend(lock.pid, 1000)
+            FROM archive_jobs AS job
+            JOIN pg_locks AS lock ON lock.locktype = 'advisory' AND lock.granted
+                AND lock.classid = 'archive_jobs'::regclass::oid AND lock.objid = job.seq::oid AND lock.objsubid = 2
+                AND lock.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+            WHERE job.id = $1
+            """, job["id"])
+        terminal = await _wait_job(peer, job, lambda status: status["state"] != "running")
+        assert terminal["state"] == "interrupted"
+        assert await request(api, "GET", path) == terminal
+        assert not part.exists()
+        assert not list(share.glob("*.jsonl.gz"))
+
+
+async def test_archive_keeps_latest_results_by_completion_without_pruning_active_import(
+    open_client, postgres_dsn, clock, tmp_path, sample,
+):
+    api, share, _ = await _client(open_client, postgres_dsn, tmp_path)
+    clock.advance(datetime.fromisoformat("2026-12-20T08:00:00+00:00") - clock.now())
+    header, card, point, *_ = sample["archive_rows"]
+    await _import(api, _archive(share, "card.jsonl.gz", [header, card]))
+    source = _archive(share, "point.jsonl.gz", [header, card, point])
+    async with api.app[DATABASE].acquire() as conn, conn.transaction():
+        await conn.fetchval("SELECT product_key FROM products WHERE product_key=$1 FOR UPDATE", card["product_key"])
+        job = await request(api, "POST", _IMPORT, params={"background": "1"}, json={"file": source}, status=202)
+        await _wait_job(api, job, lambda status: status["phase"] == "products")
+        exports = []
+        for _ in range(33):
+            export = await request(api, "POST", _EXPORT, params={"background": "1"}, status=202)
+            exports.append(export)
+            assert (await _wait_job(api, export, lambda status: status["state"] != "running"))["state"] == "completed"
+        await request(api, "GET", f"/api/archive/jobs/{exports[0]['id']}", status=404)
+        assert (await request(api, "GET", f"/api/archive/jobs/{job['id']}"))["state"] == "running"
+
+    assert (await _wait_job(api, job, lambda status: status["state"] != "running"))["state"] == "completed"
+    await request(api, "GET", f"/api/archive/jobs/{exports[1]['id']}", status=404)
+    assert (await request(api, "GET", f"/api/archive/jobs/{exports[2]['id']}"))["state"] == "completed"
+
+
+async def test_archive_opens_previous_migration_set_and_accepts_its_archive(
+    open_client, postgres_dsn, clock, tmp_path, sample,
+):
+    old_migrations = tmp_path / "old-migrations"
+    old_migrations.mkdir()
+    migrations = sorted(MIGRATIONS.glob("*.sql"))
+    previous = next(i for i, migration in enumerate(migrations) if migration.name.endswith("_archive_jobs.sql"))
+    for migration in migrations[:previous]:
+        shutil.copyfile(migration, old_migrations / migration.name)
+    transport = ReplayTransport({})
+    share = tmp_path / "share"
+    share.mkdir()
+    old = await open_client(postgres_dsn, migrations=old_migrations, transport=transport,
+                            data_dir=tmp_path, archive_dir=share, scan_times=("01:00",))
+    await expect_database(old, "ok", version=previous)
+    await request(old, "POST", _EXPORT, params={"background": "1"}, status=503)
+    await request(old, "GET", "/api/archive/jobs/" + "0" * 32, status=503)
+    await old.close()
+
+    current = await open_client(postgres_dsn, transport=transport, data_dir=tmp_path, archive_dir=share,
+                                scan_times=("01:00",))
+    await expect_database(current, "ok", version=len(migrations))
+    clock.advance(datetime.fromisoformat("2026-12-20T08:00:00+00:00") - clock.now())
+    header, card, point, *_ = sample["archive_rows"]
+    source = _archive(share, "older.jsonl.gz", [{**header, "schema_version": previous}, card, point])
+    assert (await _import(current, source))["prices"] == 1
 
 
 async def test_online_verdict_projects_each_day_at_one_quantity_without_delivery(

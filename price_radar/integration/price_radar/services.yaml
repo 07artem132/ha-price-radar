@@ -57,13 +57,36 @@ import_receipt:
         text:
           type: url
 
-export_archive: {}
+export_archive:
+  fields:
+    background:
+      selector:
+        boolean:
 
 import_archive:
   fields:
     file:
       required: true
       example: price-radar-20261226-120000.jsonl.gz
+      selector:
+        text:
+    background:
+      selector:
+        boolean:
+
+archive_status:
+  fields:
+    id:
+      required: true
+      example: "88478d5c7fba475e85318e0e426caa71"
+      selector:
+        text:
+
+archive_cancel:
+  fields:
+    id:
+      required: true
+      example: "88478d5c7fba475e85318e0e426caa71"
       selector:
         text:
 
