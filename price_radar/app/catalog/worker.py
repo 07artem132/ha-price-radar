@@ -348,7 +348,7 @@ class CatalogWorker:
 
         params = {}
         scope = work.selection.scope
-        if chain.catalog in ('zakaz', 'varus'):
+        if chain.catalog in ('zakaz', 'varus', 'silpo'):
             params['selected_categories'] = scope.selected_codes(store.chain)
             if chain.catalog == 'zakaz':
                 params['excluded_roots'] = scope.excluded_roots(store.chain)

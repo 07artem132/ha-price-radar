@@ -1,0 +1,30 @@
+{
+  "milkFirst": {
+    "limit": 100,
+    "offset": 0,
+    "total": 64,
+    "items": [
+      {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":837449,"title":"Молоко пастеризоване «Ферма» 2,5%","slug":"moloko-pasteryzovane-ferma-2-5-837449","price":56.9,"oldPrice":74.99,"stock":11,"weighted":false,"ratio":"шт","displayRatio":"840г","sectionSlug":"moloko-253"},
+      {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":830218,"title":"Молоко «Галичина» пастеризоване безлактозне 2,5%","slug":"moloko-galychyna-pasteryzovane-bezlaktozne-2-5-830218","price":79.49,"oldPrice":null,"stock":6,"weighted":false,"ratio":"шт","displayRatio":"870г","sectionSlug":"bezlaktozna-molochna-produktsiia-5000"},
+      {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":1025388,"title":"Молоко ультрапастеризоване Feels good Protein 2%","slug":"moloko-ultrapasteryzovane-feels-good-protein-2-1025388","price":134,"oldPrice":null,"stock":9,"weighted":false,"ratio":"шт","displayRatio":"950г","sectionSlug":"proteinova-molochna-produktsiia-5656"}
+    ]
+  },
+  "milkLast": {
+    "limit": 2,
+    "offset": 62,
+    "total": 64,
+    "items": [
+      {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":917218,"title":"Молоко пастеризоване Молокія 2,5% пляшка","slug":"moloko-pasteryzovane-molokiia-2-5-pliashka-917218","price":41.49,"oldPrice":null,"stock":0,"weighted":false,"ratio":"шт","displayRatio":"870г","sectionSlug":"moloko-253"},
+      {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":921085,"title":"Молоко Лавка традицій Villa Milk пряжене 2,5%","slug":"moloko-lavka-tradytsii-villa-milk-priazhene-2-5-921085","price":90.99,"oldPrice":null,"stock":0,"weighted":false,"ratio":"шт","displayRatio":"1000г","sectionSlug":"moloko-253"}
+    ]
+  },
+  "honeyLast": {
+    "limit": 2,
+    "offset": 40,
+    "total": 41,
+    "items": [
+      {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":1019589,"title":"Соус Лавка Традицій Max Hot Honey Light медовий","slug":"sous-lavka-tradytsii-max-hot-honey-light-medovyi-1019589","price":199,"oldPrice":null,"stock":0,"weighted":false,"ratio":"шт","displayRatio":"300г","sectionSlug":"med-4922"}
+    ]
+  },
+  "honeyPastEnd": {"limit":2,"offset":41,"total":41,"items":[]}
+}

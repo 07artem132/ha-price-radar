@@ -1,10 +1,12 @@
 """Публічний каталог і ціни вибраного магазину Сільпо."""
 
+import json
 import logging
 import re
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal, DecimalException
+from hashlib import blake2b
 from math import isfinite
 from urllib.parse import quote
 
@@ -23,6 +25,14 @@ _DEFAULT_BRANCH = "00000000-0000-0000-0000-000000000000"
 _CONTROL = "молоко"
 _NOT_FOUND = object()
 _IMAGE_FILE = re.compile(r"[A-Za-z0-9_-]+\.(?:png|jpe?g|webp|gif)", re.IGNORECASE)
+# Власний список розділу може містити картки з іншим нативним sectionSlug.
+# Не підміняємо його slug-ом запиту. Для інших розділів межі видачі не доведені.
+_DIRECT_SECTIONS = {
+    "med-4922": frozenset({"med-4922"}),
+    "moloko-253": frozenset({
+        "moloko-253", "bezlaktozna-molochna-produktsiia-5000", "proteinova-molochna-produktsiia-5656",
+    }),
+}
 
 
 def _items(data: object) -> list:
@@ -165,6 +175,21 @@ def _products(store: Store) -> str:
     return f"{_BRANCHES}/{quote(store.store_id, safe='')}/products"
 
 
+def _group_position(cursor: str, scope: str, groups: int) -> tuple[int, int, int | None, bool]:
+    try:
+        saved_scope, index, offset, total, confirmed = json.loads(cursor)
+    except (ValueError, TypeError) as exc:
+        raise ProviderError("format_changed") from exc
+    if (saved_scope != scope or type(index) is not int or not 0 <= index < groups
+            or type(offset) is not int or type(confirmed) is not bool):
+        raise ProviderError("format_changed")
+    if offset == 0 and index > 0 and total is None:
+        return index, offset, total, confirmed
+    if not confirmed or type(total) is not int or not 0 < offset < total:
+        raise ProviderError("format_changed")
+    return index, offset, total, confirmed
+
+
 class SilpoProvider:
     def __init__(self, http: HttpClient, clock: Clock) -> None:
         self._http = http
@@ -197,32 +222,59 @@ class SilpoProvider:
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ProviderError("format_changed") from exc
 
-    async def catalog_page(self, store: Store, cursor: str | None, limit: int) -> CatalogPage:
+    @staticmethod
+    def catalog_selects(categories: frozenset[str]) -> bool:
+        return bool(categories) and categories.issubset(_DIRECT_SECTIONS)
+
+    async def catalog_page(
+        self, store: Store, cursor: str | None, limit: int, *,
+        selected_categories: frozenset[str] | None = None,
+    ) -> CatalogPage:
+        if selected_categories is not None and not selected_categories:
+            raise ProviderError("empty_scope")
         if store.chain != "silpo" or not store.store_id or store.store_id == _DEFAULT_BRANCH or limit <= 0:
             raise ProviderError("format_changed")
-        offset = 0
+
+        scope = store.store_id
+        groups: list[str] = []
+        if selected_categories is not None:
+            codes = sorted(selected_categories)
+            selection = blake2b("\0".join(codes).encode(), digest_size=16).hexdigest()
+            scope = f"{scope}:selection:{selection}"
+            if self.catalog_selects(selected_categories):
+                groups = codes
+
+        index = offset = 0
         expected_total = None
+        confirmed = False
         if cursor is not None:
-            try:
-                branch, raw_offset, raw_total = cursor.rsplit(":", 2)
-                offset, expected_total = int(raw_offset), int(raw_total)
-            except ValueError as exc:
-                raise ProviderError("format_changed") from exc
-            if branch != store.store_id or not 0 < offset < expected_total:
-                raise ProviderError("format_changed")
+            if groups:
+                index, offset, expected_total, confirmed = _group_position(cursor, scope, len(groups))
+            else:
+                try:
+                    saved_scope, raw_offset, raw_total = cursor.rsplit(":", 2)
+                    offset, expected_total = int(raw_offset), int(raw_total)
+                except ValueError as exc:
+                    raise ProviderError("format_changed") from exc
+                if saved_scope != scope or not 0 < offset < expected_total:
+                    raise ProviderError("format_changed")
 
         limit = min(limit, 100)
-        data = await self._get(_products(store), params={
-            "mustHavePromotion": "false", "limit": limit, "offset": offset,
-        }, catalog=True)
+        params = {"mustHavePromotion": "false", "limit": limit, "offset": offset}
+        root = groups[index] if groups else None
+        if root is not None:
+            params.update(category=root, includeChildCategories="false", sortBy="popularity", sortDirection="desc")
+        data = await self._get(_products(store), params=params, catalog=True)
         rows = _items(data)
         received_limit, received_offset, total = data.get("limit"), data.get("offset"), data.get("total")
         if (type(received_limit) is not int or received_limit != limit
                 or type(received_offset) is not int or received_offset != offset
-                or type(total) is not int or total <= offset
+                or type(total) is not int or total < offset
                 or (expected_total is not None and total != expected_total)
                 or len(rows) != min(limit, total - offset)):
-            # Навіть total=0 не доводить область: API підтверджує філію лише в рядках.
+            raise ProviderError("format_changed")
+        # Філію доводять рядки, а не порожній список. Порожній розділ не зупиняє інші.
+        if not rows and (root is None or not confirmed and index + 1 == len(groups)):
             raise ProviderError("format_changed")
 
         seen_at = self._clock.now()
@@ -237,6 +289,8 @@ class SilpoProvider:
                 raise ProviderError("format_changed")
             ids.add(sku)
             category = row.get("sectionSlug")
+            if root is not None and (not isinstance(category, str) or category not in _DIRECT_SECTIONS[root]):
+                raise ProviderError("format_changed")
             price = row.get("price")
             if price is None:
                 skipped.append(CatalogSkip(str(sku), category if isinstance(category, str) else None, "no_price"))
@@ -253,8 +307,18 @@ class SilpoProvider:
                                                "invalid_row"))
 
         next_offset = offset + len(rows)
-        next_cursor = f"{store.store_id}:{next_offset}:{total}" if next_offset < total else None
-        return CatalogPage(store.chain, store.store_id, tuple(offers), tuple(skipped), total, next_cursor)
+        done = next_offset == total
+        if root is None:
+            next_cursor = None if done else f"{scope}:{next_offset}:{total}"
+            return CatalogPage(store.chain, store.store_id, tuple(offers), tuple(skipped), total, next_cursor)
+
+        next_cursor = None
+        if not done:
+            next_cursor = json.dumps([scope, index, next_offset, total, True], separators=(",", ":"))
+        elif index + 1 < len(groups):
+            next_cursor = json.dumps([scope, index + 1, 0, None, confirmed or bool(rows)], separators=(",", ":"))
+        return CatalogPage(store.chain, store.store_id, tuple(offers), tuple(skipped), None, next_cursor,
+                           root=root, root_total=total, root_done=done)
 
     async def catalog_ready(self, store: Store) -> bool:
         rows = _items(await self._get(_products(store), params={"search": _CONTROL, "limit": 1}))
