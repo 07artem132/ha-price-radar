@@ -125,6 +125,7 @@ async def test_search_watch_scans_and_scoped_history(open_client, postgres_dsn, 
         "title": catalog.product["title"], "url": catalog.product["web_url"],
         "image": catalog.product["img"]["s350x350"],
         "points": [{"day": "2025-01-20", "price": 90, "old_price": None}],
+        "reference": [],
         "ref_price": None, "min_price_90d": None, "pre_promo_min": None,
     }
     active, = await request(client, "GET", "/api/watchlist")

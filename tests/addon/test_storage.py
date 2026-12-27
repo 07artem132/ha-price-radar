@@ -18,8 +18,13 @@ async def health(client):
 
 
 async def expect_database(client, state, *, version=None):
-    async with asyncio.timeout(3):
+    # На чистій БД кожна міграція фіксується окремо. Обмежуємо час без прогресу.
+    applied = 0
+    async with asyncio.timeout(3) as deadline:
         while (result := await health(client))["database"] != state:
+            if result["schema_version"] > applied:
+                applied = result["schema_version"]
+                deadline.reschedule(asyncio.get_running_loop().time() + 3)
             await asyncio.sleep(0.01)
     assert isinstance(result["api_version"], int)
     if version is not None:
