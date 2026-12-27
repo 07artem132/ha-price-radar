@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
 
@@ -81,16 +81,18 @@ async def test_compare_and_scan_only_share_verified_products(open_client, postgr
     last = await scan(client, clock, last)
     assert (await body(client, "GET", "/api/deals"))["deals"] == []
     assert (await body(client, "GET", "/api/watchlist"))[0]["best"]["product_key"] == SILPO_KEY
-    # Останній скан тієї ж доби може оновити час факту до відхилення збігу.
-    before_rejection = await body(client, "GET", "/api/history", params={"product_key": NOVUS_KEY})
-    assert [(p["day"], p["price"]) for p in before_rejection["points"]] == [(history["points"][0]["day"], 80)]
+    latest = await body(client, "GET", "/api/history", params={"product_key": NOVUS_KEY})
+    updated, = latest["points"]
+    original, = history["points"]
+    assert datetime.fromisoformat(updated["seen_at"]) > datetime.fromisoformat(original["seen_at"])
+    assert updated == {**original, "seen_at": updated["seen_at"]}
 
     await request(client, "POST", f"/api/watchlist/{watch['id']}/reject",
                   json={"product_key": NOVUS_KEY}, status=204)
     clock.advance(timedelta(days=7))
     await drive(clock, wait_for_scan(client, last))
     retained = await body(client, "GET", "/api/history", params={"product_key": NOVUS_KEY})
-    assert retained["points"] == before_rejection["points"]
+    assert retained["points"] == latest["points"]
     watched, = await body(client, "GET", "/api/watchlist")
     assert watched["best"]["product_key"] == SILPO_KEY
     assert watched["matches"] == []
