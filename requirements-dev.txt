@@ -12,6 +12,8 @@ home-assistant-intents==2026.10.6
 ical==14.3.0
 mcp==1.28.1
 pillow
+# Перевірка вибіркового читання Parquet з Open Prices; не залежність add-on.
+pyarrow>=22
 pytest-asyncio
 pytest-homeassistant-custom-component==0.13.375
 tzdata

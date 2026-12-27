@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 from uuid import UUID
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
@@ -31,6 +31,32 @@ class AddonResponseError(AddonError):
 
 PRICE_TARGET_LIFETIME = timedelta(hours=24)
 _TARGET_MONEY = re.compile(r"[0-9]+\.[0-9]{2}")
+_ARCHIVE_TIMEOUT = 120
+_ARCHIVE_COUNTS = ("products", "prices", "reference")
+_ARCHIVE_EXPORT_NAME = re.compile(r"price-radar-[0-9]{8}-[0-9]{6}(?:-(?:[2-9]|[1-9][0-9]+))?\.jsonl\.gz")
+
+
+def valid_archive_filename(name: object) -> TypeGuard[str]:
+    if not isinstance(name, str) or not name.endswith((".jsonl.gz", ".csv")):
+        return False
+    if any(char in "/\\:" or ord(char) < 32 or ord(char) == 127 for char in name):
+        return False
+    try:
+        return len(name.encode("utf-8")) <= 255
+    except UnicodeError:
+        return False
+
+
+def safe_archive_text(value: object) -> bool:
+    # У контракті лише короткий текст причин, без шляхів, розмітки чи traceback.
+    return (isinstance(value, str) and 0 < len(value) <= 200 and value.isprintable()
+            and bool(value.strip()) and not any(char in value for char in "/\\:<>"))
+
+
+def _archive_counts(data: Any, keys: tuple[str, ...]) -> dict[str, int]:
+    if not isinstance(data, dict) or any(type(data.get(key)) is not int or data[key] < 0 for key in keys):
+        raise AddonError("invalid_archive_response")
+    return {key: data[key] for key in keys}
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,14 +105,14 @@ class AddonClient:
 
     async def _request(self, method: str, path: str, *, payload: dict | None = None, timeout: int = 10,
                        params: dict[str, str] | None = None, expected_status: int = 200,
-                       result_statuses: tuple[int, ...] = (), policy_errors: bool = False) -> Any:
+                       result_statuses: tuple[int, ...] = (), detail_statuses: tuple[int, ...] = ()) -> Any:
         try:
             async with self._session.request(
                 method, self._url + path, json=payload, params=params, timeout=ClientTimeout(total=timeout),
                 allow_redirects=False,
             ) as response:
                 if response.status != expected_status and response.status not in result_statuses:
-                    if policy_errors and response.status == 400:
+                    if response.status in detail_statuses:
                         try:
                             details = await response.json()
                         except (ClientError, ValueError):
@@ -238,7 +264,7 @@ class AddonClient:
         if reset:
             section["reset"] = True
         try:
-            await self._request("POST", "/api/settings", payload={"policy": section}, timeout=60, policy_errors=True)
+            await self._request("POST", "/api/settings", payload={"policy": section}, timeout=60, detail_statuses=(400,))
         except AddonResponseError as error:
             if error.status in (400, 403, 404, 405, 409):
                 raise
@@ -252,6 +278,29 @@ class AddonClient:
 
     async def async_import_receipt(self, payload: dict[str, str]) -> dict:
         return await self._request("POST", "/api/receipts", payload=payload, timeout=60)
+
+    async def async_export_archive(self) -> dict:
+        data = await self._request("POST", "/api/archive/export", timeout=_ARCHIVE_TIMEOUT,
+                                   detail_statuses=(400, 404, 409))
+        counts = _archive_counts(data, _ARCHIVE_COUNTS)
+        name = data.get("file")
+        if not valid_archive_filename(name) or not _ARCHIVE_EXPORT_NAME.fullmatch(name):
+            raise AddonError("invalid_archive_response")
+        return {"file": name, **counts}
+
+    async def async_import_archive(self, name: str) -> dict:
+        data = await self._request("POST", "/api/archive/import", payload={"file": name}, timeout=_ARCHIVE_TIMEOUT,
+                                   detail_statuses=(400, 404, 409))
+        counts = _archive_counts(data, (*_ARCHIVE_COUNTS, "skipped"))
+        kind, errors = data.get("kind"), data.get("errors")
+        if kind not in ("archive", "reference") or not isinstance(errors, list) or len(errors) > 20:
+            raise AddonError("invalid_archive_response")
+        for error in errors:
+            if (not isinstance(error, dict) or type(error.get("line")) is not int or error["line"] < 1
+                    or not safe_archive_text(error.get("reason"))):
+                raise AddonError("invalid_archive_response")
+        return {"kind": kind, **counts,
+                "errors": [{"line": error["line"], "reason": error["reason"]} for error in errors]}
 
     async def async_search(self, query: str, chain: str | None = None) -> dict:
         params = {"q": query}
