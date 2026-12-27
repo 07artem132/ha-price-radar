@@ -120,6 +120,24 @@ async def test_atb_stops_on_unproven_scope_count_or_route(clock, before, after):
         await run_with_clock(provider.catalog_page(STORE, None, 36, selected_roots=frozenset({MILK})), clock)
 
 
+@pytest.mark.parametrize('ambiguous', [
+    '<li class="product-pagination__item next"></li>',
+    '<li class="product-pagination__item active"></li>',
+    '<div class="product-search-count-bottom"></div>',
+    '<form class="catalog-filter" action="/catalog/415-yapons-ka-kukhnya" data-store="1262" data-cat="415"></form>',
+])
+async def test_atb_singleton_requires_unambiguous_terminal_evidence(clock, ambiguous):
+    html = fixture('single')
+    if ambiguous.startswith('<li'):
+        html = html.replace('</nav>', f'<ul>{ambiguous}</ul></nav>')
+    else:
+        html += ambiguous
+    provider, transport = replay(clock, [SUSHI], {route(SUSHI): html})
+    with pytest.raises(ProviderError, match='format_changed'):
+        await run_with_clock(provider.catalog_page(STORE, None, 36, selected_roots=frozenset({SUSHI})), clock)
+    assert transport.requests[-1] == route(SUSHI)
+
+
 @pytest.mark.parametrize('change', ['scope', 'menu', 'shop', 'number', 'total', 'cursor', 'allowlist'])
 async def test_atb_continuation_is_bound_to_the_previous_snapshot(clock, change):
     first = fixture('first')

@@ -40,6 +40,8 @@ from .catalog.capacity import storage_gate
 from .catalog.deals import read_catalog_fakes
 from .catalog.runs import Runs
 from .catalog.targets import publication_targets
+from .online.history_http import online_history
+from .online.selection import READERS as ONLINE_READERS
 from .online.service import OnlineService
 from .clock import Clock
 from .db import MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
@@ -587,6 +589,8 @@ async def _history_scope(request: web.Request, chain: str, price_scope: str) -> 
 async def _history(request: web.Request) -> web.StreamResponse:
     product_key = request.query.get("product_key", "")
     chain, _, ref = product_key.partition(":")
+    if chain in ONLINE_READERS:
+        return await online_history(request, service=request.app[SCHEDULER].catalog.online)
     registry = request.app[DISCOVERY].registry
     if not ref or chain not in registry:
         return web.json_response({"error": "invalid_product_key"}, status=400)

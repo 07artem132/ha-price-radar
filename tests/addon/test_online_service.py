@@ -115,6 +115,39 @@ async def test_selected_sources_preserve_identity_and_daily_price(open_client, p
     assert await reader.basket_offers(gtins=(), product_keys={prom["product_key"]}) == []
 
 
+async def test_online_history_http_projects_same_seller_quantity_excludes_delivery(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    service, replay = _online(api, clock, {("GET", PROM): _response("prom/retail-and-wholesale.html")})
+    await service.save_selection({"revision": 0, "targets": [_target("prom", PROM, kind="listing", zone="ukraine")]})
+    job, = await service.jobs(clock.today())
+    assert (await service.run(job, budget=_budget))["status"] == "observed"
+    offer, = (await service.read(source="prom"))["offers"]
+    key = offer["product_key"]
+    url = "/api/history"
+    for amount, total in (("13", 7800), ("14", 4872)):
+        response = await api.get(url, params={"product_key": key, "days": "all", "quantity": amount, "unit": "piece"})
+        assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
+        result = await response.json()
+        assert (result["scope_id"], result["reference"], result["includes_delivery"]) == ("*", [], False)
+        assert result["points"] == [{"price": total, "day": clock.today().isoformat(), "old_price": None}]
+        assert (result["quantity"], result["current_price"], result["evaluation"]["history_days"]) == (int(amount), total, 0)
+    for other in ({"store_id": "*"}, {"unit": "pack"}, {"days": "0"}, {"quantity": ["1", "14"]},
+                  *({"quantity": raw} for raw in ["-1", "0", "0.5", "Infinity", "NaN", "1e10", "1.0000001", "1000000001"])):
+        response = await api.get(url, params={"product_key": key, **other})
+        assert response.status == 400
+        await response.read()
+    async with api.get(url, params={"product_key": key, "quantity": "1.5", "unit": "kg"}) as response:
+        wrong_unit = await response.json()
+        assert (wrong_unit["points"], wrong_unit["evaluation"], wrong_unit["current_price"]) == ([], None, None)
+    clock.advance(timedelta(hours=24))
+    async with api.get(url, params={"product_key": key, "quantity": "14", "days": "1"}) as response:
+        expired = await response.json()
+        assert (expired["points"], expired["state"], expired["current_price"], expired["evaluation"]) == ([], "stale", None, None)
+        assert expired["ref_price"] == 4872
+    assert replay.requests == [("GET", PROM)]
+
+
 async def test_same_title_variants_are_independent_and_reused_id_is_quarantined(open_client, postgres_dsn, clock):
     api = await open_client(postgres_dsn)
     await ready(api)
@@ -130,20 +163,34 @@ async def test_same_title_variants_are_independent_and_reused_id_is_quarantined(
     items = {item["listing_id"]: item for item in (await service.read())["offers"]}
     assert items[first]["title"] == items[second]["title"]
     assert items[first]["product_key"] != items[second]["product_key"]
+    initial_day = clock.today()
+    initial_price = Decimal(items[first]["price_kop"]).scaleb(-2)
     key = ("GET", urls[first])
     changed = replies[key].body.replace(items[first]["title"].encode(), b"Another verified product")
     assert changed != replies[key].body
     replies[key] = HttpResponse(200, changed, {})
-    clock.advance(timedelta(minutes=1))
-    reader, _ = _online(api, clock, replies)
-    job = next(job for job in await reader.jobs(clock.today() + timedelta(days=1))
-               if job.selection.target.key == urls[first])
-    result = await reader.run(job, budget=_budget)
-    assert (result["status"], result["accepted"]) == ("partial", 0)
+    clock.advance(timedelta(days=1))
+    for job in await service.jobs(clock.today()):
+        reader, _ = _online(api, clock, replies)
+        result = await reader.run(job, budget=_budget)
+        if job.selection.target.key == urls[first]:
+            assert (result["status"], result["accepted"]) == ("partial", 0)
+        else:
+            assert result["accepted"] == 1
     items = {item["listing_id"]: item for item in (await service.read())["offers"]}
     assert (items[first]["reason"], items[first]["price_kop"], items[first]["archive_price_kop"]) == (
         "identity_conflict", None, None)
     assert items[second]["state"] == "fresh"
+    async with reader.history(items[first]["product_key"], None) as quarantined:
+        assert quarantined.reason == "identity_conflict"
+        assert quarantined.evaluation is None and quarantined.current_price is None
+        assert [point async for point in quarantined.points] == []
+    async with reader.history(items[second]["product_key"], None) as unaffected:
+        assert unaffected.state == "fresh" and unaffected.current_price is not None
+        assert [point["price"] async for point in unaffected.points] == [unaffected.current_price] * 2
+    async with api.app[DATABASE].acquire() as conn:
+        prior, = await conn.fetch("SELECT day, price FROM prices WHERE product_key=$1", items[first]["product_key"])
+        assert (prior["day"], prior["price"]) == (initial_day, initial_price)
 
 
 @pytest.mark.parametrize("code, status, state", [(404, "not_seen", "fresh"), (410, "closed", "closed"),
@@ -277,9 +324,10 @@ async def test_admin_selection_is_confirmed_and_targets_are_bounded(open_client,
         replies[ROLE] = HttpResponse(204, b"", {})
         for target, reason in [(_target("prom", "https://prom.ua.evil.example/ua/p123-x.html"),
                                 "unsupported_online_target"),
-                               (_target("rozetka", "123"), sources["rozetka"]["reason"])]:
-            reply = await panel.put(SELECTION_PATH, headers=ADMIN, json={**body, "targets": [target]})
+                               *((_target(source, "123"), sources[source]["reason"]) for source in ("rozetka", "olx"))]:
+            reply = await panel.put(SELECTION_PATH, headers=ADMIN, json={**body, "targets": [*body["targets"], target]})
             assert reply.status == 400 and (await reply.json())["error"] == reason
+        assert await service.jobs(clock.today()) == () and not replay.requests
         over = await panel.put(SELECTION_PATH, headers=ADMIN, json={**body, "targets": body["targets"] * 101})
         assert (await over.json())["error"] == "online_target_limit"
         saved = await panel.put(SELECTION_PATH, headers=ADMIN, json=body)
