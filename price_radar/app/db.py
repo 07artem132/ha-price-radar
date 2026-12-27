@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 import asyncpg
 
+from . import history_timescale
 from .analysis import PricePoint
 from .catalog.food_store import pin_food_registry, remember_offer_features
 from .catalog.taxonomy import category_for
@@ -40,7 +41,8 @@ from .quantity_offers import PublicQuantityOffer
 from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
 from .receipts import AccountItem, AccountReceipt, Receipt, ReceiptItem, checkbox_receipt_id
 from .settings import (
-    DEAL_RETENTION, PLAN_RETENTION, PRODUCTS_ENABLED,
+    CATALOG_COMPRESSION_AFTER, CATALOG_COMPRESSION_ENABLED, CATALOG_RETENTION,
+    DEAL_RETENTION, HISTORY_RETENTION, PLAN_RETENTION, PRODUCTS_ENABLED,
     InvalidSettings, PolicyField, PolicyRegistry,
 )
 from .target_evaluation import References, TargetResult, advance, candidate_payload, cell_specs, current_evaluation
@@ -257,6 +259,8 @@ class Database:
         self._pool: asyncpg.Pool | None = None
         self.state = "unavailable"
         self.schema_version = 0
+        self.history_storage = "postgresql"
+        self.history_storage_reason: str | None = None
 
     async def _migrate(self, pool: asyncpg.Pool) -> bool:
         async with pool.acquire(timeout=ACQUIRE_TIMEOUT) as connection:
@@ -267,7 +271,7 @@ class Database:
 
             for version, path in enumerate(self._migrations, 1):
                 async with connection.transaction():
-                    await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1))", self._schema)
+                    await history_timescale.lock(connection, self._schema)
                     if await connection.fetchval("SELECT to_regclass('schema_migrations')"):
                         applied = await connection.fetchval("SELECT COALESCE(max(version), 0) FROM schema_migrations")
                     else:
@@ -287,11 +291,46 @@ class Database:
                     applied_at = self._clock.now()
                     if path.name == "0038_catalog_registry.sql":
                         await seed_catalog_registry(connection, applied_at)
+                    if version == history_timescale.MIGRATION:
+                        try:
+                            api, reason = await history_timescale.eligibility(connection)
+                            if api is not None:
+                                await history_timescale.convert(connection, api)
+                            await connection.execute(
+                                "INSERT INTO history_storage (mode, reason) VALUES ($1, $2)",
+                                "timescaledb" if api is not None else "postgresql", reason,
+                            )
+                        except asyncpg.PostgresError as exc:
+                            self.history_storage_reason = f"timescale_migration_failed:{exc.sqlstate}"
+                            raise
                     await connection.execute(
                         "INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)", version, applied_at,
                     )
                 self.schema_version = version
+            if self.schema_version >= history_timescale.MIGRATION:
+                self.history_storage, self.history_storage_reason = await connection.fetchrow(
+                    "SELECT mode, reason FROM history_storage WHERE singleton")
+                if self.history_storage == "timescaledb":
+                    try:
+                        await history_timescale.extension_api(connection)
+                    except asyncpg.PostgresError:
+                        self.history_storage_reason = "timescaledb_missing_for_migrated_schema"
+                        raise
         return True
+
+    async def prepare_price_write(self, connection: asyncpg.Connection, days: Collection[date] | None = None) -> None:
+        """Викликати у транзакції перед записом чи блокуванням products; None — відновлення архіву."""
+        if self.history_storage == "timescaledb":
+            await history_timescale.reserve_chunks(connection, days)
+
+    async def maintain_history_storage(self) -> None:
+        """Обслуговування Timescale незалежно від скану і без обходу товарів."""
+        if self.history_storage != "timescaledb":
+            return
+        async with self._connection() as connection, connection.transaction():
+            await history_timescale.lock(connection, self._schema)
+            api = await history_timescale.extension_api(connection)
+            await history_timescale.reconcile(connection, api, run_retention_on=self._clock.now().astimezone(KYIV).date())
 
     async def _connect(self, before_ready: Callable[[], Awaitable[None]] | None) -> None:
         try:
@@ -598,10 +637,15 @@ class Database:
             "pending_retention": rows.get("pending_retention"),
         }
 
-    @staticmethod
-    async def _save_policy(connection: asyncpg.Connection, policy: dict, previous_policy: dict) -> None:
+    async def _save_policy(self, connection: asyncpg.Connection, policy: dict, previous_policy: dict) -> None:
         values = policy["values"]
         previous = previous_policy["values"]
+        storage_changed = self.history_storage == "timescaledb" and any(
+            values.get(field.key) != previous.get(field.key)
+            for field in (HISTORY_RETENTION, CATALOG_RETENTION, CATALOG_COMPRESSION_ENABLED, CATALOG_COMPRESSION_AFTER)
+        )
+        if storage_changed:
+            await history_timescale.lock(connection, self._schema)
         removed = [f"policy.{key}" for key in previous.keys() - values.keys()]
         pending = policy.get("pending_retention")
         updated = [("policy_revision", policy["revision"]), *(
@@ -619,6 +663,9 @@ class Database:
             INSERT INTO settings (key, value) VALUES ($1, $2)
             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
             """, updated)
+        if storage_changed:
+            api = await history_timescale.extension_api(connection)
+            await history_timescale.reconcile(connection, api)
 
     async def catalog_refreshed_at(self, catalog: str, location: str | None) -> datetime | None:
         async with self._connection() as connection:
@@ -1078,6 +1125,7 @@ class Database:
             # Однаковий із нічним записом порядок: реєстр → продукти → ціни → проєкція.
             registry = await pin_food_registry(connection) if classified else None
             package = await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
+            await self.prepare_price_write(connection, (now.astimezone(KYIV).date(),))
             await connection.executemany(_PRODUCT_UPSERT, (_product_values(offer, now, complete=True)
                                                            for offer in ordered))
             offer_values = (_offer_values(offer, now, origin="public") for offer in ordered)
@@ -1108,6 +1156,7 @@ class Database:
             package = await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
             point = history_storage.watch_observation(offer, now, from_mcp=True, package=package)
             offer = replace(offer, public_quantity=None, review=None, promo_from=None, promo_until=None)
+            await self.prepare_price_write(connection, (point.day,))
             # Серіалізуємо резерв із публічною сторінкою, яка спочатку пише products.
             await connection.fetchval("SELECT 1 FROM products WHERE product_key = $1 FOR UPDATE", offer.product_key)
             public = await connection.fetchrow(f"""
