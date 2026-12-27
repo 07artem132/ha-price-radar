@@ -15,6 +15,8 @@ STORE = Store('atb', '1262', 'АТБ', '', 50.4501, 30.5234, 'Київ')
 MILK = 'molocni-produkti-ta-ajca'
 SUSHI = '415-yapons-ka-kukhnya'
 PETS = '436-tovari-dlya-tvarin'
+CHEESE = 'siri'
+MEAT = '360-kovbasa-i-m-yasni-delikatesi'
 
 
 def fixture(name):
@@ -45,15 +47,15 @@ def replay(clock, roots, pages):
     return AtbProvider(HttpClient(transport, clock, MemoryPauseStore()), clock), transport
 
 
-def middle(first, number):
+def middle(first, number, root=MILK):
     # Проміжні сторінки: унікальні SKU та продовження; краї зафіксовано з вітрини.
     result = re.sub(r'data-productid="(\d+)"', rf'data-productid="{number}\g<1>"', first)
     start = result.index('<nav ')
     end = result.index('</nav>', start)
     return result[:start] + (
         '<nav class="product-pagination__nav"><ul>'
-        f'<li class="product-pagination__item active"><a href="/catalog/{MILK}?page={number}">{number}</a></li>'
-        f'<li class="product-pagination__item next"><a href="/catalog/{MILK}?page={number + 1}"></a></li>'
+        f'<li class="product-pagination__item active"><a href="/catalog/{root}?page={number}">{number}</a></li>'
+        f'<li class="product-pagination__item next"><a href="/catalog/{root}?page={number + 1}"></a></li>'
         '</ul>'
     ) + result[end:]
 
@@ -90,6 +92,42 @@ async def test_atb_selected_roots_counts_restart_and_disabled_next(clock):
     session = [('GET', ROOT + '/'), ('POST', ROOT + '/site/setdelivery')]
     assert transport.requests == [*session, ('GET', ROOT + '/'), route(SUSHI), *(route(MILK, n) for n in range(1, 9))]
     assert after.requests == [*session, route(MILK, 9)]
+
+
+@pytest.mark.parametrize(('root', 'name', 'total', 'category', 'item', 'price'), [
+    (CHEESE, 'cheese', 81, "Сири м'які", '172652', '481.95'),
+    (MEAT, 'sausage', 86, 'Ковбаса', '171736', '498.95'),
+])
+async def test_atb_category_edges_keep_store_weight_and_price(clock, root, name, total, category, item, price):
+    first = fixture(f'{name}-first')
+    source, transport = replay(clock, [PETS, CHEESE, MEAT], {
+        route(root): first, route(root, 2): middle(first, 2, root), route(root, 3): fixture(f'{name}-last'),
+    })
+    cursor = None
+    received = 0
+    for number in range(1, 4):
+        page = await run_with_clock(source.catalog_page(STORE, cursor, 36, selected_roots=frozenset({root})), clock)
+        assert (page.root, page.root_total, page.root_done) == (root, total, number == 3)
+        received += page.row_count
+        cursor = page.next_cursor
+    assert received == total and cursor is None
+    assert [key for key in transport.requests if '/catalog/' in key[1]] == [route(root, n) for n in (1, 2, 3)]
+    offer, = (row for row in page.offers if row.product_id == item)
+    assert offer.weighted and offer.stock == 'unknown'
+    assert (offer.category, offer.scope_id, offer.price) == (category, '1262', Decimal(price))
+
+
+@pytest.mark.parametrize(('field', 'other'), [
+    ('data-store="1262"', 'data-store="1292"'), ('data-cat="591"', 'data-cat="436"'),
+    ('action="/catalog/siri"', 'action="/catalog/maso"'),
+    ('catalog-filter--desktop', 'catalog-filter--mobile'),
+])
+async def test_atb_requires_mobile_and_desktop_to_agree(clock, field, other):
+    mobile, desktop = fixture('cheese-first').split('catalog-filter--desktop')
+    html = mobile + ('catalog-filter--desktop' + desktop).replace(field, other, 1)
+    source, _ = replay(clock, [CHEESE], {route(CHEESE): html})
+    with pytest.raises(ProviderError, match='format_changed'):
+        await run_with_clock(source.catalog_page(STORE, None, 36, selected_roots=frozenset({CHEESE})), clock)
 
 
 async def test_atb_unpriced_and_invalid_rows_still_count(clock):
@@ -169,9 +207,9 @@ async def test_atb_host_pause_stops_catalog_and_search(clock):
     assert transport.requests[-1] == route(MILK)
 
 
-@pytest.mark.parametrize('roots', [frozenset(), frozenset({PETS}), frozenset({MILK, 'economy'})])
+@pytest.mark.parametrize('roots', [frozenset(), frozenset({'maso'}), frozenset({MILK, 'economy'})])
 async def test_atb_rejects_empty_or_unproven_allowlist_without_requests(clock, roots):
-    provider, transport = replay(clock, [PETS, MILK, SUSHI], {})
+    provider, transport = replay(clock, ['maso', MILK, SUSHI], {})
     with pytest.raises(ProviderError, match='format_changed'):
         await run_with_clock(provider.catalog_page(STORE, None, 36, selected_roots=roots), clock)
     assert not transport.requests

@@ -452,8 +452,10 @@ async def test_selected_online_target_uses_night_budget_and_does_not_replace_sto
     assert await rows(api, 'SELECT status, requests FROM online_runs') == [('observed', 1)]
 
 
-async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(open_client, postgres_dsn,
-                                                                              clock, tmp_path):
+@pytest.mark.parametrize('collect_food', [False, True])
+async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
+    open_client, postgres_dsn, clock, tmp_path, collect_food,
+):
     from test_atb import ROOT, replay
     from test_atb_catalog import MILK, PETS, SUSHI, fixture as atb_page, menu, route as atb_route
 
@@ -463,6 +465,8 @@ async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
     pickup = b'<form class="header-search" data-search="1262"></form><input id="self-delivery" checked>'
     replies['GET', ROOT + '/'] = HttpResponse(200, homepage.body + pickup + nav, {})
     replies[atb_route(SUSHI)] = HttpResponse(200, nav + atb_page('single').encode(), {})
+    replies[atb_route(PETS)] = HttpResponse(200, nav + atb_page('pets-first').encode(), {})
+    replies[atb_route(PETS, 2)] = HttpResponse(200, nav + atb_page('pets-last').encode(), {})
     api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, replies)
     selected = await drive(clock, body(api, 'POST', '/api/settings', json={
         **CENTER, 'chains': ['atb'], 'store_overrides': {'atb': '1262'},
@@ -489,7 +493,10 @@ async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
     assert (await health(api))['catalog']['chains']['atb']['state'] == 'unsupported'
     assert len(transport.requests) == baseline
     assert await rows(api, 'SELECT product_key FROM prices') == []
-    await choose(api, clock, tmp_path, ['pantry', 'pets'], ['pets'])
+    if collect_food:
+        await choose(api, clock, tmp_path, ['pet_food'])
+    else:
+        await choose(api, clock, tmp_path, ['pantry', 'pets'], ['pets'])
     async with asyncio.timeout(15):
         while True:
             report = (await health(api))['catalog']['chains']['atb']
@@ -497,8 +504,16 @@ async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
                 break
             await asyncio.sleep(0.02)
             clock.advance(timedelta(seconds=1))
-    assert report['coverage'] == 'selected_showcase' and report['accepted'] == 3
-    assert [call for call in transport.requests[baseline:] if '/catalog/' in call[1]] == [atb_route(SUSHI)]
+    assert report['coverage'] == 'selected_showcase'
+    requests = [call for call in transport.requests[baseline:] if '/catalog/' in call[1]]
+    if collect_food:
+        assert requests == [atb_route(PETS), atb_route(PETS, 2)]
+        assert (report['received'], report['accepted'], report['unselected']) == (50, 47, 3)
+        keys = {key for key, in await rows(api, 'SELECT product_key FROM prices')}
+        assert {'atb:130797', 'atb:170964'} <= keys
+        assert keys.isdisjoint({'atb:150595', 'atb:191094', 'atb:170315'})
+    else:
+        assert requests == [atb_route(SUSHI)] and report['accepted'] == 3
     assert await rows(api, 'SELECT DISTINCT scope_id FROM prices') == [('1262',)]
     async with _panel(api, clock, tmp_path, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
         coverage = await body(panel, 'GET', '/products/catalog/coverage?days=7', headers=ADMIN)

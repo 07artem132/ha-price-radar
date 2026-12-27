@@ -8,8 +8,13 @@ from .base import ProviderError
 
 DAIRY_ROOT = "molocni-produkti-ta-ajca"
 JAPANESE_ROOT = "415-yapons-ka-kukhnya"
+CHEESE_ROOT = "siri"
+MEAT_ROOT = "360-kovbasa-i-m-yasni-delikatesi"
+PETS_ROOT = "436-tovari-dlya-tvarin"
 PAGE_WIDTH = 36
-_BRANCH_IDS = {DAIRY_ROOT: "585", JAPANESE_ROOT: "415"}
+_BRANCH_IDS = {
+    DAIRY_ROOT: "585", JAPANESE_ROOT: "415", CHEESE_ROOT: "591", MEAT_ROOT: "360", PETS_ROOT: "436",
+}
 PROVEN_ROOTS = frozenset(_BRANCH_IDS)
 
 _COLLECTIONS = {"economy", "novetly", "388-aktsiya-7-dniv"}
@@ -58,7 +63,7 @@ class CatalogNavigation:
     """Збирається тим самим HTMLParser, що й картки; довільні href не виконуємо."""
 
     roots: list[str] = field(default_factory=list)
-    filters: list[tuple[str | None, str | None, str | None]] = field(default_factory=list)
+    _filters: dict[str, tuple[str | None, str | None, str | None]] = field(default_factory=dict)
     _menu_depth: int = 0
     _menus: int = 0
     _inside_nav: bool = False
@@ -84,7 +89,11 @@ class CatalogNavigation:
             if match[1] not in _COLLECTIONS:
                 self.roots.append(match[1])
         elif tag == "form" and "catalog-filter" in classes:
-            self.filters.append((attrs.get("action"), attrs.get("data-store"), attrs.get("data-cat")))
+            # АТБ віддає форми для двох макетів в одному HTML. Обидві мають доводити ту саму гілку.
+            views = [name for name in classes if name in ("catalog-filter--mobile", "catalog-filter--desktop")]
+            if len(views) != 1 or views[0] in self._filters:
+                raise ProviderError("format_changed")
+            self._filters[views[0]] = (attrs.get("action"), attrs.get("data-store"), attrs.get("data-cat"))
         elif tag == "div" and "catalog-list" in classes:
             self._lists += 1
         elif tag == "div" and "product-search-count-bottom" in classes:
@@ -139,7 +148,8 @@ class CatalogNavigation:
         roots = self.selected(selected)
         path = "/catalog/" + state.root
         if (state.root not in roots or state.menu != _digest(self.roots)
-                or self.filters != [(path, store_id, _BRANCH_IDS[state.root])]
+                or not self._filters
+                or any(form != (path, store_id, _BRANCH_IDS[state.root]) for form in self._filters.values())
                 or self._lists != 1 or self._navs != 1 or self._inside_nav
                 or self._counts != 1 or self._counting or self._items != self._links.keys()):
             raise ProviderError("format_changed")

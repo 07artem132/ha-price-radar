@@ -5,14 +5,17 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ..catalog.scope import CollectionScope
-from .atb_catalog import DAIRY_ROOT, JAPANESE_ROOT
+from .atb_catalog import CHEESE_ROOT, DAIRY_ROOT, JAPANESE_ROOT, MEAT_ROOT, PETS_ROOT
 
-# Доказ — data-category карток у catalog-{first,last,single}.html, не назва товару
-# чи заголовок кореня. Зокрема «Масло і маргарин» не доводить категорію butter.
+# Лише data-category з карток вітрини, не назва товару чи заголовок розділу.
+# «Корм» не розрізняє котів і собак; «Масло і маргарин» не доводить категорію butter.
 _BRANCH_MEMBERS = {
     DAIRY_ROOT: ('milk', 'condensed_milk', 'cream', 'sour_cream', 'yogurt', 'fermented_dairy',
                  'glazed_curds', 'cottage_cheese', 'baby_dairy'),
     JAPANESE_ROOT: ('japanese_food',),
+    CHEESE_ROOT: ('soft_cheese', 'processed_cheese', 'hard_cheese'),
+    MEAT_ROOT: ('sausage', 'frankfurters', 'meat'),
+    PETS_ROOT: ('pet_food', 'pet_supplies'),
 }
 
 
