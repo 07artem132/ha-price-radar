@@ -1258,6 +1258,55 @@ async def test_catalog_cursor_conflict_replaces_old_page_under_same_query(open_p
         assert catalog.transport.requests == baseline
 
 
+async def test_catalog_cached_photo_after_shop_refusal_with_provenance_and_no_extra_requests(
+        open_panel, open_client, postgres_dsn, clock, tmp_path):
+    from price_radar.app.reference.storage import ReferencePoint, VerifiedFact, apply_release
+    from price_radar.app.server import REFERENCE_SESSION
+    from test_catalog_enrichment import _card, _EAN, _expect, _facts, _jpeg, _lookup, _OFF_PHOTO, _SHOP_PHOTO
+    from test_catalog_worker import enable, page as catalog_page, route, setup
+
+    lookup = _lookup(_EAN)
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): catalog_page(_card(777, icon='honey.jpg', price=80, stock=5, oldPrice=None)),
+        lookup: _facts(image_front_small_url=_OFF_PHOTO[1]),
+        _SHOP_PHOTO: HttpResponse(403, b'', {}), _OFF_PHOTO: _jpeg(),
+    }, panel_port=0)
+    await enable(api, catalog_enrichment_enabled=True)
+    await _expect(api, clock, "SELECT source FROM catalog_enrichment_evidence WHERE field='photo'", [('open_food_facts',)])
+    assert transport.requests.count(_SHOP_PHOTO) == transport.requests.count(_OFF_PHOTO) == 1
+    point = ReferencePoint('minfin', 'silpo', _EAN, f'retailer_branch:{silpo.LOCAL}', 'retail', clock.today(),
+                           Decimal('79.95'), promo='no', source_url='https://index.minfin.com.ua/synthetic/honey',
+                           fetched_at=clock.now())
+    async with api.app[DATABASE].acquire() as conn:
+        await apply_release(conn, 'minfin', 1, [VerifiedFact(point, 1, 'R1')], current_session=api.app[REFERENCE_SESSION])
+    baseline = list(transport.requests)
+    async with open_panel(postgres_dsn, None, width=320, api=api, panel_options=lambda app: {
+            'enrichment': app[SCHEDULER].catalog.enrichment, 'reference_session': app[REFERENCE_SESSION],
+    }) as (_, ingress, page):
+        await open_products(page, ingress, 1)
+        await page.until("document.querySelector('#product-list img.ready')?.naturalWidth > 0")
+        assert await page.js("""() => {
+            const src = new URL(document.querySelector('#product-list img').src);
+            return src.origin === location.origin && src.pathname.endsWith('/enrichment/photo');
+        }""")
+        await page.click('#product-list li button')
+        await page.until("""document.querySelector('#product-details').innerText.includes('Липовий мед') &&
+            document.querySelector('#product-details').innerText.includes('молоко') &&
+            document.querySelector('#product-details').innerText.includes('Open Food Facts')""")
+        assert await page.js("""() => {
+            const text = document.querySelector('#product-details').innerText;
+            return text.includes('Ціни різняться') && text.includes('79,95') && text.includes('80,00');
+        }""")
+        await page.capture('price-check', 320, 720, slice_='catalog')
+        await page.click('#product-details button', 'Переглянути кешоване фото')
+        await page.until("document.querySelector('#product-details img')?.naturalWidth > 0")
+        assert await page.js("() => document.documentElement.scrollWidth <= innerWidth")
+        await page.capture('evidence', 320, 720, slice_='catalog')
+        await page.click('#product-back')
+        await page.focused('#product-list li button')
+        assert transport.requests == baseline
+
+
 async def test_catalog_personal_exclusions_in_published_catalog(open_panel, open_client, postgres_dsn, clock, tmp_path):
     from test_catalog_worker import enable, page as catalog_page, product, route, setup, until
 

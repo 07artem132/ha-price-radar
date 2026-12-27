@@ -27,6 +27,8 @@
       "catalog_retention_days": {"value": "unlimited", "source": "default"},
       "catalog_compression_enabled": {"value": true, "source": "default"},
       "catalog_compression_after_days": {"value": 14, "source": "default"},
+      "catalog_enrichment_enabled": {"value": false, "source": "default"},
+      "catalog_enrichment_daily_budget": {"value": 20, "source": "default"},
       "catalog_publication_hours": {"value": 36, "source": "default"},
       "catalog_sensor_limit": {"value": 20, "source": "default"}
     },

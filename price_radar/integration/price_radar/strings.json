@@ -247,6 +247,8 @@
       "catalog_retention_days": "Строк історії каталогу, днів (0 — безстроково; або від 91)",
       "catalog_compression_enabled": "Стискати історію каталогу",
       "catalog_compression_after_days": "Вік даних для стиснення, днів (від 1)",
+      "catalog_enrichment_enabled": "Уточнювати склад і фото за штрихкодом (Open Food Facts)",
+      "catalog_enrichment_daily_budget": "Запити складу й фото на добу (0–40)",
       "catalog_publication_hours": "Свіжість публікації, год (1–36)",
       "catalog_sensor_limit": "Записи каталогу в атрибутах сенсора (0–20)"
     }},

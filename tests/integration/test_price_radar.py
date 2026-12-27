@@ -1864,12 +1864,24 @@ async def test_catalog_options_write_v1_and_display_server_refusal(hass, install
         form = await catalog_option(hass, "catalog_global", field="catalog_retention_days")
         assert form["description_placeholders"]["current"] == "365"
 
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_daily_budget")
+        assert (await select_step(hass, form, inherit=False, value=0))["type"] is FlowResultType.CREATE_ENTRY
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_enabled")
+        assert form["description_placeholders"]["current"] == "Вимкнено"
+        assert (await select_step(hass, form, inherit=False, value=True))["type"] is FlowResultType.CREATE_ENTRY
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_enabled")
+        assert form["description_placeholders"]["current"] == "Увімкнено"
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_daily_budget")
+        assert form["description_placeholders"]["current"] == "0"
+
     assert writes == [
         ({}, {"policy": {"schema_version": 1, "revision": 1, "values": {"catalog_window": ["00:30", "03:00"]}}}),
         ({}, {"policy": {"schema_version": 1, "revision": 1, "values": {"catalog_window": ["22:00", "03:00"]}}}),
         ({}, {"policy": {"schema_version": 1, "revision": 2, "values": {"catalog_show_enabled": False}}}),
         ({}, {"policy": {"schema_version": 1, "revision": 3, "values": {"catalog_retention_days": 365},
                          "confirm_retention": {"catalog_retention_days": 365}}}),
+        ({}, {"policy": {"schema_version": 1, "revision": 4, "values": {"catalog_enrichment_daily_budget": 0}}}),
+        ({}, {"policy": {"schema_version": 1, "revision": 5, "values": {"catalog_enrichment_enabled": True}}}),
     ]
 
 
@@ -3416,6 +3428,13 @@ async def test_assistant_choice_through_mcp_uses_public_catalog_without_receipts
     card = {"title": "Шпроти тестові 190 г", "brand": "Тестові", "size_value": 190, "size_unit": "g",
             "price_scope": "store", "url": "https://silpo.ua/product/test-42", "image": "https://images.silpo.ua/test",
             "content_hash": "PRIVATE"}
+    facts = {"source": "open_food_facts", "confidence": "exact_variant", "observed_at": now,
+             "url": "https://world.openfoodfacts.org/product/4820000000000", "source_updated_at": None,
+             "attribution": "Open Food Facts", "license": "ODbL / DbCL", "valid_until": "2027-01-09T07:00:00+00:00"}
+    ingredients = {"state": "conflict", "evidence": [{**facts, "value": v, "note": "PRIVATE"}
+                   for v in ("Кілька, олія, сіль", "Салака, олія, сіль")]}
+    allergens = {"state": "known", "evidence": [{**facts, "value": ["en:fish"]}]}
+    card["label_evidence"] = {"ingredients": ingredients, "allergens": allergens, "photo": "PRIVATE"}
     offer = {"product_key": "silpo:42", "store_id": "branch", "chain": "silpo", "status": "live", "card": card,
              "stock": "in_stock", "reported_stock": "running_out", "source": "catalog", "observed_at": now,
              "valid_until": "2026-10-12T07:00:00+00:00", "price": 149, "old_price": 279,
@@ -3425,6 +3444,7 @@ async def test_assistant_choice_through_mcp_uses_public_catalog_without_receipts
              "evaluation": {"verdict": "normal", "history_days": 32, "ref_price": 151, "claimed_pct": 46.59,
                             "real_pct": 1.32, "receipt": "PRIVATE"}}
     peer = {**offer, "store_id": "other", "chain": "atb", "product_key": "atb:44", "price": 155,
+            "card": {"title": card["title"], "size_value": 190, "size_unit": "g"},
             "unit_price": 815.79, "evaluation": None, "old_price": None, "review": None}
     addon.catalog_query_result.update(enabled=True, observed_at=now, total=7, offer_total=8, next_cursor="following",
         stores=[{"chain": "silpo", "store_id": "branch", "name": "Тестовий", "coordinates": "PRIVATE"}],
@@ -3446,6 +3466,11 @@ async def test_assistant_choice_through_mcp_uses_public_catalog_without_receipts
         assert rated["evaluation"]["real_pct"] == 1.32 and rated["evaluation"]["claimed_pct"] == 46.59
         assert rated["verdict"] == "normal" and other["evaluation"] is None
         assert rated["attributes"] == {"sale_form": "packaged"}
+        label = rated["label_evidence"]
+        assert "label_evidence" not in other and label["allergens"] == allergens
+        assert label["ingredients"]["state"] == "conflict"
+        assert label["ingredients"]["evidence"] == [{**facts, "value": value}
+                                                     for value in ("Кілька, олія, сіль", "Салака, олія, сіль")]
         assert addon.catalog_queries == [{"version": 1, "mode": "recommendations", "text": "шпроти", "page_size": 6}]
         addon.catalog_query_result.update(next_cursor=None, items=[{"variant_key": "unknown", "offers": [
             {**peer, "unit_price": None, "unit_price_unit": None, "review": {**review, "count": 0}},

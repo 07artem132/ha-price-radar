@@ -38,6 +38,8 @@ from .catalog.query_reader import CatalogQueries
 from .catalog_access import CatalogAccess
 from .catalog.capacity import storage_gate
 from .catalog.deals import read_catalog_fakes
+from .catalog.enrichment import CatalogEnrichment
+from .catalog.enrichment_source import OpenFoodFacts
 from .catalog.runs import Runs
 from .catalog.targets import publication_targets
 from .online.history_http import online_history
@@ -948,6 +950,7 @@ def create_app(
         scheduler = app[SCHEDULER] = Scheduler(
             database, discovery, matching, clock, accounts, sync, mcp, app[RENDERS],
             reference=reference, online=OnlineService(database, http, clock, storage_gate=storage_gate),
+            enrichment=CatalogEnrichment(database, runs, clock, OpenFoodFacts(http), app[IMAGES]),
         )
 
         chain_scopes = frozenset(chain.id for chain in registry.values() if chain.price_scope == "chain")
@@ -1027,6 +1030,7 @@ def create_app(
                                  recipe_plans=app[RECIPE_PLANS], recipe_commands=commands,
                                  recipe_suggestions=app[RECIPE_SUGGESTIONS], catalog_access=app[CATALOG_ACCESS],
                                  online_service=app[SCHEDULER].catalog.online, bootstrap=app[BOOTSTRAP],
+                                 enrichment=app[SCHEDULER].catalog.enrichment,
                                  reference_session=app[REFERENCE_SESSION])
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()

@@ -22,6 +22,7 @@ from .accounts.silpo_oauth import CHAIN as SILPO_CHAIN
 from .accounts.store import AccountStore
 from .accounts.sync import AccountSync
 from .catalog.approval import REVIEW_PATH, review_routes
+from .catalog.enrichment import CatalogEnrichment
 from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_scope, scope_patch
 from .catalog.food_panel import food_routes, is_food_path
 from .catalog.calendar import coverage
@@ -103,6 +104,7 @@ _CATALOG_PATHS = frozenset({
 _PUBLIC_PANEL_GET = frozenset({
     "/", "/panel.js", "/packages.js", "/products.js", "/product-priorities.js", "/cart.js", "/targets.js",
     "/plans.js", "/receipts.js", "/catalog.js", _PRODUCTS_PATH, f"{_PRODUCTS_PATH}/history",
+    f"{_PRODUCTS_PATH}/enrichment", f"{_PRODUCTS_PATH}/enrichment/photo",
     f"{_PRODUCTS_PATH}/bootstrap", "/catalog-review.js", "/online-catalog.js", "/online-basket.js", PUBLIC_ONLINE_PATH, ONLINE_HISTORY_PATH,
 })
 _SKU = re.compile(r"[a-z]+:[A-Za-z0-9_-]{1,128}")
@@ -143,7 +145,7 @@ def create_panel(
     images: ImageCache | None = None, listex: Listex | None = None,
     cart_api: CartApi | None = None, recipe_plans: RecipePlans | None = None,
     recipe_commands: RecipeCommands | None = None, recipe_suggestions: RecipeSuggestions | None = None,
-    catalog_access: CatalogAccess | None = None,
+    catalog_access: CatalogAccess | None = None, enrichment: CatalogEnrichment | None = None,
     account_sync: AccountSync | None = None, receipt_http: HttpClient | None = None,
     online_service: OnlineService | None = None, reference_session: UUID | None = None, bootstrap: BootstrapService | None = None,
 ) -> web.Application:
@@ -570,6 +572,24 @@ def create_panel(
                                                reference_session=reference_session)
         except InvalidSettings as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
+
+    async def product_enrichment(request: web.Request, *, photo: bool = False) -> web.Response:
+        check_product_ingress(request)
+        if discovery is None or enrichment is None:
+            raise web.HTTPNotFound()
+        try:
+            await require_products_enabled(discovery)
+            chain, store_id, key = product_scope(request.query, discovery.registry, {"card_version"})
+            content = await enrichment.read_card(chain, store_id, key, request.query["card_version"], photo=photo,
+                                                 reference_session=reference_session)
+        except InvalidSettings as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        if content is None:
+            raise web.HTTPNotFound()
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if isinstance(content, bytes):
+            return web.Response(body=content, content_type="image/jpeg", headers=headers)
+        return web.json_response(content, headers=headers)
 
     async def product_reviews(request: web.Request) -> web.Response:
         check_product_ingress(request)
@@ -1117,6 +1137,8 @@ def create_panel(
         web.get(f"{_PRODUCTS_PATH}/history", product_detail_data),
         web.post(f"{_PRODUCTS_PATH}/compare", product_detail_data),
         web.post(f"{_PRODUCTS_PATH}/reviews", product_reviews),
+        web.get(f"{_PRODUCTS_PATH}/enrichment", product_enrichment),
+        web.get(f"{_PRODUCTS_PATH}/enrichment/photo", partial(product_enrichment, photo=True)),
         web.get(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.post(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.delete(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
