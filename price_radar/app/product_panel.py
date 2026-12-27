@@ -116,12 +116,15 @@ async def known_products(
         names[store.chain, store.store_id] = store.name
     offers = []
     next_cursor = None
+    enrichment = discovery.policy.resolve("catalog_enrichment_enabled", policy["values"], settings)["value"]
     for index, offer in enumerate(batch):
         discount = discounts.get(offer.product_key)
         if not verdicts or discount is not None and discount["verdict"] in verdicts:
             payload = offer_row(offer, names[offer.chain, offer.store_id], discount, grouped=True, review=reviews.get(index))
             payload["card_version"] = rows[index]["card_version"]
             payload["package_version"] = rows[index]["package_version"]
+            if enrichment:
+                payload["catalog_enrichment"] = True
             offers.append(payload)
         if len(offers) == _PAGE_SIZE or index + 1 == len(batch):
             if index + 1 < len(rows):

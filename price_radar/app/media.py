@@ -24,6 +24,10 @@ _PRODUCT_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 # Деякі вузли Zakaz віддають JPEG з нестандартним MIME image/jpg.
 _PRODUCT_TYPES = frozenset(("image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif", "application/octet-stream"))
 _VARUS_IMAGE_PATH = re.compile(r"/img/product/294/294/[1-9][0-9]*")
+_OFF_PHOTO = re.compile(
+    r"https://images\.openfoodfacts\.org/images/products/[0-9]{3}/[0-9]{3}/[0-9]{3}/[0-9]{4}"
+    r"/front_[a-z]{2,3}\.[0-9]{1,12}\.(?:200|400)\.jpg",
+)
 CDN_HOSTS = {
     "images.silpo.ua", "src.zakaz.atbmarket.com", "images.avrora.ua",
     "pwa-api.eva.ua", "cdn-prod.eva.ua",
@@ -88,17 +92,38 @@ class ImageCache:
     async def get(self, source: str) -> bytes | None:
         return await self._get(source, fetch=True, product=False)
 
-    async def product_photo(self, source: str, *, fetch: bool) -> bytes | None:
-        return await self._get(source, fetch=fetch, product=True)
+    async def product_photo(self, source: str, *, fetch: bool, enrichment: bool = False) -> bytes | None:
+        try:
+            return await self._get(source, fetch=fetch, product=True, enrichment=enrichment)
+        except OSError:
+            return None
 
-    async def _get(self, source: str, *, fetch: bool, product: bool) -> bytes | None:
-        if not is_provider_cdn(source):
+    async def has_product_photo(self, source: str, *, enrichment: bool = False) -> bool:
+        location = self._location(source, enrichment)
+        if location is None:
+            return False
+        return await asyncio.to_thread(self._valid, location[1])
+
+    def _location(self, source: str, enrichment: bool) -> tuple[int, Path] | None:
+        if not (_OFF_PHOTO.fullmatch(source) if enrichment else is_provider_cdn(source)):
             return None
         digest = sha256(source.encode()).hexdigest()
-        path = self._directory / f"{digest}.jpg"
+        return int(digest[0], 16), self._directory / f"{digest}.jpg"
+
+    def _valid(self, path: Path) -> bool:
+        try:
+            return self._clock.now().timestamp() - path.stat().st_mtime < PHOTO_AGE
+        except OSError:
+            return False
+
+    async def _get(self, source: str, *, fetch: bool, product: bool, enrichment: bool = False) -> bytes | None:
+        location = self._location(source, enrichment)
+        if location is None:
+            return None
+        shard, path = location
         if not fetch:
             return await asyncio.to_thread(self._read, path)
-        async with self._downloads[int(digest[0], 16)]:
+        async with self._downloads[shard]:
             cached = await asyncio.to_thread(self._read, path)
             if cached is not None:
                 return cached
