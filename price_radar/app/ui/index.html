@@ -284,6 +284,9 @@
       display: none;
     }
     #catalog-admin { margin-block: .6rem 1rem; border: 1px solid var(--line); border-radius: .9rem; background: var(--surface); }
+    .coverage-view { padding: 0 1rem 1rem; }
+    .coverage-view select { min-height: 44px; font: inherit; }
+    .coverage-view button { margin-block: .5rem; }
     #catalog-admin > summary, #catalog-admin details > summary { padding: .8rem 1rem; cursor: pointer; color: var(--green); font-weight: 650; }
     #catalog-admin fieldset { min-inline-size: 0; border: 0; padding: .75rem clamp(.65rem, 2vw, 1rem); margin: 0; }
     #catalog-admin label { display: block; }
@@ -467,6 +470,20 @@
             <button type="submit">Скинути налаштування</button>
           </fieldset>
         </form>
+        </details>
+        <details id="catalog-coverage">
+          <summary>Охоплення магазинів за 7 або 30 днів</summary>
+          <div class="coverage-view">
+            <label>Період
+              <select id="catalog-coverage-days">
+                <option value="7">7 днів</option>
+                <option value="30">30 днів</option>
+              </select>
+            </label>
+            <button type="button" id="catalog-coverage-refresh">Оновити звіт</button>
+            <p id="catalog-coverage-note" role="status"></p>
+            <div id="catalog-coverage-dates"></div>
+          </div>
         </details>
         <details id="catalog-storage">
           <summary>Місце для історії цін</summary>
