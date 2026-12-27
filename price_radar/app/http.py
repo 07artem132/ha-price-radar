@@ -138,8 +138,9 @@ class AiohttpTransport:
         self._session = session
 
     async def request(self, method, url, *, headers, data=None, read_body=None) -> HttpResponse:
-        # Перехід має бути окремим викликом HttpClient для хоста призначення.
-        async with self._session.request(method, url, headers=headers, data=data, allow_redirects=False) as response:
+        # HttpClient уже нормалізував URL: повторне кодування змінює запит графіків Мінфіну.
+        async with self._session.request(method, URL(url, encoded=True), headers=headers, data=data,
+                                         allow_redirects=False) as response:
             body = await response.read() if read_body is None else await read_body(response)
             return HttpResponse(response.status, body, response.headers, response.cookies)
 
@@ -343,7 +344,7 @@ class HttpClient:
         return until
 
     async def request(
-        self, method: str, url: str, *, params=None, headers=None, data=None,
+        self, method: str, url: str | URL, *, params=None, headers=None, data=None,
         cookies: aiohttp.CookieJar | None = None, browser_fallback: bool = True, read_body: ResponseReader | None = None,
         single_attempt: bool = False, before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> HttpResponse:
