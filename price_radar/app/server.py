@@ -12,7 +12,7 @@ from functools import partial
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
+from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, web
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from . import bootstrap_api
@@ -46,7 +46,7 @@ from .online.service import OnlineService
 from .clock import Clock
 from .db import MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery
-from .http import AiohttpTransport, HostBlocked, HostPaused, HttpClient, Transport, public_https_session
+from .http import AiohttpTransport, HttpClient, Transport, public_https_session
 from .listex import Listex
 from .matching import Matching
 from .media import ImageCache
@@ -62,7 +62,7 @@ from .product_history import parse_history_days, stream_history
 from .providers.base import Offer, ProviderError, Stock, Store
 from .providers.registry import create_registry
 from .purchases import Habit, purchase_stats
-from .receipts import checkbox_receipt_url, parse_receipt
+from .receipt_import import ReceiptImportError, import_receipt
 from .recipe_commands import RecipeCommands
 from .recipe_library import RecipeLibraryError
 from .recipe_network import RecipeNetwork
@@ -473,33 +473,17 @@ async def _import_receipt(request: web.Request) -> web.Response:
         data = await request.json()
     except ValueError:
         return web.json_response({"error": "invalid_json"}, status=400)
-    if (not isinstance(data, dict) or set(data) not in ({"text"}, {"url"})
-            or not isinstance(value := next(iter(data.values())), str) or not value.strip()):
-        return web.json_response({"error": "invalid_receipt"}, status=400)
-    receipt_url = None
-    if "url" in data:
-        receipt_url = value.strip()
-        try:
-            url = checkbox_receipt_url(receipt_url)
-        except ValueError:
-            return web.json_response({"error": "invalid_receipt_url"}, status=400)
-        try:
-            response = await request.app[HTTP].request("GET", url, browser_fallback=False)
-            if response.status != 200:
-                return web.json_response({"error": "receipt_unavailable"}, status=502)
-            value = response.body.decode("utf-8-sig")
-        except (ClientError, HostBlocked, HostPaused, OSError, UnicodeDecodeError):
-            return web.json_response({"error": "receipt_unavailable"}, status=502)
-    receipt = parse_receipt(value)
-    if not receipt.items:
-        return web.json_response({"error": "no_receipt_items", "unparsed": receipt.unparsed}, status=400)
-    receipt_id, duplicate, items = await request.app[DATABASE].import_receipt(
-        receipt, source="checkbox" if receipt_url else "text", receipt_url=receipt_url,
-    )
+    try:
+        result = await import_receipt(request.app[DATABASE], request.app[HTTP], data)
+    except ReceiptImportError as exc:
+        error = {"error": str(exc)}
+        if str(exc) == "no_receipt_items":
+            error["unparsed"] = exc.unparsed
+        return web.json_response(error, status=exc.status)
     return web.json_response({
-        "id": receipt_id, "duplicate": duplicate, "unparsed": receipt.unparsed,
+        "id": result.receipt_id, "duplicate": result.duplicate, "unparsed": result.unparsed,
         "items": [json_fields({"title": item.title, "qty": item.qty, "price": item.price, "total": item.total})
-                  for item in items],
+                  for item in result.items],
     })
 
 
@@ -1016,6 +1000,7 @@ def create_app(
                                  matching=app[MATCHING], recipe_settings=live_recipe_settings,
                                  recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock,
                                  images=app[IMAGES], listex=Listex(app[HTTP], clock), cart_api=app[CART],
+                                 account_sync=app[ACCOUNT_SYNC], receipt_http=app[HTTP],
                                  recipe_plans=app[RECIPE_PLANS], recipe_commands=commands,
                                  recipe_suggestions=app[RECIPE_SUGGESTIONS], catalog_access=app[CATALOG_ACCESS],
                                  online_service=app[SCHEDULER].catalog.online, bootstrap=app[BOOTSTRAP],
