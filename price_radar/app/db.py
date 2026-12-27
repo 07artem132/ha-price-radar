@@ -18,7 +18,9 @@ import asyncpg
 from . import history_timescale
 from .analysis import PricePoint
 from .catalog.food_store import pin_food_registry, remember_offer_features
-from .catalog.offer_projection import clear_public_absences, record_public_absence
+from .catalog.offer_projection import (
+    clear_public_absences, record_public_absence, record_public_availability, remember_public_display_keys,
+)
 from .catalog.taxonomy import category_for
 from .catalog_registry import seed_catalog_registry, validate_collection_keys
 from .clock import KYIV, Clock
@@ -1130,23 +1132,19 @@ class Database:
             await connection.executemany(_PRODUCT_UPSERT, (_product_values(offer, now, complete=True)
                                                            for offer in ordered))
             offer_values = (_offer_values(offer, now, origin="public") for offer in ordered)
-            if registry is None:
-                await connection.executemany(_OFFER_UPSERT, offer_values)
-            else:
-                accepted = await connection.fetchmany(
-                    _OFFER_UPSERT + " RETURNING product_key, card_hash, $30::integer AS position",
-                    ((*values, position) for position, values in enumerate(offer_values)),
-                )
+            accepted = await connection.fetchmany(
+                _OFFER_UPSERT + " RETURNING product_key, card_hash, $30::integer AS position",
+                ((*values, position) for position, values in enumerate(offer_values)),
+            )
             await clear_public_absences(connection, ordered, now)
             result = await history_storage.write_page(
                 connection, (history_storage.watch_observation(offer, now, package=package) for offer in offers),
                 retention_day=self._clock.today(),
             )
+            cards = [(row["product_key"], row["card_hash"], ordered[row["position"]]) for row in accepted]
+            await remember_public_display_keys(connection, cards)
             if registry is not None:
-                await remember_offer_features(
-                    connection, ((row["product_key"], row["card_hash"], ordered[row["position"]]) for row in accepted),
-                    observed_at=now, registry=registry,
-                )
+                await remember_offer_features(connection, cards, observed_at=now, registry=registry)
         if result.conflicts:
             LOGGER.warning("Конфлікт добових цін: %d точок, попередні пакети збережено.", len(result.conflicts))
 
@@ -1241,11 +1239,12 @@ class Database:
     async def record_availability(self, store_id: str, stocks: Mapping[str, tuple[Stock, Decimal | None]],
                                   started: datetime) -> None:
         if stocks:
-            async with self._connection() as connection:
+            async with self._connection() as connection, connection.transaction():
                 await connection.executemany("""
                     UPDATE offers SET stock = $3, stock_qty = $4
                     WHERE product_key = $1 AND store_id = $2 AND seen_at <= $5 AND not_found_since IS NULL
                     """, ((key, store_id, stock, qty, started) for key, (stock, qty) in stocks.items()))
+                await record_public_availability(connection, store_id, stocks, started)
 
     async def mark_not_found(self, product_key: str, store_id: str, now: datetime) -> None:
         async with self._connection() as connection, connection.transaction():

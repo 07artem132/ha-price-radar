@@ -190,6 +190,12 @@ class AddonClient:
             raise AddonError("invalid_catalog")
         return data
 
+    async def async_catalog_query(self, query: dict) -> dict:
+        data = await self._request("POST", "/api/catalog/query", payload=query, detail_statuses=(400, 409))
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+            raise AddonError("invalid_catalog")
+        return data
+
     async def async_chains(self) -> list[dict]:
         return await self._request("GET", "/api/chains")
 

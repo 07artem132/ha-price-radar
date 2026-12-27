@@ -26,6 +26,8 @@ from .catalog.food_panel import food_routes, is_food_path
 from .catalog.calendar import coverage
 from .catalog.runs import Runs
 from .catalog.storage_admin import storage_settings
+from . import catalog_query_panel
+from .catalog.query_reader import CatalogQueries
 from .catalog_access import CatalogAccess
 from .online.checkout import add_basket_route
 from .online.panel import PUBLIC_ONLINE_PATH, SELECTION_PATH, add_online_routes
@@ -81,7 +83,8 @@ _PRODUCTS_PATH = "/products"
 _PRIORITIES_PATH = f"{_PRODUCTS_PATH}/priorities"
 _SEARCH_PATH = f"{_PRODUCTS_PATH}/search"
 _SEARCH_REFRESH_PATH = f"{_SEARCH_PATH}/refresh"
-_PROFILE_PROJECTIONS = frozenset({_PRIORITIES_PATH, _SEARCH_PATH, _SEARCH_REFRESH_PATH})
+_CATALOG_QUERY_PATH = f"{_PRODUCTS_PATH}/catalog/query"
+_PROFILE_PROJECTIONS = frozenset({_PRIORITIES_PATH, _SEARCH_PATH, _SEARCH_REFRESH_PATH, _CATALOG_QUERY_PATH})
 _WATCHES_PATH = f"{_PRODUCTS_PATH}/watches"
 _CATALOG_PATH = f"{_PRODUCTS_PATH}/catalog"
 _REGISTRY_PATH = f"{_CATALOG_PATH}/registry"
@@ -166,7 +169,7 @@ def create_panel(
             if database.state != "ok" and (path.startswith("/api/") or _is_recipe_path(path)):
                 raise web.HTTPServiceUnavailable()
             if (catalog_access is not None and not profile_projection and path not in _CATALOG_PATHS
-                    and not is_food_path(path)
+                    and not is_food_path(path) and handler is not product_photo
                     and not (request.method in ("GET", "HEAD") and path in _PUBLIC_PANEL_GET)):
                 # Supervisor більше не обмежує всю панель адміністраторами.
                 # Старі API домогосподарства залишаються адміністративними.
@@ -179,7 +182,7 @@ def create_panel(
             if profile_projection:
                 error.headers["Cache-Control"] = "no-store"
             raise
-        if profile_projection:
+        if profile_projection and path != _CATALOG_QUERY_PATH:
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -1001,7 +1004,9 @@ def create_panel(
             raise web.HTTPForbidden(text="Рецепти вимкнено") from None
 
     async def prevent_data_caching(request: web.Request, response: web.StreamResponse) -> None:
-        if _is_product_path(request.path) or _is_recipe_path(request.path):
+        if request.path == _CATALOG_QUERY_PATH:
+            response.headers["Cache-Control"] = "private, no-store"
+        elif _is_product_path(request.path) or _is_recipe_path(request.path):
             response.headers["Cache-Control"] = "no-store"
 
     async def accounts(_: web.Request) -> web.Response:
@@ -1165,6 +1170,10 @@ def create_panel(
         add_online_routes(app, online_service, catalog_access)
     if discovery is not None and clock is not None:
         add_target_routes(app, database, discovery, clock)
+        catalog_query_panel.register(
+            app, CatalogQueries(database, discovery.policy, clock, registry=discovery.registry), catalog_access,
+            check_ingress=check_product_ingress, photos=photos,
+        )
         if online_service is not None:
             add_basket_route(app, database, discovery, clock, online_service,
                              check_ingress=check_product_ingress, product_search=product_search)
