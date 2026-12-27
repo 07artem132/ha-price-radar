@@ -207,6 +207,10 @@ class RecipeSuggestions:
         async with self._slot:
             return await self._read(servings, policy, generation)
 
+    async def _watch_deals(self) -> list[dict]:
+        async with self._db.acquire() as connection:
+            return await self._db.deal_entries(connection, self._clock.now())
+
     async def _read(self, servings: int, policy: RecipePolicy, generation: int) -> _Ranked:
         now = self._clock.now()
         earliest = now - PRICE_AGE
@@ -234,7 +238,7 @@ class RecipeSuggestions:
         queries = tuple({NeedQuery(i["correspondence"]["query"]).normalized for row in recipes
                          for i in row["ingredients"] if i["correspondence"]["query"]})
         revision = await self._db.recipe_input_revision(keys, chains, queries)
-        entries = await self._db.latest_deals()
+        entries = await self._watch_deals()
         deals = _deal_index(entries, now)
         if not any(verdict in ("great", "good") for verdict, _ in deals.values()):
             return _Ranked(reason=_NO_DEALS)
@@ -290,7 +294,7 @@ class RecipeSuggestions:
             return ranked
         if (revision != await self._db.recipe_input_revision(keys, chains, queries)
                 or keys != await self._db.recipe_offer_keys(locations, earliest)
-                or entries != await self._db.latest_deals()
+                or entries != await self._watch_deals()
                 or (settings, values) != await self._db.settings_state()
                 or (pantry_revision is not None and pantry_revision != await self._pantry.revision())
                 or ids != tuple(row["id"] for row in await library.list())):
