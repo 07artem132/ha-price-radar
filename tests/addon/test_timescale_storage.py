@@ -20,6 +20,7 @@ from price_radar.app.clock import KYIV, ManualClock
 from price_radar.app.db import MIGRATIONS
 from price_radar.app.history.contract import DailyFacts, DailyPoint
 from price_radar.app.history.storage import write_page
+from price_radar.app.providers.base import Offer
 from price_radar.app.server import DATABASE, create_app
 from price_radar.app.settings import PolicyRegistry
 from test_archive import _EXPORT, _archive, _import, _rows, four_offer_records, sample
@@ -151,6 +152,40 @@ async def chunk_status(connection, schema, day):
             AND (v.range_start AT TIME ZONE 'UTC')::date <= $2::date
             AND (v.range_end AT TIME ZONE 'UTC')::date > $2::date
         """, schema, day)
+
+
+async def test_concurrent_first_watch_prices_share_chunk_and_warm_writes_remain_parallel(storage_case):
+    _, _, blocker, clock, open_app = storage_case
+    async with open_app() as client:
+        await expect_database(client, "ok")
+        db = client.app[DATABASE]
+        assert db.history_storage == "timescaledb"
+        first = Offer(chain="metro", product_id="cold-a", title="Молоко", price=Decimal("43.25"),
+                      store_id=METRO, price_scope="store", stock="in_stock", seen_at=clock.now(),
+                      url="https://example.org/cold-a")
+        second = replace(first, store_id=OTHER, product_id="cold-b", price=Decimal("44.30"))
+        async with asyncio.TaskGroup() as tasks:
+            async with blocker.transaction():
+                # Запускаємо обох дописувачів до завершення створення першого тижня.
+                await blocker.execute("LOCK TABLE ONLY prices IN SHARE UPDATE EXCLUSIVE MODE")
+                for offer in (first, second):
+                    tasks.create_task(db.record_observation(offer, clock.now()))
+                async with asyncio.timeout(8):
+                    while await blocker.fetchval("""
+                        SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted
+                            AND relation IN ('products'::regclass, 'prices'::regclass)
+                        """) < 2:
+                        await asyncio.sleep(0.02)
+
+        async with blocker.transaction(), asyncio.timeout(5):
+            # На готовому тижні чужий запис незалежного товару не затримує скан.
+            await blocker.execute("LOCK TABLE products IN ROW EXCLUSIVE MODE")
+            await db.record_observation(replace(second, price=Decimal("42.50")), clock.now() + timedelta(minutes=5))
+        saved = await blocker.fetch("SELECT product_key, scope_id, day, price FROM prices ORDER BY product_key")
+        assert [tuple(row) for row in saved] == [
+            (first.product_key, METRO, clock.today(), Decimal("43.25")),
+            (second.product_key, OTHER, clock.today(), Decimal("42.50")),
+        ]
 
 
 @pytest.mark.parametrize("storage_case", ["plain", "timescale"], indirect=True)

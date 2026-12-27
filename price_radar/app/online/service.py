@@ -14,7 +14,7 @@ from asyncpg import Connection
 from ..catalog.scope import CollectionScope
 from ..catalog.taxonomy import CLASSIFICATION_VERSION, ROOT_COVERAGE, category_for
 from ..catalog_registry import active_catalog_tree
-from ..clock import Clock
+from ..clock import KYIV, Clock
 from ..db import Database
 from ..history import storage
 from ..history.contract import DailyFacts, DailyPoint, QuantityTier
@@ -325,6 +325,8 @@ class OnlineService:
             rows = state.scope.select(result.observations, lambda item: (state.category(item.source, item.category),))
             now = self._clock.now()
             points = []
+            if self._db.history_storage == 'timescaledb' and rows.items:
+                await self._db.prepare_price_write(conn, {item.observed_at.astimezone(KYIV).date() for item in rows.items})
             accepted = failed = 0
             for item in rows.items:
                 point, rejected = await _save_offer(conn, job.selection.id, item)
