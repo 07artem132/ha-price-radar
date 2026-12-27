@@ -1593,6 +1593,14 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   }
 
   function describeFilters() {
+    for (const button of stores.querySelectorAll("button")) {
+      const selected = button.value === chain.value;
+      if (button.getAttribute("aria-pressed") === String(selected)) continue;
+      button.setAttribute("aria-pressed", String(selected));
+      if (selected && stores.scrollWidth > stores.clientWidth) {
+        stores.scrollLeft = button.offsetLeft - (stores.clientWidth - button.offsetWidth) / 2;
+      }
+    }
     filterToggle.textContent = hasFilters() ? "Фільтри (увімкнено)" : "Фільтри";
   }
 
@@ -1626,7 +1634,41 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     );
   }
 
+  function showStoreFilters(entries, state) {
+    if (stores.dataset.state === state) return;
+    stores.dataset.state = state;
+    const items = document.createDocumentFragment();
+    function add(value, label) {
+      const item = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.value = value;
+      button.textContent = label;
+      button.setAttribute("aria-controls", "product-list");
+      if (!value) {
+        const suffix = document.createElement("span");
+        suffix.textContent = " магазини";
+        button.append(suffix);
+        button.setAttribute("aria-label", "Усі магазини");
+      }
+      button.addEventListener("click", chooseStore);
+      item.append(button);
+      items.append(item);
+    }
+    if (entries.length) add("", "Усі");
+    for (const store of entries) add(store.chain, describeStore(store));
+    stores.replaceChildren(items);
+  }
+  function chooseStore(event) {
+    const { value } = event.currentTarget;
+    if (!value && !chain.value) return;
+    // HA вибирає по одному магазину мережі. Один фільтр і для кнопок, і для поля «Мережа».
+    chain.value = chain.value === value ? "" : value;
+    changeFilters();
+  }
+
   function describeStore(store) {
+    if (searched == null) return store.error ? `${store.name} — дані недоступні` : store.name;
     if (store.status === "incomplete") return `${store.name} — пошук не завершено`;
     if (store.status === "error" || store.error) return `${store.name} — пошук недоступний або на паузі`;
     if (store.status === "empty") return `${store.name} — немає збігів`;
@@ -1683,16 +1725,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       for (const [id, row] of rows) if (!ordered.has(id)) ordered.set(id, row);
       rows = ordered;
     }
-    if (stores.dataset.state !== storeState) {
-      stores.dataset.state = storeState;
-      stores.replaceChildren(...data.stores.map((store) => {
-        const item = document.createElement("li");
-        item.textContent = searched == null
-          ? (store.error ? `${store.name} — дані недоступні` : store.name)
-          : describeStore(store);
-        return item;
-      }));
-    }
+    showStoreFilters(data.stores, storeState);
     showFacets(data);
     const partial = data.stores.some((store) => store.error || ["error", "incomplete"].includes(store.status));
     settings.hidden = searched == null ? data.coverage !== "no_stores" : data.stores.length !== 0;
