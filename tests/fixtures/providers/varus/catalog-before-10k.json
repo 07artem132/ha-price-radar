@@ -1,0 +1,18 @@
+{
+  "timed_out": false,
+  "_shards": {"failed": 0},
+  "hits": {"total": {"value": 76604, "relation": "eq"}, "hits": [
+    {"_source": {
+      "id": 10825, "sku": "351543", "name": "Насiння Вигода смажене 150 г",
+      "url_path": "nasinnya-smazhene-vigoda-150g",
+      "sqpp_data_130723": {"qty": 0, "in_stock": false, "price": 0, "special_price": 14.2,
+                           "special_price_from_date": "2024-07-09", "special_price_to_date": "2050-12-31"}
+    }},
+    {"_source": {
+      "id": 10826, "sku": "351848", "name": "Крило куряче Знатна курка охолоджене фасоване",
+      "url_path": "krylya-kurinye-znatnaya-kurica-fasovannye",
+      "sqpp_data_130723": {"qty": 0, "in_stock": false, "price": 134.9, "special_price": 119.9,
+                           "special_price_from_date": "2026-12-25", "special_price_to_date": "2026-12-26"}
+    }}
+  ]}
+}
