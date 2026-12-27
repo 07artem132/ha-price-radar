@@ -27,7 +27,7 @@ from ..quantity_offers import Unit
 from ..settings import InvalidSettings
 from .basket import BasketOffer, BasketPrice, OrderKey
 from .history import OnlineHistory, decode_tiers, merchandise_price, no_points, quantity_points
-from .prom import PromOnlineSource
+from .prom import MAX_STOREFRONT_DETAILS, PromOnlineSource
 from .selection import READERS, Selection, known_source, parse_targets, source_status
 from .sources import OnlineObservation, OnlineSelection
 
@@ -212,42 +212,83 @@ async def _read_page(response: aiohttp.ClientResponse) -> bytes:
 
 
 class _RunHttp:
-    def __init__(self, http: HttpClient, check: Callable[[], Awaitable[_Snapshot]], budget: OnlineBudget) -> None:
+    def __init__(self, http: HttpClient, check: Callable[[], Awaitable[_Snapshot]], budget: OnlineBudget, *,
+                 keep_partial: bool) -> None:
         self._http = http
         self._check = check
         self._budget = budget
-        self.requests = 0
-        self.reason: str | None = None
-        self.gone_url: str | None = None
+        self._keep_partial = keep_partial
+        self._stopped: dict[str, str] = {}
+        self.attempts: list[str] = []
+        self.failures: dict[str, str] = {}
 
     async def request(self, method: str, url: str, *, browser_fallback: bool, single_attempt: bool) -> HttpResponse:
         assert method == "GET" and not browser_fallback and single_attempt
         host = urlsplit(url).netloc
+        if reason := self._stopped.get(host):
+            self.failures[url] = reason
+            raise aiohttp.ClientError(reason)
 
         async def before_send() -> None:
             await self._check()
             await self._budget(host)
             # Ліміт спільного хоста може очікувати. Застарілий вибір після очікування не відправляємо.
             await self._check()
-            self.requests += 1
+            self.attempts.append(url)
 
         try:
             result = await self._http.request(method, url, browser_fallback=False, single_attempt=True,
                                               before_send=before_send, read_body=_read_page)
+        except (HostPaused, OnlineBudgetDenied) as exc:
+            if not self._keep_partial:
+                raise
+            # Зупиняємо хост, але не втрачаємо докази з уже отриманих карток.
+            reason = _pause_reason(exc) if isinstance(exc, HostPaused) else str(exc)
+            self._stopped[host] = self.failures[url] = reason
+            raise aiohttp.ClientError(reason) from exc
         except _PageTooLarge:
-            self.reason = "source_page_too_large"
+            self.failures[url] = "source_page_too_large"
             raise
         except TimeoutError:
-            self.reason = "timeout"
+            self.failures[url] = "timeout"
             raise
         except aiohttp.ClientError:
-            self.reason = "transport_error"
+            self.failures[url] = "transport_error"
             raise
         if result.status != 200:
-            self.reason = f"http_{result.status}"
-        if result.status == 410:
-            self.gone_url = url
+            self.failures[url] = f"http_{result.status}"
         return result
+
+
+def _pause_reason(exc: HostPaused) -> str:
+    return f"http_{exc.status}" if exc.status is not None else "host_paused"
+
+
+def _prom_batches(group: list[Selection]) -> list[list[Selection]]:
+    listings: dict[str, int] = {}
+    batches: list[list[Selection]] = [[]]
+    for selection in group:
+        listing = PromOnlineSource.listing_id(selection.target)
+        index = listings.setdefault(listing, len(listings) // MAX_STOREFRONT_DETAILS) if listing is not None else 0
+        if index == len(batches):
+            batches.append([])
+        batches[index].append(selection)
+    return batches
+
+
+def _prom_metrics(results: tuple[OnlineSelection, ...], request: _RunHttp, section: str) -> list[tuple[str | None, int]]:
+    owners = {section: 0}
+    category_index = 0
+    for index, result in enumerate(results):
+        if result.detail_url is not None:
+            owners.setdefault(result.detail_url, index)
+        elif result.target.kind == "category":
+            category_index = index
+    counts = [0] * len(results)
+    for url in request.attempts:
+        counts[owners.get(url, category_index)] += 1
+    return [(request.failures.get(result.detail_url or section), count)
+            for result, count in zip(results, counts, strict=True)]
 
 
 class OnlineService:
@@ -300,7 +341,10 @@ class OnlineService:
             if target.id not in done_ids and state.allows(target):
                 groups[target.page_key].append(target)
         return tuple(OnlineJob(day, state.revision, state.policy_revision, CLASSIFICATION_VERSION,
-                               state.registry_revision, group[0], tuple(group[1:])) for group in groups.values())
+                               state.registry_revision, batch[0], tuple(batch[1:]))
+                     for key, group in groups.items()
+                     for batch in (_prom_batches(group) if isinstance(key, tuple) and key[0] == PromOnlineSource.source
+                                   else (group,)))
 
     async def run(self, job: OnlineJob, *, budget: OnlineBudget,
                   permits_commit: Callable[[Connection], Awaitable[bool]] | None = None) -> dict:
@@ -313,26 +357,39 @@ class OnlineService:
                         return {"status": "already_finished"}
                     if self._storage_gate is not None and (reason := await self._storage_gate(conn)) is not None:
                         return {"status": "unavailable", "reason": reason}
-                request = _RunHttp(self._http, lambda: self._check(job), budget)
                 selection = job.selection
                 targets = (selection.target, *(other.target for other in job.related))
-                try:
-                    reader = READERS[selection.source]
-                    source = (PromOnlineSource(request, self._clock, classify_detail=lambda native:
-                                               state.scope.decide((state.scope.provider_category(selection.source, native),)))
-                              if reader is PromOnlineSource and state.scope.restricted else reader(request, self._clock))
-                    if job.related:
-                        results = await source.observe_page(targets)
-                    else:
-                        results = (await source.observe(selection.target),)
-                    reason = request.reason
-                except HostPaused as exc:
-                    results = tuple(OnlineSelection(t, "unavailable") for t in targets)
-                    reason = f"http_{exc.status}" if exc.status is not None else "host_paused"
-                except OnlineBudgetDenied as exc:
-                    results = tuple(OnlineSelection(t, "unavailable") for t in targets)
-                    reason = str(exc)
-                return await self._finish(job, results, reason, request.requests, request.gone_url, permits_commit)
+                reader = READERS[selection.source]
+                section = selection.target.section if reader is PromOnlineSource else None
+                request = _RunHttp(self._http, lambda: self._check(job), budget, keep_partial=section is not None)
+                source = (PromOnlineSource(request, self._clock, classify_detail=lambda native:
+                                           state.scope.decide((state.scope.provider_category(selection.source, native),)))
+                          if reader is PromOnlineSource and state.scope.restricted else reader(request, self._clock))
+                gone_url = None
+                if section is not None:
+                    # Розділ не витрачає залишок бюджету на точні позиції з іншого пакета.
+                    reserved = frozenset(
+                        listing for other in state.targets
+                        if other.page_key == selection.page_key and other.target not in targets
+                        and (listing := PromOnlineSource.listing_id(other.target)) is not None
+                    ) if any(t.kind == "category" for t in targets) else frozenset()
+                    results = await source.observe_page(targets, reserved=reserved)
+                    metrics = _prom_metrics(results, request, section)
+                else:
+                    try:
+                        results = (await source.observe_page(targets) if job.related
+                                   else (await source.observe(selection.target),))
+                        reason = next(iter(request.failures.values()), None)
+                        if reason == "http_410":
+                            gone_url = next(iter(request.failures))
+                    except HostPaused as exc:
+                        results = tuple(OnlineSelection(t, "unavailable") for t in targets)
+                        reason = _pause_reason(exc)
+                    except OnlineBudgetDenied as exc:
+                        results = tuple(OnlineSelection(t, "unavailable") for t in targets)
+                        reason = str(exc)
+                    metrics = [(reason, len(request.attempts)), *((reason, 0) for _ in job.related)]
+                return await self._finish(job, results, metrics, gone_url, permits_commit)
             except _Superseded:
                 return {"status": "superseded", "reason": "policy_or_selection_changed"}
 
@@ -353,8 +410,8 @@ class OnlineService:
               AND target_id = ANY($6::text[]))
         """, *job.window, [job.selection.id, *(target.id for target in job.related)])
 
-    async def _finish(self, job: OnlineJob, results: tuple[OnlineSelection, ...], reason: str | None,
-                      requests: int, gone_url: str | None,
+    async def _finish(self, job: OnlineJob, results: tuple[OnlineSelection, ...],
+                      metrics: list[tuple[str | None, int]], gone_url: str | None,
                       permits_commit: Callable[[Connection], Awaitable[bool]] | None) -> dict:
         async with self._db.acquire() as conn, conn.transaction():
             state = await _snapshot(conn, lock=True)
@@ -370,15 +427,17 @@ class OnlineService:
             )) for result in results)
             ids = [job.selection.id, *(other.id for other in job.related)]
             rejected = await self._save_page(conn, ids, rows)
-            if results[0].status == "closed":
-                result = results[0]
+            for result in results:
+                if result.status != "closed" or result.target.kind == "category":
+                    continue
+                url = result.detail_url or (gone_url if result.closed_key is None else None)
                 previous = await conn.fetch("""
                     SELECT product_key, native_category FROM online_observations
                     WHERE source = $1 AND observed_at <= $2
-                        AND (product_key = $3 OR ($3 IS NULL AND facts->>'url' = $4))
+                        AND ($4::text IS NULL OR facts->>'url' = $4)
+                        AND (product_key = $3 OR ($3 IS NULL AND $4 IS NOT NULL))
                     LIMIT 2
-                """, job.selection.source, now, result.closed_key,
-                    gone_url if job.selection.target.kind != "category" else None)
+                """, job.selection.source, now, result.closed_key, url)
                 # 410 стосується раніше підтвердженої точної картки, не продавців із пошуку.
                 if len(previous) == 1:
                     row, = previous
@@ -386,8 +445,8 @@ class OnlineService:
                     if state.scope.decide((category,)) == "accepted":
                         await conn.execute("UPDATE online_observations SET closed_at = $2 WHERE product_key = $1",
                                            row["product_key"], now)
-            reports = [_run_report(result, selected, rejected, reason, requests if index == 0 else 0)
-                       for index, (result, selected) in enumerate(zip(results, rows, strict=True))]
+            reports = [_run_report(result, selected, rejected, reason, requests)
+                       for result, selected, (reason, requests) in zip(results, rows, metrics, strict=True)]
             await conn.executemany("""
                 INSERT INTO online_runs (window_day, selection_revision, policy_revision, classification_version,
                     registry_revision, target_id, source, finished_at, status, reason, requests, inspected, accepted,

@@ -81,6 +81,8 @@ class OnlineSelection:
     unresolved: int = 0
     closed_key: str | None = None
     skipped: tuple[Decision, ...] = ()
+    # Точна картка, перевірена за списком, для адресного обліку й причин.
+    detail_url: str | None = None
 
 
 class OnlineSource(Protocol):
