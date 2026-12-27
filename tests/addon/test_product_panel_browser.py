@@ -15,6 +15,7 @@ from aiohttp import ClientSession, WSMsgType, web
 from aiohttp.test_utils import TestServer
 
 from price_radar.app.browser import AbHost, BrowserCallError
+from price_radar.app.catalog.food_contracts import FoodEvidence
 from price_radar.app.catalog_access import CatalogAccess
 from price_radar.app.http import HttpResponse, ReplayTransport
 from price_radar.app.listex import Listex
@@ -45,6 +46,8 @@ pytestmark = pytest.mark.browser
 PREFIX = "/api/hassio_ingress/panel-test"
 SETTINGS = "/config/integrations/integration/price_radar"
 PRODUCTS = "/products"
+CATALOG_QUERY = PRODUCTS + "/catalog/query"
+BOOTSTRAP_STATUS = PRODUCTS + "/bootstrap"
 PRODUCT_SEARCH = PRODUCTS + "/search"
 PRIORITIES = PRODUCTS + "/priorities"
 BOOKMARKS = PRODUCTS + "/bookmarks"
@@ -64,6 +67,8 @@ class Ingress:
         self.held_cart_read = None
         self.held_searches = {}
         self.search_queries = []
+        self.catalog_queries = []
+        self.priority_writes = []
         self.login_closed = asyncio.Event()
         self.user_id = "a" * 32
 
@@ -101,10 +106,15 @@ class Ingress:
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return await self.websocket(request, url, headers)
         search = None
-        if request.method == "POST" and path == "products/search":
-            query = (await request.json())["query"]
-            self.search_queries.append(query)
-            search = self.held_searches.get(query)
+        if request.method == "POST":
+            if path == PRODUCT_SEARCH[1:]:
+                query = (await request.json())["query"]
+                self.search_queries.append(query)
+                search = self.held_searches.get(query)
+            elif path == CATALOG_QUERY[1:]:
+                self.catalog_queries.append(await request.json())
+            elif path == PRIORITIES[1:]:
+                self.priority_writes.append(await request.json())
         async with self.session.request(request.method, url, headers=headers, data=await request.read(),
                                         allow_redirects=False) as response:
             result = web.Response(
@@ -113,7 +123,7 @@ class Ingress:
                          if name in response.headers},
             )
         self.responses.append((f"/{path}", result.status, result.headers.get("Cache-Control")))
-        if path == "products" and self.hold_products is not None:
+        if path == CATALOG_QUERY[1:] and self.hold_products is not None:
             await self.hold_products.wait()
         if path == "products/cart" and request.method == "GET" and self.held_cart_read is not None:
             arrived, release = self.held_cart_read
@@ -269,22 +279,26 @@ class Page:
 @pytest.fixture
 async def open_panel(open_client, clock, abkit_host, tmp_path):
     @asynccontextmanager
-    async def open_(dsn, catalog, *, width=1280, silpo_base_url=None, hold_products=False, panel_options=None):
-        extra = {} if silpo_base_url is None else {"silpo_base_url": silpo_base_url}
-        api = await open_client(dsn, transport=catalog.transport, panel_port=0,
-                                data_dir=tmp_path, abkit_host=abkit_host, scan_times=("01:00",),
-                                recipe_settings=lambda: RecipeSearchSettings(profiles=(SHUBA,)), **extra)
+    async def open_(dsn, catalog, *, width=1280, silpo_base_url=None, hold_products=False, panel_options=None,
+                    api=None, bootstrap=None):
+        if api is None:
+            extra = {} if silpo_base_url is None else {"silpo_base_url": silpo_base_url}
+            api = await open_client(dsn, transport=catalog.transport, panel_port=0,
+                                    data_dir=tmp_path, abkit_host=abkit_host, scan_times=("01:00",),
+                                    recipe_settings=lambda: RecipeSearchSettings(profiles=(SHUBA,)), **extra)
         app = api.app
         async with asyncio.timeout(15):
             await app[DATABASE].wait_ready()
         roles = ReplayTransport({
             ("POST", "http://supervisor/core/api/price_radar/catalog/access"): HttpResponse(204, b"", {}),
         })
+        options = {"catalog_access": CatalogAccess(roles, "test-supervisor-token")}
+        if panel_options:
+            options.update(panel_options(app))
         panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], app[DATABASE], allowed_peer="127.0.0.1",
                              recipe_search=app[RECIPE_SEARCH], recipe_policies=app[RECIPE_POLICIES],
                              matching=app[MATCHING], discovery=app[DISCOVERY], clock=clock, images=app[IMAGES],
-                             listex=Listex(app[HTTP], clock), **(panel_options(app) if panel_options else {
-                                 "catalog_access": CatalogAccess(roles, "test-supervisor-token")}))
+                             listex=Listex(app[HTTP], clock), bootstrap=bootstrap, **options)
         ingress = Ingress()
         if hold_products:
             ingress.hold_products = asyncio.Event()
@@ -397,7 +411,10 @@ async def open_products(page, ingress, count):
     # Статичний HTML уже має видимий порожній список, але ще не має обробників навігації.
     await page.until("location.hash === '#products' && !document.querySelector('#product-list').hasAttribute('aria-busy')")
     await page.shown("#product-section")
-    await page.until(f"document.querySelectorAll('#product-list li').length === {count}")
+    await page.until(f"""document.querySelector('[data-route=products]').getAttribute('aria-current') === 'page' &&
+        !document.querySelector('#product-list').hasAttribute('aria-busy') &&
+        document.querySelector('#product-status').innerText.trim().length &&
+        document.querySelectorAll('#product-list > li').length === {count}""")
 
 
 async def test_storage_reserve_survives_reopening_the_panel_at_320px(open_panel, postgres_dsn, clock):
@@ -585,11 +602,13 @@ async def test_products_start_with_only_ready_routes_and_fit_viewport(open_panel
         title, = titles
         collected = list(catalog.transport.requests)
         await open_products(page, ingress, 1)
-        assert ingress.requests.count(("GET", PRODUCTS)) == 1
-        assert all(method == "GET" and (path in {"/", PRODUCTS, CART, PRIORITIES} or path.startswith(PRODUCTS + "/photo/")
+        assert ingress.requests.count(("POST", CATALOG_QUERY)) == 1
+        assert all((method, path) == ("POST", CATALOG_QUERY) or
+                   method == "GET" and (path in {"/", CART, PRIORITIES, BOOTSTRAP_STATUS} or
+                                        path.startswith(PRODUCTS + "/photo/")
                                         or path.endswith((".js", ".css")))
                    for method, path in ingress.requests)
-        assert (PRODUCTS, 200, "no-store") in ingress.responses
+        assert (CATALOG_QUERY, 200, "private, no-store") in ingress.responses
         assert await page.js("() => document.baseURI") == str(ingress.url)
         assert await page.js("() => document.querySelector('[data-route=products]').getAttribute('aria-current')") == "page"
         assert await page.js("""() => [...document.querySelectorAll('nav :is(button, a):not(#show-cart)')]
@@ -597,6 +616,7 @@ async def test_products_start_with_only_ready_routes_and_fit_viewport(open_panel
         assert await page.js("() => document.querySelector('header #show-more').textContent.trim()") == "Ще"
         assert await page.js("""() => !document.querySelector('#product-more').getClientRects().length &&
             document.querySelector('#product-section').innerText.includes('Не повний каталог')""")
+        await page.capture("list", width, 720)
         assert await page.js("""(width, title, store) => {
             const row = document.querySelector('#product-list li');
             const controls = ['[data-route=products]', '#show-recipes', '#show-more']
@@ -604,6 +624,11 @@ async def test_products_start_with_only_ready_routes_and_fit_viewport(open_panel
             if (!controls.every(r => r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= width)) return false;
             const [products, recipes, more] = controls;
             if (more.top < 0 || more.bottom > innerHeight) return false;
+            if (width === 320) {
+                const [local, network] = [...document.querySelectorAll('#product-search button')]
+                    .map(button => button.getBoundingClientRect());
+                if (local.top !== network.top || local.width < 100 || network.width < 100) return false;
+            }
             if (width === 320 ? !([products, recipes].every(r => r.bottom <= innerHeight && r.top >= innerHeight - 100) &&
                 products.right <= recipes.left) :
                 !(products.bottom <= recipes.top && recipes.right <= row.getBoundingClientRect().left)) return false;
@@ -624,8 +649,10 @@ async def test_products_start_with_only_ready_routes_and_fit_viewport(open_panel
                 price?.width > 0 && price.left >= 0 && price.right <= width &&
                 (width !== 320 || price.bottom <= controls[0].top) &&
                 !!document.elementFromPoint(price.x + price.width / 2, price.y + price.height / 2)?.closest('#product-list');
-        }""", width, title, store["name"])
-        await page.capture("list", width, 720)
+        }""", width, title, store["name"]), await page.js("""() => {
+            const row = document.querySelector('#product-list li');
+            return [row.innerText, row.getBoundingClientRect().toJSON(), document.documentElement.scrollWidth];
+        }""")
         await page.click("#product-list li button")
         await page.focused("#product-detail-heading")
         assert await page.js("""(title, store) => {
@@ -643,6 +670,9 @@ async def test_details_restore_page_scroll_and_focus_through_both_back_actions(o
         _, titles = await collect(api, clock, catalog, count=26)
         collected = list(catalog.transport.requests)
         await open_products(page, ingress, 24)
+        await page.click("#product-filter-toggle")
+        await page.choose("#product-stock", "in_stock", "Наявність")
+        await page.until("!document.querySelector('#product-list').hasAttribute('aria-busy')")
         await page.click("#product-more")
         await page.until("document.querySelectorAll('#product-list li').length === 26")
         assert set(await page.js("() => Array.from(document.querySelectorAll('#product-list li button'), b => b.textContent.trim())")) == titles
@@ -802,7 +832,7 @@ async def test_late_product_read_cannot_replace_recipes(open_panel, postgres_dsn
         await page.call("goto", url=str(ingress.url))
         await page.shown("#show-recipes")
         async with asyncio.timeout(3):
-            while not any(path == PRODUCTS and status == 200 for path, status, _ in ingress.responses):
+            while not any(path == CATALOG_QUERY and status == 200 for path, status, _ in ingress.responses):
                 await asyncio.sleep(0.01)
         await page.click("#show-recipes")
         await page.shown("#recipe-search")
@@ -816,7 +846,7 @@ async def test_late_product_read_cannot_replace_recipes(open_panel, postgres_dsn
                 batch = await page.call("events", after=after, wait=True)
                 after = batch["next"]
                 for event in batch["events"]:
-                    if event["type"] == "request" and urlsplit(event["url"]).path == PREFIX + PRODUCTS:
+                    if event["type"] == "request" and urlsplit(event["url"]).path == PREFIX + CATALOG_QUERY:
                         product_request = event["id"]
                     if event["type"] in {"requestFinished", "requestFailed"} and event["id"] == product_request:
                         break
@@ -839,14 +869,14 @@ async def test_local_failure_retries_to_distinct_empty_coverage(open_panel, post
             await proxy.disconnect()
             await page.call("goto", url=str(ingress.url))
             await page.shown("#product-retry")
-            assert (PRODUCTS, 503, "no-store") in ingress.responses
+            assert (CATALOG_QUERY, 503, "private, no-store") in ingress.responses
             assert not catalog.transport.requests
             proxy.available = True
             async with asyncio.timeout(15):
                 await drive(clock, api.app[DATABASE].wait_ready())
             await page.click("#product-retry")
             await page.shown(f'#product-section a[href="{SETTINGS}"]')
-            assert (PRODUCTS, 200, "no-store") in ingress.responses
+            assert (CATALOG_QUERY, 200, "private, no-store") in ingress.responses
             assert not catalog.transport.requests
             await drive(clock, catalog.settings(api, store_overrides={"metro": METRO}))
             await page.call("nav", go="reload")
@@ -916,7 +946,7 @@ async def test_explicit_milk_search_distinguishes_store_outcomes_and_restores_vi
         assert not ingress.search_queries
         assert catalog.transport.requests[baseline:] == []
 
-        await page.key("Enter")
+        await page.click("#product-search-submit")
         await drive(clock, page.until("""!document.querySelector('#product-list').hasAttribute('aria-busy') &&
             (document.querySelector('#product-return-local').getClientRects().length ||
              /не вдалося виконати/i.test(document.querySelector('#product-status').innerText))""", timeout=8))
@@ -1016,14 +1046,14 @@ async def test_explicit_milk_search_distinguishes_store_outcomes_and_restores_vi
         assert ingress.search_queries == [MILK]
         assert Counter(catalog.transport.requests[baseline:]) == expected
 
-        local_reads = ingress.requests.count(("GET", PRODUCTS))
+        local_reads = ingress.requests.count(("POST", CATALOG_QUERY))
         await page.call("nav", go="reload")
         await page.until("""document.querySelector('#product-section')?.getClientRects().length &&
             document.querySelector('#product-query')?.value === '' &&
             !document.querySelector('#product-list li') &&
             !document.querySelector('#product-return-local')?.getClientRects().length &&
             /немає.*актуаль/i.test(document.querySelector('#product-status')?.innerText)""")
-        assert ingress.requests.count(("GET", PRODUCTS)) > local_reads
+        assert ingress.requests.count(("POST", CATALOG_QUERY)) > local_reads
         assert ingress.search_queries == [MILK]
         assert Counter(catalog.transport.requests[baseline:]) == expected
 
@@ -1056,14 +1086,14 @@ async def test_late_product_search_cannot_replace_current_view(open_panel, postg
         await open_products(page, ingress, 0)
         await page.until("/немає.*актуаль/i.test(document.querySelector('#product-status')?.innerText)")
         await page.type_query(MILK)
-        await page.key("Enter")
+        await page.click("#product-search-submit")
         await drive(clock, page.until("document.querySelectorAll('#product-list li button').length === 1", timeout=8))
         assert await result_titles(page) == [original["title"]]
 
         after = (await page.call("events", after=0))["next"]
         async with ingress.hold_search(late_query) as (arrived, release):
             await page.type_query(" прострочене")
-            await page.key("Enter")
+            await page.click("#product-search-submit")
             async with asyncio.timeout(3):
                 await drive(clock, arrived.wait())
             if superseded_by == "section":
@@ -1107,7 +1137,252 @@ async def test_late_product_search_cannot_replace_current_view(open_panel, postg
             assert catalog.transport.requests[baseline:] == [silpo_search(query) for query in queries]
 
 
+@pytest.mark.parametrize("width", [320, 1280])
+async def test_catalog_attribute_filter_keyboard_and_explicit_network(open_panel, postgres_dsn, clock, width):
+    catalog = milk_catalogue()
+    async with open_panel(postgres_dsn, catalog, width=width) as (api, ingress, page):
+        stores = await select_search_stores(api, clock, catalog, ["silpo"])
+        db, now = api.app[DATABASE], clock.now()
+        titles = ["Сир Вершина молодий 200 г", "Сир Вершина витриманий 250 г"]
+        for sku, title, days, price, weight in zip(
+            ("451800", "451801"), titles, (0, 60), (50, 100), (200, 250), strict=True,
+        ):
+            offer = replace(
+                local_offer(stores["silpo"], sku, title, now, price=price,
+                            category="vytrymani-parmezan-gauda-chedder-inshi-5011"),
+                sale_kind="packaged", size_value=Decimal(weight), size_unit="g",
+                unit_price=Decimal(price * 1000) / Decimal(weight), unit_price_unit="kg",
+                food_evidence=(FoodEvidence("cheese_aging_days", days, f"{days} днів", "label", "photo/front"),),
+            )
+            await db.record_observation(offer, now)
+        network_query = "Вершина"
+        catalog.responses[silpo_search(network_query)] = replay_json(200, {"items": []})
+        baseline = len(catalog.transport.requests)
+
+        await page.call("goto", url=str(ingress.url))
+        await wait_for_titles(page, titles)
+        if width == 320:
+            await page.click("#product-filter-toggle")
+        await page.choose("#product-category", "hard_cheese", "Категорія")
+        days = "#product-attributes fieldset:has(input[type=number])"
+        await page.until(f"""Array.from(document.querySelectorAll('{days}'))
+            .some(f => /визріван|витрим/iu.test(f.querySelector('legend').innerText))""")
+        selector = await page.js("""() => Array.from(document.querySelectorAll('#product-attributes fieldset'))
+            .map((f, n) => [f, n + 1])
+            .filter(([f]) => /визріван|витрим/iu.test(f.querySelector('legend').innerText))
+            .map(([, n]) => `#product-attributes li:nth-child(${n}) input[type=number]`)[0]""")
+        await page.click(selector)
+        await page.call("input", events=[{"type": "text", "text": "0"}])
+        await page.key("Tab")
+        await wait_for_titles(page, [titles[0]])
+        assert ingress.catalog_queries[-1]["filters"] == [{"key": "cheese_aging_days", "op": "eq", "value": "0"}]
+        after_attribute = len(ingress.catalog_queries)
+        await page.type_query(network_query)
+        await page.key("Enter")
+        await page.until("!document.querySelector('#product-list').hasAttribute('aria-busy')")
+        await wait_for_titles(page, [titles[0]])
+        assert len(ingress.catalog_queries) > after_attribute
+        assert ingress.catalog_queries[-1]["mode"] == "search"
+        assert not ingress.search_queries and catalog.transport.requests[baseline:] == []
+
+        target = "#product-list .product-variant h3 button"
+        await page.js("selector => document.querySelector(selector).focus()", target)
+        await page.key("Enter")
+        await page.focused("#product-detail-heading")
+        assert await page.js("""() => {
+            const text = document.querySelector('#product-details').innerText;
+            return text.includes('50,00') && text.includes('250,00') && text.includes('/ кг') &&
+                document.documentElement.scrollWidth === innerWidth;
+        }""")
+        await page.back()
+        await page.focused(target)
+        assert await page.js("selector => document.querySelector(selector).value", selector) == "0"
+        await page.capture("local-filters-keyboard", width, 720, slice_="catalog")
+        await page.click("#product-search-submit")
+        await drive(clock, page.shown("#product-return-local"))
+        assert ingress.search_queries == [network_query]
+        assert catalog.transport.requests[baseline:] == [silpo_search(network_query), silpo.control(silpo.LOCAL)]
+        await page.click("#product-return-local")
+        await wait_for_titles(page, [titles[0]])
+
+
+@pytest.mark.parametrize("change", ["offer", "clock"])
+async def test_catalog_cursor_conflict_replaces_old_page_under_same_query(open_panel, postgres_dsn, clock, change):
+    catalog = Catalogue()
+    async with open_panel(postgres_dsn, catalog) as (api, ingress, page):
+        stores = await select_search_stores(api, clock, catalog, ["metro"])
+        db, now = api.app[DATABASE], clock.now()
+        for index in range(25):
+            observed = now - timedelta(hours=23, minutes=45) if index == 24 else now
+            offer = local_offer(stores["metro"], f"tea-{index:02d}", f"Чай добірний {index:02d}", observed)
+            await db.record_observation(offer, observed)
+        await open_products(page, ingress, 24)
+        await page.choose("#product-stock", "in_stock", "Наявність")
+        await page.type_query("Чай")
+        await page.key("Enter")
+        await page.until("!document.querySelector('#product-list').hasAttribute('aria-busy')")
+        await page.shown("#product-more")
+
+        title = "Чай нової поставки"
+        if change == "offer":
+            clock.advance(timedelta(seconds=1))
+            later = clock.now()
+            await db.record_observation(local_offer(stores["metro"], "tea-new", title, later), later)
+        else:
+            # Candidate #25 expires without a write, including when it was absent from page one.
+            clock.advance(timedelta(minutes=15, seconds=1))
+        baseline = list(catalog.transport.requests)
+        await page.js("() => document.querySelector('#product-more').focus()")
+        await page.key("Enter")
+        await page.until("""!document.querySelector('#product-list').hasAttribute('aria-busy') &&
+            document.querySelector('#product-warning').innerText.includes('Вибірка змінилася')""")
+        await page.focused("#product-heading")
+        assert (CATALOG_QUERY, 409, "private, no-store") in ingress.responses
+        stale, first = ingress.catalog_queries[-2:]
+        assert stale.get("cursor")
+        assert {key: value for key, value in stale.items() if key != "cursor"} == first
+        assert first["mode"] == "search" and first["text"] == "Чай"
+        titles = await result_titles(page)
+        assert len(titles) == 24
+        if change == "offer":
+            assert title in titles
+            await page.js("() => document.querySelector('#product-more').focus()")
+            await page.key("Enter")
+            await page.until("document.querySelectorAll('#product-list > li').length === 26")
+            await page.focused("#product-list > li:nth-child(25) button")
+        else:
+            assert "Чай добірний 24" not in titles
+            assert not await page.js("() => document.querySelector('#product-more').getClientRects().length")
+        assert catalog.transport.requests == baseline
+
+
+async def test_catalog_personal_exclusions_in_published_catalog(open_panel, open_client, postgres_dsn, clock, tmp_path):
+    from test_catalog_worker import enable, page as catalog_page, product, route, setup, until
+
+    honey = "Мед квітковий 500 г"
+    butter = "Масло вершкове 200 г"
+    rows = catalog_page(
+        product(4451, title=honey, stock=7, price=82, oldPrice=None),
+        product(4452, "maslo-4980", title=butter, stock=8, price=60, oldPrice=None),
+    )
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): rows}, panel_port=0)
+    await enable(api)
+    generation = await until(api, clock, lambda item: item["state"] == "complete")
+    assert generation["accepted"] == 2
+
+    async with open_panel(postgres_dsn, None, api=api) as (_, ingress, page):
+        baseline = list(transport.requests)
+        await open_products(page, ingress, 2)
+        await wait_for_titles(page, [honey, butter])
+        await page.click("#product-priorities > summary")
+        await page.click("#product-ignored > summary")
+        await page.choose("#product-ignore-choice", "pantry", "Категорія для ігнорування")
+        await page.click("#product-ignore-action summary", "Ігнорувати категорію «Бакалія»")
+        await page.until("document.querySelector('#product-ignore-action').innerText.includes('Мед')")
+        await wait_for_titles(page, [honey, butter])
+        assert not ingress.priority_writes
+        await page.click("#product-ignore-action button", "Підтвердити ігнорування")
+        await wait_for_titles(page, [butter])
+        assert ingress.priority_writes[-1]["category"] == "pantry"
+        assert ingress.priority_writes[-1]["hidden"] is True
+        await page.type_query("Мед")
+        await page.key("Enter")
+        await wait_for_titles(page, [])
+        assert ingress.catalog_queries[-1]["mode"] == "search"
+        await page.click("#product-show-hidden")
+        await wait_for_titles(page, [honey])
+        await page.click("#product-show-hidden")
+        await wait_for_titles(page, [])
+        await page.click("#product-query")
+        await page.key("Home")
+        for _ in "Мед":
+            await page.key("Delete")
+        await page.key("Enter")
+        await wait_for_titles(page, [butter])
+        await page.choose("#product-mode", "recommendations", "Перегляд")
+        await wait_for_titles(page, [butter])
+        await page.click("#product-show-hidden")
+        await wait_for_titles(page, [honey, butter])
+        assert len(ingress.priority_writes) == 1 and ingress.catalog_queries[-1]["show_hidden"] is True
+        await page.click("#show-recipes")
+        await page.shown("#recipe-section")
+        await page.back()
+        await page.shown("#product-section")
+        await wait_for_titles(page, [butter])
+        assert not ingress.catalog_queries[-1]["show_hidden"]
+
+        owner = ingress.user_id
+        ingress.user_id = "b" * 32
+        await page.call("nav", go="reload")
+        await wait_for_titles(page, [honey, butter])
+        ingress.user_id = owner
+        await page.call("nav", go="reload")
+        await wait_for_titles(page, [butter])
+        await page.click("#product-priorities > summary")
+        await page.click("#product-ignored > summary")
+        await page.click("#product-ignored-list button", "Повернути «Бакалія»")
+        await wait_for_titles(page, [honey, butter])
+        assert ingress.priority_writes[-1]["hidden"] is False
+        assert not any(method == "POST" and path.startswith("/products/catalog/") and path != CATALOG_QUERY
+                       for method, path in ingress.requests)
+        assert not ingress.search_queries and transport.requests == baseline
+
+
+async def test_catalog_archive_card_and_import_without_live_price(open_panel, open_client, postgres_dsn, clock, tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from test_bootstrap_consumer import _DAY, _card, _consumer, _price, _release
+    from test_catalog_worker import choose, page as catalog_page, route, setup
+
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): catalog_page()}, panel_port=0)
+    await choose(api, clock, tmp_path, ["honey"])
+    key = Ed25519PrivateKey.generate()
+    directory = tmp_path / "release"
+    title = "Мед квітковий з архіву"
+    card = _card("archive-honey", "honey")
+    card["record"]["title"] = title
+    _release(directory, key, [card, _price("archive-honey", "honey")])
+    service = _consumer(api, clock, directory, key, tmp_path / "archive-staging")
+    try:
+        await service.start(priority_days=45, since=_DAY)
+        await service.refresh()
+        baseline = list(transport.requests)
+        async with open_panel(postgres_dsn, None, api=api, bootstrap=service, width=320) as (_, ingress, page):
+            ingress.user_id = None
+            await page.call("goto", url=str(ingress.url))
+            await wait_for_titles(page, [title])
+            assert not await page.js("() => document.querySelector('#product-search-submit').getClientRects().length")
+            await page.click("#product-bootstrap > summary")
+            await page.until("""document.querySelector('#product-bootstrap-status').innerText
+                .includes('Імпорт архіву завершено')""")
+            assert (BOOTSTRAP_STATUS, 200, "no-store") in ingress.responses
+            await page.type_query("Мед")
+            await page.key("Enter")
+            await wait_for_titles(page, [title])
+            assert ingress.catalog_queries[-1]["include_archive"] is True
+            target = "#product-list .product-variant h3 button"
+            await page.js("selector => document.querySelector(selector).focus()", target)
+            await page.key("Enter")
+            await page.focused("#product-detail-heading")
+            assert await page.js("""() => {
+                const details = document.querySelector('#product-details');
+                return details.innerText.includes('Архів') && details.innerText.includes('Немає чинної ціни') &&
+                    !details.innerText.includes('₴') && !details.querySelector('#product-compare-button') &&
+                    document.documentElement.scrollWidth === innerWidth;
+            }""")
+            await page.click("#product-history-toggle")
+            await page.until("""document.querySelector('#product-history tbody')?.innerText
+                .includes('Архів публічних цін · test-catalog')""")
+            await page.capture("archive-history", 320, 720, slice_="catalog")
+            await page.back()
+            await page.focused(target)
+            assert not ingress.search_queries and transport.requests == baseline
+    finally:
+        await service.close()
+
+
 async def wait_for_titles(page, titles):
+    await page.shown("#product-section")
     await page.until(f"""!document.querySelector('#product-list').hasAttribute('aria-busy') &&
         JSON.stringify([...document.querySelectorAll('#product-list li button')]
             .filter(button => button.getClientRects().length)
@@ -1131,38 +1406,42 @@ async def test_brand_cards_keep_each_store_price_and_fetch_visible_photo_on_requ
         title = "Молоко ультрапастеризоване Левада 2,5%"
         first = replace(local_offer(stores["metro"], "one", title, now, price=49),
                         ean="4006381333931", brand="Левада", size_value=Decimal(900), size_unit="g",
-                        image=METRO_IMAGE)
+                        unit_price=Decimal("54.44"), unit_price_unit="kg", image=METRO_IMAGE)
         second = replace(first, chain="megamarket", store_id=stores["megamarket"]["store_id"],
-                         product_id="two", price=Decimal(43), image=None)
+                         product_id="two", price=Decimal(43), unit_price=Decimal("47.78"), image=None)
         other = replace(first, product_id="three", title=title.replace("Левада", "Долина"),
                         brand="Долина", ean="5901234123457", image=None)
         for offer in (first, second, other):
             await api.app[DATABASE].record_observation(offer, now)
         catalog.responses["GET", METRO_IMAGE] = png("green")
-        await open_products(page, ingress, 1)
+        await page.call("goto", url=str(ingress.url))
         await page.until("document.querySelectorAll('#product-list .product-variant').length === 2")
         assert await page.js("""() => {
             const variants = [...document.querySelectorAll('.product-variant')];
             const a = variants.find(v => v.innerText.includes('Левада'));
             const b = variants.find(v => v.innerText.includes('Долина'));
             return a?.innerText.includes('49,00') && a.innerText.includes('43,00') &&
+                a.innerText.includes('54,44') && a.innerText.includes('47,78') && a.innerText.includes('/ кг') &&
                 a.querySelectorAll('button').length === 2 && b?.querySelectorAll('button').length === 1 &&
                 !b.innerText.includes('43,00') && document.documentElement.scrollWidth === innerWidth;
         }""")
         assert ("GET", METRO_IMAGE) not in catalog.transport.requests
         await page.click("#product-photos")
+        await page.js("() => document.querySelector('#product-list .product-variant:has(img)').scrollIntoView({block: 'center'})")
         await drive(clock, page.until("document.querySelector('#product-list img.ready')?.naturalWidth > 0"))
         assert catalog.transport.requests.count(("GET", METRO_IMAGE)) == 1
         await page.js("() => document.querySelector('.product-family').scrollIntoView({block: 'center'})")
         await page.capture("brands", width, 720, slice_="cards")
-        await page.click("#product-list .product-variant .product-offer:nth-of-type(2) button")
+        target = "#product-list .product-variant .product-offer:nth-of-type(2) button"
+        await page.js("selector => document.querySelector(selector).focus()", target)
+        await page.key("Enter")
         await page.focused("#product-detail-heading")
         assert await page.js("""store => {
             const details = document.querySelector('#product-details').innerText;
             return details.includes(store) && details.includes('49,00') && !details.includes('43,00');
         }""", stores["metro"]["name"])
-        await page.click("#product-back")
-        await page.focused("#product-list .product-offer:nth-of-type(2) button")
+        await page.back()
+        await page.focused(target)
         if width == 320:
             await page.click("#product-filter-toggle")
         await page.choose("#product-chain", "megamarket", "Мережа")
@@ -1174,25 +1453,34 @@ async def test_brand_cards_keep_each_store_price_and_fetch_visible_photo_on_requ
 
 
 async def test_product_priorities_rank_known_variants_and_restore_ha_choices(open_panel, postgres_dsn, clock):
-    catalog = Catalogue()
+    catalog = milk_catalogue()
     async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
-        stores = await select_search_stores(api, clock, catalog, ["metro"])
-        for i, (brand, price, mean, count) in enumerate((
+        stores = await select_search_stores(api, clock, catalog, ["silpo"])
+        titles = {}
+        evidence = (
+            FoodEvidence("cheese_kind", "hard", "твердий", "label", "photo/front"),
+            FoodEvidence("cheese_milk", ["cow"], "коров’яче молоко", "label", "photo/front"),
+            FoodEvidence("cheese_aging_days", 60, "визрівання 60 днів", "label", "photo/front"),
+            FoodEvidence("cheese_fat_product_pct", Decimal(32), "32% жиру у продукті", "label", "photo/front"),
+        )
+        for i, (variant, price, mean, count) in enumerate((
             ("Долина", 60, "5", 1), ("Левада", 70, "4.7", 300), ("Ферма", 50, None, None),
         )):
-            now = clock.now() - timedelta(seconds=i)
-            offer = local_offer(stores["metro"], brand.lower(), f"Молоко пастеризоване {brand} 2,5%", now, price=price)
+            observed = clock.now() - timedelta(seconds=i)
+            title = titles[variant] = f"Сир твердий Вершина, серія {variant}, 200 г"
+            offer = local_offer(stores["silpo"], str(451810 + i), title, observed, price=price,
+                                category="vytrymani-parmezan-gauda-chedder-inshi-5011")
             await api.app[DATABASE].record_observation(replace(
-                offer, brand=brand, size_value=Decimal(900), size_unit="g",
-                unit_price=Decimal(price) / Decimal("0.9"), unit_price_unit="kg",
+                offer, brand="Вершина", sale_kind="packaged", size_value=Decimal(200), size_unit="g",
+                unit_price=Decimal(price * 5), unit_price_unit="kg", food_evidence=evidence,
                 review=ReviewAggregate(Decimal(mean), count) if mean is not None else None,
-            ), now)
+            ), observed)
 
-        titles = """[...document.querySelectorAll('.product-variant h3 button')].map(b => b.textContent)"""
+        visible = """[...document.querySelectorAll('.product-variant h3 button')].map(b => b.textContent)"""
 
-        async def order(*brands, timeout=3):
-            await page.until(f"document.querySelector('#product-list:not([aria-busy=true])')?.getClientRects().length && "
-                             f"JSON.stringify({titles}) === JSON.stringify({list(brands)!r})", timeout=timeout)
+        async def order(*variants, timeout=3):
+            await page.until(f"JSON.stringify({visible}) === JSON.stringify({[titles[v] for v in variants]!r})",
+                             timeout=timeout)
 
         await page.call("goto", url=str(ingress.url))
         await order("Долина", "Левада", "Ферма", timeout=8)
@@ -1216,8 +1504,8 @@ async def test_product_priorities_rank_known_variants_and_restore_ha_choices(ope
         await page.until("document.querySelector('.product-family').innerText.includes('Немає публічної оцінки')")
         await page.until("document.querySelector('.product-variant').innerText.includes('300')")
 
-        async def record(brand, experience, composition, note):
-            await page.click(".product-variant h3 button", brand)
+        async def record(variant, experience, composition, note):
+            await page.click(".product-variant h3 button", titles[variant])
             await page.click("#product-personal summary")
             await page.choose("#product-experience", experience, "Власний досвід")
             await page.choose("#product-composition", composition, "Оцінка складу з етикетки")
@@ -1226,8 +1514,6 @@ async def test_product_priorities_rank_known_variants_and_restore_ha_choices(ope
             await page.click("#product-save-personal")
             await page.until("document.getElementById('product-personal-status').textContent.includes('Збережено')")
             await page.click("#product-back")
-            await page.until("document.querySelector('#product-details')?.hidden && "
-                             "document.querySelector('#product-list:not([aria-busy=true])')?.getClientRects().length")
 
         await record("Долина", "5", "1", "молоко, закваска")
         await record("Левада", "1", "5", "молоко")
@@ -1244,7 +1530,8 @@ async def test_product_priorities_rank_known_variants_and_restore_ha_choices(ope
             await page.js("() => document.querySelector('.product-family').scrollIntoView()")
             await page.capture("ranking", 320, 720, slice_="priorities")
         assert await page.js("() => document.documentElement.scrollWidth === innerWidth")
-        assert all(method == "GET" or (method, path) == ("POST", PRIORITIES) for method, path in ingress.requests)
+        assert all(method == "GET" or (method == "POST" and path in {PRIORITIES, CATALOG_QUERY})
+                   for method, path in ingress.requests)
         await page.choose("#product-order", "default", "Порядок товарів")
         await order("Долина", "Левада", "Ферма")
         await page.choose("#product-order", "priorities", "Порядок товарів")
@@ -1257,7 +1544,7 @@ async def test_product_priorities_rank_known_variants_and_restore_ha_choices(ope
         await page.until("document.baseURI.endsWith('/panel-test-other/') && "
                          "document.getElementById('product-priorities')?.open === false")
         await order("Левада", "Долина", "Ферма")
-        await page.click(".product-variant h3 button", "Долина")
+        await page.click(".product-variant h3 button", titles["Долина"])
         await page.click("#product-personal summary")
         assert await page.js("() => document.getElementById('product-ingredients').value") == "молоко, закваска"
         await page.choose("#product-composition", "", "Оцінка складу з етикетки")
@@ -1275,7 +1562,7 @@ async def test_product_priorities_rank_known_variants_and_restore_ha_choices(ope
         await page.until("document.baseURI.endsWith('/panel-test/')")
         await order("Долина", "Левада", "Ферма", timeout=8)
         assert await page.js("() => document.getElementById('product-order').value") == "default"
-        await page.click(".product-variant h3 button", "Долина")
+        await page.click(".product-variant h3 button", titles["Долина"])
         await page.click("#product-personal summary")
         assert await page.js("() => document.getElementById('product-ingredients').value") == ""
 
@@ -1349,37 +1636,36 @@ async def test_listex_rating_only_after_click_and_only_for_that_pack(open_panel,
 
 
 async def test_local_filters_find_later_rows_and_restore_selected_view(open_panel, postgres_dsn, clock):
-    catalog = Catalogue()
+    catalog = milk_catalogue()
     async with open_panel(postgres_dsn, catalog, width=320) as (api, ingress, page):
-        stores = await select_search_stores(api, clock, catalog, ["metro", "megamarket"])
+        stores = await select_search_stores(api, clock, catalog, ["metro", "silpo"])
         database = api.app[DATABASE]
         now = clock.now()
         first = [f"Крупа добірна, зразок {i:02d}" for i in range(24)]
-        later = [f"Молоко фасоване, зразок {i:02d}" for i in range(12)]
-        category = "Молочні продукти"
-        other = "Борошно пшеничне"
+        later = [f"Сир фасований, зразок {i:02d}" for i in range(12)]
+        category = "dairy"
+        other = "Мед квітковий"
         for i, title in enumerate(first):
-            await database.record_observation(
-                local_offer(stores["metro"], f"grain-{i:02d}", title, now, category="Бакалія"), now)
+            await database.record_observation(local_offer(stores["metro"], f"grain-{i:02d}", title, now), now)
         earlier = now - timedelta(minutes=1)
         # Both the chain and the category first occur after the unfiltered first page.
         for i, title in enumerate([*later, other]):
+            native_category = "med-4922" if title == other else "vytrymani-parmezan-gauda-chedder-inshi-5011"
             await database.record_observation(
-                local_offer(stores["megamarket"], f"late-{i:02d}", title, earlier,
-                            category=category if title != other else "Бакалія"), earlier)
+                local_offer(stores["silpo"], str(930000 + i), title, earlier, category=native_category), earlier)
         collected = catalog.transport.requests.copy()
         await open_products(page, ingress, 24)
         await wait_for_titles(page, first)
         await page.click("#product-filter-toggle", "Фільтри")
-        assert not await page.js("() => document.querySelector('#product-stock')?.getClientRects().length")
+        await page.shown("#product-stock")
 
-        await page.choose("#product-chain", "megamarket", "Мережа")
+        await page.choose("#product-chain", "silpo", "Мережа")
         await wait_for_titles(page, [*later, other])
         await page.choose("#product-chain", "", "Мережа")
         await wait_for_titles(page, first)
         await page.choose("#product-category", category, "Категорія")
         await wait_for_titles(page, later)
-        await page.choose("#product-chain", "megamarket", "Мережа")
+        await page.choose("#product-chain", "silpo", "Мережа")
         await wait_for_titles(page, later)
         await page.capture("local-filtered", 320, 720, slice_="pp3")
         target = "#product-list li:last-child button"
@@ -1401,7 +1687,7 @@ async def test_local_filters_find_later_rows_and_restore_selected_view(open_pane
             document.activeElement.textContent.trim(),
             document.querySelector('#product-chain').value,
             document.querySelector('#product-category').value,
-        ]""") == [title, "megamarket", category]
+        ]""") == [title, "silpo", category]
         assert catalog.transport.requests == collected
         assert not ingress.search_queries
 
@@ -1485,7 +1771,7 @@ async def test_search_filters_keep_partial_coverage_without_another_search(open_
         baseline = len(catalog.transport.requests)
         await open_products(page, ingress, 0)
         await page.type_query(MILK)
-        await page.key("Enter")
+        await page.click("#product-search-submit")
         await drive(clock, wait_for_titles(page, [unknown["title"], confirmed, scarce, absent]))
 
         await page.choose("#product-stock", "unknown", "Наявність")
@@ -1791,7 +2077,9 @@ async def test_local_cart_persists_pack_and_gram_need_without_provider_actions(o
         await page.click(row + " .cart-remove")
         await cart_count(page, 0)
         await page.until("/порожн|немає.*рядк/i.test(document.querySelector('#cart-section')?.innerText)")
-        assert [(method, path) for method, path in ingress.requests if method != "GET"] == [("POST", CART)] * 5
+        writes = [(method, path) for method, path in ingress.requests
+                  if method != "GET" and (method, path) != ("POST", CATALOG_QUERY)]
+        assert writes == [("POST", CART)] * 5
         assert catalog.transport.requests == collected
 
 
@@ -2001,34 +2289,33 @@ async def test_failed_bookmark_write_does_not_show_success(open_panel, postgres_
             assert catalog.transport.requests == collected
 
 
-async def test_deal_views_show_evidence_continuation_and_live_policy(open_panel, postgres_dsn, clock):
-    catalog = Catalogue()
+async def test_deal_views_show_evidence_and_live_policy(open_panel, postgres_dsn, clock):
+    catalog = milk_catalogue()
     async with open_panel(postgres_dsn, catalog) as (api, ingress, page):
-        stores = await select_search_stores(api, clock, catalog, ["metro"])
+        stores = await select_search_stores(api, clock, catalog, ["silpo"])
+        store = stores["silpo"]
         database = api.app[DATABASE]
         now = clock.now()
         ordinary = [f"Чай чорний, зразок {i:02d}" for i in range(48)]
         for i, title in enumerate(ordinary):
-            await database.record_observation(local_offer(stores["metro"], f"tea-{i:02d}", title, now), now)
+            observed = now - timedelta(seconds=i)
+            await database.record_observation(local_offer(store, str(600000 + i), title, observed), observed)
         great, good, fake = "Кава з доведеною вигодою", "Какао з доведеною вигодою", "Цикорій із завищеною знижкою"
-        for sku, title, price, old_price in (("coffee", great, 80, 125), ("cocoa", good, 80, None),
-                                              ("chicory", fake, 95, 150)):
-            offer = local_offer(stores["metro"], sku, title, now - timedelta(minutes=1),
-                                price=price, old_price=old_price)
+        for sku, title, price, old_price in (("610000", great, 80, 125), ("610001", good, 80, None),
+                                              ("610002", fake, 95, 150)):
+            offer = local_offer(store, sku, title, now - timedelta(minutes=1), price=price, old_price=old_price)
             for days in range(14, 0, -1):
                 observed = now - timedelta(days=days)
                 prior = 65 if title == good and days == 14 else 100
                 await database.record_observation(
                     replace(offer, seen_at=observed, price=Decimal(prior), old_price=None), observed)
             await database.record_observation(offer, offer.seen_at)
-        short = "Кавовий напій із короткою історією"
+        short = "Мед квітковий із короткою історією"
         observed = now - timedelta(days=1)
-        await database.record_observation(
-            local_offer(stores["metro"], "short", short, observed, category="Напої"), observed)
+        await database.record_observation(local_offer(store, "610003", short, observed, category="med-4922"), observed)
         observed = now - timedelta(minutes=1)
         await database.record_observation(
-            local_offer(stores["metro"], "short", short, observed, category="Напої", price=40, old_price=160),
-            observed)
+            local_offer(store, "610003", short, observed, category="med-4922", price=40, old_price=160), observed)
         collected = catalog.transport.requests.copy()
         await open_products(page, ingress, 24)
         await wait_for_titles(page, ordinary[:24])
@@ -2043,16 +2330,9 @@ async def test_deal_views_show_evidence_continuation_and_live_policy(open_panel,
                     'Усі/Вигідні/Оманливі';
         }""")
 
-        async def continue_empty_page():
-            await wait_for_titles(page, [])
-            await page.shown("#product-more")
-            assert await page.js("""() => /продовж|ще|не заверш|перевір\\S* далі/i.test(
-                document.querySelector('#product-status').innerText)""")
-            await page.click("#product-more")
-
         await page.click("#product-deal-good", "Вигідні")
-        await continue_empty_page()
         await wait_for_titles(page, [great, good])
+        assert not await page.js("() => document.querySelector('#product-more').getClientRects().length")
         await page.click("#product-list li button", great)
         await page.focused("#product-detail-heading")
         assert await page.js("""() => {
@@ -2067,11 +2347,10 @@ async def test_deal_views_show_evidence_continuation_and_live_policy(open_panel,
         await page.click("#product-back")
         await wait_for_titles(page, [great, good])
         await page.click("#product-deal-fake", "Оманливі")
-        await continue_empty_page()
         await wait_for_titles(page, [fake])
         await page.click("#product-deal-all", "Усі")
         await wait_for_titles(page, ordinary[:24])
-        await page.choose("#product-category", "Напої", "Категорія")
+        await page.choose("#product-category", "honey", "Категорія")
         await wait_for_titles(page, [short])
         await page.click("#product-list li button", short)
         await page.focused("#product-detail-heading")
@@ -2082,7 +2361,6 @@ async def test_deal_views_show_evidence_continuation_and_live_policy(open_panel,
         await page.choose("#product-category", "", "Категорія")
         await wait_for_titles(page, ordinary[:24])
         await page.click("#product-deal-good", "Вигідні")
-        await continue_empty_page()
         await wait_for_titles(page, [great, good])
 
         await page.click("#show-recipes")
@@ -2090,7 +2368,6 @@ async def test_deal_views_show_evidence_continuation_and_live_policy(open_panel,
         await update_product_policy(api, min_real_discount=50)
         await page.back()
         await page.shown("#product-section")
-        await continue_empty_page()
         await wait_for_titles(page, [])
         await page.until("""!document.querySelector('#product-more').getClientRects().length &&
             /немає|не знайден|без збіг/i.test(document.querySelector('#product-status').innerText)""")

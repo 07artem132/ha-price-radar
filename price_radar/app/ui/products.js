@@ -4,6 +4,71 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   const publicOnly = document.body.classList.contains("public-catalog");
   const byId = (id) => document.getElementById(id);
   const heading = byId("product-heading");
+  const bootstrapStatus = byId("product-bootstrap-status");
+  const bootstrapRefresh = byId("product-bootstrap-refresh");
+  const bootstrapReasons = {
+    no_archive: "Джерело архіву не налаштовано.",
+    repository_unavailable: "Сховище архіву недоступне.",
+    no_selected_chains: "Не вибрано мережі.",
+    empty_scope: "Немає вибраних категорій для збору.",
+    taxonomy_incompatible: "Довідник архіву несумісний.",
+    user_paused: "Імпорт призупинено користувачем.",
+    storage_unknown: "Невідомий доступний обсяг сховища.",
+    storage_insufficient: "Недостатньо місця у сховищі.",
+    staging_disk_full: "Недостатньо місця для підготовки пакета.",
+    selection_changed: "Вибір магазинів або категорій змінився.",
+    invalid_signature: "Не вдалося перевірити підпис пакета.",
+  };
+  const bootstrapStates = {
+    waiting: "Очікування архіву.", ready: "Архів готовий до імпорту.",
+    importing: "Імпортуємо архів.", complete: "Імпорт архіву завершено.",
+    paused: "Імпорт призупинено.", error: "Імпорт архіву не виконано.",
+  };
+  let bootstrapRequest;
+  let bootstrapTimer;
+  let appliedArchive;
+  const bootstrapBytes = new Intl.NumberFormat("uk-UA", { maximumFractionDigits: 1 });
+
+  async function loadBootstrap() {
+    clearTimeout(bootstrapTimer);
+    bootstrapRequest?.abort();
+    const controller = bootstrapRequest = new AbortController();
+    bootstrapStatus.setAttribute("aria-busy", "true");
+    try {
+      const response = await fetch("products/bootstrap", { signal: controller.signal, cache: "no-store" });
+      if (!response.ok) throw new Error(response.status);
+      const state = await response.json();
+      if (bootstrapRequest !== controller) return;
+      const applied = state.received_periods ?? [];
+      const available = state.available_periods ?? [];
+      bootstrapStatus.textContent = [
+        bootstrapStates[state.state] ?? "Стан імпорту невідомий.",
+        bootstrapReasons[state.reason],
+        applied.length ? `Отримано місяців: ${applied.length}.` : "",
+        available.length ? `Доступний період: ${available[0]} — ${available.at(-1)}.` : "",
+        state.download_bytes > 0
+          ? `Отримано ${bootstrapBytes.format(state.received_bytes / 1048576)} із ${
+            bootstrapBytes.format(state.download_bytes / 1048576)} МіБ.`
+          : "",
+      ].filter(Boolean).join(" ");
+      const revision = state.applied_revision ?? null;
+      const archiveChanged = appliedArchive !== undefined && appliedArchive !== revision;
+      appliedArchive = revision;
+      if (archiveChanged && !searched && !searchRequest) void load({ resetPage: true });
+      if (state.state === "importing" || state.state === "ready") {
+        bootstrapTimer = setTimeout(loadBootstrap, 5000);
+      }
+    } catch {
+      if (bootstrapRequest === controller) bootstrapStatus.textContent = "Стан імпорту наразі недоступний.";
+    } finally {
+      if (bootstrapRequest === controller) {
+        bootstrapRequest = undefined;
+        bootstrapStatus.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  bootstrapRefresh.addEventListener("click", loadBootstrap);
   const list = byId("product-list");
   const status = byId("product-status");
   const warning = byId("product-warning");
@@ -23,6 +88,27 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   const stock = byId("product-stock");
   const stockField = byId("product-stock-field");
   const dealButtons = filters.querySelectorAll("[data-deal]");
+  const mode = byId("product-mode");
+  const attributePanel = byId("product-attribute-filters");
+  const attributes = byId("product-attributes");
+  const categoryAction = byId("product-category-action");
+  const ignored = byId("product-ignored");
+  const ignoredList = byId("product-ignored-list");
+  const ignoreSearch = byId("product-ignore-search");
+  const ignoreChoice = byId("product-ignore-choice");
+  const ignoreAction = byId("product-ignore-action");
+  const ignoreStatus = byId("product-ignore-status");
+  const hiddenToggle = byId("product-show-hidden");
+  let localText = "";
+  let localFacets;
+  let localItems = new Map();
+  let categories = new Map();
+  let filterDescriptions;
+  const attributeReaders = new Map();
+  let savingCategory = false;
+  let ignoredState;
+  let categoryActionState;
+  let viewActive = false;
   const detail = byId("product-details");
   const detailHeading = byId("product-detail-heading");
   const detailContent = byId("product-detail-content");
@@ -32,6 +118,13 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   const date = new Intl.DateTimeFormat("uk-UA", { dateStyle: "short", timeStyle: "short" });
   const units = { g: "г", kg: "кг", ml: "мл", l: "л", pc: "шт", pcs: "шт" };
   const scopes = { store: "Ціна цього магазину", chain: "Ціна мережі" };
+  const catalogSources = { offers: "Спостереження", watch: "Спостереження", catalog: "Каталог", archive: "Архівна картка" };
+  const catalogStates = {
+    archive: "Чинну ціну не підтверджено", not_found: "Товар не знайдено",
+    out_of_stock: "Немає в наявності", unknown_stock: "Наявність не підтверджено",
+    missing_price: "Немає підтвердженої ціни", promotion_ended: "Акція завершилася",
+    stale_price: "Ціна застаріла",
+  };
   const stockLabels = {
     in_stock: "В наявності на момент спостереження",
     running_out: "Залишалося мало на момент спостереження",
@@ -94,6 +187,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       legacyNotice.hidden = !productPriorities.legacyKeys().length;
       priorityOrder.disabled = false;
       setPriorityControls();
+      renderIgnored();
     } catch {
       priorities = null;
       priorityOrder.disabled = true;
@@ -125,22 +219,31 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       weights: Object.fromEntries(criteria.map((id, i) => [id, weightInputs[i].valueAsNumber])),
     };
     setPriorityControls("Зберігаємо…");
-    renderCards();
+    if (searched) renderCards();
     if (savingProfile) return;
     savingProfile = true;
     importButton.disabled = true;
+    let saved = false;
     while (pendingProfile) {
       const profile = pendingProfile;
       pendingProfile = null;
       try {
         await productPriorities.save(priorities.scope, { profile });
+        priorities.profile = profile;
+        saved = true;
         if (!pendingProfile) setPriorityControls("Збережено.");
       } catch {
-        if (!pendingProfile) setPriorityControls("Не вдалося зберегти зміни. Змініть вагу або порядок ще раз.");
+        if (!pendingProfile) {
+          priorityOrder.value = priorities.profile?.order ?? "default";
+          for (const [i, input] of weightInputs.entries()) input.value = priorities.profile?.weights[criteria[i]] ?? 25;
+          setPriorityControls("Не вдалося зберегти зміни. Змініть вагу або порядок ще раз.");
+          if (searched) renderCards();
+        }
       }
     }
     savingProfile = false;
     importButton.disabled = false;
+    if (saved && viewActive && !searched && !searchRequest) void load();
   }
 
   importButton.addEventListener("click", async () => {
@@ -149,7 +252,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       await productPriorities.importLegacy(priorities.scope);
       await loadPriorities();
       if (priorities) setPriorityControls("Перенесено. Наявні записи акаунта залишено без змін.");
-      renderCards();
+      if (searched) renderCards();
+      else if (viewActive && !searchRequest) void load();
     } catch {
       setPriorityControls("Не вдалося перенести дані. Перевірте вхід у Home Assistant і спробуйте ще раз.");
     } finally {
@@ -161,9 +265,10 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   priorityOrder.addEventListener("change", updatePriorities);
   priorityFields.addEventListener("input", updatePriorities);
 
-  function personalControl({ group_key }) {
+  function personalControl({ variant_key, group_key }) {
     if (!priorities) return paragraph("Особисті оцінки недоступні. Оновіть сторінку Home Assistant.");
-    const entry = priorities.entries[group_key];
+    const key = variant_key ?? group_key;
+    const entry = priorities.entries[key];
     const section = document.createElement("details");
     section.id = "product-personal";
     const label = document.createElement("summary");
@@ -213,17 +318,18 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       save.disabled = experience.disabled = composition.disabled = ingredients.disabled = true;
       message.textContent = "Зберігаємо…";
       try {
-        await productPriorities.save(priorities.scope, { key: group_key, entry: value });
+        await productPriorities.save(priorities.scope, { key, entry: value });
       } catch {
         message.textContent = "Не вдалося зберегти запис. Перевірте вхід у Home Assistant і спробуйте ще раз.";
         return;
       } finally {
         save.disabled = experience.disabled = composition.disabled = ingredients.disabled = false;
       }
-      if (value) priorities.entries[group_key] = value;
-      else delete priorities.entries[group_key];
+      if (value) priorities.entries[key] = value;
+      else delete priorities.entries[key];
       message.textContent = "Збережено.";
-      if (enabledCriteria.length) renderCards();
+      if (searched && enabledCriteria.length) renderCards();
+      else if (!searched && viewActive && !searchRequest) void load();
     });
     section.append(label, paragraph(
       "Оцініть саме цей варіант. Власний досвід — після використання; склад — за вашими уподобаннями, не висновок про безпечність. Запишіть лише дані з етикетки, без особистих даних.",
@@ -246,16 +352,22 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     return `${quantity.format(value)} ${units[unit] ?? unit}`;
   }
 
+  function priceText(offer) {
+    return offer.price != null ? currency.format(offer.price)
+      : offer.reference_price != null ? `Довідково: ${currency.format(offer.reference_price)}` : "Немає чинної ціни";
+  }
+
   function summary(offer) {
-    const contents = [paragraph(currency.format(offer.price), "product-price")];
+    const contents = [paragraph(priceText(offer), "product-price")];
     if (offer.size_value != null && offer.size_unit) {
       contents.push(paragraph(amount(offer.size_value, offer.size_unit)));
     }
     if (offer.unit_price != null && offer.unit_price_unit) {
       contents.push(paragraph(`${currency.format(offer.unit_price)} / ${units[offer.unit_price_unit] ?? offer.unit_price_unit}`));
     }
-    contents.push(paragraph([offer.store_name, scopes[offer.price_scope]].filter(Boolean).join(" · ")));
-    if (stockLabels[offer.stock]) contents.push(paragraph(stockLabels[offer.stock]));
+    contents.push(paragraph([offer.store_name, scopes[offer.price_scope], catalogSources[offer.source]].filter(Boolean).join(" · ")));
+    const state = catalogStates[offer.catalog_status] ?? stockLabels[offer.stock];
+    if (state) contents.push(paragraph(state));
     const seen = paragraph("Спостереження: ");
     const time = document.createElement("time");
     time.dateTime = offer.seen_at;
@@ -263,7 +375,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     seen.append(time);
     contents.push(seen);
     if (offer.category) contents.push(paragraph(offer.category));
-    const label = dealLabels[offer.discount?.verdict];
+    const label = dealLabels[offer.verdict ?? offer.discount?.verdict];
     if (label) contents.push(paragraph(label, "product-deal-label"));
     return contents;
   }
@@ -926,10 +1038,15 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   }
 
   function comparisonRows(rows) {
-    const labels = { source: "Вибраний товар", exact: "Точний EAN", similar: "Схожий відповідник" };
-    const result = document.createElement("ul");
-    result.className = "product-comparison-rows";
-    result.setAttribute("role", "list");
+    const labels = { source: "Вибраний товар", exact: "Точний EAN", similar: "Можлива заміна · Інший товар" };
+    function comparisonList() {
+      const list = document.createElement("ul");
+      list.className = "product-comparison-rows";
+      list.setAttribute("role", "list");
+      return list;
+    }
+    const exact = comparisonList();
+    const alternatives = rows.some(row => row.match === "similar") ? comparisonList() : null;
     for (const row of rows) {
       const item = document.createElement("li");
       const store = document.createElement("strong");
@@ -946,7 +1063,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
         if (offer.unit_price != null && offer.unit_price_unit) {
           item.append(paragraph(`${currency.format(offer.unit_price)} / ${units[offer.unit_price_unit] ?? offer.unit_price_unit}`));
         }
-        if (row.cheapest) item.append(paragraph("Найнижча підтверджена ціна за одиницю", "product-deal-label"));
+        if (row.cheapest && !alternatives) item.append(paragraph("Найнижча підтверджена ціна за одиницю", "product-deal-label"));
         else if (!row.comparable) item.append(paragraph("Не враховано у порівнянні цін за одиницю."));
         item.append(paragraph(`Публічне джерело · ${scopes[offer.price_scope]}`),
           paragraph(stockLabels[offer.stock] ?? stockLabels.unknown));
@@ -957,8 +1074,15 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
         observation.append(time);
         item.append(observation);
       }
-      result.append(item);
+      (row.match === "similar" ? alternatives : exact).append(item);
     }
+    if (!alternatives) return exact;
+    const result = document.createDocumentFragment();
+    const exactHeading = document.createElement("h4");
+    exactHeading.textContent = "Вибраний товар, точні збіги та відповіді магазинів";
+    const substitutesHeading = document.createElement("h4");
+    substitutesHeading.textContent = "Можливі заміни";
+    result.append(exactHeading, exact, substitutesHeading, alternatives);
     return result;
   }
 
@@ -1091,7 +1215,11 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     table.className = "product-history-table";
     table.createCaption().textContent = data.days === "all" ? "Спостереження за весь час" : `Спостереження за ${data.days} днів`;
     const header = table.createTHead().insertRow();
-    for (const label of ["Дата", "Ціна упаковки"]) {
+    const hasArchive = data.points.some(point => point.origin === "B");
+    if (hasArchive) {
+      retention.textContent = `Зберігання: ${limit}. Локальні та архівні спостереження не підтверджують чинну ціну.`;
+    }
+    for (const label of hasArchive ? ["Дата", "Ціна упаковки", "Походження"] : ["Дата", "Ціна упаковки"]) {
       const cell = document.createElement("th");
       cell.scope = "col";
       cell.textContent = label;
@@ -1103,13 +1231,18 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     const renderPage = (start, end) => {
       body.replaceChildren();
       for (let i = start; i < end; i++) {
-        const { day, price } = data.points[i];
+        const { day, price, origin, archive_source: source } = data.points[i];
         const row = body.insertRow();
         const time = document.createElement("time");
         time.dateTime = day;
         time.textContent = dayFormat.format(Date.parse(day));
         row.insertCell().append(time);
         row.insertCell().textContent = currency.format(price);
+        if (hasArchive) {
+          row.insertCell().textContent = origin === "B"
+            ? source ? `Архів публічних цін · ${source}` : "Архів публічних цін"
+            : "Локальне спостереження";
+        }
       }
     };
     const result = [...intro, historyChart(data), table];
@@ -1224,10 +1357,11 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       } else button.addEventListener("click", () => { if (!pending) read(); });
       return cancel;
     }
-    const cancelCompare = publicOnly ? null : action("compare", "Порівняти в магазинах", data => [comparisonRows(data.rows)]);
+    const archive = offer.source === "archive";
+    const cancelCompare = publicOnly || archive ? null : action("compare", "Порівняти в магазинах", data => [comparisonRows(data.rows)]);
     const cancelHistory = action("history", "Історія ціни", historyRows);
     const unit = ({ piece: "шт.", packaged: "уп.", weighted: "кг" })[offer.sale_kind];
-    const online = unit && !publicOnly ? createOnlineBasket({
+    const online = unit && !publicOnly && !archive ? createOnlineBasket({
       scope: "product", unit, title: offer.title,
       item: { chain: offer.chain, store_id: offer.store_id, product_key: offer.product_key, search_token: searched?.refreshToken },
     }) : null;
@@ -1252,7 +1386,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     const button = document.createElement("button");
     button.type = "button";
     button.addEventListener("click", () => openDetail(id));
-    button.setAttribute("aria-label", `${offer.title} · ${offer.store_name} · ${currency.format(offer.price)}`);
+    button.setAttribute("aria-label", `${offer.title} · ${offer.store_name} · ${priceText(offer)}`);
     return { node, button, offer, thumbnail: null };
   }
 
@@ -1340,7 +1474,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   }
 
   function priorityFact(id, value) {
-    if (id === "price") return `${currency.format(value.amount)} / ${units[value.unit]} · ${value.store}`;
+    if (id === "price") return `${currency.format(value.amount)} / ${units[value.unit] ?? value.unit} · ${value.store}`;
     if (id === "public") return `${rating.format(value.mean)}/5 · Голосів: ${quantity.format(value.count)} · ${value.source}`;
     return `${value}/5`;
   }
@@ -1381,12 +1515,16 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       if (!index) {
         if (imageRow) node.append(imageRow.thumbnail);
         button.textContent = grouped && lead.brand ? lead.brand : lead.title;
+        button.removeAttribute("aria-label");
         title.append(button);
         node.append(title);
         if (!grouped && lead.size_value != null && lead.size_unit) {
           node.append(paragraph(amount(lead.size_value, lead.size_unit), "product-pack"));
         }
         for (const review of reviews.values()) node.append(reviewLine(review));
+        if (offers.length > 1 && !searched) {
+          node.append(paragraph("Той самий товар · Ціни у різних магазинах"));
+        }
         if (grouped && !reviews.size) node.append(paragraph("Немає даних про оцінки", "product-rating"));
         if (explanation) node.append(...explanation);
       }
@@ -1394,23 +1532,25 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       line.className = "product-store-price";
       if (index) {
         button.textContent = offer.store_name;
+        button.setAttribute("aria-label", `${offer.title} · ${offer.store_name}`);
         line.append(button);
       } else line.append(paragraph(offer.store_name, "product-store"));
-      line.append(paragraph(currency.format(offer.price), "product-price"));
+      line.append(paragraph(priceText(offer), "product-price"));
       node.append(line);
       const info = [];
       if (offer.unit_price != null && offer.unit_price_unit) {
         info.push(`${currency.format(offer.unit_price)} / ${units[offer.unit_price_unit] ?? offer.unit_price_unit}`);
       }
-      info.push(scopes[offer.price_scope]);
-      node.append(paragraph(info.filter(Boolean).join(" · ")));
-      const stock = paragraph(`${stockLabels[offer.stock]?.replace(/ на момент (спостереження|пошуку)$/, "") ?? ""} · `);
+      info.push(scopes[offer.price_scope], catalogSources[offer.source]);
+      if (info.some(Boolean)) node.append(paragraph(info.filter(Boolean).join(" · ")));
+      const state = catalogStates[offer.catalog_status] ?? stockLabels[offer.stock]?.replace(/ на момент (спостереження|пошуку)$/, "");
+      const stock = paragraph(state ? `${state} · ` : "");
       const time = document.createElement("time");
       time.dateTime = offer.seen_at;
       time.textContent = date.format(new Date(offer.seen_at));
       stock.append(time);
       node.append(stock);
-      const label = dealLabels[offer.discount?.verdict];
+      const label = dealLabels[offer.verdict ?? offer.discount?.verdict];
       if (label) node.append(paragraph(label, "product-deal-label"));
       variant.append(node);
     }
@@ -1418,6 +1558,10 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   }
 
   function renderCards() {
+    if (!searched) {
+      renderCatalogCards();
+      return;
+    }
     const focused = list.contains(document.activeElement) ? document.activeElement : null;
     const products = new Map();
     observer.disconnect();
@@ -1507,18 +1651,20 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     detailHeading.textContent = row?.offer.title ?? "Пропозиція більше не актуальна";
     detailContent.replaceChildren(...(row ? summary(row.offer) : [paragraph("Поверніться до списку, щоб переглянути актуальні пропозиції.")]));
     if (row) {
+      const actions = categoryActions(row.offer.category_keys ?? []);
+      if (actions.childElementCount) detailContent.append(actions);
       if (row.offer.review) detailContent.append(reviewLine(row.offer.review));
       if (priorities) detailContent.append(personalControl(row.offer));
-      if (!publicOnly) {
+      if (!publicOnly && row.offer.source !== "archive") {
         if (row.offer.photo_token) detailContent.prepend(photoControl(row.offer, row));
-        if (row.offer.group_key.startsWith("gtin:")) detailContent.append(externalRating(row.offer));
+        if (row.offer.group_key?.startsWith("gtin:")) detailContent.append(externalRating(row.offer));
         const bookmark = bookmarkControl(row.offer.product_key);
         detailContent.append(bookmark.group);
         releaseBookmark = bookmark.release;
         const watch = watchProductControl(row.offer.product_key);
         detailContent.append(watch.group);
         releaseWatch = watch.release;
-        detailContent.append(cart.productControl(row.offer, searched?.refreshToken, cartDraft));
+        if (row.offer.price != null) detailContent.append(cart.productControl(row.offer, searched?.refreshToken, cartDraft));
       }
       const evidence = proof(row.offer);
       if (evidence) detailContent.append(evidence);
@@ -1535,7 +1681,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
 
   function focusTarget(id) {
     const row = rows.get(id);
-    if (row && !row.node.hidden) return row.button;
+    if (row && row.button.isConnected && !row.node.hidden) return row.button;
     status.textContent = "Попередню пропозицію більше не показано у результатах.";
     return heading;
   }
@@ -1563,19 +1709,20 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       }
     }
     if (removed) {
-      if (searched == null || !rows.size) renderCards();
-      if (searched != null && rows.size) showSearchCount();
-      else status.textContent = rows.size ? "Неактуальні пропозиції прибрано."
-        : searched != null ? "Результати пошуку застаріли. Щоб оновити, надішліть запит ще раз."
-          : cursor != null ? "На цій сторінці немає актуальних збігів. Перевірте далі в локальних пропозиціях."
-            : "Поки немає актуальних пропозицій у вибраних магазинах.";
+      if (rows.size) showSearchCount();
+      else {
+        renderCards();
+        status.textContent = "Результати пошуку застаріли. Щоб оновити, надішліть запит ще раз.";
+      }
       if (activeDetail != null && !rows.has(activeDetail)) select(activeDetail);
     }
     if (Number.isFinite(next)) expirationTimer = setTimeout(expire, Math.max(1, next - now));
   }
 
   function clearPage() {
+    if (list.contains(document.activeElement) || document.activeElement === more) heading.focus({ preventScroll: true });
     stopPhotos();
+    localItems.clear();
     photos.parentElement.hidden = true;
     rows.clear();
     list.replaceChildren();
@@ -1610,25 +1757,21 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   }
 
   function showFacets(data) {
-    if (searched == null) {
-      selectedChains.clear();
-      for (const store of data.stores) selectedChains.set(store.chain, store.chain_name);
-    } else {
-      searched.chains = new Set();
-      for (const store of data.stores) {
-        searched.chains.add(store.chain);
-        selectedChains.set(store.chain, store.chain_name);
-      }
+    searched.chains = new Set();
+    for (const store of data.stores) {
+      searched.chains.add(store.chain);
+      selectedChains.set(store.chain, store.chain_name);
     }
     replaceOptions(chain, selectedChains);
     replaceOptions(category, new Map(data.categories.map(value => [value, value])));
     filters.hidden = selectedChains.size === 0;
-    priorityPanel.hidden = filters.hidden;
+    priorityPanel.hidden = !priorities && publicOnly;
     describeFilters();
   }
 
   function hasFilters() {
-    return Boolean(chain.value || category.value || deal || (searched != null && stock.value));
+    return Boolean(chain.value || category.value || deal || stock.value ||
+      (!searched && (mode.value !== "catalog" || attributeValues().length)));
   }
 
   function describeFilters() {
@@ -1715,85 +1858,420 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   }
 
   function setSource(value) {
+    if (value && !searched) {
+      localFacets = { chain: chain.value, category: category.value, stock: stock.value, deal };
+      category.value = "";
+      stock.value = "";
+      deal = "";
+      for (const option of dealButtons) option.setAttribute("aria-pressed", String(!option.dataset.deal));
+    }
+    if (!value && searched && localFacets) {
+      replaceOptions(chain, selectedChains);
+      chain.value = localFacets.chain;
+      replaceOptions(category, categoryOptions());
+      category.value = localFacets.category;
+      stock.value = localFacets.stock;
+      deal = localFacets.deal;
+      for (const option of dealButtons) option.setAttribute("aria-pressed", String(option.dataset.deal === deal));
+    }
     searched = value;
-    returnLocal.hidden = searched == null;
-    stockField.hidden = searched == null;
-    if (searched == null) stock.value = "";
+    returnLocal.hidden = !searched;
+    stockField.hidden = false;
+    byId("product-mode-field").hidden = Boolean(searched);
+    attributePanel.hidden = Boolean(searched) || !attributes.childElementCount;
+    renderIgnored();
     coverage.textContent = searched == null ? localCoverage
       : "Разовий пошук у вибраних магазинах · Не повний каталог · Акаунт не потрібен";
     list.setAttribute("aria-label", searched == null ? "Відомі пропозиції" : "Результати пошуку в мережах");
   }
 
-  function update(data, append) {
+  function updateSearch(data) {
     clockOffset = Date.parse(data.observed_at) - Date.now();
-    const storeState = JSON.stringify(data.stores);
-    const preservePages = paged && firstPage.context === data.filter_context &&
-      firstPage.storeState === storeState && data.coverage === "known";
-    const oldFirst = firstPage?.keys;
-    const incoming = data.offers.map(key);
-    if (!append) {
-      if (!preservePages) {
-        cursor = data.next_cursor;
-        paged = false;
-      }
-      firstPage = { storeState, keys: new Set(incoming), context: data.filter_context };
-      for (const [id, row] of rows) {
-        if (firstPage.keys.has(id) || (preservePages && !oldFirst.has(id))) continue;
-        if (row.node.contains(document.activeElement)) heading.focus();
-        row.node.remove();
-        rows.delete(id);
-      }
-    } else {
-      paged = true;
-      cursor = data.next_cursor;
-    }
-    const ordered = append ? rows : new Map();
+    const incoming = new Map();
     const focused = document.activeElement;
     let restore;
-    for (const [index, offer] of data.offers.entries()) {
-      const id = incoming[index];
+    for (const offer of data.offers) {
+      const id = key(offer);
       let row = rows.get(id);
       if (!row || JSON.stringify(row.offer) !== JSON.stringify(offer)) {
         const replacement = rowFor(id, offer);
         if (row?.button === focused) restore = replacement.button;
         row = replacement;
       }
-      ordered.set(id, row);
+      incoming.set(id, row);
     }
-    if (!append) {
-      for (const [id, row] of rows) if (!ordered.has(id)) ordered.set(id, row);
-      rows = ordered;
-    }
-    showStoreFilters(data.stores, storeState);
+    rows = incoming;
+    showStoreFilters(data.stores, JSON.stringify(data.stores));
     showFacets(data);
-    const partial = data.stores.some((store) => store.error || ["error", "incomplete"].includes(store.status));
-    settings.hidden = searched == null ? data.coverage !== "no_stores" : data.stores.length !== 0;
-    if (searched == null) {
-      renderCards();
-      warning.textContent = partial ? "Частину вибраних магазинів не вдалося прочитати. Показуємо лише відомі пропозиції." : "";
-      retry.textContent = "Оновити список";
-      retry.hidden = data.coverage !== "no_offers";
-      status.textContent = data.coverage === "no_stores"
-        ? "Виберіть магазини у налаштуваннях Цінового радара в Home Assistant."
-        : data.coverage === "no_offers"
-          ? "Поки немає актуальних пропозицій у вибраних магазинах."
-          : rows.size ? `Пропозицій у списку: ${rows.size}.` :
-            cursor != null ? "На цій сторінці немає збігів. Перевірте далі в локальних пропозиціях." :
-              "Серед відомих пропозицій немає збігів за фільтрами.";
-    } else {
-      warning.textContent = partial ? "Не всі магазини відповіли. Це не означає, що товарів там немає." : "";
-      retry.textContent = "Повторити пошук";
-      retryQuery = searched.query;
-      retry.hidden = !partial;
-      searched.partial = partial;
-      searched.refreshToken = data.refresh_token;
-      showSearchCount();
-    }
+    settings.hidden = data.stores.length !== 0;
+    searched.partial = data.stores.some(store => store.error || ["error", "incomplete"].includes(store.status));
+    searched.refreshToken = data.refresh_token;
+    warning.textContent = searched.partial ? "Не всі магазини відповіли. Це не означає, що товарів там немає." : "";
+    retry.textContent = "Повторити пошук";
+    retryQuery = searched.query;
+    retry.hidden = !searched.partial;
+    showSearchCount();
     if (restore?.isConnected) restore.focus({ preventScroll: true });
-    more.hidden = cursor == null;
-    more.textContent = rows.size ? "Ще товари" : "Перевірити далі";
+    else if (focused.matches?.("#product-list button") && !focused.isConnected) heading.focus({ preventScroll: true });
     expire();
     if (activeDetail != null) select(activeDetail);
+  }
+
+  function categoryOptions() {
+    return new Map([...categories.values()].map(item => [item.key, item.title]));
+  }
+
+  function categoryActions(keys) {
+    const section = document.createElement("div");
+    if (!priorities) return section;
+    const hidden = priorities.hidden_categories ?? [];
+    for (const key of keys) {
+      const category = categories.get(key);
+      if (!category || hidden.includes(key)) continue;
+      const panel = document.createElement("details");
+      const label = document.createElement("summary");
+      label.textContent = `Ігнорувати категорію «${category.title}»`;
+      const pending = new Set([key]);
+      for (const parent of pending) {
+        for (const item of categories.values()) if (item.parent === parent) pending.add(item.key);
+      }
+      const affected = Array.from(pending, key => categories.get(key).title).slice(1);
+      const confirm = document.createElement("button");
+      confirm.type = "button";
+      confirm.textContent = "Підтвердити ігнорування";
+      confirm.disabled = savingCategory;
+      const feedback = paragraph("");
+      feedback.setAttribute("role", "status");
+      confirm.addEventListener("click", () => void changeIgnored(key, true, confirm, feedback));
+      panel.append(label, paragraph(affected.length ? `Також буде приховано підкатегорії: ${affected.join(", ")}.`
+        : "Вкладених категорій немає."), confirm, feedback);
+      section.append(panel);
+    }
+    return section;
+  }
+
+  function updateIgnoreChoice() {
+    const selected = ignoreChoice.value;
+    const text = ignoreSearch.value.trim().toLocaleLowerCase("uk-UA");
+    const hidden = priorities?.hidden_categories ?? [];
+    ignoreChoice.replaceChildren(new Option("Виберіть категорію", ""));
+    for (const { key, title } of categories.values()) {
+      if (!hidden.includes(key) && title.toLocaleLowerCase("uk-UA").includes(text)) ignoreChoice.add(new Option(title, key));
+    }
+    if ([...ignoreChoice.options].some(option => option.value === selected)) ignoreChoice.value = selected;
+    ignoreChoice.disabled = ignoreChoice.options.length < 2;
+    ignoreAction.replaceChildren(categoryActions([ignoreChoice.value]));
+  }
+
+  function renderIgnored() {
+    ignored.hidden = !priorities;
+    const ignoredKeys = priorities?.hidden_categories ?? [];
+    const state = JSON.stringify([priorities?.scope, ignoredKeys, [...categories.values()]]);
+    if (!priorities) hiddenToggle.checked = false;
+    if (ignoredState === state) {
+      renderCategoryAction();
+      return;
+    }
+    ignoredState = state;
+    ignoredList.replaceChildren();
+    for (const key of ignoredKeys) {
+      const title = categories.get(key)?.title ?? key;
+      const item = document.createElement("li");
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = `Повернути «${title}»`;
+      remove.disabled = savingCategory;
+      remove.addEventListener("click", () => void changeIgnored(key, false, remove, ignoreStatus));
+      item.append(remove);
+      ignoredList.append(item);
+    }
+    if (!ignoredKeys.length) ignoredList.append(Object.assign(document.createElement("li"), { textContent: "Немає ігнорованих категорій." }));
+    updateIgnoreChoice();
+    renderCategoryAction();
+  }
+
+  function renderCategoryAction() {
+    const state = JSON.stringify([ignoredState, searched != null, category.value]);
+    if (categoryActionState === state) return;
+    categoryActionState = state;
+    categoryAction.replaceChildren(...(searched ? [] : [categoryActions([category.value])]));
+  }
+
+  async function changeIgnored(categoryKey, hidden, control, feedback) {
+    if (savingCategory) return;
+    savingCategory = control.disabled = true;
+    feedback.textContent = "Зберігаємо…";
+    try {
+      await productPriorities.save(priorities.scope, { category: categoryKey, hidden });
+      const values = new Set(priorities.hidden_categories ?? []);
+      if (hidden) values.add(categoryKey);
+      else values.delete(categoryKey);
+      priorities.hidden_categories = [...values];
+    } catch {
+      feedback.textContent = "Не вдалося змінити винятки. Перевірте вхід у Home Assistant і спробуйте ще раз.";
+      return;
+    } finally {
+      savingCategory = control.disabled = false;
+    }
+    ignoreStatus.textContent = hidden ? "Категорію додано до винятків." : "Категорію повернено.";
+    renderIgnored();
+    if (!viewActive) return;
+    if (activeDetail != null) closeDetail();
+    if (!control.isConnected) {
+      if (ignored.open) ignoreSearch.focus();
+      else if (filterToggle.getClientRects().length) filterToggle.focus();
+      else category.focus();
+    }
+    await load({ resetPage: !searched });
+  }
+
+  function attributeValues() {
+    const chosen = [];
+    for (const read of attributeReaders.values()) chosen.push(...read());
+    return chosen;
+  }
+
+  function showAttributes(fields) {
+    const next = JSON.stringify(fields);
+    if (filterDescriptions === next) return;
+    const previous = new Map();
+    for (const filter of attributeValues()) {
+      const values = previous.get(filter.key);
+      if (values) values.push(filter);
+      else previous.set(filter.key, [filter]);
+    }
+    filterDescriptions = next;
+    attributeReaders.clear();
+    attributes.replaceChildren();
+    const labels = { eq: "Дорівнює", gte: "Не менше ніж", lte: "Не більше ніж", contains: "Містить" };
+    const unitsByField = { ...units, days: "днів", percent: "%" };
+    const bases = { product: "у продукті", dry_matter: "у сухій речовині" };
+    const kinds = new Set(["boolean", "integer", "decimal", "enum", "enum_set", "text"]);
+    for (const field of fields) {
+      if (!kinds.has(field.type)) continue;
+      const operators = field.operators.filter(op => Object.hasOwn(labels, op));
+      if (!operators.length) continue;
+      const item = document.createElement("li");
+      const group = document.createElement("fieldset");
+      const legend = document.createElement("legend");
+      legend.textContent = [field.title, unitsByField[field.unit] ?? field.unit, bases[field.basis] ?? field.basis]
+        .filter(Boolean).join(" · ");
+      group.append(legend);
+      const operator = document.createElement("select");
+      for (const op of operators) operator.add(new Option(labels[op], op));
+      const range = operators.includes("gte") && operators.includes("lte");
+      if (range) operator.add(new Option("Від і до", "range"));
+      const old = previous.get(field.key);
+      if (old?.length === 2 && range) operator.value = "range";
+      else if (old && operators.includes(old[0].op)) operator.value = old[0].op;
+      if (operators.length > 1) {
+        const label = document.createElement("label");
+        label.append("Умова", operator);
+        group.append(label);
+      }
+      const choice = ["boolean", "enum", "enum_set"].includes(field.type);
+      const value = document.createElement(choice ? "select" : "input");
+      if (choice) {
+        value.multiple = field.type === "enum_set";
+        if (!value.multiple) value.add(new Option("Не уточнювати", ""));
+        const choices = field.type === "boolean" ? { true: "Так", false: "Ні" } : field.choices;
+        for (const [key, title] of Object.entries(choices)) value.add(new Option(title, key));
+      } else if (field.type === "text") {
+        value.type = "text";
+        value.maxLength = field.max_length;
+      } else {
+        value.type = "number";
+        value.step = field.step ?? (field.type === "integer" ? "1" : "any");
+        if (field.minimum != null) value.min = field.minimum;
+        if (field.maximum != null) value.max = field.maximum;
+      }
+      if (old && value.multiple && Array.isArray(old[0].value)) {
+        for (const option of value.options) option.selected = old[0].value.includes(option.value);
+      } else if (old && !value.multiple) {
+        value.value = String(old[0].value);
+      }
+      const valueLabel = document.createElement("label");
+      const valueText = document.createTextNode(value.multiple ? "Значення (можна вибрати кілька)" : "Значення");
+      valueLabel.append(valueText, value);
+      group.append(valueLabel);
+      const upper = range ? value.cloneNode() : null;
+      const upperLabel = upper && document.createElement("label");
+      if (upper) {
+        upper.value = old?.find(filter => filter.op === "lte")?.value ?? "";
+        upperLabel.append("До", upper);
+        group.append(upperLabel);
+      }
+      function showRange() {
+        if (!upper) return;
+        upperLabel.hidden = operator.value !== "range";
+        valueText.textContent = upperLabel.hidden ? "Значення" : "Від";
+      }
+      showRange();
+      item.append(group);
+      attributes.append(item);
+      attributeReaders.set(field.key, () => {
+        if (operator.value === "range") {
+          return [["gte", value], ["lte", upper]].filter(([, input]) => input.value && input.validity.valid)
+            .map(([op, input]) => ({ key: field.key, op, value: input.value }));
+        }
+        const selected = value.multiple ? Array.from(value.selectedOptions, option => option.value) : value.value.trim();
+        if (!selected.length || !value.validity.valid) return [];
+        return [{ key: field.key, op: operator.value, value: field.type === "boolean" ? selected === "true" : selected }];
+      });
+      for (const control of upper ? [operator, value, upper] : [operator, value]) {
+        control.addEventListener("change", () => {
+          showRange();
+          if (value.reportValidity() && (!upper || upperLabel.hidden || upper.reportValidity())) changeFilters();
+        });
+      }
+    }
+    attributePanel.hidden = Boolean(searched) || !attributeReaders.size;
+  }
+
+  function renderCatalogCards() {
+    const focused = list.contains(document.activeElement) ? document.activeElement : null;
+    observer.disconnect();
+    visiblePhotos.clear();
+    const cards = document.createDocumentFragment();
+    let card;
+    let family;
+    for (const item of localItems.values()) {
+      const ranking = item.ranking;
+      if (!card || family !== item.family_key) {
+        family = item.family_key;
+        card = document.createElement("li");
+        if (item.ranking.total > 1) {
+          card.className = "product-family";
+          const title = document.createElement("h3");
+          const titleOfFamily = item.offers[0].offer.family_title;
+          title.textContent = titleOfFamily ? `Рідня · ${titleOfFamily}` : "Споріднені варіанти";
+          card.append(title);
+          if (enabledCriteria.length) {
+            card.append(paragraph(ranking.weight_total
+              ? `Порівняно ${ranking.known} з ${ranking.total} варіантів. Враховано лише спільні дані.`
+              : "Недостатньо спільних даних для рейтингу. Показано звичайний порядок.", "product-priority-context"));
+          }
+        }
+        cards.append(card);
+      }
+      let explanation;
+      if (enabledCriteria.length && ranking.total > 1) {
+        const evidence = document.createElement("ul");
+        evidence.className = "product-priority-evidence";
+        for (const { id } of enabledCriteria) {
+          const [label, missing] = priorityLabels[id];
+          const weight = ranking.shared_weights[id];
+          const signal = ranking.signals[id];
+          const line = document.createElement("li");
+          if (!signal) line.textContent = missing;
+          else {
+            const store = item.offers.find(({ offer }) => offer.chain === signal.chain && offer.store_id === signal.store_id);
+            const value = id === "price" ? { ...signal, store: store?.offer.store_name ?? signal.chain } : signal.value;
+            line.textContent = `${label}: ${priorityFact(id, value)} · ${weight && ranking.score != null
+              ? `Вага: ${percent.format(weight / ranking.weight_total)}` : "Поза спільним розрахунком"}`;
+          }
+          evidence.append(line);
+        }
+        explanation = [paragraph(ranking.score == null ? "Без місця в рейтингу"
+          : `За пріоритетами: ${scoreFormat.format(ranking.score)} / 100`, "product-rating"), evidence];
+      }
+      const comparable = item.offers.filter(({ offer }) => offer.catalog_status === "live" && offer.price != null);
+      const first = comparable[0]?.offer;
+      if (first && comparable.some(({ offer }) => offer.chain !== first.chain || offer.scope_id !== first.scope_id)) {
+        card.append(variantCard({ offers: comparable, reviews: variantReviews(comparable), explanation }, false));
+        for (const row of item.offers) {
+          if (row.offer.catalog_status !== "live" || row.offer.price == null) {
+            card.append(variantCard({ offers: [row], reviews: variantReviews([row]) }, false));
+          }
+        }
+      } else {
+        for (const [index, row] of item.offers.entries()) {
+          card.append(variantCard({ offers: [row], reviews: variantReviews([row]), explanation: index ? null : explanation }, false));
+        }
+      }
+    }
+    list.replaceChildren(cards);
+    photos.parentElement.hidden = !list.querySelector("img");
+    if (focused?.isConnected) focused.focus({ preventScroll: true });
+  }
+
+  function updateCatalog(page, append, query) {
+    const storeByKey = new Map(page.stores.map(store => [JSON.stringify([store.chain, store.store_id]), store]));
+    selectedChains.clear();
+    for (const store of page.stores) selectedChains.set(store.chain, store.chain_name);
+    categories = new Map(page.categories.map(item => [item.key, item]));
+    replaceOptions(chain, selectedChains);
+    replaceOptions(category, categoryOptions());
+    showAttributes(page.filter_descriptions);
+    filters.hidden = false;
+    stockField.hidden = false;
+    priorityPanel.hidden = !priorities && publicOnly;
+    const storeState = JSON.stringify(page.stores);
+    showStoreFilters(page.stores, storeState);
+    describeFilters();
+    renderIgnored();
+    const preservePages = paged && firstPage?.context === page.filter_context && firstPage.storeState === storeState &&
+      (!firstPage.validUntil || Date.parse(page.observed_at) < Date.parse(firstPage.validUntil));
+    const previousRows = rows;
+    const focused = document.activeElement;
+    let restore;
+    if (!append && !preservePages) {
+      rows = new Map();
+      localItems = new Map();
+      paged = false;
+    }
+    for (const item of page.items) {
+      const offers = [];
+      for (const row of item.offers) {
+        const { card } = row;
+        const offer = { ...card, ...row, variant_key: item.variant_key, family_key: item.family_key,
+          store_name: storeByKey.get(JSON.stringify([row.chain, row.store_id]))?.name ??
+            `${selectedChains.get(row.chain) ?? row.chain} · ${row.store_id}`,
+          seen_at: row.observed_at, stock: row.status === "live" ? row.reported_stock : row.stock,
+          category: row.category_keys.map(key => categories.get(key)?.title).filter(Boolean).join(" · "),
+          catalog_status: row.status };
+        const id = key(offer);
+        let view = previousRows.get(id);
+        if (!view || JSON.stringify(view.offer) !== JSON.stringify(offer)) {
+          const replacement = rowFor(id, offer);
+          if (view?.button === focused) restore = replacement.button;
+          view = replacement;
+        }
+        rows.set(id, view);
+        offers.push(view);
+      }
+      if (offers.length) localItems.set(item.variant_key, { ...item, offers });
+    }
+    if (!append) firstPage = { context: page.filter_context, storeState, validUntil: page.valid_until, query };
+    else paged = true;
+    if (append || !preservePages) cursor = page.next_cursor;
+    settings.hidden = page.stores.length > 0;
+    retry.hidden = page.total !== 0;
+    retry.textContent = "Оновити список";
+    status.textContent = page.total ? `Товарів: ${page.total}. Пропозицій: ${page.offer_total}.`
+      : !page.stores.length ? "Виберіть магазини у налаштуваннях Цінового радара в Home Assistant."
+      : localText || hasFilters() ? "Серед відомих пропозицій немає збігів." : "Поки немає актуальних пропозицій у вибраних магазинах.";
+    more.hidden = cursor == null;
+    more.textContent = "Ще товари";
+    renderCatalogCards();
+    if (restore?.isConnected) restore.focus({ preventScroll: true });
+    else if (focused.matches?.("#product-list button") && !focused.isConnected) heading.focus({ preventScroll: true });
+    clearTimeout(expirationTimer);
+    if (page.valid_until) {
+      const delay = Date.parse(page.valid_until) - Date.parse(page.observed_at);
+      expirationTimer = setTimeout(() => {
+        if (viewActive && !searched && !searchRequest) void load({ resetPage: true });
+      }, Math.min(2_147_483_647, Math.max(1, delay)));
+    }
+    if (activeDetail != null) select(activeDetail);
+  }
+
+  function catalogRequest() {
+    return {
+      version: 1, mode: mode.value === "catalog" && localText ? "search" : mode.value, text: localText,
+      chain: chain.value || null, category: category.value || null, stock: stock.value || null,
+      deal: deal || "all", filters: attributeValues(), show_hidden: hiddenToggle.checked, include_archive: true,
+    };
   }
 
   function cancelSearch() {
@@ -1822,7 +2300,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     more.disabled = true;
     status.textContent = `Шукаємо «${text}» у вибраних магазинах…`;
     try {
-      const body = chain.value ? { query: text, chains: [chain.value] } : { query: text };
+      const body = { query: text, ...(chain.value ? { chains: [chain.value] } : {}),
+        ...(hiddenToggle.checked ? { show_hidden: true } : {}) };
       const response = await fetch(new URL("products/search", document.baseURI), {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
         signal: controller.signal, cache: "no-store",
@@ -1848,7 +2327,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       }
       clear();
       setSource({ query: text });
-      update(data, false);
+      updateSearch(data);
     } catch {
       if (searchRequest?.controller !== controller || controller.signal.aborted) return;
       retryQuery = text;
@@ -1872,71 +2351,108 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     filters.hidden = true;
     priorityPanel.hidden = true;
     retryQuery = undefined;
-    query.value = "";
+    query.value = localText = "";
+    hiddenToggle.checked = false;
     setEnabled(false);
   }
 
   async function load({ append = false, resetPage = false } = {}) {
-    if (searchRequest || (append && (request || cursor == null))) return;
+    if (!viewActive) {
+      viewActive = true;
+      void loadBootstrap();
+    }
+    if (searchRequest || (searched && !searched.refreshToken) || (append && (request || cursor == null))) return;
     const previousSearch = searched;
-    const validateSearch = previousSearch != null;
+    const focusWasOnMore = document.activeElement === more;
     request?.abort();
     const controller = new AbortController();
     request = controller;
-    if (!validateSearch) {
+    if (!previousSearch) {
       if (resetPage) clearPage();
       list.setAttribute("aria-busy", "true");
       retry.hidden = true;
       more.disabled = true;
       if (!firstPage) status.textContent = "Завантажуємо локальні пропозиції…";
     }
+    const options = {
+      method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal, cache: "no-store",
+    };
     try {
-      const url = new URL("products", document.baseURI);
-      const options = { signal: controller.signal, cache: "no-store" };
-      if (chain.value) url.searchParams.set("chain", chain.value);
-      if (category.value) url.searchParams.set("category", category.value);
-      if (deal) url.searchParams.set("deal", deal);
-      if (append) url.searchParams.set("cursor", cursor);
       if (previousSearch?.refreshToken) {
-        const result = await fetch(new URL("products/search/refresh", document.baseURI), {
-          ...options, method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ token: previousSearch.refreshToken }),
+        const result = await fetch("products/search/refresh", {
+          ...options, body: JSON.stringify({ token: previousSearch.refreshToken,
+            show_hidden: hiddenToggle.checked }),
         });
         if (request !== controller) return;
         if (result.ok) {
           const updated = await result.json();
           if (request !== controller) return;
           if (!updated.enabled) disable();
-          else update(updated, false);
+          else updateSearch(updated);
           return;
         }
         if (result.status !== 409 && result.status !== 404) throw new Error(result.status);
       }
-      let response = await fetch(url, options);
-      const reset = append && response.status === 409;
-      if (reset) {
-        url.searchParams.delete("cursor");
-        response = await fetch(url, options);
-      }
-      if (!response.ok) throw new Error(response.status);
-      const data = await response.json();
-      if (request !== controller) return;
-      if (!data.enabled) {
-        disable();
-        return;
-      }
-      if (priorities === undefined) await loadPriorities();
-      if (request !== controller) return;
-      setEnabled(true);
-      if (validateSearch) {
+      if (previousSearch) {
         clear();
         setSource(null);
       }
+      const data = append ? { ...firstPage.query, cursor } : catalogRequest();
+      const read = () => fetch("products/catalog/query", { ...options, body: JSON.stringify(data) });
+      let response = await read();
+      if (request !== controller) return;
+      let reset = false;
+      let resetFilters = false;
+      if (append && response.status === 409 && (await response.json()).error === "selection_changed") {
+        if (request !== controller) return;
+        delete data.cursor;
+        if (focusWasOnMore && (document.activeElement === document.body || document.activeElement === more)) heading.focus();
+        clearPage();
+        status.textContent = "Вибірка змінилася. Завантажуємо першу сторінку за тими самими умовами…";
+        reset = true;
+        response = await read();
+      }
+      if (request !== controller) return;
+      if (response.status === 400) {
+        const problem = await response.json();
+        if (request !== controller) return;
+        if (problem.error === "unknown_catalog_category" || (data.filters.length &&
+            ["unknown_catalog_filter", "invalid_catalog_operator", "invalid_catalog_filter_value"].includes(problem.error))) {
+          if (problem.error === "unknown_catalog_category") {
+            category.value = "";
+            data.category = null;
+          }
+          data.filters = [];
+          showAttributes([]);
+          delete data.cursor;
+          clearPage();
+          resetFilters = true;
+          response = await read();
+        }
+      }
+      if (response.status === 403) {
+        if (request === controller) disable();
+        return;
+      }
+      if (!response.ok) throw new Error(response.status);
+      const page = await response.json();
+      if (request !== controller) return;
+      if (!page.enabled) {
+        disable();
+        return;
+      }
+      if (priorities === undefined || reset) await loadPriorities();
+      if (request !== controller) return;
+      setEnabled(true);
       retryQuery = undefined;
-      if (reset) paged = false;
-      update(data, append && !reset);
-      if (reset) status.textContent = "Вибір магазинів або налаштування змінилися. Показуємо поточний локальний список.";
-      if (validateSearch) {
+      warning.textContent = resetFilters ? "Описи категорії змінилися. Прибрано недоступні уточнення."
+        : reset ? "Вибірка змінилася. Показано першу сторінку за тими самими умовами." : "";
+      const appended = append && !reset && !resetFilters;
+      const next = appended && focusWasOnMore && (document.activeElement === document.body || document.activeElement === more)
+        ? page.items[0]?.offers[0] : null;
+      updateCatalog(page, appended, data);
+      if (next) (rows.get(key(next))?.button ?? heading).focus();
+      if (previousSearch) {
         status.textContent = "Попередній пошук більше не актуальний. Показуємо локальні пропозиції.";
         retryQuery = previousSearch.query;
         retry.textContent = "Повторити пошук";
@@ -1944,15 +2460,15 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       }
     } catch {
       if (request !== controller || controller.signal.aborted) return;
-      if (validateSearch) {
-        warning.textContent = "Не вдалося оновити оцінки й вибір магазинів. Показуємо попередні результати пошуку.";
+      if (searched) {
+        warning.textContent = "Не вдалося оновити результати пошуку. Показуємо попередні результати.";
         return;
       }
       retryQuery = undefined;
       retry.textContent = "Спробувати ще раз";
       retry.hidden = false;
       status.textContent = rows.size
-        ? "Не вдалося оновити пропозиції. Показуємо раніше завантажені актуальні дані."
+        ? "Не вдалося оновити пропозиції. Показуємо раніше завантажені дані."
         : "Не вдалося завантажити локальні пропозиції.";
     } finally {
       if (request === controller) {
@@ -1963,10 +2479,26 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     }
   }
 
-  form.addEventListener("submit", (event) => {
+  form.addEventListener("submit", event => {
     event.preventDefault();
-    void search(query.value);
+    const text = query.value.trim();
+    if (/\p{C}|\p{Zl}|\p{Zp}/u.test(text)) {
+      status.textContent = "Введіть друковані символи.";
+      return;
+    }
+    localText = text;
+    cancelSearch();
+    if (searched) {
+      clear();
+      setSource(null);
+    }
+    if (activeDetail != null) closeDetail();
+    void load({ resetPage: true });
   });
+  byId("product-search-submit").addEventListener("click", () => void search(query.value));
+  ignoreSearch.addEventListener("input", updateIgnoreChoice);
+  ignoreChoice.addEventListener("change", () => ignoreAction.replaceChildren(categoryActions([ignoreChoice.value])));
+  hiddenToggle.addEventListener("change", () => void load({ resetPage: true }));
   query.addEventListener("input", () => {
     if (retryQuery != null && retryQuery !== query.value.trim()) retry.hidden = true;
     if (searchRequest) {
@@ -1983,6 +2515,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     cancelSearch();
     clear();
     setSource(null);
+    query.value = localText;
     query.focus();
     if (activeDetail != null) closeDetail();
     void load();
@@ -2001,7 +2534,14 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     }
   }
 
-  for (const select of [chain, category, stock]) select.addEventListener("change", changeFilters);
+  for (const select of [chain, stock, mode]) select.addEventListener("change", changeFilters);
+  category.addEventListener("change", () => {
+    if (!searched) {
+      showAttributes([]);
+      renderCategoryAction();
+    }
+    changeFilters();
+  });
   for (const button of dealButtons) {
     button.addEventListener("click", () => {
       if (deal === button.dataset.deal) return;
@@ -2012,16 +2552,29 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   }
   retry.addEventListener("click", () => retryQuery == null ? load() : search(retryQuery));
   more.addEventListener("click", () => load({ append: true }));
+  document.addEventListener("catalog-scope-changed", () => {
+    if (viewActive && !searched && !searchRequest) void load({ resetPage: true });
+  });
   byId("product-back").addEventListener("click", closeDetail);
 
   return {
     select, focusTarget, load, bookmarks: createBookmarksView(), watches: createWatchesView(),
     leave() {
+      viewActive = false;
+      if (hiddenToggle.checked) {
+        hiddenToggle.checked = false;
+        clearPage();
+      }
       cancelSearch();
       request?.abort();
       request = undefined;
       list.removeAttribute("aria-busy");
       more.disabled = false;
+      clearTimeout(expirationTimer);
+      clearTimeout(bootstrapTimer);
+      bootstrapRequest?.abort();
+      bootstrapRequest = undefined;
+      bootstrapStatus.removeAttribute("aria-busy");
       stopPhotos();
       select(null);
     },

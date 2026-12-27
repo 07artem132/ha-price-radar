@@ -208,7 +208,10 @@ async def test_product_and_saved_cart_compare_without_sending_purchase_or_invent
         await page.click("#cart-online-submit")
         await page.until("document.querySelector('#cart-online-result [data-mode=local]')?.innerText.includes('Бракує позицій')")
         await page.click("#cart-lines .cart-match")
+        await page.until("!document.querySelector('#product-list').hasAttribute('aria-busy') && "
+                         "document.querySelector('#product-list button')?.getClientRects().length")
         await page.click("#product-list button", offer.title)
+        await page.shown("#cart-match-confirm")
         await page.click("#cart-match-confirm")
         await page.focused("#cart-online-comparison > summary")
         await page.click("#cart-online-submit")
