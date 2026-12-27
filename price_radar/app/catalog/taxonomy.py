@@ -1,8 +1,9 @@
 """Початковий довідник D8 та перевірені ключі категорій, не пошук у назві товару."""
 
-from collections.abc import Iterable
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+
+from .atb_categories import ATB_SECTIONS
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,20 +79,10 @@ def provider_category_keys(parents: Mapping[str, str | None]) -> set[str]:
 
 
 # Версію змінюємо разом із деревом або відповідностями: старі курсори несумісні.
-CLASSIFICATION_VERSION = 2
+CLASSIFICATION_VERSION = 3
 
 _PROVIDER_CATEGORIES = {
-    # data-category у картках публічних гілок atbmarket.com/catalog/.
-    'atb': {
-        'Молоко': 'milk', 'Згущене молоко': 'condensed_milk', 'Вершки': 'cream', 'Сметана': 'sour_cream',
-        'Йогурти': 'yogurt', 'Кисломолочні напої': 'fermented_dairy', 'Сирки глазуровані': 'glazed_curds',
-        'Сир кисломолочний': 'cottage_cheese', 'Дитяча молочна продукція': 'baby_dairy',
-        'Норі і Паніровка': 'japanese_food', 'Васабі, Імбир, Оцет': 'japanese_food',
-        "Сири м'які": 'soft_cheese', 'Сири плавлені': 'processed_cheese', 'Сири тверді': 'hard_cheese',
-        'Ковбаса': 'sausage', 'Сосиски, сардельки': 'frankfurters',
-        "Інші м'ясні вироби": 'meat', 'Нарізки та делікатеси': 'meat',
-        'Корм': 'pet_food', 'Наповнювач': 'pet_supplies',
-    },
+    'atb': {name: key for section in ATB_SECTIONS.values() for name, key in section.categories.items()},
     # sectionSlug із товарних відповідей та slug із v1/uk/branches/{id}/categories на sf-ecom-api.silpo.ua.
     'silpo': {
         'krem-syry-5005': 'cream_cheese', 'syry-rozsilni-feta-motsarela-inshi-5006': 'brined_cheese',
