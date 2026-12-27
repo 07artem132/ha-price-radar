@@ -361,7 +361,9 @@
     })[source.value] ?? "";
   }
   function counters(row) {
-    return [`Запитів: ${row.requests}`, `Оглянуто: ${row.inspected}`, `Прийнято: ${row.accepted}`, `Виключено: ${row.excluded}`,
+    const attempts = row.requests === 0 && row.status !== "unavailable"
+      ? "Спільна сторінка · додаткових запитів: 0" : `Запитів: ${row.requests}`;
+    return [attempts, `Оглянуто: ${row.inspected}`, `Прийнято: ${row.accepted}`, `Виключено: ${row.excluded}`,
       `Поза вибором: ${row.unselected}`, `Без категорії: ${row.unclassified}`, `Не з’ясовано: ${row.unresolved}`].join(" · ");
   }
   function scopeNote(target) {

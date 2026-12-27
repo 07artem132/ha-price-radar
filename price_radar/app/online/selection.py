@@ -4,6 +4,7 @@ import json
 import re
 from dataclasses import dataclass
 from hashlib import sha256
+from typing import Self
 
 from ..catalog.scope import CollectionScope
 from ..catalog.taxonomy import ROOT_COVERAGE
@@ -51,13 +52,21 @@ class Selection:
                                ensure_ascii=True, separators=(",", ":"))
         return sha256(canonical.encode("ascii")).hexdigest()
 
+    @property
+    def page_key(self) -> tuple[str, str, str] | Self:
+        section = self.target.section
+        if section is not None and self.source in (MaudauSource.source, EpicentrOnlineSource.source):
+            return self.source, self.zone, section
+        # Окрема картка або вибір Prom з перевіркою деталей продавця.
+        return self
+
     def scope_reason(self, scope: CollectionScope) -> str | None:
         """Причина не запитувати ціль. Допущений список ще не є дозволом на всі його товари."""
         if scope.empty:
             return "empty_scope"
         if not scope.restricted:
             return None
-        native = self.target.key if self.target.kind == "category" else self.target.category
+        native = self.target.section
         if native is None:
             # Окрема картка без списку не доводить належність до категорії до запиту.
             return "missing_category"

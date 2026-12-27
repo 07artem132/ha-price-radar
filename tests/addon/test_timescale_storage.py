@@ -445,14 +445,14 @@ async def archive_queries(client, clock, card, own, expected, references):
 
 async def record_online_variant(client, clock, observation):
     async with client.app[DATABASE].acquire() as conn, conn.transaction():
-        point, rejected = await _save_offer(conn, "synthetic", observation)
+        point, rejected = await _save_offer(conn, ["synthetic"], observation)
         assert point is not None and rejected is None
         result = await write_page(conn, [point], retention_day=clock.today())
         assert not result.expired and not result.conflicts
         # Той самий ключ не має прийняти зміну стану та комплектності як нову ціну.
         changed = replace(observation, condition="new", complete=True, price_kop=1,
                           observed_at=observation.observed_at + timedelta(seconds=1))
-        assert await _save_offer(conn, "synthetic", changed) == (None, "identity_conflict")
+        assert await _save_offer(conn, ["synthetic"], changed) == (None, "identity_conflict")
         assert await conn.fetchval("""
             SELECT quarantined AND identity->>'condition' = 'used' AND identity->'complete' = 'false'::jsonb
             FROM online_observations WHERE product_key = $1

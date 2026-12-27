@@ -2,7 +2,6 @@
 
 import json
 import re
-from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -28,6 +27,10 @@ class OnlineTarget:
     key: str
     # Необов’язковий ключ списку, в якому шукати точний товар або оголошення.
     category: str | None = None
+
+    @property
+    def section(self) -> str | None:
+        return self.key if self.kind == "category" else self.category
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -103,35 +106,62 @@ def _piece_tiers(prices: dict[int, int]) -> tuple[QuantityTier, ...]:
     ) for index, (start, price) in enumerate(levels))
 
 
-def _list_selection(target: OnlineTarget, rows: Iterable[OnlineObservation | None]) -> OnlineSelection:
-    """Непідтверджені та суперечливі рядки не замінюють перевірених цін інших продавців."""
-    observations = {}
-    conflicts = set()
-    inspected = unresolved = 0
-    for observation in rows:
-        inspected += 1
-        if observation is None:
-            unresolved += 1
-            continue
-        identity = observation.seller_id, observation.listing_id, observation.variant_id
-        if identity in conflicts:
-            unresolved += 1
-        elif (previous := observations.get(identity)) is None:
-            observations[identity] = observation
-        elif previous != observation:
-            conflicts.add(identity)
-            del observations[identity]
-            unresolved += 2
-    result = tuple(observations.values())
-    if unresolved:
-        status = "partial"
-    elif not result:
-        status = "not_seen"
-    elif any(offer.availability == "unknown" for offer in result):
-        status = "unknown_availability"
-    else:
-        status = "observed"
-    return OnlineSelection(target, status, result, inspected, unresolved)
+class _ListRows:
+    """Одна сторінка, незалежні результати розділу та вибраних позицій."""
+
+    def __init__(self, targets: tuple[OnlineTarget, ...]) -> None:
+        self.targets = targets
+        self._rows: dict[str | None, list[tuple | None]] = {
+            None if target.kind == "category" else target.key: [] for target in targets
+        }
+        self._offers: dict[tuple, OnlineObservation | None] = {}
+
+    def failure(self, status: SelectionStatus, unresolved: int = 0) -> tuple[OnlineSelection, ...]:
+        return tuple(OnlineSelection(t, status, inspected=unresolved, unresolved=unresolved) for t in self.targets)
+
+    def wants(self, keys: set[str]) -> bool:
+        return None in self._rows or not keys.isdisjoint(self._rows)
+
+    def add(self, keys: set[str] | None, item: OnlineObservation | None) -> None:
+        identity = None
+        if item is not None:
+            identity = (item.seller_id, item.listing_id, item.variant_id)
+            if self._offers.setdefault(identity, item) != item:
+                # Конфлікт ідентичності спільний, навіть якщо URL відрізняються.
+                self._offers[identity] = None
+        if keys is None:
+            # Не можна виключити збіг із жодною ціллю: пошкоджений ключ у списку.
+            for rows in self._rows.values():
+                rows.append(None)
+            return
+        if None in self._rows:
+            self._rows[None].append(identity)
+        for key in keys:
+            if key in self._rows:
+                self._rows[key].append(identity)
+
+    def results(self) -> tuple[OnlineSelection, ...]:
+        return tuple(self._select(target) for target in self.targets)
+
+    def _select(self, target: OnlineTarget) -> OnlineSelection:
+        rows = self._rows[None if target.kind == "category" else target.key]
+        observations = {}
+        unresolved = 0
+        for identity in rows:
+            if identity is None or (item := self._offers[identity]) is None:
+                unresolved += 1
+            else:
+                observations[identity] = item
+        result = tuple(observations.values())
+        if unresolved:
+            status = "partial"
+        elif not result:
+            status = "not_seen"
+        elif any(item.availability == "unknown" for item in result):
+            status = "unknown_availability"
+        else:
+            status = "observed"
+        return OnlineSelection(target, status, result, len(rows), unresolved)
 
 
 def _price_kop(offer: dict) -> int | None:

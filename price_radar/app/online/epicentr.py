@@ -3,8 +3,6 @@
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterator
-from datetime import datetime
 
 from ..clock import Clock
 from .sources import (
@@ -16,7 +14,7 @@ from .sources import (
     _fetch,
     _id,
     _image,
-    _list_selection,
+    _ListRows,
     _object,
     _Page,
     _price_kop,
@@ -126,46 +124,48 @@ class EpicentrOnlineSource:
         self._clock = clock
 
     async def observe(self, target: OnlineTarget) -> OnlineSelection:
-        if not self.supports(target):
-            return OnlineSelection(target, "unsupported")
-        by_category = target.kind == "category"
-        key = target.key if by_category else target.category
+        result, = await self.observe_page((target,))
+        return result
+
+    async def observe_page(self, targets: tuple[OnlineTarget, ...]) -> tuple[OnlineSelection, ...]:
+        batch = _ListRows(targets)
+        key = targets[0].section
+        if not all(self.supports(t) and t.section == key for t in targets):
+            return batch.failure("unsupported")
         url = f"{_ROOT}{key}/"
         response = await _fetch(self._http, url)
         if response is None or response.status != 200:
-            return OnlineSelection(target, "unavailable")
+            return batch.failure("unavailable")
         seen_at = self._clock.now()
         page = _Page(response.body, _STATE)
         lists = [doc.get("itemListElement") for doc in page.documents if doc.get("@type") == "ItemList"]
         if page.canonicals != {url} or len(lists) != 1 or not isinstance(lists[0], list):
-            return OnlineSelection(target, "format_changed")
+            return batch.failure("format_changed")
         rows = _products(page)
         if not rows and lists[0]:
-            return OnlineSelection(target, "format_changed", inspected=len(lists[0]), unresolved=len(lists[0]))
+            return batch.failure("format_changed", len(lists[0]))
 
-        return _list_selection(target, self._offers(target, lists[0], rows, seen_at))
-
-    def _offers(self, target: OnlineTarget, entries: list, rows: dict,
-                seen_at: datetime) -> Iterator[OnlineObservation | None]:
-        for entry in entries:
+        for entry in lists[0]:
             item = _object(_object(entry).get("item"))
             item_url = item.get("url")
             matches = rows.get(item_url, ()) if isinstance(item_url, str) else ()
-            if target.kind != "category" and not any(row[0] == target.key for row in matches):
+            keys = {row[0] for row in matches if row[0] is not None}
+            if not batch.wants(keys):
                 continue
             if len(matches) != 1 or item.get("@type") != "Product":
-                yield None
+                batch.add(keys, None)
                 continue
             (listing_id, seller, category, title, price, availability), = matches
             if not listing_id or not seller or not title or title != item.get("name") or price is None or (
                 price != _price_kop(_object(item.get("offers")))
             ):
-                yield None
+                batch.add(keys, None)
                 continue
             images = item.get("image")
             image = _image(images[0], "cdn.27.ua") if isinstance(images, list) and images else None
-            yield OnlineObservation(
+            batch.add(keys, OnlineObservation(
                 source=self.source, seller_id=seller, listing_id=listing_id, variant_id=None,
                 category=category, title=title, url=item_url, price_kop=price, availability=availability,
                 observed_at=seen_at, image=image,
-            )
+            ))
+        return batch.results()
