@@ -21,6 +21,7 @@ from price_radar.app.http import ReplayTransport
 from price_radar.app.providers.base import Offer
 from price_radar.app.server import DATABASE, create_app
 
+from test_online_service import PROM, _budget, _online, _response, _target
 from test_price_collection import METRO, Catalogue, request, wait_for_scan
 from test_product_panel import ready
 from test_storage import DatabaseProxy, expect_database
@@ -593,6 +594,83 @@ async def test_archive_opens_previous_migration_set_and_accepts_its_archive(
     header, card, point, *_ = sample["archive_rows"]
     source = _archive(share, "older.jsonl.gz", [{**header, "schema_version": previous}, card, point])
     assert (await _import(current, source))["prices"] == 1
+
+
+async def test_online_verdict_projects_each_day_at_one_quantity_without_delivery(
+    open_client, postgres_dsn, clock, tmp_path, sample,
+):
+    api, share, _ = await _client(open_client, postgres_dsn, tmp_path)
+    clock.advance(datetime.fromisoformat("2026-12-20T08:00:00+00:00") - clock.now())
+    wholesale = "https://prom.ua/ua/p1386075258-fruktovo-yagidnij-kizilovij.html"
+    responses = {
+        ("GET", PROM): _response("prom/retail-and-wholesale.html"),
+        ("GET", wholesale): _response("prom/wholesale-only.html"),
+    }
+    service, _ = _online(api, clock, responses)
+    await service.save_selection({"revision": 0, "targets": [
+        _target("prom", url, kind="listing") for url in (PROM, wholesale)
+    ]})
+    for job in await service.jobs(clock.today()):
+        collector, replay = _online(api, clock, responses)
+        assert (await collector.run(job, budget=_budget))["accepted"] == 1
+        assert replay.requests == [("GET", job.selection.target.key)]
+    header, card, *_ = sample["archive_rows"]
+    expected = [
+        (("3325549", "1357829570", None), "600", "400", 15),
+        (("other-seller", "1357829570", None), "900", "280", 12),
+        (("3325549", "1357829570", "v2"), "750", "560", 12),
+    ]
+    records = [header]
+    keys = []
+    for ids, base, bulk, threshold in expected:
+        sku = online_product_id(*ids)
+        key = f"prom:{sku}"
+        keys.append(key)
+        records.append({**card, "product_key": key, "chain": "prom", "product_id": sku, "url": PROM,
+                        "last_seen": (clock.now() - timedelta(days=1)).isoformat()})
+        for age in range(1, 15):
+            seen = clock.now() - timedelta(days=age)
+            terms = [
+                {**sample["quantity_terms"][0], "maximum": str(threshold - 1), "price": base},
+                {**sample["quantity_terms"][1], "minimum": str(threshold), "price": bulk},
+            ]
+            records.append({"type": "price", "product_key": key, "scope_id": "*", "day": seen.date().isoformat(),
+                            "seen_at": seen.isoformat(), "price": base, "old_price": None, "catalog_seen": True,
+                            "watch_seen": False, "from_mcp": False, "winner_source": "catalog",
+                            "quantity_terms": terms, "delivery": str(100 * age)})
+    result = await _import(api, _archive(share, "online-quantity.jsonl.gz", records))
+    assert result["prices"] == 42 and not result["errors"]
+
+    async def history(key, units):
+        async with service.history(key, None, quantity=Decimal(units)) as result:
+            return result, [point["price"] async for point in result.points]
+
+    retail, series = await history(keys[0], 1)
+    assert retail.current_price == 600 and series == [600] * 15
+    assert (retail.evaluation.ref_price, retail.evaluation.real_pct, retail.evaluation.verdict,
+            retail.evaluation.history_days) == (600, 0, "normal", 14)
+    bulk, series = await history(keys[0], 14)
+    assert series == [8400] * 14 + [4872]
+    assert (bulk.current_price, bulk.evaluation.real_pct, bulk.evaluation.verdict) == (4872, 42, "great")
+    bulk, series = await history(keys[0], 15)
+    assert series == [6000] * 14 + [5220]
+    assert (bulk.evaluation.ref_price, bulk.evaluation.real_pct, bulk.evaluation.verdict) == (6000, 13, "normal")
+    for key, price in zip(keys[1:], (3920, 7840), strict=True):
+        other, series = await history(key, 14)
+        assert (other.state, other.current_price, other.evaluation) == ("stale", None, None)
+        assert series == [price] * 14
+
+    wholesale_key = f"prom:{online_product_id('3154791', '1386075258', None)}"
+    not_retail, series = await history(wholesale_key, 1)
+    assert (not_retail.reason, not_retail.current_price, not_retail.evaluation, series) == (
+        "quantity_not_confirmed", None, None, [],
+    )
+    exact, series = await history(wholesale_key, 36)
+    assert (exact.current_price, series) == (792, [792])
+    assert exact.evaluation.history_days == 0
+    async with service.history(keys[0], 1, quantity=Decimal(14)) as one_day:
+        assert one_day.evaluation.history_days == 14
+        assert [point["price"] async for point in one_day.points] == [4872]
 
 
 async def test_archive_restores_history_for_discount_and_local_winner(open_client, postgres_dsn, clock, tmp_path, sample):
