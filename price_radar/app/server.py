@@ -29,6 +29,9 @@ from .archive import SHARE_DIR, ArchiveApi, ReferenceArchive, ReferenceCsv
 from .browser import BrowserEngine, BrowserTransport
 from .catalog_access import CatalogAccess
 from .catalog.capacity import storage_gate
+from .catalog.deals import read_catalog_fakes
+from .catalog.runs import Runs
+from .catalog.targets import publication_targets
 from .online.service import OnlineService
 from .clock import Clock
 from .db import MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
@@ -58,6 +61,8 @@ from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchSetti
 from .recipe_settings import RecipePolicies, recipe_policy_fields
 from .recipe_sitemap_jobs import SitemapJobs
 from .recipe_suggestions import RecipeSuggestions, SeasonalSnapshot
+from .reference import DEFAULT_REFERENCE_SOURCES
+from .reference.collection import ReferenceSources
 from .reference.public import read_history as read_reference_history
 from .render_cache import RenderCache
 from .product_panel import read_catalog
@@ -71,6 +76,7 @@ from .watchlist import Watchlist
 API_VERSION = 1
 PORT = 8097
 DATABASE = web.AppKey("database", Database)
+REFERENCE = web.AppKey("reference", ReferenceSources)
 REFERENCE_SESSION = web.AppKey("reference_session", UUID)
 ACCOUNTS = web.AppKey("accounts", AccountStore)
 LOGIN_MANAGER = web.AppKey("login_manager", LoginManager)
@@ -134,7 +140,8 @@ async def _health(request: web.Request) -> web.Response:
     pauses, browser_hosts = {}, {}
     catalog = {"chains": {}}
     last_scan = None
-    if await database.check_ready():
+    ready = await database.check_ready()
+    if ready:
         with suppress(DatabaseUnavailable):
             pauses = await database.active_host_pauses()
             browser_hosts = await database.browser_hosts()
@@ -155,10 +162,12 @@ async def _health(request: web.Request) -> web.Response:
         "database": database.state,
         "recipes_enabled": recipes_enabled,
         "schema_version": database.schema_version,
-        "history_storage": "postgresql" if database.state == "ok" else None,
+        "history_storage": database.history_storage if database.state == "ok" else None,
+        "history_storage_reason": database.history_storage_reason,
         "last_scan": last_scan,
         "catalog": catalog,
         "providers": provider_errors,
+        "reference": await request.app[REFERENCE].health(ready=ready),
         "host_pauses": {host: {"until": pause.until.isoformat(), "step": pause.step}
                         for host, pause in pauses.items()},
         "hosts": {host: {"transport": "browser", "until": until.isoformat()}
@@ -705,9 +714,27 @@ async def _recipe_suggestions(request: web.Request) -> web.Response:
 async def _deals(request: web.Request) -> web.Response:
     deals, fakes = [], []
     database = request.app[DATABASE]
-    entries = await database.latest_deals()
-    _, policy = await database.settings_state()
-    evidence = request.app[DISCOVERY].policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"]
+    discovery, clock = request.app[DISCOVERY], request.app[CLOCK]
+    catalog = None
+    raw_limit, raw_cursor = request.query.get("limit"), request.query.get("cursor")
+    async with database.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        now = clock.now()
+        entries = await database.deal_entries(conn, now)
+        settings, policy = await database._settings_state(conn)
+        values = policy["values"]
+        if (raw_limit is not None or raw_cursor is not None
+                or discovery.policy.resolve("catalog_enabled", values, settings)["value"]
+                or any(values.get("catalog_enabled_overrides", {}).values())):
+            selection = await Runs(database, discovery.policy, clock).selection(conn)
+            targets = await publication_targets(conn, selection, now)
+            try:
+                catalog = await read_catalog_fakes(
+                    conn, targets=targets, watches=entries, now=now, policy_revision=selection.policy["revision"],
+                    default_limit=selection.value("catalog_sensor_limit"), raw_limit=raw_limit, raw_cursor=raw_cursor,
+                )
+            except InvalidSettings as exc:
+                return web.json_response({"error": str(exc)}, status=exc.status, headers={"Cache-Control": "no-store"})
+    evidence = discovery.policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"]
     personal = await database.personal_offers({entry["offer"]["product_key"] for entry in entries})
     for entry in entries:
         if not evidence:
@@ -721,7 +748,10 @@ async def _deals(request: web.Request) -> web.Response:
             parts[1:1] = personal_message_parts(rows)
             entry["message"] = "".join(part["text"] for part in parts)
         (fakes if entry["evaluation"]["verdict"] == "fake" else deals).append(entry)
-    return web.json_response({"deals": deals, "fakes": fakes})
+    payload = {"deals": deals, "fakes": fakes}
+    if catalog is not None:
+        payload["catalog_fakes"] = catalog
+    return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
 
 async def _scan_status(request: web.Request) -> web.Response:
@@ -760,6 +790,7 @@ def create_app(
     scan_times: tuple[str, ...] = (), panel_port: int | None = None, silpo_base_url: str = SILPO_BASE_URL,
     recipe_settings: Callable[[], RecipeSearchSettings] | None = None,
     policy_fields: tuple[PolicyField, ...] = (), archive_dir: Path = SHARE_DIR,
+    reference_sources: Collection[str] = DEFAULT_REFERENCE_SOURCES,
     reference_archive: ReferenceArchive | None = None, reference_csv: ReferenceCsv | None = None,
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
@@ -818,9 +849,11 @@ def create_app(
                                                     seasonal=lambda: app.get(RECIPE_SEASONAL))
         matching = app[MATCHING] = Matching(database, discovery, clock)
         app[WATCHLIST] = Watchlist(database, discovery, clock)
+        runs = Runs(database, policy, clock)
+        reference = app[REFERENCE] = ReferenceSources(database, runs, http, clock, reference_sources)
         scheduler = app[SCHEDULER] = Scheduler(
             database, discovery, matching, clock, accounts, sync, mcp, app[RENDERS],
-            online=OnlineService(database, http, clock, storage_gate=storage_gate),
+            reference=reference, online=OnlineService(database, http, clock, storage_gate=storage_gate),
         )
 
         async def apply_settings(settings: dict, policy: dict) -> None:
@@ -952,6 +985,7 @@ def main() -> None:
         browser_fallback=os.environ.get("PRICE_RADAR_BROWSER_FALLBACK", "true") != "false",
         abkit_host=Path(host) if host else None,
         scan_times=tuple(os.environ.get("PRICE_RADAR_SCAN_TIMES", "").split()),
+        reference_sources=os.environ.get("PRICE_RADAR_REFERENCE_SOURCES", " ".join(DEFAULT_REFERENCE_SOURCES)).split(),
         panel_port=PANEL_PORT,
     )
     # Порт не опублікований Supervisor; access log не зберігає запити з даними користувача.
