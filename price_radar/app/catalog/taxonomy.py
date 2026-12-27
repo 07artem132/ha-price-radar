@@ -1,5 +1,6 @@
 """Початковий довідник D8 та перевірені ключі категорій, не пошук у назві товару."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 
@@ -70,6 +71,24 @@ ROOT_COVERAGE = {
         '415-yapons-ka-kukhnya': ('japanese_food',),
     },
 }
+
+
+def category_descendants(categories: Iterable[Category], roots: Iterable[str]) -> frozenset[str]:
+    """Розгортає лише відомі вузли чинного дерева."""
+    keys = set()
+    children: dict[str, list[str]] = {}
+    for category in categories:
+        keys.add(category.key)
+        if category.parent is not None:
+            children.setdefault(category.parent, []).append(category.key)
+    selected = keys.intersection(roots)
+    pending = list(selected)
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in selected:
+                selected.add(child)
+                pending.append(child)
+    return frozenset(selected)
 
 
 def category_for(chain: str, native: str | None) -> str | None:

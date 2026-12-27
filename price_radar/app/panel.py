@@ -78,6 +78,10 @@ _INPUT_TYPES = {"mouse", "wheel", "key", "text"}
 _LOGGER = logging.getLogger(__name__)
 _RECIPES_PATH = "/recipes"
 _PRODUCTS_PATH = "/products"
+_PRIORITIES_PATH = f"{_PRODUCTS_PATH}/priorities"
+_SEARCH_PATH = f"{_PRODUCTS_PATH}/search"
+_SEARCH_REFRESH_PATH = f"{_SEARCH_PATH}/refresh"
+_PROFILE_PROJECTIONS = frozenset({_PRIORITIES_PATH, _SEARCH_PATH, _SEARCH_REFRESH_PATH})
 _WATCHES_PATH = f"{_PRODUCTS_PATH}/watches"
 _CATALOG_PATH = f"{_PRODUCTS_PATH}/catalog"
 _REGISTRY_PATH = f"{_CATALOG_PATH}/registry"
@@ -151,24 +155,33 @@ def create_panel(
 
     @web.middleware
     async def ingress_only(request: web.Request, handler):
-        peer = request.transport.get_extra_info("peername") if request.transport is not None else None
-        if not peer or peer[0] != allowed_peer:
-            raise web.HTTPForbidden()
-        if request.headers.get("Sec-Fetch-Site") == "cross-site":
-            raise web.HTTPForbidden()
-        if database.state != "ok" and (request.path.startswith("/api/") or _is_recipe_path(request.path)):
-            raise web.HTTPServiceUnavailable()
         path = request.path
-        if (catalog_access is not None and path != f"{_PRODUCTS_PATH}/priorities" and path not in _CATALOG_PATHS
-                and not is_food_path(path)
-                and not (request.method in ("GET", "HEAD") and path in _PUBLIC_PANEL_GET)):
-            # Supervisor більше не обмежує всю панель адміністраторами.
-            # Старі API домогосподарства залишаються адміністративними.
-            await catalog_access.require(request, admin=True)
+        profile_projection = path in _PROFILE_PROJECTIONS
         try:
-            return await handler(request)
+            peer = request.transport.get_extra_info("peername") if request.transport is not None else None
+            if not peer or peer[0] != allowed_peer:
+                raise web.HTTPForbidden()
+            if request.headers.get("Sec-Fetch-Site") == "cross-site":
+                raise web.HTTPForbidden()
+            if database.state != "ok" and (path.startswith("/api/") or _is_recipe_path(path)):
+                raise web.HTTPServiceUnavailable()
+            if (catalog_access is not None and not profile_projection and path not in _CATALOG_PATHS
+                    and not is_food_path(path)
+                    and not (request.method in ("GET", "HEAD") and path in _PUBLIC_PANEL_GET)):
+                # Supervisor більше не обмежує всю панель адміністраторами.
+                # Старі API домогосподарства залишаються адміністративними.
+                await catalog_access.require(request, admin=True)
+            response = await handler(request)
         except DatabaseUnavailable:
-            raise web.HTTPServiceUnavailable() from None
+            headers = {"Cache-Control": "no-store"} if profile_projection else None
+            raise web.HTTPServiceUnavailable(headers=headers) from None
+        except web.HTTPException as error:
+            if profile_projection:
+                error.headers["Cache-Control"] = "no-store"
+            raise
+        if profile_projection:
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     async def index(request: web.Request) -> web.Response:
         prefix = request.headers.get("X-Ingress-Path", "")
@@ -273,10 +286,18 @@ def create_panel(
         check_product_ingress(request)
         if product_search is None:
             raise web.HTTPServiceUnavailable()
+        owner = None
+        if "X-Remote-User-Id" in request.headers or "X-Price-Radar-Personal" in request.headers:
+            if catalog_access is None:
+                raise web.HTTPForbidden()
+            owner = await catalog_access.require(request)
         try:
-            payload = await json_object(request, "Некоректний пошук товарів")
+            payload = await json_object(request, "Некоректний пошук товарів", loads=_load_unique_json)
+            show_hidden = payload.pop("show_hidden", False)
+            if request.query or type(show_hidden) is not bool:
+                raise InvalidSettings("invalid_search")
             operation = product_search.refresh if refresh else product_search.search
-            return await product_response(await operation(payload), from_search=True)
+            return await product_response(await operation(payload, owner=owner, show_hidden=show_hidden), from_search=True)
         except web.HTTPBadRequest:
             return web.json_response({"error": "invalid_search"}, status=400)
         except InvalidSettings as exc:
@@ -311,8 +332,7 @@ def create_panel(
             if not await save_priorities(database, owner, data):
                 raise web.HTTPBadRequest()
             return web.Response(status=204)
-        return web.json_response({"scope": scope, **await read_priorities(database, owner)},
-                                 headers={"Cache-Control": "no-store"})
+        return web.json_response({"scope": scope, **await read_priorities(database, owner)})
 
     async def registry_admin(request: web.Request) -> web.Response:
         check_product_ingress(request)
@@ -1077,16 +1097,16 @@ def create_panel(
         web.get("/online-basket.js", online_basket_javascript),
         web.get("/api/plans/{plan_id}", saved_plan),
         web.get(_PRODUCTS_PATH, products),
-        web.post(f"{_PRODUCTS_PATH}/search", products_search),
-        web.post(f"{_PRODUCTS_PATH}/search/refresh", partial(products_search, refresh=True)),
+        web.post(_SEARCH_PATH, products_search),
+        web.post(_SEARCH_REFRESH_PATH, partial(products_search, refresh=True)),
         web.get(f"{_PRODUCTS_PATH}/history", product_detail_data),
         web.post(f"{_PRODUCTS_PATH}/compare", product_detail_data),
         web.post(f"{_PRODUCTS_PATH}/reviews", product_reviews),
         web.get(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.post(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
         web.delete(f"{_PRODUCTS_PATH}/bookmarks", product_bookmarks),
-        web.get(f"{_PRODUCTS_PATH}/priorities", product_priorities),
-        web.post(f"{_PRODUCTS_PATH}/priorities", product_priorities),
+        web.get(_PRIORITIES_PATH, product_priorities),
+        web.post(_PRIORITIES_PATH, product_priorities),
         web.get(_REGISTRY_PATH, registry_admin),
         web.post(_REGISTRY_PATH, registry_admin),
         web.get(f"{_REGISTRY_PATH}/version", registry_admin),

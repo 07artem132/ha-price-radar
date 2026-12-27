@@ -30,6 +30,7 @@ from .payloads import evaluation_payload, json_fields, offer_payload
 from .price_targets import PRICE_TARGETS_KEY
 from .providers.base import Offer, ProviderError, Stock, Store
 from .purchases import Habit, PurchaseStats, purchase_stats
+from .reference.collection import ReferenceSources
 from .render_cache import RenderCache
 from .settings import DEFAULT_SCAN_TIMES, NEED_CANDIDATE_LIMIT, NEED_MATCH_INTERVAL_DAYS, PROMOTION_EVIDENCE
 from .target_scan import TargetScan
@@ -57,7 +58,7 @@ def next_runs(now: datetime, schedules: Mapping[str, Sequence[time]]) -> dict[st
 class Scheduler:
     def __init__(self, database: Database, discovery: Discovery, matching: Matching, clock: Clock,
                  accounts: AccountStore, sync: AccountSync, silpo_prices: SilpoMcp, renders: RenderCache, *,
-                 online: OnlineService | None = None) -> None:
+                 reference: ReferenceSources, online: OnlineService | None = None) -> None:
         self._db = database
         self._discovery = discovery
         self._matching = matching
@@ -68,6 +69,8 @@ class Scheduler:
         self._schedule_start = clock.now()
         self._generation = 0
         self._pending: set[str] = set()
+        self._pending_morning: set[str] = set()
+        self._reference = reference
         self._accounts, self._sync, self._silpo_prices = accounts, sync, silpo_prices
         self.price_diagnostics: dict[str, dict] = {}
         self._lock = asyncio.Lock()
@@ -92,6 +95,7 @@ class Scheduler:
             self._times = schedules
             self._generation += 1
             self._pending.clear()
+            self._pending_morning.clear()
             self._changed.set()
 
     @property
@@ -113,6 +117,7 @@ class Scheduler:
             with suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        await self._reference.close()
 
     async def run(self) -> None:
         async with asyncio.TaskGroup() as tasks:
@@ -142,7 +147,12 @@ class Scheduler:
             if due:
                 self._pending.update(due)
                 for chain in due:
-                    runs[chain] = next_run(now, self._times[chain])
+                    times = self._times[chain] or DEFAULT_TIMES
+                    day = runs[chain].astimezone(KYIV).date()
+                    midnight = datetime.combine(day, time.min, KYIV).astimezone(UTC)
+                    if runs[chain] == next_run(midnight - timedelta(microseconds=1), times):
+                        self._pending_morning.add(chain)
+                    runs[chain] = next_run(now, times)
                 if not self.running:
                     await self._lock.acquire()
                     self.catalog.wake()
@@ -169,6 +179,8 @@ class Scheduler:
             try:
                 await self._discovery.prune()
                 await self._renders.prune_cards()
+                if self._db.schema_version >= 46:
+                    await self._db.maintain_history_storage()
                 if self._db.schema_version >= 37:
                     while not self.running:
                         deleted = await self._db.prune_history_batch(now)
@@ -201,11 +213,15 @@ class Scheduler:
                     await self._scan_once(None)
                 else:
                     chains, self._pending = self._pending, set()
+                    morning, self._pending_morning = self._pending_morning, set()
                     succeeded = await self._scan_once(chains)
+                    if succeeded is not None and morning and generation == self._generation:
+                        self._reference.start()
                     if succeeded:
                         await self._sync.start_scheduled(succeeded, self._discovery.policy)
                     elif succeeded is None and generation == self._generation:
                         self._pending.update(chains)
+                        self._pending_morning.update(morning)
                 manual, self._follow_up = self._follow_up, False
         finally:
             self._lock.release()

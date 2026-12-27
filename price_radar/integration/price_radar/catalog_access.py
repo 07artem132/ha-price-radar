@@ -1,14 +1,38 @@
-"""Публічне читання для HA та підтвердження дій через ingress."""
+"""Публічне читання та приватний профіль HA через Supervisor ingress."""
 
-from aiohttp import web
+import json
+import re
+
+from aiohttp import ClientError, ClientTimeout, web
 from homeassistant.components.http import HomeAssistantView, KEY_HASS_USER
 from homeassistant.components.http.const import DATA_SUPERVISOR_USER
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 
 from .accounts import account_panel_url
 from .client import AddonError, AddonResponseError
 from .const import DOMAIN
+
+
+_PRIVATE = {"Cache-Control": "no-store"}
+_ADDON_PATH = re.compile(r"/app/([A-Za-z0-9_-]+)")
+_INGRESS_PATH = re.compile(r"/api/hassio_ingress/([A-Za-z0-9_-]+)/?")
+
+
+def _entry(hass: HomeAssistant) -> ConfigEntry:
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.state is ConfigEntryState.LOADED:
+            return entry
+    raise web.HTTPServiceUnavailable(headers=_PRIVATE)
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
 
 
 class CatalogView(HomeAssistantView):
@@ -20,11 +44,8 @@ class CatalogView(HomeAssistantView):
         self._hass = hass
 
     async def get(self, request: web.Request) -> web.Response:
-        entry = next((entry for entry in self._hass.config_entries.async_entries(DOMAIN)
-                      if entry.state is ConfigEntryState.LOADED), None)
-        if entry is None:
-            raise web.HTTPServiceUnavailable()
-        headers = {"Cache-Control": "no-store"}
+        entry = _entry(self._hass)
+        headers = _PRIVATE
         panel_url = account_panel_url(entry)
         if request.query.get("projection") == "panel":
             return web.json_response({"panel_url": panel_url}, headers=headers)
@@ -41,6 +62,86 @@ class CatalogView(HomeAssistantView):
                 raise web.HTTPConflict() from None
             raise web.HTTPServiceUnavailable() from None
         return web.json_response({"panel_url": panel_url, "catalog": catalog}, headers=headers)
+
+
+class CatalogProfileView(HomeAssistantView):
+    url = "/api/price_radar/catalog/profile"
+    name = "api:price_radar:catalog:profile"
+    requires_auth = True
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._hass = hass
+
+    async def get(self, request: web.Request) -> web.Response:
+        if request.query:
+            raise web.HTTPBadRequest(headers=_PRIVATE)
+        return await self._profile(request)
+
+    async def post(self, request: web.Request) -> web.Response:
+        if request.query:
+            raise web.HTTPBadRequest(headers=_PRIVATE)
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(headers=_PRIVATE)
+        try:
+            data = await request.json(loads=lambda raw: json.loads(raw, object_pairs_hook=_unique_object))
+        except (ValueError, LookupError, RecursionError):
+            raise web.HTTPBadRequest(headers=_PRIVATE) from None
+        if not isinstance(data, dict) or data.keys() & {"user_id", "owner", "is_admin"}:
+            raise web.HTTPBadRequest(headers=_PRIVATE)
+        return await self._profile(request, data)
+
+    async def _profile(self, request: web.Request, payload: dict | None = None) -> web.Response:
+        panel_url = account_panel_url(_entry(self._hass))
+
+        def error(status: int, reason: str = "personal_ingress_required") -> web.Response:
+            return web.json_response({"error": reason, "panel_url": panel_url}, status=status, headers=_PRIVATE)
+
+        user = request[KEY_HASS_USER]
+        if not user.is_active or user.system_generated:
+            return error(403)
+        addon = _ADDON_PATH.fullmatch(panel_url)
+        if addon is None or "hassio" not in self._hass.config.top_level_components:
+            return error(503)
+
+        from homeassistant.components.hassio.const import DATA_COMPONENT
+        from homeassistant.components.hassio.handler import HassioAPIError
+
+        supervisor = self._hass.data.get(DATA_COMPONENT)
+        if supervisor is None:
+            return error(503)
+        try:
+            info = await supervisor.send_command(f"/addons/{addon[1]}/info", method="get")
+            data = info.get("data")
+            ingress_url = data.get("ingress_url") if isinstance(data, dict) else None
+            ingress = _INGRESS_PATH.fullmatch(ingress_url) if isinstance(ingress_url, str) else None
+            if ingress is None:
+                return error(503)
+            result = await supervisor.send_command("/ingress/session", payload={"user_id": user.id})
+            data = result.get("data")
+            session = data.get("session") if isinstance(data, dict) else None
+            if not isinstance(session, str) or not session:
+                return error(503)
+            # Власника встановлює Supervisor, а не cookie чи заголовки клієнта.
+            token = ingress[1]
+            async with supervisor.websession.request(
+                request.method, supervisor.base_url.with_path(f"/ingress/{token}/products/priorities"),
+                json=payload, cookies={"ingress_session": session},
+                headers={"X-Ingress-Path": f"/api/hassio_ingress/{token}", "X-Price-Radar-Personal": "1"},
+                allow_redirects=False, timeout=ClientTimeout(total=10),
+            ) as response:
+                if response.status == 204 and request.method == "POST":
+                    return web.Response(status=204, headers=_PRIVATE)
+                if response.status in (401, 403):
+                    return error(403)
+                if response.status == 400:
+                    return error(400, "invalid_catalog_request")
+                if response.status == 200 and request.method == "GET":
+                    data = await response.json()
+                    if isinstance(data, dict):
+                        return web.json_response({"panel_url": panel_url, "priorities": data}, headers=_PRIVATE)
+        except (HassioAPIError, ClientError, TimeoutError, ValueError):
+            pass
+        return error(503)
 
 
 class CatalogAccessView(HomeAssistantView):

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "stores": [
+    {
+      "chain": "silpo",
+      "store_id": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+      "name": "Сільпо",
+      "address": "вул. Басейна, 6",
+      "lat": 50.44111,
+      "lon": 30.52082,
+      "city": "Київ",
+      "pickup_mode": "shelf"
+    }
+  ],
+  "storage": {"quota_bytes": 1073741824, "reserve_bytes": 33554432},
+  "policy": {"catalog_window": ["07:00", "11:00"], "catalog_host_budget": 1},
+  "responses": [
+    {
+      "method": "GET",
+      "url": "https://sf-ecom-api.silpo.ua/v1/uk/branches/1edb6b38-214b-66d6-a8e0-7f2fdd178564/products?mustHavePromotion=false&limit=100&offset=0",
+      "status": 200,
+      "body": "{\"limit\":100,\"offset\":0,\"total\":1,\"items\":[{\"branchId\":\"1edb6b38-214b-66d6-a8e0-7f2fdd178564\",\"externalProductId\":1019589,\"title\":\"Соус Лавка Традицій Max Hot Honey Light медовий\",\"slug\":\"sous-lavka-tradytsii-max-hot-honey-light-medovyi-1019589\",\"price\":199,\"oldPrice\":null,\"stock\":0,\"weighted\":false,\"ratio\":\"шт\",\"displayRatio\":\"300г\",\"sectionSlug\":\"med-4922\",\"specialPrices\":[]}]}"
+    }
+  ]
+}
