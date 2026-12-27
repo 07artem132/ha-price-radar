@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import timedelta
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 
@@ -419,12 +420,46 @@ async def test_host_pause_preserves_last_complete_and_budget_across_restart(
     assert await rows(restarted, 'SELECT product_key FROM prices') == [('silpo:61',)]
 
 
+async def test_selected_silpo_families_skip_pets_and_do_not_request_children_twice(
+        open_client, postgres_dsn, clock, tmp_path):
+    recorded = fixture('catalog-staples')
+    requests = {selected_route(root, 0, 100, children=True): page(*recorded[root])
+                for root in ('kovbasy-4735', 'yaitsia-528')}
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, requests)
+    await choose(api, clock, tmp_path, ['cat_food', 'sausage', 'eggs', 'dog_food'], ['pets'])
+    start = len(transport.requests)
+    await enable(api, catalog_host_budget=2)
+    result = await until(api, clock, lambda state: state['state'] == 'complete')
+    assert (result['pages'], result['accepted'], result['remaining'], result['coverage']) == (2, 9, 0, 'selected')
+    assert transport.requests[start:] == list(requests)
+    assert await rows(api, """
+        SELECT product_key, price FROM prices WHERE product_key IN ('silpo:1017680', 'silpo:931825')
+        ORDER BY product_key
+    """) == [
+        ('silpo:1017680', Decimal('128.40')), ('silpo:931825', Decimal('42.99')),
+    ]
+
+
+async def test_silpo_cheese_selection_does_not_treat_sauces_as_cheese(open_client, postgres_dsn, clock, tmp_path):
+    mixed = page(*fixture('catalog-staples')['syry-1468'])
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): mixed})
+    await choose(api, clock, tmp_path, ['cheese'])
+    start = len(transport.requests)
+    await enable(api)
+    result = await until(api, clock, lambda state: state['state'] == 'incomplete')
+    assert (result['accepted'], result['unclassified']) == (4, 1)
+    assert transport.requests[start:] == [route()]
+    assert {key for key, in await rows(api, 'SELECT product_key FROM prices')} == {
+        'silpo:571255', 'silpo:571805', 'silpo:1024458', 'silpo:1011259',
+    }
+
+
 async def test_duplicate_filtered_sku_cannot_prove_completeness(open_client, postgres_dsn, clock, tmp_path):
     first = page(product(1, 'maslo-4980'), *(product(i) for i in range(2, 101)), total=102)
     last = page(product(1, 'maslo-4980'), product(102), offset=100, total=102)
     api, _, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): first, route(offset=100): last})
-    # Рис не має прямої вибірки; SKU поза вибором теж входять до звірки спільного списку.
-    await choose(api, clock, tmp_path, ['honey', 'rice'])
+    # Кава не має прямої вибірки; SKU поза вибором теж входять до звірки спільного списку.
+    await choose(api, clock, tmp_path, ['honey', 'coffee'])
     await enable(api)
     report = await until(api, clock, lambda state: state['state'] == 'incomplete')
     assert report['reason'] == 'duplicate_sku' and report['last_complete'] is None

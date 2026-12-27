@@ -4,6 +4,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from .atb_categories import ATB_SECTIONS
+from .silpo_categories import DIRECT_GROUPS as SILPO_DIRECT_GROUPS
 from .varus_categories import VARUS_CATEGORIES
 from .zakaz_categories import ZAKAZ_CATEGORIES, ZAKAZ_ROOT_COVERAGE
 
@@ -81,7 +82,7 @@ def provider_category_keys(parents: Mapping[str, str | None]) -> set[str]:
 
 
 # Версію змінюємо разом із деревом або відповідностями: старі курсори несумісні.
-CLASSIFICATION_VERSION = 10
+CLASSIFICATION_VERSION = 11
 
 _PROVIDER_CATEGORIES = {
     **ZAKAZ_CATEGORIES,
@@ -89,32 +90,25 @@ _PROVIDER_CATEGORIES = {
     'atb': {name: key for section in ATB_SECTIONS.values() for name, key in section.categories.items()},
     # sectionSlug із товарних відповідей та slug із v1/uk/branches/{id}/categories на sf-ecom-api.silpo.ua.
     'silpo': {
-        'krem-syry-5005': 'cream_cheese', 'syry-rozsilni-feta-motsarela-inshi-5006': 'brined_cheese',
-        'vytrymani-parmezan-gauda-chedder-inshi-5011': 'hard_cheese',
-        'syrov-ialena-syrokopchena-kovbasa-4738': 'sausage', 'slabosolena-ryba-4441': 'fish',
-        'tsytrusovi-4804': 'citrus', 'maslo-4980': 'butter', 'med-4922': 'honey', 'grechka-4872': 'buckwheat',
-        'moloko-253': 'milk', 'moloko-vershky-237': 'dairy', 'vershky-257': 'cream', 'smetana-4376': 'sour_cream',
-        'syr-kyslomolochnyi-4988': 'cottage_cheese', 'syrky-glazurovani-5498': 'glazed_curds',
-        'yogurty-245': 'yogurt', 'kefir-riazhanka-airan-4984': 'fermented_dairy',
+        **SILPO_DIRECT_GROUPS,
+        'slabosolena-ryba-4441': 'fish', 'tsytrusovi-4804': 'citrus',
+        'moloko-vershky-237': 'dairy', 'syrky-glazurovani-5498': 'glazed_curds',
         'molochni-produkty-dlia-ditei-4994': 'baby_dairy', 'moloko-dlia-ditei-4995': 'baby_dairy',
         'yogurty-dytiachi-4997': 'baby_dairy', 'syrky-dytiachi-4998': 'baby_dairy',
         'bezlaktozna-molochna-produktsiia-5000': 'dairy',
-        'syry-1468': 'cheese', 'syry-plavleni-5007': 'processed_cheese', 'syry-m-iaki-5476': 'soft_cheese',
+        'syry-1468': 'cheese', 'syry-m-iaki-5476': 'soft_cheese',
         'syry-z-plisniavoiu-5002': 'cheese', 'syry-rozsolni-5477': 'brined_cheese',
-        'syry-tverdi-i-napivtverdi-5478': 'cheese',
-        'yaitsia-528': 'eggs', 'yaitsia-inshykh-ptakhiv-4979': 'eggs',
-        'kovbasni-vyroby-i-m-iasni-delikatesy-4731': 'meat', 'kovbasy-4735': 'sausage',
-        'sosysky-i-sardelky-4732': 'frankfurters', 'sosysky-4733': 'frankfurters', 'sardelky-4734': 'frankfurters',
-        'kovbasky-4741': 'sausage', 'rybna-4912': 'fish', 'ovochi-4808': 'vegetables',
+        'syry-rozsilni-feta-motsarela-inshi-5006': 'brined_cheese', 'syry-tverdi-i-napivtverdi-5478': 'cheese',
+        'krupnoporysti-maasdam-radamer-inshi-5012': 'cheese', 'napivtverdi-tenero-vershkovyi-inshi-5013': 'cheese',
+        'syry-spetsialitety-5014': 'cheese', 'nabory-syriv-1470': 'cheese',
+        'kovbasni-vyroby-i-m-iasni-delikatesy-4731': 'meat', 'rybna-4912': 'fish', 'ovochi-4808': 'vegetables',
         'khlib-ta-vypichka-5121': 'bakery', 'khlibobulochni-vyroby-5122': 'bakery', 'khlib-5139': 'bread',
-        'krupy-4871': 'pantry', 'rys-4873': 'rice', 'makaronni-vyroby-4883': 'pasta', 'makarony-4884': 'pasta',
+        'krupy-4871': 'pantry', 'makaronni-vyroby-4883': 'pasta', 'makarony-4884': 'pasta',
         'boroshno-4888': 'flour', 'pshenychne-boroshno-4889': 'flour',
         'kava-chai-359': 'hot_drinks', 'kava-5110': 'coffee', 'chai-5126': 'tea',
         'kava-v-zernakh-5111': 'coffee', 'kava-v-kapsulakh-5112': 'coffee', 'kava-vlasnogo-obsmazhennia-5113': 'coffee',
         'kava-melena-5114': 'coffee', 'kava-rozchynna-5115': 'coffee', 'kava-u-stikakh-5116': 'coffee',
-        'tualetnyi-papir-4612': 'toilet_paper',
         'dlia-tvaryn-653': 'pets', 'dlia-kotiv-4710': 'pets', 'dlia-sobak-4714': 'pets',
-        'korm-dlia-kotiv-4711': 'cat_food', 'korm-dlia-sobak-4715': 'dog_food',
         'korm-dlia-papug-i-ptakhiv-4720': 'pet_food', 'korm-dlia-gryzuniv-4724': 'pet_food',
         'napovniuvachi-i-kotiachi-tualety-4712': 'pet_supplies', 'napovniuvachi-i-pidstylka-dlia-ptakhiv-4722': 'pet_supplies',
         'aksesuary-ta-igrashky-dlia-ptakhiv-4721': 'pet_supplies',
