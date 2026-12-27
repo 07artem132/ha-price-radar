@@ -49,7 +49,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RadarConfigEntry, async_
     async_add_entities([
         LastScanSensor(coordinator),
         DealCountSensor(coordinator, "deals", "deals"),
-        DealCountSensor(coordinator, "fake_discounts", "fakes"),
+        FakeDiscountSensor(coordinator),
     ])
     added_accounts: set[str] = set()
     recipe_sensor_added = False
@@ -238,6 +238,29 @@ class DealCountSensor(DashboardSensor):
             offers = getattr(self.coordinator.data, self._dashboard_kind)
             return {self._dashboard_kind: offers[:20] if self._dashboard_kind == "deals" else offers}
         return None
+
+
+class FakeDiscountSensor(DealCountSensor):
+    def __init__(self, coordinator: RadarCoordinator) -> None:
+        super().__init__(coordinator, "fake_discounts", "fakes")
+
+    @property
+    def native_value(self) -> int | None:
+        tracked = super().native_value
+        if tracked is not None and (catalog := self.coordinator.catalog_fakes) is not None:
+            return tracked + catalog.total
+        return tracked
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        if (attrs := super().extra_state_attributes) is None:
+            return None
+        catalog = self.coordinator.catalog_fakes
+        attrs["catalog_total"] = catalog.total if catalog is not None else None
+        if catalog is not None:
+            attrs.update(fakes=[*attrs["fakes"], *catalog.items], catalog_truncated=catalog.truncated,
+                         catalog_valid_until=catalog.valid_until.isoformat())
+        return attrs
 
 
 class WatchSensor(DashboardSensor):
