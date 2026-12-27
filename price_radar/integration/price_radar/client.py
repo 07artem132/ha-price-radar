@@ -1,5 +1,6 @@
 """Єдиний HTTP-клієнт інтеграції для add-on'а."""
 
+import asyncio
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -31,8 +32,11 @@ class AddonResponseError(AddonError):
 
 PRICE_TARGET_LIFETIME = timedelta(hours=24)
 _TARGET_MONEY = re.compile(r"[0-9]+\.[0-9]{2}")
-_ARCHIVE_TIMEOUT = 120
+_ARCHIVE_TIMEOUT = 120  # Сумісність зі старим add-on, який відповідає відразу підсумком.
 _ARCHIVE_COUNTS = ("products", "prices", "reference")
+_ARCHIVE_JOB_ID = re.compile(r"[0-9a-f]{32}")
+_ARCHIVE_PHASES = {"starting", "writing", "publishing", "validating", "products", "prices", "reference",
+                   "paused_for_scan"}
 _ARCHIVE_EXPORT_NAME = re.compile(r"price-radar-[0-9]{8}-[0-9]{6}(?:-(?:[2-9]|[1-9][0-9]+))?\.jsonl\.gz")
 
 
@@ -47,6 +51,10 @@ def valid_archive_filename(name: object) -> TypeGuard[str]:
         return False
 
 
+def valid_archive_id(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and _ARCHIVE_JOB_ID.fullmatch(value) is not None
+
+
 def safe_archive_text(value: object) -> bool:
     # У контракті лише короткий текст причин, без шляхів, розмітки чи traceback.
     return (isinstance(value, str) and 0 < len(value) <= 200 and value.isprintable()
@@ -57,6 +65,47 @@ def _archive_counts(data: Any, keys: tuple[str, ...]) -> dict[str, int]:
     if not isinstance(data, dict) or any(type(data.get(key)) is not int or data[key] < 0 for key in keys):
         raise AddonError("invalid_archive_response")
     return {key: data[key] for key in keys}
+
+
+def _archive_result(action: str, data: Any) -> dict:
+    if action == "export":
+        counts = _archive_counts(data, _ARCHIVE_COUNTS)
+        name = data.get("file")
+        if not valid_archive_filename(name) or not _ARCHIVE_EXPORT_NAME.fullmatch(name):
+            raise AddonError("invalid_archive_response")
+        return {"file": name, **counts}
+    counts = _archive_counts(data, (*_ARCHIVE_COUNTS, "skipped"))
+    kind, errors = data.get("kind"), data.get("errors")
+    if kind not in ("archive", "reference") or not isinstance(errors, list) or len(errors) > 20:
+        raise AddonError("invalid_archive_response")
+    for error in errors:
+        if (not isinstance(error, dict) or type(error.get("line")) is not int or error["line"] < 1
+                or not safe_archive_text(error.get("reason"))):
+            raise AddonError("invalid_archive_response")
+    return {"kind": kind, **counts,
+            "errors": [{"line": error["line"], "reason": error["reason"]} for error in errors]}
+
+
+def _archive_operation(data: Any) -> dict:
+    if not isinstance(data, dict) or not valid_archive_id(data.get("id")):
+        raise AddonError("invalid_archive_response")
+    action, state, phase = data.get("action"), data.get("state"), data.get("phase")
+    processed, total = data.get("processed"), data.get("total")
+    if (action not in ("export", "import")
+            or state not in ("running", "completed", "failed", "interrupted", "cancelled")
+            or not isinstance(phase, str) or phase not in _ARCHIVE_PHASES or type(processed) is not int or processed < 0
+            or total is not None and (type(total) is not int or total < processed)):
+        raise AddonError("invalid_archive_response")
+    operation = {"id": data["id"], "action": action, "state": state, "phase": phase,
+                 "processed": processed, "total": total}
+    if state == "completed":
+        operation["result"] = _archive_result(action, data.get("result"))
+    elif state != "running":
+        error, status = data.get("error"), data.get("http_status")
+        if not safe_archive_text(error) or type(status) is not int or not 400 <= status <= 599:
+            raise AddonError("invalid_archive_response")
+        operation.update(error=error, http_status=status)
+    return operation
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +153,7 @@ class AddonClient:
         self._url = url.rstrip("/")
 
     async def _request(self, method: str, path: str, *, payload: dict | None = None, timeout: int = 10,
-                       params: dict[str, str] | None = None, expected_status: int = 200,
+                       params: dict[str, str | list[str]] | None = None, expected_status: int = 200,
                        result_statuses: tuple[int, ...] = (), detail_statuses: tuple[int, ...] = ()) -> Any:
         try:
             async with self._session.request(
@@ -149,6 +198,36 @@ class AddonClient:
             raise AddonError("invalid_health")
         return health
 
+    async def _bootstrap(self, method: str, suffix: str = "", **kwargs) -> dict:
+        data = await self._request(method, f"/api/bootstrap{suffix}", **kwargs)
+        if not isinstance(data, dict) or not isinstance(data.get("state"), str):
+            raise AddonError("invalid_bootstrap")
+        return data
+
+    async def async_bootstrap_preview(self, chains: list[str], *, since: str | None = None) -> dict:
+        params: dict[str, str | list[str]] = {"chain": chains}
+        if since is not None:
+            params["since"] = since
+        return await self._bootstrap("GET", "/preview", params=params, timeout=3)
+
+    async def async_bootstrap_status(self) -> dict:
+        return await self._bootstrap("GET")
+
+    async def async_bootstrap_choose(self, *, download: bool, since: str | None = None) -> dict:
+        return await self._bootstrap("POST", "/choice", payload={"download": download, "since": since}, timeout=3)
+
+    async def async_bootstrap_start(self, since: str | None) -> dict:
+        return await self._bootstrap("POST", "/start", payload={"since": since}, detail_statuses=(400,))
+
+    async def async_bootstrap_stop(self) -> dict:
+        return await self._bootstrap("POST", "/stop")
+
+    async def async_bootstrap_resume(self) -> dict:
+        return await self._bootstrap("POST", "/resume")
+
+    async def async_bootstrap_refresh(self) -> dict:
+        return await self._bootstrap("POST", "/refresh")
+
     async def async_price_target_candidates(self) -> list[PriceTargetCandidate]:
         data = await self._request("GET", "/api/price-targets", params={"projection": "candidates"})
         if (not isinstance(data, dict) or type(data.get("enabled")) is not bool
@@ -187,6 +266,12 @@ class AddonClient:
     async def async_catalog(self, filters: dict[str, str]) -> dict:
         data = await self._request("GET", "/api/catalog", params=filters)
         if not isinstance(data, dict) or data.get("schema_version") != 1 or type(data.get("enabled")) is not bool:
+            raise AddonError("invalid_catalog")
+        return data
+
+    async def async_catalog_query(self, query: dict) -> dict:
+        data = await self._request("POST", "/api/catalog/query", payload=query, detail_statuses=(400, 409))
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
             raise AddonError("invalid_catalog")
         return data
 
@@ -279,28 +364,52 @@ class AddonClient:
     async def async_import_receipt(self, payload: dict[str, str]) -> dict:
         return await self._request("POST", "/api/receipts", payload=payload, timeout=60)
 
-    async def async_export_archive(self) -> dict:
-        data = await self._request("POST", "/api/archive/export", timeout=_ARCHIVE_TIMEOUT,
-                                   detail_statuses=(400, 404, 409))
-        counts = _archive_counts(data, _ARCHIVE_COUNTS)
-        name = data.get("file")
-        if not valid_archive_filename(name) or not _ARCHIVE_EXPORT_NAME.fullmatch(name):
-            raise AddonError("invalid_archive_response")
-        return {"file": name, **counts}
+    async def async_archive_status(self, job_id: str) -> dict:
+        return await self._get_archive_operation("GET", job_id)
 
-    async def async_import_archive(self, name: str) -> dict:
-        data = await self._request("POST", "/api/archive/import", payload={"file": name}, timeout=_ARCHIVE_TIMEOUT,
-                                   detail_statuses=(400, 404, 409))
-        counts = _archive_counts(data, (*_ARCHIVE_COUNTS, "skipped"))
-        kind, errors = data.get("kind"), data.get("errors")
-        if kind not in ("archive", "reference") or not isinstance(errors, list) or len(errors) > 20:
+    async def async_cancel_archive(self, job_id: str) -> dict:
+        return await self._get_archive_operation("DELETE", job_id)
+
+    async def _get_archive_operation(self, method: str, job_id: str) -> dict:
+        if not valid_archive_id(job_id):
             raise AddonError("invalid_archive_response")
-        for error in errors:
-            if (not isinstance(error, dict) or type(error.get("line")) is not int or error["line"] < 1
-                    or not safe_archive_text(error.get("reason"))):
+        data = await self._request(method, f"/api/archive/jobs/{job_id}", detail_statuses=(404, 409, 503))
+        operation = _archive_operation(data)
+        if operation["id"] != job_id:
+            raise AddonError("invalid_archive_response")
+        return operation
+
+    async def _run_archive(self, action: str, *, background: bool, payload: dict | None = None) -> dict:
+        data = await self._request("POST", f"/api/archive/{action}", payload=payload, timeout=_ARCHIVE_TIMEOUT,
+                                   params={"background": "1"}, result_statuses=(202,), detail_statuses=(400, 404, 409, 503))
+        if not isinstance(data, dict) or "id" not in data:
+            return _archive_result(action, data)
+        operation = _archive_operation(data)
+        if operation["action"] != action:
+            raise AddonError("invalid_archive_response")
+        return operation if background else await self.async_wait_archive(operation)
+
+    async def async_wait_archive(self, operation: dict) -> dict:
+        job_id, action = operation["id"], operation["action"]
+        while operation["state"] == "running":
+            await asyncio.sleep(2)
+            try:
+                operation = await self.async_archive_status(job_id)
+            except AddonError:
+                raise AddonResponseError(
+                    503, reason=f"Стан операції {job_id} недоступний. Перевірте його окремо.",
+                ) from None
+            if operation["action"] != action:
                 raise AddonError("invalid_archive_response")
-        return {"kind": kind, **counts,
-                "errors": [{"line": error["line"], "reason": error["reason"]} for error in errors]}
+        if operation["state"] == "completed":
+            return operation["result"]
+        raise AddonResponseError(operation["http_status"], reason=operation["error"])
+
+    async def async_export_archive(self, *, background: bool = False) -> dict:
+        return await self._run_archive("export", background=background)
+
+    async def async_import_archive(self, name: str, *, background: bool = False) -> dict:
+        return await self._run_archive("import", background=background, payload={"file": name})
 
     async def async_search(self, query: str, chain: str | None = None) -> dict:
         params = {"q": query}

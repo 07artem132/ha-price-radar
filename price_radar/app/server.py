@@ -4,15 +4,18 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from contextlib import AsyncExitStack, suppress
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from . import bootstrap_api
 from .accounts import CHAINS
 from .accounts.adapters import CartMode, CartRejected
 from .accounts.browser_login import LoginBusy, LoginManager
@@ -24,10 +27,24 @@ from .accounts.silpo_oauth import CALLBACK_PATH, SILPO_BASE_URL, SilpoLoginFlow,
 from .accounts.store import AccountStore
 from .accounts.sync import AccountSync
 from .accounts.vault import Vault
-from .analysis import history_read_days
+from .analysis import REFERENCE_DAYS, Evaluation, describe_reference, history_read_days, history_window_start
 from .archive import SHARE_DIR, ArchiveApi, ReferenceArchive, ReferenceCsv
+from .bootstrap import MAX_MANIFEST, read_admissions
+from .bootstrap_import import BootstrapService, archive_plan
+from .bootstrap_store import LocalBootstrapStore
 from .browser import BrowserEngine, BrowserTransport
+from . import catalog_query_api
+from .catalog.query_reader import CatalogQueries
 from .catalog_access import CatalogAccess
+from .catalog.capacity import storage_gate
+from .catalog.deals import read_catalog_fakes
+from .catalog.enrichment import CatalogEnrichment
+from .catalog.enrichment_source import OpenFoodFacts
+from .catalog.runs import Runs
+from .catalog.targets import publication_targets
+from .online.history_http import online_history
+from .online.selection import READERS as ONLINE_READERS
+from .online.service import OnlineService
 from .clock import Clock
 from .db import MIGRATIONS, Database, DatabaseUnavailable, PostgresPauseStore
 from .discovery import Discovery
@@ -44,7 +61,7 @@ from .plan_view import apply_plan_visibility, read_plan
 from .planning import PlanCriteria, PlanItem, plan
 from .price_targets import PriceTargetsApi
 from .product_history import parse_history_days, stream_history
-from .providers.base import ProviderError, Stock, Store
+from .providers.base import Offer, ProviderError, Stock, Store
 from .providers.registry import create_registry
 from .purchases import Habit, purchase_stats
 from .receipts import checkbox_receipt_url, parse_receipt
@@ -56,6 +73,11 @@ from .recipe_search import RecipeSearch, RecipeSearchDisabled, RecipeSearchSetti
 from .recipe_settings import RecipePolicies, recipe_policy_fields
 from .recipe_sitemap_jobs import SitemapJobs
 from .recipe_suggestions import RecipeSuggestions, SeasonalSnapshot
+from .reference import DEFAULT_REFERENCE_SOURCES
+from .reference.collection import ReferenceSources
+from .reference.archive import ReferenceArchive as LocalReferenceArchive
+from .reference.csv_import import import_csv
+from .reference.public import read_histories, read_history as read_reference_history
 from .render_cache import RenderCache
 from .product_panel import read_catalog
 from .scheduler import Scheduler
@@ -68,6 +90,9 @@ from .watchlist import Watchlist
 API_VERSION = 1
 PORT = 8097
 DATABASE = web.AppKey("database", Database)
+REFERENCE = web.AppKey("reference", ReferenceSources)
+REFERENCE_SESSION = web.AppKey("reference_session", UUID)
+BOOTSTRAP = web.AppKey("bootstrap", BootstrapService)
 ACCOUNTS = web.AppKey("accounts", AccountStore)
 LOGIN_MANAGER = web.AppKey("login_manager", LoginManager)
 ACCOUNT_SYNC = web.AppKey("account_sync", AccountSync)
@@ -94,12 +119,13 @@ SITEMAP_JOBS = web.AppKey("sitemap_jobs", SitemapJobs)
 RENDERS = web.AppKey("renders", RenderCache)
 
 
-async def _database_context(app: web.Application):
+async def _database_context(app: web.Application, *, archive: ArchiveApi):
     database = app[DATABASE]
 
     async def before_ready() -> None:
         await app[ACCOUNTS].reconcile_key()
         app[RECIPE_POLICIES].publish(*await database.settings_state(initializing=True))
+        await archive.open()
 
     task = asyncio.create_task(database.run(before_ready=before_ready))
     try:
@@ -125,17 +151,36 @@ async def _scheduler_context(app: web.Application):
             await app[ACCOUNT_SYNC].close()
 
 
+async def _bootstrap_context(app: web.Application):
+    service = app[BOOTSTRAP]
+    task = asyncio.create_task(service.run())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            with suppress(asyncio.CancelledError):
+                await task
+        finally:
+            await service.close()
+
+
 async def _health(request: web.Request) -> web.Response:
     database = request.app[DATABASE]
     pauses, browser_hosts = {}, {}
     catalog = {"chains": {}}
+    bootstrap = bootstrap_api.UNAVAILABLE
     last_scan = None
-    if await database.check_ready():
+    ready = await database.check_ready()
+    if ready:
         with suppress(DatabaseUnavailable):
             pauses = await database.active_host_pauses()
             browser_hosts = await database.browser_hosts()
             last_scan = await database.last_scan()
             catalog = await request.app[SCHEDULER].catalog.health()
+        if database.schema_version >= bootstrap_api.SCHEMA_VERSION:
+            with suppress(DatabaseUnavailable):
+                bootstrap = bootstrap_api.health_fields(await request.app[BOOTSTRAP].status())
     browser = request.app.get(BROWSER)
     provider_errors = request.app[DISCOVERY].errors
     for chain, diagnostics in request.app[SCHEDULER].price_diagnostics.items():
@@ -151,10 +196,13 @@ async def _health(request: web.Request) -> web.Response:
         "database": database.state,
         "recipes_enabled": recipes_enabled,
         "schema_version": database.schema_version,
-        "history_storage": "postgresql" if database.state == "ok" else None,
+        "history_storage": database.history_storage if database.state == "ok" else None,
+        "history_storage_reason": database.history_storage_reason,
         "last_scan": last_scan,
         "catalog": catalog,
+        "bootstrap": bootstrap,
         "providers": provider_errors,
+        "reference": await request.app[REFERENCE].health(ready=ready),
         "host_pauses": {host: {"until": pause.until.isoformat(), "step": pause.step}
                         for host, pause in pauses.items()},
         "hosts": {host: {"transport": "browser", "until": until.isoformat()}
@@ -238,6 +286,32 @@ async def _stores(request: web.Request) -> web.Response:
     return web.json_response(await discovery.stores(chain, all_stores=request.query.get("all") == "true"))
 
 
+async def _explain_reference(
+    app: web.Application, evaluated: Sequence[tuple[Offer, Evaluation]],
+) -> list[dict]:
+    if all(evaluation.history_days >= 14 for _, evaluation in evaluated):
+        return [evaluation_payload(evaluation) for _, evaluation in evaluated]
+    today = app[CLOCK].today()
+    if today == date.min:
+        return [evaluation_payload(evaluation) for _, evaluation in evaluated]
+    start = history_window_start(today, REFERENCE_DAYS + 1)
+    end = today - timedelta(days=1)
+    registry = app[DISCOVERY].registry
+    chain_names = {key: value.name for key, value in registry.items()}
+    def key(offer: Offer):
+        return offer.product_key, offer.chain, offer.store_id if offer.price_scope == "store" else None
+
+    targets = {key(offer) for offer, evaluation in evaluated if evaluation.history_days < 14}
+    async with app[DATABASE].acquire() as connection:
+        series_by_scope = await read_histories(connection, targets, start, end, session_id=app[REFERENCE_SESSION])
+    payload = []
+    for offer, evaluation in evaluated:
+        if evaluation.history_days < 14 and (series := series_by_scope.get(key(offer))):
+            evaluation = describe_reference(evaluation, series, chain=offer.chain, today=today, chain_names=chain_names)
+        payload.append(evaluation_payload(evaluation))
+    return payload
+
+
 async def _search(request: web.Request) -> web.Response:
     discovery = request.app[DISCOVERY]
     query = request.query.get("q", "").strip()
@@ -262,9 +336,10 @@ async def _search(request: web.Request) -> web.Response:
             {index: [offer] for index, offer in enumerate(offers)}, thresholds,
             show_promotion_evidence=discovery.policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"],
         )
-        for index, row in enumerate(payload):
-            row["evaluation"] = evaluation_payload(evaluated[index][0][1])
-    return web.json_response({"offers": payload, "errors": errors})
+        explanations = await _explain_reference(request.app, [evaluated[index][0] for index in range(len(payload))])
+        for row, explanation in zip(payload, explanations, strict=True):
+            row["evaluation"] = explanation
+    return web.json_response({"offers": payload, "errors": errors}, headers={"Cache-Control": "no-store"})
 
 
 async def _compare(request: web.Request) -> web.Response:
@@ -286,10 +361,11 @@ async def _compare(request: web.Request) -> web.Response:
     offers, errors = found
     evidence = request.app[DISCOVERY].policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"]
     evaluated = (await matching.evaluate_groups({0: offers}, thresholds, show_promotion_evidence=evidence))[0] if offers else []
-    payload = [{**offer_payload(offer), "evaluation": evaluation_payload(evaluation)}
-               for offer, evaluation in evaluated]
+    explanations = await _explain_reference(request.app, evaluated)
+    payload = [{**offer_payload(offer), "evaluation": explanation}
+               for (offer, _), explanation in zip(evaluated, explanations, strict=True)]
     await _personalize(request.app[DATABASE], payload)
-    return web.json_response({"offers": payload, "errors": errors})
+    return web.json_response({"offers": payload, "errors": errors}, headers={"Cache-Control": "no-store"})
 
 
 async def _personalize(database: Database, offers: list[dict]) -> None:
@@ -515,6 +591,8 @@ async def _history_scope(request: web.Request, chain: str, price_scope: str) -> 
 async def _history(request: web.Request) -> web.StreamResponse:
     product_key = request.query.get("product_key", "")
     chain, _, ref = product_key.partition(":")
+    if chain in ONLINE_READERS:
+        return await online_history(request, service=request.app[SCHEDULER].catalog.online)
     registry = request.app[DISCOVERY].registry
     if not ref or chain not in registry:
         return web.json_response({"error": "invalid_product_key"}, status=400)
@@ -530,8 +608,15 @@ async def _history(request: web.Request) -> web.StreamResponse:
     include_package = await database.package_history_enabled()
     product = (await database.products_by_key([product_key])).get(product_key)
     metadata = {"product_key": product_key, "price_scope": price_scope, "scope_id": scope_id}
+    metadata["reference"] = []
     if product:
         metadata.update((key, product[key]) for key in ("title", "url", "image"))
+        if request.method != "HEAD":
+            async with database.acquire() as connection:
+                metadata["reference"] = await read_reference_history(
+                    connection, product_key, chain, scope_id if price_scope == "store" else None,
+                    history_window_start(today, days), today, session_id=request.app[REFERENCE_SESSION],
+                )
     history = database.iter_history(product_key, scope_id, today, history_read_days(days),
                                     include_package=include_package, include_facts=True)
     return await stream_history(request, history, today, days, lambda _: metadata, include_package=include_package)
@@ -672,12 +757,23 @@ async def _chart(request: web.Request) -> web.Response:
         days = parse_history_days(request.query.get("days", "90"), minimum=14)
     except ValueError:
         return web.json_response({"error": "invalid_days"}, status=400)
-    scope_id = await _history_scope(request, chain, registry[chain].price_scope)
+    price_scope = registry[chain].price_scope
+    scope_id = await _history_scope(request, chain, price_scope)
+    headers = {"Cache-Control": "no-store"}
     if scope_id is not None:
-        chart = await request.app[RENDERS].chart(product_key, scope_id, days)
+        today = request.app[CLOCK].today()
+        async with request.app[DATABASE].acquire() as connection:
+            reference = await read_reference_history(
+                connection, product_key, chain, scope_id if price_scope == "store" else None,
+                history_window_start(today, days), today, session_id=request.app[REFERENCE_SESSION],
+            )
+        chart = await request.app[RENDERS].chart(
+            product_key, scope_id, today, days, reference=reference,
+            chain_names={key: value.name for key, value in registry.items()},
+        )
         if chart is not None:
-            return web.Response(body=chart, content_type="image/png")
-    return web.json_response({"error": "Історії цін немає"}, status=404)
+            return web.Response(body=chart, content_type="image/png", headers=headers)
+    return web.json_response({"error": "Історії цін немає"}, status=404, headers=headers)
 
 
 async def _deal_card(request: web.Request) -> web.Response:
@@ -694,9 +790,27 @@ async def _recipe_suggestions(request: web.Request) -> web.Response:
 async def _deals(request: web.Request) -> web.Response:
     deals, fakes = [], []
     database = request.app[DATABASE]
-    entries = await database.latest_deals()
-    _, policy = await database.settings_state()
-    evidence = request.app[DISCOVERY].policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"]
+    discovery, clock = request.app[DISCOVERY], request.app[CLOCK]
+    catalog = None
+    raw_limit, raw_cursor = request.query.get("limit"), request.query.get("cursor")
+    async with database.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        now = clock.now()
+        entries = await database.deal_entries(conn, now)
+        settings, policy = await database._settings_state(conn)
+        values = policy["values"]
+        if (raw_limit is not None or raw_cursor is not None
+                or discovery.policy.resolve("catalog_enabled", values, settings)["value"]
+                or any(values.get("catalog_enabled_overrides", {}).values())):
+            selection = await Runs(database, discovery.policy, clock).selection(conn)
+            targets = await publication_targets(conn, selection, now)
+            try:
+                catalog = await read_catalog_fakes(
+                    conn, targets=targets, watches=entries, now=now, policy_revision=selection.policy["revision"],
+                    default_limit=selection.value("catalog_sensor_limit"), raw_limit=raw_limit, raw_cursor=raw_cursor,
+                )
+            except InvalidSettings as exc:
+                return web.json_response({"error": str(exc)}, status=exc.status, headers={"Cache-Control": "no-store"})
+    evidence = discovery.policy.resolve(PROMOTION_EVIDENCE.key, policy["values"], {})["value"]
     personal = await database.personal_offers({entry["offer"]["product_key"] for entry in entries})
     for entry in entries:
         if not evidence:
@@ -710,7 +824,10 @@ async def _deals(request: web.Request) -> web.Response:
             parts[1:1] = personal_message_parts(rows)
             entry["message"] = "".join(part["text"] for part in parts)
         (fakes if entry["evaluation"]["verdict"] == "fake" else deals).append(entry)
-    return web.json_response({"deals": deals, "fakes": fakes})
+    payload = {"deals": deals, "fakes": fakes}
+    if catalog is not None:
+        payload["catalog_fakes"] = catalog
+    return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
 
 async def _scan_status(request: web.Request) -> web.Response:
@@ -749,12 +866,26 @@ def create_app(
     scan_times: tuple[str, ...] = (), panel_port: int | None = None, silpo_base_url: str = SILPO_BASE_URL,
     recipe_settings: Callable[[], RecipeSearchSettings] | None = None,
     policy_fields: tuple[PolicyField, ...] = (), archive_dir: Path = SHARE_DIR,
+    reference_sources: Collection[str] = DEFAULT_REFERENCE_SOURCES,
     reference_archive: ReferenceArchive | None = None, reference_csv: ReferenceCsv | None = None,
+    bootstrap_store: LocalBootstrapStore | None = None,
 ) -> web.Application:
     app = web.Application(middlewares=[_require_database])
     clock = app[CLOCK] = clock or Clock()
+    app[REFERENCE_SESSION] = uuid4()
     database = app[DATABASE] = Database(database_url, clock, schema=schema, migrations=migrations)
-    archive = ArchiveApi(database, clock, archive_dir, reference=reference_archive, reference_csv=reference_csv)
+
+    async def local_csv(connection, source, *, today: date) -> dict:
+        return await import_csv(connection, source, today=today, chains=app[DISCOVERY].registry.keys())
+
+    async def verify_references(conn, entries):
+        return await app[BOOTSTRAP].verify_references(conn, entries)
+
+    reference_restore = reference_archive if reference_archive is not None else LocalReferenceArchive(
+        session_id=app[REFERENCE_SESSION], verify=verify_references,
+    )
+    archive = ArchiveApi(database, clock, archive_dir, scheduler=lambda: app[SCHEDULER], reference=reference_restore,
+                         reference_csv=reference_csv if reference_csv is not None else local_csv)
     accounts = app[ACCOUNTS] = AccountStore(database, Vault(data_dir / "accounts.key"), clock, data_dir)
 
     async def validate_recipe_cart(plan: dict, chain: str, mode: CartMode | None) -> None:
@@ -801,16 +932,30 @@ def create_app(
                                 zakaz_chains={slug for slug, chain in registry.items() if chain.catalog == "zakaz"})
         recipes = app[RECIPE_POLICIES] = RecipePolicies(policy)
         discovery = app[DISCOVERY] = Discovery(database, clock, registry, policy)
+        catalog_query_api.register(app, CatalogQueries(database, policy, clock, registry=registry))
         app[RECIPE_PLANS] = RecipePlans(database, discovery, clock, recipe_search)
         app[RECIPE_SUGGESTIONS] = RecipeSuggestions(database, discovery, clock, recipe_search, recipes,
                                                     seasonal=lambda: app.get(RECIPE_SEASONAL))
         matching = app[MATCHING] = Matching(database, discovery, clock)
         app[WATCHLIST] = Watchlist(database, discovery, clock)
-        scheduler = app[SCHEDULER] = Scheduler(database, discovery, matching, clock,
-                                               accounts, sync, SilpoMcp(http, oauth, accounts), app[RENDERS])
+        runs = Runs(database, policy, clock)
+        reference = app[REFERENCE] = ReferenceSources(database, runs, http, clock, reference_sources)
+        scheduler = app[SCHEDULER] = Scheduler(
+            database, discovery, matching, clock, accounts, sync, mcp, app[RENDERS],
+            reference=reference, online=OnlineService(database, http, clock, storage_gate=storage_gate),
+            enrichment=CatalogEnrichment(database, runs, clock, OpenFoodFacts(http), app[IMAGES]),
+        )
+
+        chain_scopes = frozenset(chain.id for chain in registry.values() if chain.price_scope == "chain")
+        bootstrap = app[BOOTSTRAP] = BootstrapService(
+            database, clock, session_id=app[REFERENCE_SESSION],
+            plan=archive_plan(scheduler.catalog.runs, chain_scopes=chain_scopes), store=bootstrap_store,
+        )
+        discovery.on_selection_changed = bootstrap.selection_changed
 
         async def apply_settings(settings: dict, policy: dict) -> None:
             scheduler.apply_settings(settings, policy)
+            bootstrap.selection_changed()
             previous = recipes.current.search
             if recipes.publish(settings, policy) and recipes.current.search != previous:
                 recipe_search.settings_changed()
@@ -854,8 +999,10 @@ def create_app(
                         await engine_browser.aclose()
 
         app.cleanup_ctx.append(_transport_context)
-    app.cleanup_ctx.append(_database_context)
+    app.cleanup_ctx.append(partial(_database_context, archive=archive))
     app.cleanup_ctx.append(_scheduler_context)
+    app.cleanup_ctx.append(archive.context)
+    app.cleanup_ctx.append(_bootstrap_context)
 
     async def _recipe_context(app: web.Application):
         try:
@@ -873,7 +1020,10 @@ def create_app(
                                  recipe_policies=app[RECIPE_POLICIES], discovery=app[DISCOVERY], clock=clock,
                                  images=app[IMAGES], listex=Listex(app[HTTP], clock), cart_api=app[CART],
                                  recipe_plans=app[RECIPE_PLANS], recipe_commands=commands,
-                                 recipe_suggestions=app[RECIPE_SUGGESTIONS], catalog_access=app[CATALOG_ACCESS])
+                                 recipe_suggestions=app[RECIPE_SUGGESTIONS], catalog_access=app[CATALOG_ACCESS],
+                                 online_service=app[SCHEDULER].catalog.online, bootstrap=app[BOOTSTRAP],
+                                 enrichment=app[SCHEDULER].catalog.enrichment,
+                                 reference_session=app[REFERENCE_SESSION])
             runner = web.AppRunner(panel, access_log=None)
             await runner.setup()
             try:
@@ -884,10 +1034,14 @@ def create_app(
 
         app.cleanup_ctx.append(_panel_context)
         app.router.add_get(CALLBACK_PATH, _silpo_callback)
+    bootstrap_api.register(app, BOOTSTRAP)
+    archive_operation = r"/api/archive/jobs/{id:[0-9a-f]{32}}"
     app.add_routes([
         web.get("/health", _health),
         web.post("/api/archive/export", archive.export),
         web.post("/api/archive/import", archive.import_),
+        web.get(archive_operation, archive.status),
+        web.delete(archive_operation, archive.cancel),
         web.get("/api/chains", _chains),
         web.get("/api/catalog", _catalog),
         web.get("/api/accounts", _accounts),
@@ -929,6 +1083,27 @@ def create_app(
     return app
 
 
+def _local_bootstrap_store() -> LocalBootstrapStore | None:
+    root, key_file, admissions_file = (os.environ.get(f"PRICE_RADAR_BOOTSTRAP_{setting}") for setting in
+                                      ("DIRECTORY", "PUBLIC_KEY_FILE", "ADMISSIONS_FILE"))
+    if not any((root, key_file, admissions_file)):
+        return None
+    if root and key_file and admissions_file:
+        try:
+            with Path(key_file).open("rb") as stream:
+                key = Ed25519PublicKey.from_public_bytes(stream.read(33))
+            with Path(admissions_file).open("rb") as stream:
+                document = stream.read(MAX_MANIFEST + 1)
+            if len(document) > MAX_MANIFEST:
+                raise ValueError("admissions_limit")
+            return LocalBootstrapStore(Path(root), key=key, admissions=read_admissions(document),
+                                       staging=Path("/data/bootstrap"))
+        except (OSError, ValueError, RuntimeError):
+            pass
+    logging.getLogger(__name__).warning("Локальний стартовий архів недоступний: перевірте налаштування довіри.")
+    return None
+
+
 def main() -> None:
     logging.basicConfig(level=os.environ.get("PRICE_RADAR_LOG_LEVEL", "info").upper())
     host = os.environ.get("PRICE_RADAR_ABKIT_HOST")
@@ -937,7 +1112,9 @@ def main() -> None:
         browser_fallback=os.environ.get("PRICE_RADAR_BROWSER_FALLBACK", "true") != "false",
         abkit_host=Path(host) if host else None,
         scan_times=tuple(os.environ.get("PRICE_RADAR_SCAN_TIMES", "").split()),
+        reference_sources=os.environ.get("PRICE_RADAR_REFERENCE_SOURCES", " ".join(DEFAULT_REFERENCE_SOURCES)).split(),
         panel_port=PANEL_PORT,
+        bootstrap_store=_local_bootstrap_store(),
     )
     # Порт не опублікований Supervisor; access log не зберігає запити з даними користувача.
     web.run_app(app, port=PORT, access_log=None)

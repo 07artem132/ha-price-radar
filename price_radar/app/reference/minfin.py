@@ -1,5 +1,5 @@
 """Відкриті картки та денні графіки Мінфіну, незалежно від розкладу й БД."""
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -21,6 +21,19 @@ _HOST = "https://index.minfin.com.ua"
 _INDEX_PATH = "/ua/markets/wares/prods/"
 _GRAPH_PATH = "/markets/wares/prods/svg.new.php"
 ROOT = _HOST + _INDEX_PATH
+# Єдине покриття, підтверджене записаною вибіркою. Решта шляхів не є доказом
+# категорії і під обмеженою політикою не дають права на запит картки.
+_CATEGORY_COVERAGE = {"dairy": ("dairy",)}
+_PRODUCT_CATEGORIES = {("dairy", "milk"): "milk"}
+
+
+def category_coverage(category_url: str) -> tuple[str, ...]:
+    return _CATEGORY_COVERAGE.get(URL(category_url).path.removeprefix(_INDEX_PATH).strip("/"), ())
+
+
+def product_category(page_url: str) -> str | None:
+    group = URL(page_url).path.removeprefix(_INDEX_PATH).strip("/")
+    return _PRODUCT_CATEGORIES.get(tuple(group.split("/")))
 _CHAINS = frozenset({"auchan", "megamarket", "metro", "novus"})
 _CATEGORY = re.compile(f"{_INDEX_PATH}[a-z0-9-]+/")
 _PRODUCT = re.compile(f"{_INDEX_PATH}[a-z0-9-]+/[a-z0-9-]+/")
@@ -221,13 +234,18 @@ def _prices(body: bytes, source_url: str, fetched_at: datetime, month: date | No
 
 
 class MinfinSource:
-    def __init__(self, http: HttpClient, clock: Clock) -> None:
+    def __init__(self, http: HttpClient, clock: Clock, *,
+                 before_send: Callable[[], Awaitable[None]] | None = None,
+                 browser_fallback: bool = False) -> None:
         self._http = http
         self._clock = clock
+        self._before_send = before_send
+        self._browser_fallback = browser_fallback
 
     async def _get(self, url: str | URL) -> bytes:
         try:
-            response = await self._http.request("GET", url, browser_fallback=False, single_attempt=True)
+            response = await self._http.request("GET", url, single_attempt=True, before_send=self._before_send,
+                                                browser_fallback=self._browser_fallback)
         except HostPaused as exc:
             raise ProviderError("paused", until=exc.until) from exc
         except HostBlocked as exc:

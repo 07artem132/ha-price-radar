@@ -2930,6 +2930,8 @@ function setProductsEnabled(enabled) {
 const cartCalculate = document.getElementById("cart-calculate");
 const cart = createCartView({
   disable: () => setProductsEnabled(false),
+  findProduct: () => navigate("products"),
+  returnToCart: () => navigate("cart", { replace: true, focus: document.querySelector("#cart-online-comparison > summary") }),
   onRevision: revision => {
     sharedCalculation.cartChanged(revision);
     for (const form of recipeForms.values()) form.view?.calculation.cartChanged(revision);
@@ -2953,7 +2955,10 @@ function remember(entry, trigger = document.activeElement) {
 }
 
 function leave({ route, savedView }) {
-  if (route === "products" || showProducts.hidden) products.leave();
+  if (route === "products" || showProducts.hidden) {
+    products.leave();
+    cart.leaveMatching();
+  }
   if (route === "saved") products[savedView].leave();
   if (route === "plans") planView.leave();
   if (route === "packages") packageHistory.leave();
@@ -3132,6 +3137,9 @@ showMore.parentElement.addEventListener("keydown", event => {
 document.getElementById("skip-panel").addEventListener("click", event => {
   event.preventDefault();
   panelMain.focus();
+});
+document.addEventListener("catalog-review-decided", ({ detail }) => {
+  if (detail.decision === "approve" && currentEntry.route === "products") void products.load();
 });
 window.addEventListener("focus", () => {
   if (currentEntry.route === "products" || showProducts.hidden) void products.load();

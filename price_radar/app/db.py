@@ -6,6 +6,7 @@ import logging
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -15,10 +16,15 @@ from uuid import UUID, uuid4
 
 import asyncpg
 
+from . import history_timescale
 from .analysis import PricePoint
 from .catalog.food_store import pin_food_registry, remember_offer_features
+from .catalog.offer_projection import (
+    clear_public_absences, record_public_absence, record_public_availability, remember_public_display_keys,
+)
+from .catalog.scope import CollectionScope
 from .catalog.taxonomy import category_for
-from .catalog_registry import seed_catalog_registry, validate_collection_keys
+from .catalog_registry import seed_catalog_registry, upgrade_catalog_taxonomy, validate_collection_keys
 from .clock import KYIV, Clock
 from .history import reader as history_reader, retention as history_retention, storage as history_storage
 from .history.reader import PriceClass, ScopeKey
@@ -40,10 +46,13 @@ from .quantity_offers import PublicQuantityOffer
 from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
 from .receipts import AccountItem, AccountReceipt, Receipt, ReceiptItem, checkbox_receipt_id
 from .settings import (
-    DEAL_RETENTION, PLAN_RETENTION, PRODUCTS_ENABLED,
+    CATALOG_COMPRESSION_AFTER, CATALOG_COMPRESSION_ENABLED, CATALOG_RETENTION,
+    DEAL_RETENTION, HISTORY_RETENTION, PLAN_RETENTION, PRODUCTS_ENABLED,
     InvalidSettings, PolicyField, PolicyRegistry,
 )
 from .target_evaluation import References, TargetResult, advance, candidate_payload, cell_specs, current_evaluation
+
+_collection_connection = ContextVar("collection_connection", default=None)
 
 LOGGER = logging.getLogger(__name__)
 MIGRATIONS = Path(__file__).with_name("migrations")
@@ -127,6 +136,11 @@ async def _configure_connection(connection: asyncpg.Connection) -> None:
     await connection.set_type_codec(
         "jsonb", schema="pg_catalog", encoder=json.dumps, decoder=json.loads,
     )
+
+
+async def read_active_host_pauses(conn: asyncpg.Connection, now: datetime) -> dict[str, HostPause]:
+    rows = await conn.fetch("SELECT host, until, step FROM host_pauses WHERE until > $1", now)
+    return {host: HostPause(until, step) for host, until, step in rows}
 
 
 class DatabaseUnavailable(Exception):
@@ -257,6 +271,8 @@ class Database:
         self._pool: asyncpg.Pool | None = None
         self.state = "unavailable"
         self.schema_version = 0
+        self.history_storage = "postgresql"
+        self.history_storage_reason: str | None = None
 
     async def _migrate(self, pool: asyncpg.Pool) -> bool:
         async with pool.acquire(timeout=ACQUIRE_TIMEOUT) as connection:
@@ -267,7 +283,7 @@ class Database:
 
             for version, path in enumerate(self._migrations, 1):
                 async with connection.transaction():
-                    await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1))", self._schema)
+                    await history_timescale.lock(connection, self._schema)
                     if await connection.fetchval("SELECT to_regclass('schema_migrations')"):
                         applied = await connection.fetchval("SELECT COALESCE(max(version), 0) FROM schema_migrations")
                     else:
@@ -287,11 +303,43 @@ class Database:
                     applied_at = self._clock.now()
                     if path.name == "0038_catalog_registry.sql":
                         await seed_catalog_registry(connection, applied_at)
+                    if path.name == "0054_catalog_taxonomy.sql":
+                        await upgrade_catalog_taxonomy(connection, applied_at)
+                    if version == history_timescale.MIGRATION:
+                        try:
+                            api, reason = await history_timescale.eligibility(connection)
+                            if api is not None:
+                                await history_timescale.convert(connection, api)
+                            await connection.execute(
+                                "INSERT INTO history_storage (mode, reason) VALUES ($1, $2)",
+                                "timescaledb" if api is not None else "postgresql", reason,
+                            )
+                        except asyncpg.PostgresError as exc:
+                            self.history_storage_reason = f"timescale_migration_failed:{exc.sqlstate}"
+                            raise
                     await connection.execute(
                         "INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)", version, applied_at,
                     )
                 self.schema_version = version
+            if self.schema_version >= history_timescale.MIGRATION:
+                self.history_storage, self.history_storage_reason = await connection.fetchrow(
+                    "SELECT mode, reason FROM history_storage WHERE singleton")
+                if self.history_storage == "timescaledb":
+                    try:
+                        await history_timescale.extension_api(connection)
+                    except asyncpg.PostgresError:
+                        self.history_storage_reason = "timescaledb_missing_for_migrated_schema"
+                        raise
         return True
+
+    async def maintain_history_storage(self) -> None:
+        """Обслуговування Timescale незалежно від скану і без обходу товарів."""
+        if self.history_storage != "timescaledb":
+            return
+        async with self._connection() as connection, connection.transaction():
+            await history_timescale.lock(connection, self._schema)
+            api = await history_timescale.extension_api(connection)
+            await history_timescale.reconcile(connection, api, run_retention_on=self._clock.now().astimezone(KYIV).date())
 
     async def _connect(self, before_ready: Callable[[], Awaitable[None]] | None) -> None:
         try:
@@ -389,10 +437,27 @@ class Database:
             return False
         return pool is self._pool and self.state == "ok"
 
-    def _connection(self):
+    @asynccontextmanager
+    async def _connection(self):
         if self.state != "ok":
             raise DatabaseUnavailable
-        return self.acquire()
+        current = _collection_connection.get()
+        if current is not None and current[0] is self:
+            yield current[1]
+        else:
+            async with self.acquire() as connection:
+                yield connection
+
+    @asynccontextmanager
+    async def collection_transaction(self, guard: Callable[[asyncpg.Connection], Awaitable[None]]):
+        """Кілька послідовних записів застосовують один знімок обсягу; жодних HTTP усередині."""
+        async with self.acquire() as connection, connection.transaction():
+            await guard(connection)
+            token = _collection_connection.set((self, connection))
+            try:
+                yield
+            finally:
+                _collection_connection.reset(token)
 
     @asynccontextmanager
     async def acquire(self):
@@ -408,8 +473,35 @@ class Database:
                 self._mark_unavailable()
             raise DatabaseUnavailable from exc
 
+    @asynccontextmanager
+    async def archive_connection(self):
+        """Окремий сеанс тримає замок операції, не займаючи з'єднання сканів."""
+        if self.state != "ok":
+            raise DatabaseUnavailable
+        try:
+            connection = await asyncpg.connect(
+                self._dsn, timeout=CONNECT_TIMEOUT, command_timeout=COMMAND_TIMEOUT,
+                server_settings={"search_path": self._quoted_schema},
+            )
+        except (OSError, TimeoutError, asyncpg.InterfaceError, asyncpg.PostgresError) as exc:
+            raise DatabaseUnavailable from exc
+        try:
+            try:
+                await _configure_connection(connection)
+                yield connection
+            finally:
+                await connection.close(timeout=CLOSE_TIMEOUT)
+        except (*CONNECTION_ERRORS, asyncpg.InterfaceError) as exc:
+            # Втрата окремого сеансу сама собою не означає збій пулу сканування.
+            raise DatabaseUnavailable from exc
+
     async def _lock_price_targets(self, connection: asyncpg.Connection) -> None:
         await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('price_targets'))", self._schema)
+
+    async def collection_scope_changed(self, connection: asyncpg.Connection, since: int) -> bool:
+        await self._lock_price_targets(connection)
+        changed_at = await connection.fetchval("SELECT value FROM settings WHERE key = 'catalog_scope_revision'")
+        return changed_at is not None and changed_at > since
 
     @staticmethod
     async def _price_target_references(
@@ -598,10 +690,15 @@ class Database:
             "pending_retention": rows.get("pending_retention"),
         }
 
-    @staticmethod
-    async def _save_policy(connection: asyncpg.Connection, policy: dict, previous_policy: dict) -> None:
+    async def _save_policy(self, connection: asyncpg.Connection, policy: dict, previous_policy: dict) -> None:
         values = policy["values"]
         previous = previous_policy["values"]
+        storage_changed = self.history_storage == "timescaledb" and any(
+            values.get(field.key) != previous.get(field.key)
+            for field in (HISTORY_RETENTION, CATALOG_RETENTION, CATALOG_COMPRESSION_ENABLED, CATALOG_COMPRESSION_AFTER)
+        )
+        if storage_changed:
+            await history_timescale.lock(connection, self._schema)
         removed = [f"policy.{key}" for key in previous.keys() - values.keys()]
         pending = policy.get("pending_retention")
         updated = [("policy_revision", policy["revision"]), *(
@@ -619,6 +716,9 @@ class Database:
             INSERT INTO settings (key, value) VALUES ($1, $2)
             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
             """, updated)
+        if storage_changed:
+            api = await history_timescale.extension_api(connection)
+            await history_timescale.reconcile(connection, api)
 
     async def catalog_refreshed_at(self, catalog: str, location: str | None) -> datetime | None:
         async with self._connection() as connection:
@@ -699,7 +799,18 @@ class Database:
                     """, ((chain, choice.store_id, choice.manual, now)
                           for chain, choice in selections.items() if choice is not None),
                 )
-            if stores_changed:
+            scope_changed = policy is not None and any(
+                policy["values"].get(key) != previous_policy["values"].get(key)
+                for key in ('catalog_collection_mode', 'catalog_included_categories', 'catalog_excluded_categories')
+            )
+            if scope_changed:
+                # Не скидаємо мітку після повернення попереднього вибору (A → B → A).
+                await connection.execute("""
+                    INSERT INTO settings (key, value) VALUES ('catalog_scope_revision', $1)
+                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                    """, policy["revision"])
+                await connection.execute("DELETE FROM product_match_checks")
+            if stores_changed or scope_changed:
                 await self._lock_watch_lifecycle(connection)
                 await connection.execute("""
                     UPDATE watches w
@@ -1081,22 +1192,19 @@ class Database:
             await connection.executemany(_PRODUCT_UPSERT, (_product_values(offer, now, complete=True)
                                                            for offer in ordered))
             offer_values = (_offer_values(offer, now, origin="public") for offer in ordered)
-            if registry is None:
-                await connection.executemany(_OFFER_UPSERT, offer_values)
-            else:
-                accepted = await connection.fetchmany(
-                    _OFFER_UPSERT + " RETURNING product_key, card_hash, $30::integer AS position",
-                    ((*values, position) for position, values in enumerate(offer_values)),
-                )
+            accepted = await connection.fetchmany(
+                _OFFER_UPSERT + " RETURNING product_key, card_hash, $30::integer AS position",
+                ((*values, position) for position, values in enumerate(offer_values)),
+            )
+            await clear_public_absences(connection, ordered, now)
             result = await history_storage.write_page(
                 connection, (history_storage.watch_observation(offer, now, package=package) for offer in offers),
                 retention_day=self._clock.today(),
             )
+            cards = [(row["product_key"], row["card_hash"], ordered[row["position"]]) for row in accepted]
+            await remember_public_display_keys(connection, cards)
             if registry is not None:
-                await remember_offer_features(
-                    connection, ((row["product_key"], row["card_hash"], ordered[row["position"]]) for row in accepted),
-                    observed_at=now, registry=registry,
-                )
+                await remember_offer_features(connection, cards, observed_at=now, registry=registry)
         if result.conflicts:
             LOGGER.warning("Конфлікт добових цін: %d точок, попередні пакети збережено.", len(result.conflicts))
 
@@ -1142,11 +1250,14 @@ class Database:
                 await connection.execute(_PERSONAL_UPSERT, *_personal_values(chain, key, offer, now))
 
     async def replace_personal_offers(self, chain: str, offers: Collection[tuple[str, PersonalOffer]],
-                                      now: datetime, connected_at: str) -> None:
+                                      now: datetime, connected_at: str, *, keys: Sequence[str] | None = None) -> None:
         async with self._connection() as connection, connection.transaction():
             if not await _same_account(connection, chain, connected_at):
                 return
-            await connection.execute("DELETE FROM personal_offers WHERE chain = $1 AND store_id IS NULL", chain)
+            await connection.execute("""
+                DELETE FROM personal_offers WHERE chain = $1 AND store_id IS NULL
+                    AND ($2::text[] IS NULL OR product_key = ANY($2))
+                """, chain, keys)
             if offers:
                 await connection.executemany(_PERSONAL_UPSERT, (_personal_values(chain, key, offer, now)
                                                                for key, offer in offers))
@@ -1190,14 +1301,16 @@ class Database:
     async def record_availability(self, store_id: str, stocks: Mapping[str, tuple[Stock, Decimal | None]],
                                   started: datetime) -> None:
         if stocks:
-            async with self._connection() as connection:
+            async with self._connection() as connection, connection.transaction():
                 await connection.executemany("""
                     UPDATE offers SET stock = $3, stock_qty = $4
                     WHERE product_key = $1 AND store_id = $2 AND seen_at <= $5 AND not_found_since IS NULL
                     """, ((key, store_id, stock, qty, started) for key, (stock, qty) in stocks.items()))
+                await record_public_availability(connection, store_id, stocks, started)
 
     async def mark_not_found(self, product_key: str, store_id: str, now: datetime) -> None:
-        async with self._connection() as connection:
+        async with self._connection() as connection, connection.transaction():
+            await record_public_absence(connection, product_key, store_id, now)
             await connection.execute("""
                 UPDATE offers SET not_found_since = COALESCE(not_found_since, $3),
                     stock = 'out_of_stock', stock_qty = NULL
@@ -1636,7 +1749,7 @@ class Database:
     async def products_by_key(self, keys: Sequence[str]) -> dict[str, asyncpg.Record]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
-                SELECT product_key, chain, product_id, title, url, image
+                SELECT product_key, chain, product_id, title, url, image, category
                 FROM products WHERE product_key = ANY($1::text[])
                 """, keys)
         return {row["product_key"]: row for row in rows}
@@ -1648,10 +1761,11 @@ class Database:
                 """, chains)
         return [row["brand"] for row in rows]
 
-    async def due_product_matches(self, stores: Sequence[Store], before: datetime) -> list[tuple[ProductIdentity, str]]:
+    async def due_product_matches(self, stores: Sequence[Store], before: datetime, scope: CollectionScope
+                                  ) -> list[tuple[ProductIdentity, str]]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
-                SELECT p.product_key, p.ean, p.title, p.brand, p.size_value, p.size_unit, s.chain
+                SELECT p.product_key, p.ean, p.title, p.brand, p.size_value, p.size_unit, s.chain, p.chain, p.category
                 FROM watches w JOIN products p USING (product_key)
                 CROSS JOIN unnest($1::text[], $2::text[]) s(chain, store_id)
                 LEFT JOIN product_match_checks c ON c.product_key = p.product_key AND c.chain = s.chain
@@ -1663,7 +1777,7 @@ class Database:
                 ORDER BY p.product_key, s.chain
                 """, [s.chain for s in stores], [s.store_id for s in stores], before,
             )
-        return [(ProductIdentity(*row[:-1]), row[-1]) for row in rows]
+        return [(ProductIdentity(*row[:6]), row[6]) for row in rows if scope.includes_native(row[7], row[8])]
 
     async def link_products(self, source: ProductIdentity, store: Store, match: Offer | None, now: datetime,
                             *, score: Decimal | None = None) -> None:
@@ -1695,7 +1809,7 @@ class Database:
                 """, source.key, store.chain, store.store_id, source.ean, now,
             )
 
-    async def sync_watch_matches(self) -> None:
+    async def sync_watch_matches(self, scope: CollectionScope) -> None:
         async with self._connection() as connection, connection.transaction():
             await self._lock_watch_lifecycle(connection)
             # Зникнення товару з магазину не спростовує збіг артикулів; зміна штрихкоду спростовує.
@@ -1725,10 +1839,14 @@ class Database:
                     UNION ALL
                     SELECT a AS product_key, checked_at FROM product_links WHERE b = w.product_key
                 ) matches ON true
+                JOIN products origin ON origin.product_key = w.product_key
+                JOIN products candidate ON candidate.product_key = matches.product_key
                 WHERE NOT w.dismissed AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
+                  AND ($1::jsonb IS NULL OR (($1->origin.chain) ? origin.category
+                                       AND ($1->candidate.chain) ? candidate.category))
                 ON CONFLICT (watch_id, product_key) DO UPDATE SET refreshed_at = EXCLUDED.refreshed_at
                 WHERE watch_products.role = 'match' AND watch_products.refreshed_at < EXCLUDED.refreshed_at
-                """,
+                """, scope.native_categories(),
             )
 
     async def watchlist(self, chains: Collection[str]) -> list[dict]:
@@ -1789,19 +1907,37 @@ class Database:
                            ("candidates" if row["kind"] == "need" else "matches"): row["alternatives"]})
         return result
 
-    async def active_watch_products(self) -> list[tuple[str, str, str, dict[int, str | None]]]:
+    async def active_watch_products(
+        self, scope: CollectionScope | None = None, *, allow_out_of_scope_manual: bool = True,
+    ) -> list[tuple[str, str, str, dict[int, str | None]]]:
         async with self._connection() as connection:
             rows = await connection.fetch("""
-                SELECT p.chain, p.product_key, p.product_id,
-                    array_agg(w.id ORDER BY w.id), array_agg(w.candidate_unit ORDER BY w.id)
+                SELECT p.chain, p.product_key, p.product_id, p.category,
+                    w.id, w.candidate_unit, w.product_key = p.product_key AND EXISTS (
+                        SELECT FROM watch_sources ws WHERE ws.watch_id = w.id AND ws.source = 'manual'
+                    ) AS explicit
                 FROM watch_products wp JOIN products p USING (product_key) JOIN watches w ON w.id = wp.watch_id
                 WHERE wp.role <> 'excluded' AND NOT w.dismissed
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
-                GROUP BY p.chain, p.product_key, p.product_id
-                ORDER BY p.chain, p.product_key
+                ORDER BY p.chain, p.product_key, w.id
                 """,
             )
-        return [(chain, key, ref, dict(zip(ids, units, strict=True))) for chain, key, ref, ids, units in rows]
+        active = {}
+        for chain, key, ref, category, watch, unit, explicit in rows:
+            if scope is None or (explicit and allow_out_of_scope_manual) or scope.includes_native(chain, category):
+                active.setdefault((chain, key, ref), {})[watch] = unit
+        return [(*product, watches) for product, watches in active.items()]
+
+    async def manual_product_watches(self) -> dict[str, set[int]]:
+        async with self._connection() as connection:
+            rows = await connection.fetch("""
+                SELECT w.product_key, w.id FROM watches w WHERE NOT w.dismissed AND w.product_key IS NOT NULL
+                  AND EXISTS (SELECT FROM watch_sources s WHERE s.watch_id = w.id AND s.source = 'manual')
+                """)
+        watches = defaultdict(set)
+        for key, watch_id in rows:
+            watches[key].add(watch_id)
+        return watches
 
     async def plan_watch_keys(self, queries: Sequence[str], keys: Sequence[str]) -> dict[tuple[str, str], tuple[str, ...]]:
         async with self._connection() as connection:
@@ -2053,9 +2189,10 @@ class Database:
             )
         return (row["first_seen"], row["scan_at"], row["deal"], row["days"]) if row else None
 
-    async def latest_deals(self) -> list[dict]:
-        async with self._connection() as connection:
-            rows = await connection.fetch(f"""
+    @staticmethod
+    async def deal_entries(connection: asyncpg.Connection, now: datetime) -> list[dict]:
+        """Знімки звичайного скану в тій самій транзакції, що й їхні споживачі."""
+        rows = await connection.fetch(f"""
                 SELECT deal
                 FROM deal_snapshots s CROSS JOIN LATERAL jsonb_array_elements(s.payload) AS d(deal)
                 JOIN watches w ON w.id = (d.deal->>'watch_id')::bigint
@@ -2075,12 +2212,14 @@ class Database:
                   AND (cfg.chains = '[]'::jsonb OR cfg.chains ? (deal#>>'{{offer,chain}}'))
                   AND EXISTS (SELECT FROM watch_sources ws WHERE ws.watch_id = w.id)
                 ORDER BY (deal#>>'{{evaluation,score}}')::numeric DESC, s.deal_id, w.id
-                """, self._clock.now(),
-            )
+            """, now,
+        )
         return [row["deal"] for row in rows]
 
     async def prune(self, now: datetime, registry: PolicyRegistry, *, activate: bool = False) -> bool:
         async with self._connection() as connection, connection.transaction():
+            if activate:
+                await self._lock_price_targets(connection)
             discovery, current = await self._settings_state(connection)
             policy = registry.activate_retention(current) if activate else current
             if activate and policy is current:
@@ -2110,10 +2249,7 @@ class Database:
 
     async def active_host_pauses(self) -> dict[str, HostPause]:
         async with self._connection() as connection:
-            rows = await connection.fetch(
-                "SELECT host, until, step FROM host_pauses WHERE until > $1", self._clock.now(),
-            )
-        return {host: HostPause(until, step) for host, until, step in rows}
+            return await read_active_host_pauses(connection, self._clock.now())
 
     async def browser_hosts(self) -> dict[str, datetime]:
         async with self._connection() as connection:

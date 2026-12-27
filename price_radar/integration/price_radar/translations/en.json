@@ -1,5 +1,27 @@
 {
   "selector": {
+    "bootstrap_action": {"options": {
+      "keep": "Close without changes", "refresh": "Refresh status", "stop": "Pause",
+      "resume": "Resume or retry", "start": "Start with selected period"
+    }},
+    "bootstrap_value": {"options": {
+      "unknown": "unknown", "none": "none", "all": "all available history", "waiting": "Waiting",
+      "ready": "Release available", "importing": "Importing", "complete": "Complete", "paused": "Paused",
+      "error": "Import error", "unavailable": "Status unavailable", "preview_unavailable": "Could not read the add-on status",
+      "database_unavailable": "Database unavailable", "choice_pending": "Waiting for your decision",
+      "user_skipped": "Import skipped", "user_paused": "Paused by user",
+      "no_archive": "No authorized archive available", "repository_unavailable": "Repository unavailable",
+      "no_selected_chains": "No confirmed stores", "empty_scope": "No categories selected",
+      "taxonomy_incompatible": "Archive does not match the active product classification",
+      "storage_unknown": "Database free space unknown", "storage_insufficient": "Insufficient disk space",
+      "staging_disk_full": "Insufficient space to expand files",
+      "selection_changed": "Retail chain, store, or category selection changed", "concurrent_write": "Concurrent data change",
+      "invalid_signature": "Archive signature could not be verified", "unsupported_schema": "A newer add-on version is required",
+      "invalid_dependencies": "Release dependencies are invalid", "source_not_admitted": "Archive source is not authorized",
+      "incompatible_data": "Release data is incompatible", "release_replay": "Release is older than or differs from the verified release",
+      "not_collected": "not collected", "partial": "partly collected", "source_unavailable": "source unavailable",
+      "other_error": "Could not verify or import the release"
+    }},
     "store_selection": {"options": {
       "nearest": "Nearest within {radius_km} km",
       "nearest_unavailable": "Nearest within {radius_km} km (no stores)"
@@ -21,6 +43,8 @@
       "catalog_retention_days": "Catalog history, days (0 for unlimited, or at least 91)",
       "catalog_compression_enabled": "Compress catalog history",
       "catalog_compression_after_days": "Minimum age for compression, days (at least 1)",
+      "catalog_enrichment_enabled": "Check product ingredients and photos by barcode (Open Food Facts)",
+      "catalog_enrichment_daily_budget": "Daily ingredient and photo requests (0–40)",
       "catalog_publication_hours": "Publication freshness, h (1–36)",
       "catalog_sensor_limit": "Catalog entries in sensor attributes (0–20)"
     }},
@@ -69,9 +93,15 @@
             "data": {"start": "Start", "end": "End"}
           }
         }
+      },
+      "bootstrap_archive": {
+        "title": "Initial price history",
+        "description": "**{state}** · {reason}\n\nPeriod: {since}. Available months: {available}. Sources: {sources}. Gaps: {coverage}.\n\nRelease: {revision} ({released_on}). Estimate: {traffic} bytes to transfer, {disk} bytes unpacked. The most recent {priority} days are imported first, then older months. No need to open the panel.",
+        "data": {"download": "Import automatically in the background", "since": "Import from date"},
+        "data_description": {"download": "Turn off to skip. You can start the import later.", "since": "Leave blank for all available history. After changing the date, review the new estimate and confirm again."}
       }
     },
-    "error": {"cannot_connect": "Could not connect to the Price Radar add-on.", "invalid_url": "Enter a valid HTTP or HTTPS URL without credentials."},
+    "error": {"invalid_bootstrap_since": "Enter today's date or an earlier date.", "cannot_connect": "Could not connect to the Price Radar add-on.", "invalid_url": "Enter a valid HTTP or HTTPS URL without credentials."},
     "abort": {"already_configured": "Price Radar is already configured."}
   },
   "options": {
@@ -149,8 +179,14 @@
         "menu_options": {"scanning": "Scanning", "discounts": "Discount analysis", "pickup_plan": "Pickup plan",
                          "notifications": "Notifications", "retention": "Retention", "catalog": "Catalog", "account_settings": "Accounts",
                          "recipes": "Recipes", "products_enabled": "Products panel", "price_targets_enabled": "Price targets",
-                         "reset_settings": "Reset to defaults",
+                         "bootstrap_archive": "Initial price history", "reset_settings": "Reset to defaults",
                          "settings_back": "Back to the main menu"}
+      },
+      "bootstrap_archive": {
+        "title": "Initial price history",
+        "description": "**{state}** · {reason}\n\nRelease: {revision} ({released_on}); completed revision: {applied_revision}. Sources: {sources}.\n\nPeriod: {since}; priority: most recent {priority} days. Available months: {available}. Received: {received}. Gaps: {coverage}.\n\nEstimate: {traffic} bytes to transfer, {disk} bytes unpacked. Received: {bytes} bytes. Records: {accepted} accepted, {excluded} excluded, {unclassified} unclassified.",
+        "data": {"action": "Action", "since": "Import from date"},
+        "data_description": {"since": "Only used when starting with a different period. Leave blank for all available history."}
       },
       "catalog": {
         "title": "Catalog",
@@ -440,6 +476,7 @@
     },
     "error": {
       "cannot_connect": "Could not connect to the Price Radar add-on.",
+      "invalid_bootstrap_since": "Enter today's date or an earlier date.",
       "invalid_query": "Enter a product name or a general need.",
       "invalid_receipt_input": "Provide either the receipt text or the Checkbox link, not both.",
       "cannot_import_receipt": "Could not import the receipt. Check the text or Checkbox link and the add-on status.",
@@ -533,13 +570,31 @@
     },
     "export_archive": {
       "name": "Export price archive",
-      "description": "Writes your price archive to /share/price_radar/. Returns the file name and record counts when a response is requested. Administrator only."
+      "description": "Writes your price archive to /share/price_radar/. Returns the file name and record counts when a response is requested. Administrator only.",
+      "fields": {
+        "background": {"name": "Run in the background", "description": "Returns an ID for the Archive operation status action. Requires a response variable."}
+      }
     },
     "import_archive": {
       "name": "Import price archive",
       "description": "Imports the specified file from /share/price_radar/. Returns the import summary when a response is requested. Administrator only.",
       "fields": {
-        "file": {"name": "File name", "description": "A .jsonl.gz or .csv file name without a path."}
+        "file": {"name": "File name", "description": "A .jsonl.gz or .csv file name without a path."},
+        "background": {"name": "Run in the background", "description": "Returns an ID for the Archive operation status action. Requires a response variable."}
+      }
+    },
+    "archive_status": {
+      "name": "Archive operation status",
+      "description": "Returns the progress or outcome of an export or import. Administrator only.",
+      "fields": {
+        "id": {"name": "Operation ID", "description": "The ID returned by a background export or import action."}
+      }
+    },
+    "archive_cancel": {
+      "name": "Cancel archive operation",
+      "description": "Stops an export or import that has not committed. Returns the outcome. Administrator only.",
+      "fields": {
+        "id": {"name": "Operation ID", "description": "The ID returned by a background export or import action."}
       }
     },
     "scan_now": {"name": "Scan now", "description": "Starts an extra scan unless one is already running."}

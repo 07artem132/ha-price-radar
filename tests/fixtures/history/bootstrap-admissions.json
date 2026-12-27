@@ -1,0 +1,48 @@
+{
+  "public-probe": {
+    "level": "B",
+    "source_url": "https://public.example.invalid/",
+    "attribution": "Вигадана публічна вибірка",
+    "permission": "test-only",
+    "rules_version": "d11-v1",
+    "scopes": [
+      ["silpo", "kyiv-01", "kyiv"],
+      ["silpo", "lviv-02", "lviv"],
+      ["silpo", "1edb6b38-214b-66d6-a8e0-7f2fdd178564", "kyiv"],
+      ["market", "*", "ua"]
+    ]
+  },
+  "minfin": {
+    "level": "C",
+    "source_url": "https://index.minfin.com.ua/",
+    "attribution": "Синтетичний ряд D1, не дані Мінфіну",
+    "permission": "test-only",
+    "rules_version": "d11-v1",
+    "scopes": [["silpo", "city:kyiv", "kyiv"], ["silpo", "city:lviv", "lviv"]]
+  },
+  "pereplata": {
+    "level": "C",
+    "source_url": "https://pereplata.com.ua/",
+    "attribution": "Вигадані знімки Markdown для D3",
+    "permission": "test-only",
+    "rules_version": "d11-v1",
+    "scopes": [["varus", "city:kyiv", "kyiv"], ["varus", "city:lviv", "lviv"]],
+    "query_keys": ["city"]
+  },
+  "example-analog": {
+    "level": "D",
+    "source_url": "https://analog.example.invalid/",
+    "attribution": "Вигаданий ряд порівняння",
+    "permission": "test-only",
+    "rules_version": "d11-v1",
+    "scopes": [["silpo", "city:kyiv", "kyiv"]]
+  },
+  "example-stat": {
+    "level": "E",
+    "source_url": "https://stats.example.invalid/",
+    "attribution": "Вигаданий офіційний ряд",
+    "permission": "test-only",
+    "rules_version": "d11-v1",
+    "scopes": [["stat", "UA", "ua"]]
+  }
+}

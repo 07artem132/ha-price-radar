@@ -16,6 +16,8 @@ from ..clock import KYIV
 from ..package_history import checked_gtin
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from ..clock import Clock
     from ..http import HttpClient
 
@@ -264,9 +266,13 @@ def parse_pereplata(body: str, query: PereplataQuery, fetched_at: datetime) -> P
     return PereplataResult(tuple(points.values()), tuple(diagnostics))
 
 
-async def fetch_pereplata(http: HttpClient, clock: Clock, query: PereplataQuery) -> PereplataResult:
+async def fetch_pereplata(
+    http: HttpClient, clock: Clock, query: PereplataQuery, *,
+    before_send: Callable[[], Awaitable[None]] | None = None, browser_fallback: bool = False,
+) -> PereplataResult:
     """Отримує один знімок; обмеження черги та добового бюджету контролює викликач."""
-    response = await http.request("GET", query.url, browser_fallback=False, single_attempt=True)
+    response = await http.request("GET", query.url, single_attempt=True, before_send=before_send,
+                                  browser_fallback=browser_fallback)
     fetched_at = clock.now()
     if response.status != 200:
         return _skipped(f"http_{response.status}")

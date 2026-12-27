@@ -1,0 +1,35 @@
+{
+  "deals": [],
+  "fakes": [],
+  "catalog_fakes": {
+    "total": 2,
+    "items": [
+      {
+        "id": "catalog:silpo:501:1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+        "source": "catalog",
+        "offer": {
+          "chain": "silpo",
+          "store_id": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+          "product_key": "silpo:501",
+          "scope_id": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+          "title": "Тестовий соус 250 г",
+          "price": 109,
+          "old_price": 199,
+          "stock": "in_stock"
+        },
+        "evaluation": {
+          "verdict": "fake",
+          "flags": ["inflated_old_price", "overstated_discount", "lowest_90d"],
+          "history_days": 14,
+          "ref_price": 120
+        }
+      }
+    ],
+    "truncated": true,
+    "next_cursor": "ZXhhbXBsZQ==",
+    "valid_until": "2025-01-21T08:00:00+00:00",
+    "observed_at": "2025-01-21T06:00:00+00:00",
+    "revision": "32df95ad468b3e28944c7c95a67dde10",
+    "policy_revision": 1
+  }
+}

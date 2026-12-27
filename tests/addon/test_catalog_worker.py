@@ -1,14 +1,19 @@
 import asyncio
+import json
 from datetime import timedelta
+from functools import partial
+from pathlib import Path
 
 import pytest
 
 from price_radar.app.http import HttpResponse, ReplayTransport
 from price_radar.app.server import DATABASE, SCHEDULER
+from test_avrora import LOCAL as AVRORA_LOCAL, catalog as avrora_catalog
 from test_catalog_access import ADMIN, ROLE, SETTINGS, _panel
+from test_eva import STORE as EVA_STORE, locations as eva_locations
 from test_price_collection import wait_for_scan
 from test_providers import replay_json
-from test_silpo import BRANCHES, LOCAL, OTHER, catalog, catalog_ready, control, fixture
+from test_silpo import BRANCHES, LOCAL, OTHER, catalog, catalog_ready, control, detail_route, fixture, search_route
 from test_store_discovery import CENTER, body, drive, health, open_ready
 
 
@@ -29,7 +34,7 @@ async def setup(open_client, postgres_dsn, clock, tmp_path, responses, *, panel_
     replies = {**catalog(), control(LOCAL): catalog_ready(LOCAL), control(OTHER): catalog_ready(OTHER), **responses}
     transport = ReplayTransport(replies)
     api = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
-                           panel_port=panel_port)
+                           panel_port=panel_port, reference_sources=())
     result = await drive(clock, body(api, 'POST', '/api/settings', json={**CENTER, 'chains': ['silpo']}))
     assert result['stores'][0]['store_id'] == LOCAL
     await wait_for_scan(api, clock=clock, timeout=15)
@@ -79,6 +84,39 @@ async def rows(api, sql):
         return [tuple(row) for row in await conn.fetch(sql)]
 
 
+async def test_avrora_and_eva_discovery_does_not_enable_catalog_collection(open_client, postgres_dsn, clock, tmp_path):
+    transport = ReplayTransport({**avrora_catalog(), **eva_locations()})
+    api = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
+                           reference_sources=())
+    selected = await drive(clock, body(api, 'POST', '/api/settings', json={**CENTER, 'chains': ['avrora', 'eva']}))
+    assert {store['chain']: store['store_id'] for store in selected['stores']} == {
+        'avrora': AVRORA_LOCAL, 'eva': EVA_STORE.store_id,
+    }
+    await wait_for_scan(api, clock=clock, timeout=15)
+    async with _panel(api, clock, tmp_path, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
+        storage = '/products/catalog/storage'
+        before = await body(panel, 'GET', storage, headers=ADMIN)
+        verified = await body(panel, 'POST', storage, headers=ADMIN, json={
+            'revision': before['revision'], 'quota_bytes': 1 << 40, 'reserve_bytes': 1 << 25,
+        })
+        assert verified['reason'] is None
+    network = list(transport.requests)
+    await enable(api)
+    async with asyncio.timeout(5):
+        while not await rows(api, '''
+            SELECT revision FROM catalog_schedule_history
+            WHERE schedule @> '{"targets":[{"id":"avrora:2771","supported":false},{"id":"eva:eva-329","supported":false}]}'
+        '''):
+            await asyncio.sleep(0.02)
+    chains = (await health(api))['catalog']['chains']
+    assert {key: (status['state'], status['reason'], status['last_complete']) for key, status in chains.items()} == {
+        'avrora': ('unsupported', 'branch_availability_requires_product_requests', None),
+        'eva': ('unsupported', 'search_is_bounded_and_branch_inventory_unavailable', None),
+    }
+    assert await rows(api, 'SELECT chain FROM catalog_runs') == []
+    assert transport.requests == network
+
+
 async def test_mixed_page_respects_manual_scope_before_any_product_write(open_client, postgres_dsn, clock, tmp_path):
     mixed = page(product(41), product(42, 'maslo-4980'), product(43, 'grechka-4872'),
                  product(44, None), product(45, price=None))
@@ -102,11 +140,127 @@ async def test_mixed_page_respects_manual_scope_before_any_product_write(open_cl
     assert sum('mustHavePromotion' in str(call) for call in transport.requests) == 1
 
 
+async def test_two_ha_keep_independent_scope_on_the_same_mixed_nightly_pages(open_client, postgres_dsn, clock, tmp_path):
+    first_home = tmp_path / 'first'
+    second_home = tmp_path / 'second'
+    first_home.mkdir()
+    second_home.mkdir()
+    first = [product(i, 'grechka-4872') for i in range(1000, 1100)]
+    # «Корм для собак» має доведений slug у fixtures/taxonomy/silpo-categories.json.
+    second = [product(1100, 'med-4922'), product(1101, 'maslo-4980'),
+              product(1102, 'korm-dlia-sobak-4715', title='Корм для собак'),
+              product(1103, 'unmapped', title='Корм для собак')]
+    routes = {route(): page(*first, total=104), route(offset=100): page(*second, offset=100, total=104)}
+    no_pets, no_pets_http, _ = await setup(open_client, postgres_dsn, clock, first_home, routes)
+    pets, pets_http, _ = await setup(partial(open_client, instance='second'), postgres_dsn, clock,
+                                    second_home, routes)
+    await choose(no_pets, clock, first_home, ['pantry', 'dog_food'], ['buckwheat', 'pets'])
+    await choose(pets, clock, second_home, ['pet_food'])
+    baselines = len(no_pets_http.requests), len(pets_http.requests)
+
+    await enable(no_pets)
+    await enable(pets)
+    for api, expected in ((no_pets, (1, 101, 1, 1)), (pets, (1, 0, 102, 1))):
+        state = await until(api, clock, lambda row: row['state'] == 'incomplete')
+        assert tuple(state[key] for key in ('accepted', 'excluded', 'unselected', 'unclassified')) == expected
+    for transport, before in zip((no_pets_http, pets_http), baselines, strict=True):
+        assert transport.requests[before:] == [route(), route(offset=100)]
+    for api, sku in ((no_pets, 1100), (pets, 1102)):
+        for table in ('products', 'catalog_cards', 'prices', 'catalog_snapshot'):
+            assert await rows(api, f'SELECT product_key FROM {table}') == [(f'silpo:{sku}',)]
+
+
+@pytest.mark.parametrize('switch_back', [False, True])
+async def test_scheduled_need_matching_drops_an_inflight_response_after_catalog_retarget(
+        open_client, postgres_dsn, clock, tmp_path, switch_back):
+    api, transport, replies = await setup(open_client, postgres_dsn, clock, tmp_path, {})
+    await settings(api, scan_times=['08:05'])
+    await choose(api, clock, tmp_path, ['pantry'], ['buckwheat', 'pets'])
+    await body(api, 'POST', '/api/watchlist', json={'kind': 'need', 'query': 'мед'})
+    search = search_route(LOCAL, 'мед', 20)
+    allowed = product(1201, 'med-4922', title='Мед бджолиний')
+    excluded = product(1202, 'grechka-4872', title='Мед гречаний')
+    unproved = product(1203, 'unmapped', title='Мед без категорії')
+    result = replay_json(200, {'items': [allowed, excluded, unproved]})
+    pending = asyncio.get_running_loop().create_future()
+    replies[search] = pending
+    replies[detail_route(LOCAL, 1201)] = replay_json(200, allowed)
+    replies[detail_route(LOCAL, 1202)] = replay_json(200, excluded)
+    replies[detail_route(LOCAL, 1203)] = replay_json(200, unproved)
+
+    before = len(transport.requests)
+    clock.advance(timedelta(minutes=5))
+    try:
+        await until(api, clock, lambda _: search in transport.requests[before:])
+        await choose(api, clock, tmp_path, ['pets'], ['pets'])
+        if switch_back:
+            await choose(api, clock, tmp_path, ['pantry'], ['buckwheat', 'pets'])
+    finally:
+        if not pending.done():
+            pending.set_result(result)
+    await until(api, clock, lambda _: not api.app[SCHEDULER].running)
+    assert transport.requests[before:] == [search]
+    for table in ('products', 'prices', 'offers', 'watch_products'):
+        assert await rows(api, f'SELECT product_key FROM {table}') == []
+
+    if not switch_back:
+        await choose(api, clock, tmp_path, ['pantry'], ['buckwheat', 'pets'])
+    replies[search] = result
+    prior = (await body(api, 'GET', '/api/scan'))['last_scan']
+    assert await body(api, 'POST', '/api/scan') == {'started': True}
+    await wait_for_scan(api, since=prior, clock=clock, timeout=10)
+    resumed = transport.requests[before + 1:]
+    assert resumed[0] == search and detail_route(LOCAL, 1201) in resumed
+    assert set(resumed) == {search, detail_route(LOCAL, 1201)}
+    assert await rows(api, 'SELECT product_key FROM products') == [('silpo:1201',)]
+    assert await rows(api, 'SELECT product_key FROM prices') == [('silpo:1201',)]
+    assert await rows(api, 'SELECT product_key FROM watch_products') == [('silpo:1201',)]
+
+    await choose(api, clock, tmp_path, ['honey'], ['pantry'])
+    before = len(transport.requests)
+    prior = (await body(api, 'GET', '/api/scan'))['last_scan']
+    clock.advance(timedelta(days=1))
+    await wait_for_scan(api, since=prior, clock=clock, timeout=10)
+    assert transport.requests[before:] == []
+    assert await rows(api, 'SELECT product_key FROM prices') == [('silpo:1201',)]
+
+
+async def test_empty_scope_keeps_manual_product_scan_without_automatic_matches(
+        open_client, postgres_dsn, clock, tmp_path):
+    search = search_route(LOCAL, 'гречка', 20)
+    detail = detail_route(LOCAL, 1301)
+    buckwheat = product(1301, 'grechka-4872', title='Гречка')
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        search: replay_json(200, {'items': [buckwheat]}), detail: replay_json(200, buckwheat),
+    })
+    await choose(api, clock, tmp_path, ['buckwheat'], ['pantry'])
+    before = len(transport.requests)
+    found = await drive(clock, body(api, 'GET', '/api/search?q=гречка&chain=silpo&limit=20'))
+    [offer] = found['offers']
+    key = offer['product_key']
+    assert key == 'silpo:1301'
+    assert transport.requests[before:] == [search]
+    assert await rows(api, 'SELECT product_key FROM prices') == []
+    await body(api, 'POST', '/api/watchlist', json={'kind': 'product', 'product_key': key})
+    await body(api, 'POST', '/api/watchlist', json={'kind': 'need', 'query': 'гречка'})
+    prior = (await body(api, 'GET', '/api/scan'))['last_scan']
+    clock.advance(timedelta(seconds=1))
+    assert await body(api, 'POST', '/api/scan') == {'started': True}
+    await wait_for_scan(api, since=prior, clock=clock, timeout=10)
+    assert set(transport.requests[before + 1:]) == {detail}
+    assert await rows(api, 'SELECT product_key FROM prices') == [(key,)]
+    assert await rows(api, """
+        SELECT w.kind, wp.product_key FROM watch_products wp JOIN watches w ON w.id = wp.watch_id
+    """) == [('product', key)]
+
+
 async def test_empty_selection_stops_network_and_resume_keeps_previous_prices(open_client, postgres_dsn, clock, tmp_path):
     api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): page(product(71))})
     await choose(api, clock, tmp_path, ['honey'], ['pantry'])
     await enable(api)
     await until(api, clock, lambda item: item.get('reason') == 'empty_scope')
+    expected = Path(__file__).resolve().parents[1] / 'fixtures/api/catalog-empty-scope.json'
+    assert (await health(api))['catalog'] == json.loads(expected.read_text(encoding='utf-8'))
     assert not any('mustHavePromotion' in str(call) for call in transport.requests)
     assert not await rows(api, 'SELECT id FROM catalog_runs')
     await choose(api, clock, tmp_path, ['pantry'])
@@ -137,7 +291,8 @@ async def test_last_paid_page_commits_and_does_not_repeat_after_restart(open_cli
     status = await until(api, clock, lambda item: item['state'] == 'complete')
     assert status['remaining'] == 0 and status['accepted'] == 1
     await api.close()
-    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',))
+    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
+                                 reference_sources=())
     current = await until(restarted, clock, lambda item: item['state'] == 'complete')
     assert current['last_complete'] == status['last_complete'] and current['remaining'] == 0
     assert sum('mustHavePromotion' in str(call) for call in transport.requests) == 1
@@ -155,7 +310,8 @@ async def test_restart_after_page_commit_resumes_at_first_uncommitted_offset(ope
     await api.close()
     assert blocked.cancelled()
     replies[route(offset=100)] = page(product(101), offset=100, total=101)
-    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',))
+    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
+                                 reference_sources=())
     status = await until(restarted, clock, lambda entry: entry['state'] == 'complete')
     assert (status['pages'], status['accepted'], status['remaining']) == (2, 101, 0)
     assert transport.requests.count(route()) == 1 and transport.requests.count(route(offset=100)) == 2
@@ -229,6 +385,13 @@ async def test_obsolete_paid_response_is_not_published_after_handoff(
     assert transport.requests.count(route()) == 2
     assert await rows(api, 'SELECT product_key FROM prices') == [('silpo:552',)]
     assert await rows(api, 'SELECT count(*) FROM catalog_publications') == [(1,)]
+    if change == 'window':
+        async with _panel(api, clock, tmp_path, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
+            coverage = await body(panel, 'GET', '/products/catalog/coverage?days=7', headers=ADMIN)
+        night, = coverage['windows']
+        target, = night['targets']
+        assert target['target_id'] == f'silpo:{LOCAL}'
+        assert night['window_start'] == (await rows(api, 'SELECT starts_at FROM catalog_windows'))[0][0].isoformat()
 
 
 async def test_host_pause_preserves_last_complete_and_budget_across_restart(
@@ -243,7 +406,8 @@ async def test_host_pause_preserves_last_complete_and_budget_across_restart(
     assert paused['last_complete'] == published['last_complete'] and paused['pages'] == 0
     assert paused['remaining'] == 1 and transport.requests.count(route()) == 2
     await api.close()
-    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',))
+    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
+                                 reference_sources=())
     clock.advance(timedelta(seconds=30))
     resumed = await until(restarted, clock, lambda entry: entry['state'] == 'paused')
     assert (resumed['last_complete'], resumed['remaining']) == (published['last_complete'], 1)
@@ -262,6 +426,30 @@ async def test_duplicate_filtered_sku_cannot_prove_completeness(open_client, pos
     assert report['pages'] == 1 and report['accepted'] == 99 and report['unselected'] == 1
     assert await rows(api, 'SELECT count(*) FROM catalog_page_fingerprints') == [(0,)]
     assert await rows(api, "SELECT product_key FROM products WHERE product_id IN ('1', '102')") == []
+
+
+async def test_selected_online_target_uses_night_budget_and_does_not_replace_store(open_client, postgres_dsn,
+                                                                                  clock, tmp_path):
+    from test_online_service import MAU, MAU_URL, _response, _target
+
+    request = ('GET', MAU_URL)
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): page(product(71)), request: _response('maudau/product.html'),
+    })
+    service = api.app[SCHEDULER].catalog.online
+    await service.save_selection({'revision': 0, 'targets': [_target('maudau', MAU)]})
+    assert request not in transport.requests
+    await enable(api, catalog_host_budget=1)
+    report = await until(api, clock, lambda state: state['state'] == 'complete')
+    assert report['accepted'] == 1 and report['remaining'] == 0
+    assert await rows(api, 'SELECT host, attempts FROM catalog_host_attempts ORDER BY host') == [
+        ('maudau.com.ua', 1), ('sf-ecom-api.silpo.ua', 1),
+    ]
+    assert transport.requests.count(request) == 1
+    item, = (await service.read(source='maudau'))['offers']
+    assert item['source'] == 'maudau' and item['price_kop'] > 0
+    assert await rows(api, 'SELECT chain FROM catalog_publications') == [('silpo',)]
+    assert await rows(api, 'SELECT status, requests FROM online_runs') == [('observed', 1)]
 
 
 async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(open_client, postgres_dsn,
@@ -283,11 +471,25 @@ async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
     await wait_for_scan(api, clock=clock, timeout=15)
     baseline = len(transport.requests)
     await enable(api)
-    assert (await health(api))['catalog']['chains']['atb']['state'] == 'unsupported'
+    assert (await health(api))['catalog']['chains']['atb'] == {
+        'state': 'unsupported', 'reason': 'full_store_inventory_unverified', 'last_complete': None,
+    }
+    async with asyncio.timeout(5):
+        while not await rows(api, '''
+            SELECT revision FROM catalog_schedule_history
+            WHERE schedule @> '{"targets":[{"id":"atb:1262","mode":"full","supported":false}]}'
+        '''):
+            await asyncio.sleep(0.02)
     await choose(api, clock, tmp_path, ['eggs', 'dog_food'])
+    assert (await health(api))['catalog']['chains']['atb'] == {
+        'state': 'unsupported', 'reason': 'selected_roots_unverified', 'last_complete': None,
+    }
+    assert len(transport.requests) == baseline
+    await choose(api, clock, tmp_path, ['pantry', 'pets'], ['japanese_food', 'pets'])
     assert (await health(api))['catalog']['chains']['atb']['state'] == 'unsupported'
     assert len(transport.requests) == baseline
-    await choose(api, clock, tmp_path, ['japanese_food'])
+    assert await rows(api, 'SELECT product_key FROM prices') == []
+    await choose(api, clock, tmp_path, ['pantry', 'pets'], ['pets'])
     async with asyncio.timeout(15):
         while True:
             report = (await health(api))['catalog']['chains']['atb']
@@ -298,7 +500,12 @@ async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
     assert report['coverage'] == 'selected_showcase' and report['accepted'] == 3
     assert [call for call in transport.requests[baseline:] if '/catalog/' in call[1]] == [atb_route(SUSHI)]
     assert await rows(api, 'SELECT DISTINCT scope_id FROM prices') == [('1262',)]
-    assert await rows(api, "SELECT mode FROM catalog_capacity_targets WHERE target_id='atb:1262'") == [('sample',)]
+    async with _panel(api, clock, tmp_path, ReplayTransport({ROLE: HttpResponse(204, b'', {})})) as panel:
+        coverage = await body(panel, 'GET', '/products/catalog/coverage?days=7', headers=ADMIN)
+    night, = coverage['windows']
+    target, = night['targets']
+    assert (target['target_id'], target['mode'], target['supported']) == ('atb:1262', 'sample', True)
+    assert coverage['modes']['full']['complete'] == 0
 
 
 async def test_zakaz_shared_allowance_finishes_one_store_and_prioritizes_the_other_next_night(
@@ -351,6 +558,17 @@ async def test_zakaz_shared_allowance_finishes_one_store_and_prioritizes_the_oth
         ('megamarket', True), ('metro', False),
     ]
     assert await rows(api, 'SELECT chain FROM catalog_publications') == [('megamarket',)]
+    # У першому вікні незавершений корінь не представляє весь магазин.
+    from price_radar.app.catalog.calendar import coverage, measured_volumes
+
+    async def receipts():
+        db = api.app[DATABASE]
+        latest = (await coverage(db, clock.now(), 7))['windows'][-1]
+        async with db.acquire() as conn:
+            return await measured_volumes(conn, latest, clock.now())
+
+    one_root = {'count': 1, 'page_size': 100}
+    assert await receipts() == {f'megamarket:{MEGAMARKET}': {'roots': [one_root], 'extra_attempts': 1}}
     boundary = len(transport.requests)
     clock.advance(timedelta(days=1))
     async with asyncio.timeout(20):
@@ -369,3 +587,40 @@ async def test_zakaz_shared_allowance_finishes_one_store_and_prioritizes_the_oth
     assert later['metro']['pages'] == 2 and later['metro']['last_complete']
     assert later['megamarket']['last_complete'] == tonight['megamarket']['last_complete']
     assert await rows(api, 'SELECT attempts FROM catalog_host_attempts ORDER BY window_day') == [(4,), (3,)]
+    # За інший день потрібні обидва корені, а не вчорашній обсяг сусідньої філії.
+    assert await receipts() == {f'metro:{METRO}': {'roots': [one_root, one_root], 'extra_attempts': 1}}
+
+
+async def test_missed_nights_use_their_own_selection_even_after_restart(open_client, postgres_dsn, clock, tmp_path):
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): page(product(79))})
+    await enable(api)
+    await until(api, clock, lambda entry: entry['state'] == 'complete')
+    await api.close()
+    # Одна ціла ніч без процесу. За цей день немає ні спроб, ні catalog_runs.
+    clock.advance(timedelta(days=2))
+    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
+                                 reference_sources=())
+    await until(restarted, clock, lambda entry: entry['state'] == 'complete')
+    await choose(restarted, clock, tmp_path, ['pantry'])
+    await until(restarted, clock, lambda entry: entry['state'] == 'complete' and entry['coverage'] == 'selected')
+    access = {ROLE: HttpResponse(204, b'', {})}
+    roles = ReplayTransport(access)
+    async with _panel(restarted, clock, tmp_path, roles) as panel:
+        url = '/products/catalog/coverage'
+        for days in (7, 30):
+            result = await body(panel, 'GET', url, params={'days': str(days)}, headers=ADMIN)
+            assert result['scheduler_missed_windows'] == 1
+            assert result['modes']['full']['complete'] == result['modes']['full']['missed'] == 1
+            assert result['modes']['sample']['complete'] == 1
+            first, middle, latest = result['windows']
+            previous, = first['targets']
+            missed, = middle['targets']
+            selected, = latest['targets']
+            assert previous['target_id'] == missed['target_id'] == selected['target_id'] == f'silpo:{LOCAL}'
+            assert previous['target_revision'] == missed['target_revision'] != selected['target_revision']
+            assert (missed['attempts'], missed['reason']) == (0, 'scheduler_missed')
+            assert len(result['unknown_schedule_days']) == days - 3
+        for query in ('', '?days=1', '?days=30&days=7', '?scope=all'):
+            assert (await panel.get(url + query, headers=ADMIN)).status == 400
+        access[ROLE] = HttpResponse(403, b'', {})
+        assert (await panel.get(url + '?days=7', headers=ADMIN)).status == 403

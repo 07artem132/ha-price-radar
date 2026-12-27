@@ -1,6 +1,6 @@
 "use strict";
 
-function createCartView({ disable, onRevision }) {
+function createCartView({ disable, onRevision, findProduct, returnToCart }) {
   const byId = id => document.getElementById(id);
   const heading = byId("cart-heading");
   const list = byId("cart-lines");
@@ -16,8 +16,12 @@ function createCartView({ disable, onRevision }) {
   const needQuery = byId("cart-need-query");
   const needQuantity = byId("cart-need-quantity");
   const needUnit = byId("cart-need-unit");
+  const online = createOnlineBasket({ scope: "cart", onStale: load });
+  byId("cart-online").append(online.node);
   const rows = new Map();
   const detached = new Map();
+  const matches = new Map();
+  let matching;
   const units = { piece: "шт.", pack: "уп.", pcs: "шт.", g: "г", kg: "кг", ml: "мл", l: "л" };
   const saleUnits = { piece: "piece", packaged: "pack", weighted: "kg" };
   let revision;
@@ -87,6 +91,26 @@ function createCartView({ disable, onRevision }) {
     form.append(namedField(input, "Кількість"), update, remove);
     node.append(title, summary, coverage, form);
     const row = { node, title, summary, coverage, input, dirty: false };
+    if (line.kind === "need") {
+      const match = button("Зіставити в Товарах", "cart-match");
+      const clearMatch = button("Скасувати зіставлення", "cart-match-clear");
+      clearMatch.hidden = true;
+      const matched = element("p");
+      row.match = match;
+      row.clearMatch = clearMatch;
+      row.matched = matched;
+      match.addEventListener("click", () => {
+        matching = { id: line.id, title: row.title.textContent, revision };
+        findProduct();
+      });
+      clearMatch.addEventListener("click", () => {
+        matches.delete(line.id);
+        updateMatches();
+        match.focus();
+      });
+      match.setAttribute("aria-label", `Зіставити в Товарах: ${line.title}`);
+      node.append(matched, match, clearMatch);
+    }
     input.addEventListener("input", () => { row.dirty = input.value !== input.defaultValue; });
     form.addEventListener("submit", event => {
       event.preventDefault();
@@ -115,10 +139,24 @@ function createCartView({ disable, onRevision }) {
       Array.from(detached.values(), ({ title, amount }) => `${title} — ${amount}`).join("; ") : "";
   }
 
+  function updateMatches() {
+    for (const [id, row] of rows) {
+      if (!row.match) continue;
+      const selection = matches.get(id);
+      row.matched.textContent = selection ? `Для розрахунку: ${selection.title}` : "Для розрахунку оберіть точний товар для цієї потреби.";
+      row.clearMatch.hidden = !selection;
+    }
+    online.setMatches([...matches.values()].map(({ item_id, product }) => ({ item_id, product })));
+  }
+
   function show(draft) {
     if (revision != null && draft.cart_revision < revision) return;
     const changed = revision !== draft.cart_revision;
     revision = draft.cart_revision;
+    if (changed) {
+      matching = undefined;
+      matches.clear();
+    }
     calculate.disabled = draft.lines.length === 0;
     count.textContent = draft.lines.length;
     count.hidden = false;
@@ -158,7 +196,11 @@ function createCartView({ disable, onRevision }) {
     }
     showDetached();
     empty.hidden = draft.lines.length !== 0;
-    if (changed) onRevision(revision);
+    online.update(revision, draft.lines);
+    if (changed) {
+      updateMatches();
+      onRevision(revision);
+    }
   }
 
   function load() {
@@ -287,6 +329,24 @@ function createCartView({ disable, onRevision }) {
       group.textContent = "Для кошика потрібні підтверджена наявність та одиниця продажу.";
       return group;
     }
+    if (matching) {
+      const choice = matching;
+      const match = button(`Підтвердити збіг для «${choice.title}»`, "cart-match-confirm");
+      const cancel = button("Повернутися без зіставлення", "cart-match-cancel");
+      match.id = "cart-match-confirm";
+      group.append(element("p", "Підтвердьте, що це саме потрібна модель, варіант і фасування."), match, cancel);
+      match.addEventListener("click", () => {
+        if (matching === choice && revision === choice.revision) {
+          matches.set(choice.id, { item_id: choice.id, title: offer.title,
+            product: { chain: offer.chain, store_id: offer.store_id, product_key: offer.product_key, search_token: searchToken } });
+          updateMatches();
+        }
+        matching = undefined;
+        online.node.open = true;
+        returnToCart();
+      });
+      cancel.addEventListener("click", () => { matching = undefined; returnToCart(); });
+    }
     const form = element("form");
     form.className = "cart-fields";
     form.autocomplete = "off";
@@ -323,5 +383,6 @@ function createCartView({ disable, onRevision }) {
     return group;
   }
 
-  return { load, productControl, get revision() { return revision; } };
+  document.addEventListener("catalog-scope-changed", () => { matches.clear(); updateMatches(); online.clearOnline(); });
+  return { load, productControl, leaveMatching() { matching = undefined; }, get revision() { return revision; } };
 }

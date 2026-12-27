@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from ..catalog_contracts import label, typed_value
 from .food_contracts import PARSER_VERSION, offer_evidence
 from .food_matching import identity, individual_gtin
-from .taxonomy import category_for
+from .taxonomy import category_for, provider_category_keys
 
 if TYPE_CHECKING:
     from asyncpg import Connection
@@ -26,6 +26,7 @@ class FoodRegistry:
     version: int
     revision: int
     fields: Mapping[str, Mapping[str, dict]]
+    provider_keys: set[str]
 
 
 class FoodError(ValueError):
@@ -45,23 +46,30 @@ async def pin_food_registry(conn: 'Connection', *, lock: bool = True) -> FoodReg
 
 async def _registry(conn: 'Connection', version: int, revision: int) -> FoodRegistry:
     fields = defaultdict(dict)
+    parents = {}
     for row in await conn.fetch('''
         WITH dictionary AS (
             SELECT field, array_agg(key ORDER BY key) AS keys FROM catalog_registry_values
             WHERE version = $1 GROUP BY field
         )
-        SELECT p.category AS projected_category, f.key, f.kind, f.unit, f.basis, f.minimum, f.maximum,
+        SELECT c.key AS projected_category, c.parent, f.key, f.kind, f.unit, f.basis, f.minimum, f.maximum,
                f.handler, f.matching_role, d.keys AS values
-        FROM catalog_registry_projected_fields p
-        JOIN catalog_registry_fields f ON (f.version, f.key) = (p.version, p.field)
+        FROM catalog_registry_categories c
+        LEFT JOIN catalog_registry_projected_fields p ON (p.version, p.category) = (c.version, c.key)
+        LEFT JOIN catalog_registry_fields f ON (f.version, f.key) = (p.version, p.field)
         LEFT JOIN dictionary d ON d.field = f.key
-        WHERE p.version = $1
+        WHERE c.version = $1
         ''', version):
+        category = row['projected_category']
+        parents[category] = row['parent']
+        if row['key'] is None:
+            continue
         info = dict(row)
-        category, field = info.pop('projected_category'), info.pop('key')
+        del info['projected_category'], info['parent']
+        field = info.pop('key')
         info['values'] = frozenset(info['values'] or ())
         fields[category][field] = info
-    return FoodRegistry(version, revision, dict(fields))
+    return FoodRegistry(version, revision, dict(fields), provider_category_keys(parents))
 
 
 def _json(value) -> str:
@@ -247,7 +255,7 @@ async def _remember_batch(conn: 'Connection', rows, observed_at: datetime, regis
     cards, events = {}, []
     for key, card, offer in rows:
         category = category_for(offer.chain, offer.category)
-        if (descriptors := registry.fields.get(category)) is None:
+        if category not in registry.provider_keys or (descriptors := registry.fields.get(category)) is None:
             continue
         cards[key, card] = category
         for item in offer_evidence(offer, category):
@@ -291,7 +299,7 @@ async def read_food_state(conn: 'Connection', product_key: str, card_hash: str, 
             raise FoodError('food_state_not_found', 404)
         category = await _card_category(conn, product_key, card_hash)
         registry = await _registry(conn, registry_version, 0)
-        if not (descriptors := registry.fields.get(category)):
+        if category not in registry.provider_keys or not (descriptors := registry.fields.get(category)):
             raise FoodError('food_state_not_found', 404)
         fields = {field: _resolution([], desc) for field, desc in descriptors.items()}
         result = {'category': category, 'revision': 0, 'fields': fields}
@@ -323,7 +331,7 @@ async def _edit_head(conn: 'Connection', product_key: str, card_hash: str, regis
     if registry_version != registry.version:
         raise FoodError('food_registry_changed', 409)
     category = await _card_category(conn, product_key, card_hash)
-    if category not in registry.fields:
+    if category not in registry.provider_keys or category not in registry.fields:
         raise FoodError('food_state_not_found', 404)
     key = product_key, card_hash
     head = (await _heads(conn, {key: category}, registry))[key]

@@ -1,11 +1,13 @@
 from price_radar.app.catalog_access import CatalogAccess
 from price_radar.app.http import HttpResponse, ReplayTransport
+from price_radar.app.product_priorities import read_priority_context
+from price_radar.app.server import DATABASE
 
 from test_product_panel import PREFIX, ingress, ready
 
 PATH = '/products/priorities'
 KEY = 'gtin:' + '1' * 64
-PROFILE = {'order': 'priorities', 'weights': {'price': 0, 'composition': 20, 'public': 0, 'experience': 100}}
+PROFILE = {'order': 'priorities', 'weights': {'price': 0, 'composition': 20, 'public': 40, 'experience': 100}}
 ENTRY = {'experience': 5, 'ingredients': 'молоко', 'composition': 4}
 
 
@@ -28,6 +30,14 @@ async def test_personal_profiles(open_client, postgres_dsn, clock, tmp_path):
         await read([*alice.items(), ('X-Remote-User-Id', 'b' * 32)], 403)
         initial = await read()
         scope = initial['scope']
+        assert initial == {'scope': scope, 'profile': None, 'entries': {}, 'hidden_categories': []}
+
+        async def context(headers=alice):
+            async with api.app[DATABASE].acquire() as conn:
+                return await read_priority_context(conn, headers['X-Remote-User-Id'])
+
+        defaults = await context()
+        assert (defaults.weights, defaults.order, defaults.revision) == (dict.fromkeys(PROFILE['weights'], 25), 'default', 0)
 
         async def save(body, status=204, headers=alice):
             async with panel.post(PATH, headers=headers, json={'scope': scope, **body}) as response:
@@ -42,18 +52,37 @@ async def test_personal_profiles(open_client, postgres_dsn, clock, tmp_path):
         await save({'key': KEY, 'entry': {**ENTRY, 'experience': 6}}, 400)
         await save({'key': 'family:' + '2' * 64, 'entry': ENTRY}, 400)
         await save({'import': {'profile': PROFILE, 'entries': {KEY: ENTRY, 'bad': ENTRY}}}, 400)
+        await save({'category': 'not_in_active_registry', 'hidden': True}, 400)
+        await save({'category': 'cat_food', 'hidden': 1}, 400)
+        await save({'category': 'cat_food', 'hidden': True, 'profile': PROFILE}, 400)
         assert await read() == initial
+        assert (await context()).revision == defaults.revision
         await save({'profile': PROFILE})
         await save({'key': KEY, 'entry': ENTRY})
-        other = 'sku:' + '2' * 64
+        other = 'food-exact-v1:' + '2' * 64
         legacy = {'profile': {**PROFILE, 'order': 'default'},
                   'entries': {KEY: {**ENTRY, 'experience': 1}, other: ENTRY}}
         await save({'import': legacy})
+        await save({'category': 'pet_food', 'hidden': True})
+        await save({'category': 'cat_food', 'hidden': True})
+        saved = await context()
+        assert (saved.hidden, saved.weights, saved.order, saved.revision) == (
+            ['cat_food', 'pet_food'], PROFILE['weights'], PROFILE['order'], defaults.revision + 5,
+        )
         await save({'import': legacy})
-        assert await read() == {'scope': scope, 'profile': PROFILE, 'entries': {KEY: ENTRY, other: ENTRY}}
+        await save({'profile': PROFILE})
+        await save({'key': other, 'entry': ENTRY})
+        await save({'category': 'pet_food', 'hidden': True})
+        await save({'category': 'not_in_active_registry', 'hidden': False})
+        assert await context() == saved
+        assert await read() == {'scope': scope, 'profile': PROFILE, 'entries': {KEY: ENTRY, other: ENTRY},
+                                'hidden_categories': ['cat_food', 'pet_food']}
         separate = await read(bob)
-        assert separate['profile'] is None and separate['entries'] == {}
+        assert separate == {**initial, 'scope': separate['scope']} and separate['scope'] != scope
+        assert await context(bob) == defaults
+        await save({'category': 'pet_food', 'hidden': False})
         await save({'key': KEY, 'entry': None})
     async with ingress(api, clock, tmp_path, catalog_access=catalog_access) as restarted:
         async with restarted.get(PATH, headers=alice) as response:
-            assert await response.json() == {'scope': scope, 'profile': PROFILE, 'entries': {other: ENTRY}}
+            assert await response.json() == {'scope': scope, 'profile': PROFILE, 'entries': {other: ENTRY},
+                                             'hidden_categories': ['cat_food']}

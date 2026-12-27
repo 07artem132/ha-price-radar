@@ -66,7 +66,7 @@ async def iter_scope(
     price_class: PriceClass | None = None,
 ) -> AsyncIterator[PricePoint]:
     """Потокова проєкція однієї області для графіка й HTTP в транзакції викликача."""
-    select = "h.day, h.price, h.old_price"
+    select = "h.day, h.price, h.old_price, h.archive_source"
     if include_package:
         select += f", CASE WHEN {PACKAGE_HISTORY_SQL} THEN h.package END AS package"
     if include_facts:
@@ -74,7 +74,12 @@ async def iter_scope(
     sql, params = _scope_query((scope,), today, days, retention_day=retention_day, public_as_of=public_as_of,
                                completed_only=False, price_class=price_class, select=select)
     async for row in connection.cursor(sql, *params):
-        yield dict(row)
+        point = dict(row)
+        if point["archive_source"] is None:
+            del point["archive_source"]
+        else:
+            point["origin"] = "B"
+        yield point
 
 
 async def iter_archive(

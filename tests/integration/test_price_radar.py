@@ -70,6 +70,9 @@ class FakeAddonClient:
         self.recipe_summary_error = None
         self.recipe_summary_calls = 0
         self.catalog_filters = []
+        self.catalog_queries = []
+        self.catalog_query_result = {"version": 1, "items": [], "total": 0, "offer_total": 0, "next_cursor": None,
+                                     "filter_descriptions": []}
         self.watches = golden("watchlist")
         self.stores = golden("stores")
         self.deals = {"deals": [], "fakes": []}
@@ -104,6 +107,31 @@ class FakeAddonClient:
         self.receipt_error = None
         self.media = {}
         self.media_reads = []
+        self.archive_operations = {}
+        self.archive_finished = asyncio.Event()
+
+    async def async_import_archive(self, name, *, background=False):
+        operation = self.archive_operations[name]
+        if background:
+            return operation
+        return await self.async_wait_archive(operation)
+
+    async def async_archive_status(self, job_id):
+        return next(operation for operation in self.archive_operations.values() if operation["id"] == job_id)
+
+    async def async_cancel_archive(self, job_id):
+        operation = await self.async_archive_status(job_id)
+        if operation["state"] == "running":
+            operation.update(state="cancelled", error="Операцію архіву скасовано.", http_status=409)
+            self.archive_finished.set()
+        return operation.copy()
+
+    async def async_wait_archive(self, operation):
+        await self.archive_finished.wait()
+        result = await self.async_archive_status(operation["id"])
+        if result["state"] == "completed":
+            return result["result"]
+        raise self.response_error(result["http_status"], reason=result["error"])
 
     async def async_health(self):
         # Як і HTTP-запит, опитування віддає керування перед читанням відповіді.
@@ -141,6 +169,12 @@ class FakeAddonClient:
         self.catalog_filters.append(filters)
         return {"schema_version": 1, "enabled": True, "coverage": "known",
                 "offers": [{"title": "Молоко", "chain": "silpo"}]}
+
+    async def async_catalog_query(self, query):
+        self.catalog_queries.append(query)
+        if isinstance(self.catalog_query_result, Exception):
+            raise self.catalog_query_result
+        return self.catalog_query_result
 
     async def async_chains(self):
         return [{"id": "metro", "name": "METRO"}, {"id": "avrora", "name": "Аврора"},
@@ -475,6 +509,109 @@ async def test_discovery_and_settings(hass, addon, source):
     duplicate = await hass.config_entries.flow.async_init(DOMAIN, context={"source": source}, data=info)
     assert duplicate["type"] is FlowResultType.ABORT
     assert duplicate["reason"] == "already_configured"
+
+
+@pytest.mark.parametrize("which", ["automatic", "skip", "period", "retry"])
+async def test_first_archive_choice_with_real_ha_client(hass, installation, socket_enabled, which):
+    status = {
+        "state": "waiting", "reason": "choice_pending", "enabled": False, "priority_days": 90,
+        "since": None, "available_periods": None, "download_bytes": None, "expanded_bytes": None, "sources": None,
+    }
+    routes = {
+        "/health": {"api_version": 1, "database": "ok", "bootstrap": status},
+        "/api/chains": [{"id": "silpo", "name": "Сільпо"}, {"id": "metro", "name": "METRO"}],
+        "/api/watchlist": golden("watchlist"), "/api/stores": golden("stores"),
+        "/api/deals": {"deals": [], "fakes": []}, "/api/accounts": [],
+    }
+    commands, previews = [], []
+    admitted = which != "retry"
+
+    async def get_data(request):
+        return web.json_response(routes[request.path])
+
+    async def settings(request):
+        commands.append(("settings", (await request.json())["chains"]))
+        return web.json_response(routes["/api/stores"])
+
+    async def preview(request):
+        assert request.query.getall("chain") == ["silpo"]
+        since = request.query.get("since")
+        previews.append(since)
+        return web.json_response({**status, "reason": "no_archive", "since": since})
+
+    async def archive_status(request):
+        return web.json_response(status)
+
+    async def archive(request):
+        action = request.match_info["action"]
+        body = await request.json() if request.can_read_body else None
+        commands.append((action, body))
+        if action == "choice":
+            if not admitted:
+                return web.json_response({"error": "database_unavailable"}, status=503)
+            if status["reason"] == "choice_pending":
+                status.update(
+                    since=body["since"], enabled=body["download"],
+                    state="waiting" if body["download"] else "paused",
+                    reason="no_archive" if body["download"] else "user_skipped",
+                )
+        elif action == "stop":
+            status.update(state="paused", reason="user_paused", enabled=False)
+        elif action == "resume":
+            status.update(state="waiting", reason="no_archive", enabled=True)
+        return web.json_response(status)
+
+    site = web.Application()
+    for path in routes:
+        site.router.add_get(path, get_data)
+    site.router.add_post("/api/settings", settings)
+    site.router.add_get("/api/bootstrap/preview", preview)
+    site.router.add_get("/api/bootstrap", archive_status)
+    site.router.add_post("/api/bootstrap/{action}", archive)
+    async with TestServer(site) as server:
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {CONF_URL: str(server.make_url("/"))})
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {**SETTINGS, "chains": ["silpo"]})
+        assert result["step_id"] == "bootstrap_archive"
+        shown = result["description_placeholders"]
+        assert shown["reason"] not in {"none", shown["state"]}
+        assert shown["traffic"] == shown["disk"] == shown["available"] and shown["traffic"] != "0"
+        assert commands == [] and previews == [None]
+        since = "2024-01-01" if which == "period" else None
+        if since:
+            result = await hass.config_entries.flow.async_configure(result["flow_id"], {"since": since})
+            assert result["type"] is FlowResultType.FORM and result["step_id"] == "bootstrap_archive"
+            assert result["description_placeholders"]["since"] == since
+            assert commands == [] and previews == [None, since]
+        form = {"download": False} if which == "skip" else ({"since": since} if since else {})
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], form)
+        await hass.async_block_till_done()
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        entry = result["result"]
+        expected = ("choice", {"download": which != "skip", "since": since})
+        assert commands[:2] == [("settings", ["silpo"]), expected]
+        assert ("bootstrap_pending" in entry.data) is (which == "retry")
+
+        admitted = True
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        confirmed = [command for command in commands if command[0] == "choice"]
+        assert confirmed == [expected] * (2 if which == "retry" else 1)
+        assert "bootstrap_pending" not in entry.data
+
+        menu = await open_options(hass, "settings")
+        form = await select_step(hass, menu, next_step_id="bootstrap_archive")
+        assert (form["description_placeholders"]["state"] != shown["state"]) is (which == "skip")
+        form = await select_step(hass, form, action="refresh")
+        assert form["type"] is FlowResultType.FORM and commands[-1] == ("refresh", None)
+        form = await select_step(hass, form, action="stop")
+        assert form["type"] is FlowResultType.FORM and commands[-1] == ("stop", None)
+        assert form["description_placeholders"]["state"] != shown["state"]
+        form = await select_step(hass, form, action="resume")
+        assert form["description_placeholders"]["state"] == shown["state"]
+        assert commands[-1] == ("resume", None)
+        assert (await select_step(hass, form, action="keep"))["type"] is FlowResultType.CREATE_ENTRY
 
 
 async def create_todo(hass, title):
@@ -878,14 +1015,22 @@ def archive_addon(socket_enabled):
         action = request.match_info["action"]
         payload = await request.json() if request.can_read_body else None
         state["calls"].append((action, payload))
+        assert request.query.get("background") == "1"
         status, result = state[action]
         return web.json_response(result, status=status)
+
+    async def status(request):
+        job = state.get("job")
+        if job is None or request.match_info["id"] != state.get("requested_job_id", job["id"]):
+            return web.json_response({"error": "Операцію архіву не знайдено."}, status=404)
+        return web.json_response(job)
 
     app = web.Application()
     app.add_routes([
         web.get("/health", response), web.get("/api/watchlist", response),
         web.get("/api/stores", response), web.get("/api/deals", response), web.post("/api/settings", response),
         web.post("/api/archive/{action:export|import}", archive),
+        web.get("/api/archive/jobs/{id}", status),
     ])
     return app, state
 
@@ -944,6 +1089,82 @@ async def test_archive_actions_are_explicit_admin_actions_and_return_summaries(
             ("export", None), ("export", None), ("import", {"file": "restore.jsonl.gz"}),
             ("import", {"file": csv_name}),
         ]
+
+
+async def test_archive_background_reports_exact_result_and_refreshes_after_import(
+    hass, addon, frozen, hass_admin_user, hass_read_only_user,
+):
+    _, watch_id = await install(hass)
+    job_id = uuid4().hex
+    baseline = hass.states.get(watch_id).state
+    watch, = addon.watches
+    addon.watches = [{**watch, "best": {**watch["best"], "price": 78.0}}]
+    start = {"id": job_id, "action": "import", "state": "running", "phase": "validating",
+             "processed": 32, "total": None}
+    addon.archive_operations["long.jsonl.gz"] = start
+
+    async def call(action, data, *, user=hass_admin_user, response=True):
+        return await hass.services.async_call(
+            DOMAIN, action, data, blocking=True, return_response=response, context=Context(user_id=user.id),
+        )
+
+    for action in ("archive_status", "archive_cancel"):
+        with pytest.raises(Unauthorized):
+            await call(action, {"id": job_id}, user=hass_read_only_user)
+        with pytest.raises(vol.Invalid):
+            await call(action, {"id": "../other"})
+    with pytest.raises(ServiceValidationError):
+        await call("import_archive", {"file": "long.jsonl.gz", "background": True}, response=False)
+    assert await call("import_archive", {"file": "long.jsonl.gz", "background": True}) == start
+    assert await call("archive_status", {"id": job_id}) == start
+    assert hass.states.get(watch_id).state == baseline
+
+    summary = {"kind": "archive", "products": 14, "prices": 367, "reference": 9, "skipped": 3,
+               "errors": [{"line": 73, "reason": "invalid_day"}]}
+    completed = {**start, "state": "completed", "phase": "prices", "processed": 367, "total": 367, "result": summary}
+    addon.archive_operations["long.jsonl.gz"] = completed
+    addon.archive_finished.set()
+    await tick(hass, frozen, 1)
+    assert hass.states.get(watch_id).state == "78.0"
+    assert await call("archive_status", {"id": job_id}) == completed
+
+    cancelled_id = uuid4().hex
+    addon.archive_operations["cancel.jsonl.gz"] = {**start, "id": cancelled_id}
+    cancelled = await call("archive_cancel", {"id": cancelled_id})
+    assert cancelled["state"] == "cancelled"
+    assert (await call("archive_status", {"id": cancelled_id})) == cancelled
+
+
+async def test_archive_http_status_rejects_mismatched_jobs_and_invalid_results(
+    hass, installation, archive_addon, hass_admin_user,
+):
+    app, state = archive_addon
+    async with TestServer(app) as endpoint:
+        await install(hass, str(endpoint.make_url("/")))
+        job = {"id": uuid4().hex, "action": "import", "state": "completed", "phase": "prices",
+               "processed": 1, "total": 1, "result": state["import"][1]}
+
+        async def status():
+            return await hass.services.async_call(
+                DOMAIN, "archive_status", {"id": job["id"]}, blocking=True, return_response=True,
+                context=Context(user_id=hass_admin_user.id),
+            )
+
+        state["job"] = job
+        assert (await status())["result"] == job["result"]
+        state["job"] = {**job, "result": {**job["result"], "prices": True}}
+        with pytest.raises(HomeAssistantError):
+            await status()
+        state["requested_job_id"] = job["id"]
+        state["job"] = {**job, "id": uuid4().hex}
+        with pytest.raises(HomeAssistantError):
+            await status()
+        state["import"] = (202, {**job, "action": "export", "state": "running"})
+        with pytest.raises(HomeAssistantError):
+            await hass.services.async_call(
+                DOMAIN, "import_archive", {"file": "archive.jsonl.gz", "background": True},
+                blocking=True, return_response=True, context=Context(user_id=hass_admin_user.id),
+            )
 
 
 async def test_archive_actions_surface_safe_errors_without_refresh(hass, installation, archive_addon, frozen):
@@ -1643,12 +1864,24 @@ async def test_catalog_options_write_v1_and_display_server_refusal(hass, install
         form = await catalog_option(hass, "catalog_global", field="catalog_retention_days")
         assert form["description_placeholders"]["current"] == "365"
 
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_daily_budget")
+        assert (await select_step(hass, form, inherit=False, value=0))["type"] is FlowResultType.CREATE_ENTRY
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_enabled")
+        assert form["description_placeholders"]["current"] == "Вимкнено"
+        assert (await select_step(hass, form, inherit=False, value=True))["type"] is FlowResultType.CREATE_ENTRY
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_enabled")
+        assert form["description_placeholders"]["current"] == "Увімкнено"
+        form = await catalog_option(hass, "catalog_global", field="catalog_enrichment_daily_budget")
+        assert form["description_placeholders"]["current"] == "0"
+
     assert writes == [
         ({}, {"policy": {"schema_version": 1, "revision": 1, "values": {"catalog_window": ["00:30", "03:00"]}}}),
         ({}, {"policy": {"schema_version": 1, "revision": 1, "values": {"catalog_window": ["22:00", "03:00"]}}}),
         ({}, {"policy": {"schema_version": 1, "revision": 2, "values": {"catalog_show_enabled": False}}}),
         ({}, {"policy": {"schema_version": 1, "revision": 3, "values": {"catalog_retention_days": 365},
                          "confirm_retention": {"catalog_retention_days": 365}}}),
+        ({}, {"policy": {"schema_version": 1, "revision": 4, "values": {"catalog_enrichment_daily_budget": 0}}}),
+        ({}, {"policy": {"schema_version": 1, "revision": 5, "values": {"catalog_enrichment_enabled": True}}}),
     ]
 
 
@@ -1722,6 +1955,27 @@ async def test_catalog_options_link_to_ingress_without_editing_protected_scope(h
     assert "(/app/local_price_radar)" in description
     assert "Товари → Фоновий збір цін" in description
     assert not addon.policy_changes and not addon.catalog_filters
+
+
+async def test_empty_background_scope_keeps_explicit_watch_and_scan_available(hass, addon, frozen):
+    registry, watch_id = await install(hass)
+    last_scan = registry.async_get_entity_id("sensor", DOMAIN, "last_scan")
+    assert hass.states.get(watch_id).state == "90.0"
+
+    addon.health["catalog"] = golden("catalog-empty-scope")
+    await tick(hass, frozen, 30)
+    assert hass.states.get(watch_id).state == "90.0"
+
+    await hass.services.async_call(DOMAIN, "scan_now", blocking=True)
+    await hass.async_block_till_done()
+    assert addon.running
+    watch, = addon.watches
+    addon.watches = [{**watch, "best": {**watch["best"], "price": 80.0, "unit_price": 80.0}}]
+    addon.running = False
+    addon.health["last_scan"] = dt_util.utcnow().isoformat()
+    await tick(hass, frozen, 1)
+    assert hass.states.get(last_scan).state == addon.health["last_scan"]
+    assert hass.states.get(watch_id).state == "80.0"
 
 
 async def test_live_analysis_settings_show_bounds_and_inherit(hass, addon):
@@ -2344,10 +2598,24 @@ async def test_persistent_media_signatures_and_assistant_url(
             assert response.status == status
             if status == 200:
                 assert await response.read() == PNG
+                expected_cache = "private, no-store" if "/media/chart/" in url else "private, max-age=3600"
+                assert response.headers["Cache-Control"] == expected_cache
 
     assistant_path = external.removeprefix("https://ha.example.com")
     for url in (card, chart, assistant_path):
         await expect(url, 200)
+
+    # Зовнішній клієнт (наприклад, Telegram) завантажує актуальний PNG за тим самим підписом.
+    addon_path = f"/api/chart/{quote(fake['offer']['product_key'], safe='')}.png"
+    latest = tiny_png()
+    addon.media[addon_path] = latest
+    async with client.get(assistant_path) as response:
+        assert response.status == 200 and await response.read() == latest
+        assert response.headers["Cache-Control"] == "private, no-store"
+    del addon.media[addon_path]
+    async with client.get(assistant_path) as response:
+        assert response.status == 404 and response.headers["Cache-Control"] == "private, no-store"
+    addon.media[addon_path] = PNG
     await expect(assistant_path.replace("days=60", "days=61"), 401)
     frozen.tick(timedelta(hours=24, seconds=1))
     await expect(assistant_path, 401)
@@ -2765,6 +3033,144 @@ async def test_sensor_keeps_addon_evaluation_and_caps_deal_attributes(hass, addo
         listed = many[:20] if attribute == "deals" else many
         assert [item["id"] for item in state.attributes[attribute]] == [item["id"] for item in listed]
         assert attribute in state.state_info["unrecorded_attributes"]
+
+
+async def test_catalog_fakes_use_shared_api_example_and_expire_offline(hass, addon, frozen, notices):
+    frozen.move_to("2025-01-21T06:00:00Z")
+    addon.deals = golden("catalog-fakes")
+    legacy, = golden("deals")["deals"]
+    events = listen_to_deals(hass)
+    registry, _ = await install(hass)
+    fake_id = registry.async_get_entity_id("sensor", DOMAIN, "fake_discounts")
+    good_id = registry.async_get_entity_id("sensor", DOMAIN, "deals")
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    coordinator = entry.runtime_data
+
+    def view():
+        return hass.states.get(fake_id)
+
+    state = view()
+    assert state.state == "2" and state.attributes["catalog_total"] == 2
+    assert state.attributes["catalog_truncated"] is True
+    assert state.attributes["catalog_valid_until"] == addon.deals["catalog_fakes"]["valid_until"]
+    item, = state.attributes["fakes"]
+    assert item["source_label"] == "Каталог"
+    assert item["id"] == addon.deals["catalog_fakes"]["items"][0]["id"]
+    assert "card_path" not in item
+    assert hass.states.get(good_id).state == "0"
+
+    # Зміна номера звичайного скану не перетворює каталожний підсумок на сповіщення.
+    await tick(hass, frozen, 1)
+    addon.health["last_scan"] = dt_util.utcnow().isoformat()
+    await coordinator.async_refresh()
+    assert events == [] and "price_radar_deals" not in notices
+
+    tracked = {**legacy, "id": "tracked-fake", "evaluation": {**legacy["evaluation"], "verdict": "fake"}}
+    addon.deals["fakes"] = [tracked]
+    addon.deals["deals"] = [legacy]
+    await coordinator.async_refresh()
+    assert view().state == "3"
+    assert "source_label" not in view().attributes["fakes"][0]
+    good = hass.states.get(good_id)
+    assert good.state == "1"
+
+    addon.online = False
+    await coordinator.async_refresh()
+    assert view().state == "3"
+    await tick(hass, frozen, 118)
+    assert view().state == "3"
+    await tick(hass, frozen, 1)
+    state = view()
+    assert state.state == "1" and state.attributes["catalog_total"] is None
+    assert [row["id"] for row in state.attributes["fakes"]] == [tracked["id"]]
+    assert "catalog_valid_until" not in state.attributes
+    assert hass.states.get(good_id).attributes == good.attributes
+
+    frozen.move_to("2025-01-21T12:00:00Z")
+    addon.online = True
+    await coordinator.async_refresh()  # Запізнілі дані, які мали спливти о 08:00.
+    assert view().state == "1" and view().attributes["catalog_total"] is None
+    addon.deals["catalog_fakes"].update(
+        observed_at=dt_util.utcnow().isoformat(), valid_until=(dt_util.utcnow() + timedelta(hours=2)).isoformat(),
+        revision="updated-publication",
+    )
+    await coordinator.async_refresh()
+    assert view().state == "3" and view().attributes["catalog_total"] == 2
+
+
+async def test_catalog_show_confirmation_rejects_an_old_deals_response(hass, addon, frozen, monkeypatch):
+    frozen.move_to("2025-01-21T06:00:00Z")
+    field = "catalog_show_enabled"
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy.update(revision=1)
+    addon.policy["global"][field] = {"value": True, "source": "default"}
+    addon.deals = golden("catalog-fakes")
+    registry, _ = await install(hass)
+    eid = registry.async_get_entity_id("sensor", DOMAIN, "fake_discounts")
+    entry, = hass.config_entries.async_entries(DOMAIN)
+    assert hass.states.get(eid).state == "2"
+
+    async def confirm(policy, changes, *, confirm_retention=None):
+        assert policy["revision"] == 1 and changes == {field: False}
+        addon.policy = {**policy, "revision": 2, "values": {**policy["values"], field: False},
+                        "global": {**policy["global"], field: {"value": False, "source": "ha_global"}}}
+        return addon.policy
+
+    async def stale_response():
+        # Навіть перед отриманням нового знімка локальна картка вже не показує старий внесок.
+        state = hass.states.get(eid)
+        assert state.state == "0" and state.attributes["catalog_total"] is None
+        return old
+
+    old = addon.deals
+    with monkeypatch.context() as patch:
+        patch.setattr(addon, "async_write_policy", confirm)
+        patch.setattr(addon, "async_deals", stale_response)
+        menu = await open_options(hass, "settings")
+        catalog = await select_step(hass, menu, next_step_id="catalog")
+        global_fields = await select_step(hass, catalog, next_step_id="catalog_global")
+        form = await select_step(hass, global_fields, field=field)
+        result = await select_step(hass, form, inherit=False, value=False)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert hass.states.get(eid).attributes["catalog_total"] is None
+
+    # Порожній, але чинний підсумок відрізняється від невідомого.
+    addon.deals = {**old, "catalog_fakes": {**old["catalog_fakes"], "items": [], "total": 0,
+                                          "next_cursor": None, "truncated": False, "policy_revision": 3}}
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(eid).attributes["catalog_total"] == 0
+
+
+async def test_catalog_fakes_do_not_follow_an_old_store_response(hass, addon, frozen, monkeypatch):
+    frozen.move_to("2025-01-21T06:00:00Z")
+    addon.policy = golden("settings-policy")["policy"]
+    addon.policy["chains"]["silpo"] = addon.policy["chains"]["metro"].copy()
+    addon.deals = golden("catalog-fakes")
+    current, = addon.stores["stores"]
+    current.update(chain="silpo", store_id=addon.deals["catalog_fakes"]["items"][0]["offer"]["store_id"])
+    other = {**current, "store_id": "1edb6b3e-a1b6-6e00-b76a-51de6a88d469", "address": "Інша адреса"}
+    addon.stores["stores"].append(other)
+    registry, _ = await install(hass)
+    eid = registry.async_get_entity_id("sensor", DOMAIN, "fake_discounts")
+    assert hass.states.get(eid).attributes["catalog_total"] == 2
+
+    await tick(hass, frozen, 1)
+    old = addon.deals
+
+    async def old_store_response():
+        assert hass.states.get(eid).attributes["catalog_total"] is None
+        return old
+
+    with monkeypatch.context() as patch:
+        patch.setattr(addon, "async_deals", old_store_response)
+        form = await scanning_option(hass, "stores")
+        form = await select_step(hass, form, next_step_id="store_chain")
+        form = await select_step(hass, form, chain="silpo")
+        saved = await select_step(hass, form, store_id=f"store:{other['store_id']}")
+    assert saved["type"] is FlowResultType.CREATE_ENTRY
+    assert addon.settings[-1] == {"store_choice": {"chain": "silpo", "radius_km": None,
+                                                  "store_id": other["store_id"]}}
+    assert hass.states.get(eid).attributes["catalog_total"] is None
 
 
 async def test_recipe_minimum_sensor_expires_without_polling(hass, addon, frozen):

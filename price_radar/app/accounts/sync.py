@@ -3,11 +3,13 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Collection
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from time import perf_counter
 
 from aiohttp import ClientError
 
+from ..catalog.runs import Runs, StaleWork
 from ..clock import Clock
 from ..db import Database, DatabaseUnavailable
 from ..http import HostBlocked, HostPaused, http_attempt_budget
@@ -42,12 +44,12 @@ class AccountSync:
     def supports(self, chain: str) -> bool:
         return chain in self._adapters
 
-    def _start(self, row: dict) -> None:
+    def _start(self, row: dict, *, runs: Runs | None = None) -> None:
         chain = row["chain"]
         if chain not in self._tasks:
-            self._tasks[chain] = asyncio.create_task(self._run(row))
+            self._tasks[chain] = asyncio.create_task(self._run(row, runs))
 
-    async def start_scheduled(self, chains: Collection[str], registry: PolicyRegistry) -> None:
+    async def start_scheduled(self, chains: Collection[str], registry: PolicyRegistry, runs: Runs) -> None:
         if not self._adapters.keys() & chains:
             return
         today = self._clock.today()
@@ -81,7 +83,7 @@ class AccountSync:
                             RETURNING attempt_day = $2
                             """, chain, today, days, connected)
                     if claimed:
-                        self._start(row)
+                        self._start(row, runs=runs)
             except DatabaseUnavailable:
                 _LOGGER.warning("Синхронізацію акаунтів пропущено: PostgreSQL недоступний")
 
@@ -115,7 +117,7 @@ class AccountSync:
     async def close(self) -> None:
         await asyncio.gather(*(self.cancel(chain) for chain in tuple(self._tasks)))
 
-    async def _run(self, row: dict) -> None:
+    async def _run(self, row: dict, runs: Runs | None) -> None:
         chain = row["chain"]
         started = perf_counter()
         receipts = 0
@@ -147,11 +149,21 @@ class AccountSync:
                 except AccountFailure as exc:
                     _LOGGER.warning("Синхронізація акаунта мережі %s: помилка (%s)", chain, exc.reason)
                     reasons.append(exc.reason)
-                tracked = {ref: key for owner, key, ref, _ in await self._db.active_watch_products() if owner == chain}
                 try:
-                    personal = await adapter.personal_prices(tuple(tracked)) if tracked else ()
-                    await self._db.replace_personal_offers(chain, [(tracked[ref], offer) for ref, offer in personal],
-                                                           self._clock.now(), row["connected_at"])
+                    work = await runs.collection_work() if runs is not None else None
+                    scope = work.scope if work is not None else None
+                    active = await self._db.active_watch_products(scope, allow_out_of_scope_manual=False)
+                    tracked = {ref: key for owner, key, ref, _ in active if owner == chain}
+                    restricted = scope is not None and scope.restricted
+                    if tracked or not restricted:
+                        with work.requests() if work is not None else nullcontext():
+                            personal = await adapter.personal_prices(tuple(tracked)) if tracked else ()
+                        async with work.transaction() if work is not None else nullcontext():
+                            await self._db.replace_personal_offers(
+                                chain, [(tracked[ref], offer) for ref, offer in personal], self._clock.now(),
+                                row["connected_at"], keys=tuple(tracked.values()) if restricted else None)
+                except StaleWork:
+                    _LOGGER.info("Персональні пропозиції не оновлено: змінено обсяг каталогу")
                 except SessionExpired:
                     raise
                 except AccountFailure as exc:

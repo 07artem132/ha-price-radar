@@ -4,10 +4,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from itertools import groupby
+from json import dumps
 
 import asyncpg
 
 from ..clock import KYIV
+
+# Суцільні обходи та окрема вибіркова вітрина АТБ. Пошук працює незалежно.
+PAGE_ROUTES = {'silpo': ('sf-ecom-api.silpo.ua', 100), 'varus': ('varus.ua', 500),
+               'zakaz': ('stores-api.zakaz.ua', 100), 'atb': ('www.atbmarket.com', 36)}
 
 _DAY = timedelta(days=1)
 _ZERO = timedelta()
@@ -74,6 +79,7 @@ class Target:
     attempt_limit: int | None = None
     budget_key: str | None = None
     seconds_per_attempt: float | None = None
+    roots_complete: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,10 +130,10 @@ class _Job:
         return self.target.deadline, self.target.last_complete or _OLDEST, self.target.target_id
 
 
-def _estimate(target: Target) -> TargetForecast:
+def _estimate(target: Target, *, known_subset: bool = False) -> TargetForecast:
     if not target.supported:
         return TargetForecast(None, None, reason='unsupported')
-    if target.roots is None:
+    if target.roots is None or (not target.roots_complete and not known_subset):
         return TargetForecast(None, None, reason='count_unknown')
     pages = 0
     estimated = False
@@ -261,9 +267,13 @@ def _forecast(window: ScheduleWindow, now: datetime, targets: Sequence[Target], 
             raise ValueError('seconds_per_attempt має бути додатним')
         if estimate.expected_attempts is not None:
             jobs.append(_Job(target, opens, deadline, slot, estimate.expected_attempts))
-        elif target.roots and any(root.count is None and root.estimated_count is None and not root.done
-                                  and not root.pages_done for root in target.roots):
-            probes.append(_Job(target, opens, deadline, slot, 1 + target.overhead_attempts + target.retry_attempts))
+        elif target.roots:
+            if not target.roots_complete and (subset := _estimate(target, known_subset=True)).expected_attempts:
+                # Резерв на відомий поточний корінь не є прогнозом завершення всієї цілі.
+                probes.append(_Job(target, opens, deadline, slot, subset.expected_attempts))
+            elif any(root.count is None and root.estimated_count is None and not root.done
+                     and not root.pages_done for root in target.roots):
+                probes.append(_Job(target, opens, deadline, slot, 1 + target.overhead_attempts + target.retry_attempts))
 
     reserved: list[_Job] = []
     probes_reserved: list[_Job] = []
@@ -310,6 +320,13 @@ def _forecast(window: ScheduleWindow, now: datetime, targets: Sequence[Target], 
     return CapacityPlan(tuple(queue), estimates, window.targets is not None, next_at)
 
 
+def forecast_window(window: ScheduleWindow, *, remaining_attempts: int, host_limits: Mapping[str, HostLimit],
+                    shared_attempts: Mapping[str, int]) -> CapacityPlan:
+    """Прогноз повного вікна без журналювання, оренди чи витрати спроб."""
+    return _forecast(window, window.window_start, window.targets or (), remaining_attempts,
+                     host_limits, shared_attempts, ())
+
+
 async def _record_schedule(conn: asyncpg.Connection, window: ScheduleWindow) -> None:
     revision = window.schedule_revision
     start = window.window_start
@@ -318,6 +335,8 @@ async def _record_schedule(conn: asyncpg.Connection, window: ScheduleWindow) -> 
         VALUES ($1, $2, $3, $4) ON CONFLICT (window_start, schedule_revision) DO UPDATE
         SET targets_known = catalog_capacity_windows.targets_known OR excluded.targets_known,
             window_end = least(catalog_capacity_windows.window_end, excluded.window_end)
+        WHERE (excluded.targets_known AND NOT catalog_capacity_windows.targets_known)
+           OR excluded.window_end < catalog_capacity_windows.window_end
     """, start, revision, window.window_end, window.targets is not None)
     rows = []
     for target in window.targets or ():
@@ -447,14 +466,35 @@ async def report(conn: asyncpg.Connection, *, now: datetime, days: int,
         raise ValueError('Звіт доступний за 7 або 30 днів')
     today = now.astimezone(KYIV).date()
     first_day = today - (days - 1) * _DAY
+    scheduled = []
+    for window in schedule:
+        if not first_day <= window.window_start.astimezone(KYIV).date() or window.window_start > now:
+            continue
+        targets = []
+        for target in window.targets or ():
+            estimate = _estimate(target)
+            targets.append(dict(target_id=target.target_id, target_revision=target.revision, mode=target.mode,
+                                supported=target.supported, deadline=target.deadline.isoformat(),
+                                initial_pages=estimate.expected_pages, initial_attempts=estimate.expected_attempts,
+                                forecast_reason=estimate.reason))
+        scheduled.append(dict(window_start=window.window_start.isoformat(), window_end=window.window_end.isoformat(),
+                              schedule_revision=window.schedule_revision, targets_known=window.targets is not None,
+                              targets=targets))
     async with conn.transaction():
-        for window in sorted(schedule, key=lambda value: (value.window_start, value.schedule_revision)):
-            if first_day <= window.window_start.astimezone(KYIV).date() and window.window_start <= now:
-                await _record_schedule(conn, window)
         rows = await conn.fetch("""
-            WITH windows AS (
-                SELECT DISTINCT ON (window_start) * FROM catalog_capacity_windows
-                WHERE window_start >= $1 AND window_start <= $2 ORDER BY window_start, schedule_revision DESC
+            WITH scheduled AS (
+                SELECT * FROM jsonb_to_recordset($3::text::jsonb) AS s(
+                    window_start timestamptz, window_end timestamptz, schedule_revision bigint,
+                    targets_known boolean, targets jsonb)
+            ), saved AS (
+                SELECT * FROM catalog_capacity_windows WHERE window_start BETWEEN $1 AND $2
+            ), windows AS (
+                SELECT DISTINCT ON (window_start) window_start, schedule_revision,
+                    least(s.window_end, w.window_end) AS window_end,
+                    coalesce(s.targets_known, false) OR coalesce(w.targets_known, false) AS targets_known,
+                    s.targets
+                FROM saved w FULL JOIN scheduled s USING (window_start, schedule_revision)
+                ORDER BY window_start, schedule_revision DESC
             ), actual AS (
                 SELECT DISTINCT ON (t.window_start, t.target_id, t.target_revision) t.*
                 FROM catalog_capacity_targets t JOIN windows w USING (window_start)
@@ -466,12 +506,29 @@ async def report(conn: asyncpg.Connection, *, now: datetime, days: int,
                            AND p.planned_at IS NOT NULL) AS started,
                    t.target_id, t.target_revision, t.mode, t.supported, t.deadline, t.initial_pages, t.initial_attempts,
                    t.expected_pages, t.expected_attempts, t.deficit_attempts, t.deficit_seconds, t.forecast_reason,
-                   a.attempts, a.pages, a.status, a.reason, a.fresh, a.stale
-            FROM windows w LEFT JOIN catalog_capacity_targets t USING (window_start, schedule_revision)
+                   coalesce(a.attempts, 0) AS attempts, coalesce(a.pages, 0) AS pages,
+                   coalesce(a.status, 'pending') AS status, a.reason,
+                   coalesce(a.fresh, 0) AS fresh, coalesce(a.stale, 0) AS stale
+            FROM windows w LEFT JOIN LATERAL (
+                SELECT t.target_id, t.target_revision, t.mode, t.supported, t.deadline, t.initial_pages,
+                       t.initial_attempts, t.expected_pages, t.expected_attempts, t.deficit_attempts, t.deficit_seconds,
+                       t.forecast_reason
+                FROM catalog_capacity_targets t
+                WHERE (t.window_start, t.schedule_revision) = (w.window_start, w.schedule_revision)
+                UNION ALL
+                SELECT s.target_id, s.target_revision, s.mode, s.supported, s.deadline, s.initial_pages,
+                       s.initial_attempts, NULL, NULL, 0, 0, s.forecast_reason
+                FROM jsonb_to_recordset(w.targets) AS s(target_id text, target_revision bigint, mode text,
+                    supported boolean, deadline timestamptz, initial_pages bigint, initial_attempts bigint,
+                    forecast_reason text)
+                WHERE NOT EXISTS (SELECT FROM catalog_capacity_targets t WHERE
+                    (t.window_start, t.schedule_revision, t.target_id) =
+                    (w.window_start, w.schedule_revision, s.target_id))
+            ) t ON true
             LEFT JOIN actual a ON (a.window_start, a.target_id, a.target_revision) =
-                                  (t.window_start, t.target_id, t.target_revision)
+                                  (w.window_start, t.target_id, t.target_revision)
             ORDER BY w.window_start, t.target_id
-        """, datetime.combine(first_day, datetime.min.time(), tzinfo=KYIV), now)
+        """, datetime.combine(first_day, datetime.min.time(), tzinfo=KYIV), now, dumps(scheduled))
         storage = await _storage_report(conn, today, now)
     modes = {mode: dict(complete=0, missed=0, unsupported=0, unknown=0, attempts=0, fresh=0, stale=0)
              for mode in ('full', 'sample')}
@@ -489,6 +546,7 @@ async def report(conn: asyncpg.Connection, *, now: datetime, days: int,
             if row['target_id'] is None:
                 continue
             item = dict(row)
+            item['attempt_status'] = item['status']
             mode = modes[item['mode']]
             if not item['supported']:
                 item.update(status='unsupported', reason='unsupported')

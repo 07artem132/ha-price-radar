@@ -37,9 +37,15 @@ class Normalized:
 
 def gtin13(value: str) -> str | None:
     code = value.strip()
-    if len(code) > 13 and not code[:-13].strip("0"):
-        code = code[-13:]
-    return code if len(code) == 13 and code.isascii() and code.isdecimal() else None
+    if not code.isascii() or not code.isdecimal():
+        return None
+    if len(code) == 14 and code.startswith("0"):
+        return code[1:]
+    if len(code) == 12:
+        # Не сприймати 12-цифровий артикул як UPC-A без дійсної контрольної цифри.
+        checksum = sum(int(digit) * (3 if i % 2 else 1) for i, digit in enumerate(reversed(code)))
+        return "0" + code if checksum % 10 == 0 and code != "000000000000" else None
+    return code if len(code) == 13 else None
 
 
 def without_package(title: str) -> str:

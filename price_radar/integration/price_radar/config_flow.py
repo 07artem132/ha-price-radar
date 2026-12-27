@@ -14,7 +14,7 @@ from homeassistant.helpers import selector, translation
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from yarl import URL
 
-from . import catalog_options
+from . import bootstrap_options, catalog_options
 from .accounts import ACCOUNT_CHAINS, CONF_ADDON_SLUG, account_panel_url
 from .client import AddonClient, AddonError, AddonResponseError, addon_url, async_get_client
 from .const import (
@@ -130,17 +130,55 @@ class PriceRadarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def _async_probe(self) -> list[dict]:
         client = async_get_client(self.hass, self._url)
-        await client.async_health()
+        health = await client.async_health()
+        self._bootstrap_supported = isinstance(health.get("bootstrap"), dict)
         return await client.async_chains()
 
     async def async_step_settings(self, user_input=None):
+        if user_input is None:
+            return self.async_show_form(step_id="settings", data_schema=_settings_schema(self.hass, self._chains, {}))
+        self._initial_settings = user_input
+        if not self._bootstrap_supported:
+            return self._finish_settings()
+        self._archive_since = None
+        await self._preview_archive()
+        return await self.async_step_bootstrap_archive()
+
+    async def _preview_archive(self) -> None:
+        client = async_get_client(self.hass, self._url)
+        chains = self._initial_settings.get(CONF_CHAINS) or [row["id"] for row in self._chains]
+        try:
+            self._archive_preview = await client.async_bootstrap_preview(chains, since=self._archive_since)
+        except AddonError:
+            self._archive_preview = {**bootstrap_options.UNAVAILABLE, "since": self._archive_since}
+
+    def _finish_settings(self, archive: dict | None = None):
+        self._abort_if_unique_id_configured()
+        data = {CONF_URL: self._url}
+        if self._addon_slug:
+            data[CONF_ADDON_SLUG] = self._addon_slug
+        if archive is not None:
+            data[bootstrap_options.PENDING] = archive
+        return self.async_create_entry(title=NAME, data=data, options=self._initial_settings)
+
+    async def async_step_bootstrap_archive(self, user_input=None):
+        errors = {}
         if user_input is not None:
-            self._abort_if_unique_id_configured()
-            data = {CONF_URL: self._url}
-            if self._addon_slug:
-                data[CONF_ADDON_SLUG] = self._addon_slug
-            return self.async_create_entry(title=NAME, data=data, options=user_input)
-        return self.async_show_form(step_id="settings", data_schema=_settings_schema(self.hass, self._chains, {}))
+            download = user_input.get("download", True)
+            since = user_input.get("since") or None
+            if not download:
+                return self._finish_settings({"download": False, "since": None})
+            if not bootstrap_options.valid_since(since):
+                errors["since"] = "invalid_bootstrap_since"
+            elif since != self._archive_since:
+                self._archive_since = since
+                await self._preview_archive()
+            else:
+                return self._finish_settings({"download": True, "since": since})
+        return self.async_show_form(
+            step_id=bootstrap_options.STEP, data_schema=bootstrap_options.first_schema(user_input or {}),
+            description_placeholders=await bootstrap_options.placeholders(self.hass, self._archive_preview), errors=errors,
+        )
 
     @staticmethod
     @callback
@@ -269,8 +307,42 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_settings(self, user_input=None):
         return self.async_show_menu(step_id="settings", menu_options=[
-            *SETTINGS_GROUPS, "products_enabled", "price_targets_enabled", "reset_settings", "settings_back",
+            *SETTINGS_GROUPS, bootstrap_options.STEP, "products_enabled", "price_targets_enabled",
+            "reset_settings", "settings_back",
         ])
+
+    async def async_step_bootstrap_archive(self, user_input=None):
+        submitted = user_input or {}
+        action = submitted.get("action")
+        if action == "keep":
+            return self.async_create_entry(data=None)
+        since = submitted.get("since") or None
+        errors = {}
+        try:
+            if action == "start" and not bootstrap_options.valid_since(since):
+                errors["since"] = "invalid_bootstrap_since"
+                status = await self._client.async_bootstrap_status()
+            elif action == "start":
+                status = await self._client.async_bootstrap_start(since)
+            elif action == "stop":
+                status = await self._client.async_bootstrap_stop()
+            elif action == "resume":
+                status = await self._client.async_bootstrap_resume()
+            elif action == "refresh":
+                status = await self._client.async_bootstrap_refresh()
+            else:
+                status = await self._client.async_bootstrap_status()
+        except AddonError as error:
+            if isinstance(error, AddonResponseError) and error.reason == "invalid_since":
+                errors["since"] = "invalid_bootstrap_since"
+            else:
+                errors["base"] = "cannot_connect"
+            status = bootstrap_options.UNAVAILABLE
+        return self.async_show_form(
+            step_id=bootstrap_options.STEP,
+            data_schema=bootstrap_options.options_schema(status.get("since"), submitted if errors else {}),
+            description_placeholders=await bootstrap_options.placeholders(self.hass, status), errors=errors,
+        )
 
     _catalog_policy = None
 
@@ -399,7 +471,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
 
     async def _save_catalog(self, changes, submitted, confirmation=None):
         try:
-            await self._client.async_write_policy(self._catalog_policy, changes, confirm_retention=confirmation)
+            confirmed = await self._client.async_write_policy(self._catalog_policy, changes,
+                                                              confirm_retention=confirmation)
         except AddonResponseError as error:
             if error.status == 409:
                 return await self._catalog_edit_form({"base": "stale_settings"})
@@ -410,9 +483,12 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
             return await self._catalog_edit_form({"base": "cannot_confirm_settings"})
         except AddonError:
             return await self._catalog_edit_form({"base": "cannot_confirm_settings"})
-        if self._catalog_field in ("catalog_enabled", "catalog_show_enabled", "catalog_publication_hours",
-                                   "catalog_sensor_limit"):
-            await self._refresh_data()
+        if self._catalog_field in ("catalog_enabled", "catalog_show_enabled", "catalog_analysis_enabled",
+                                   "catalog_publication_hours", "catalog_sensor_limit"):
+            if coordinator := getattr(self.config_entry, "runtime_data", None):
+                if confirmed["revision"] != self._catalog_policy["revision"]:
+                    coordinator.async_catalog_selection_changed(policy_revision=confirmed["revision"])
+                await coordinator.async_refresh()
         return self.async_create_entry(data=None)
 
     async def async_step_products_enabled(self, user_input=None):
@@ -440,12 +516,16 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         if self._reset_local_options() != self._reset_local:
             return await self._reset_form("stale_settings")
         try:
-            await self._client.async_reset_policy(self._reset_policy)
+            confirmed = await self._client.async_reset_policy(self._reset_policy)
         except AddonError as error:
             status = error.status if isinstance(error, AddonResponseError) else None
             return await self._reset_form({403: "reset_requires_ingress", 409: "stale_settings"}.get(
                 status, "cannot_confirm_settings",
             ))
+        if (confirmed["revision"] != self._reset_policy["revision"]
+                and (coordinator := getattr(self.config_entry, "runtime_data", None)) is not None):
+            coordinator.async_catalog_selection_changed(policy_revision=confirmed["revision"])
+            await coordinator.async_refresh()
         if self._reset_local_options() != self._reset_local:
             return await self._reset_form("reset_local_stale", addon_confirmed=True)
         if not self._reset_local:
@@ -1115,6 +1195,8 @@ class PriceRadarOptionsFlow(config_entries.OptionsFlow):
         }
         pending = await self._client.async_set_settings(payload)
         if coordinator := getattr(self.config_entry, "runtime_data", None):
+            if changes.keys() - {CONF_MIN_REAL_DISCOUNT}:
+                coordinator.async_catalog_selection_changed()
             if pending:
                 coordinator.async_refresh_after_scan()
             if legacy is not None:

@@ -20,6 +20,8 @@ from ..providers.base import Offer, Stock
 # від початку акції; горизонт збігається зі звичайним сканом (180 днів).
 _HISTORY_DAYS = REFERENCE_DAYS * 2
 _ACTIVE_STATES = ("running", "paused")
+QUARANTINE_REASONS = ("quarantine_sku_drop", "quarantine_valid_price_share_drop")
+QUARANTINE_REJECTED = "quarantine_rejected"
 
 
 async def analyze_batch(
@@ -149,7 +151,8 @@ async def _publish(conn: Connection, run_id: int, now: datetime, *, manually: bo
     if run is None:
         raise LookupError(run_id)
     if manually:
-        eligible = run["state"] == "incomplete" and run["quarantine_basis"] is not None
+        eligible = (run["state"] == "incomplete" and run["quarantine_basis"] is not None
+                    and run["reason"] in QUARANTINE_REASONS)
     else:
         eligible = run["state"] in _ACTIVE_STATES
     if not eligible or not run["collected"] or not run["analysis_ready"]:
@@ -197,9 +200,10 @@ async def _publish(conn: Connection, run_id: int, now: datetime, *, manually: bo
 async def _quarantine(conn: Connection, run: Record, skus: int, valid: int) -> tuple[str | None, int | None]:
     baseline = await conn.fetchrow("""
         SELECT id, publication_skus, publication_valid_prices FROM catalog_runs
-        WHERE chain = $1 AND store_id = $2 AND scope_hash = $3 AND format_version = $4 AND state = 'complete'
+        WHERE chain = $1 AND store_id = $2 AND scope_hash = $3 AND format_version = $4
+            AND selection_revision = $5 AND state = 'complete'
         ORDER BY window_day DESC, id DESC LIMIT 1
-        """, run["chain"], run["store_id"], run["scope_hash"], run["format_version"])
+        """, run["chain"], run["store_id"], run["scope_hash"], run["format_version"], run["selection_revision"])
     if baseline is None:
         return None, None
     if skus == 0 and baseline["publication_skus"] > 0:
@@ -208,11 +212,12 @@ async def _quarantine(conn: Connection, run: Record, skus: int, valid: int) -> t
     if reason is None:
         return None, None
     suspect = await conn.fetchrow("""
-        SELECT publication_skus, publication_valid_prices FROM catalog_runs
+        SELECT reason, publication_skus, publication_valid_prices FROM catalog_runs
         WHERE quarantine_basis = $1 AND state = 'incomplete' AND window_day < $2
         ORDER BY window_day DESC, id DESC LIMIT 1
         """, baseline["id"], run["window_day"])
-    if suspect is not None and (suspect["publication_skus"], suspect["publication_valid_prices"]) == (skus, valid):
+    if (suspect is not None and suspect["reason"] in QUARANTINE_REASONS
+            and (suspect["publication_skus"], suspect["publication_valid_prices"]) == (skus, valid)):
         return None, None
     return f"quarantine_{reason}", baseline["id"]
 
@@ -248,7 +253,7 @@ def visible_publications_sql(*, targets_parameter: int = 2) -> str:
     """SELECT повних поколінь; $1 = now, параметр цілей = типізований JSONB.
 
     Передати масив актуальних, дозволених до показу цілей, по одній на
-    (chain, store_id), з поточними selection/registry_revision, scope_hash,
+    (chain, store_id), з поточними selection_revision і scope_hash (дерево й правила),
     format_version, analysis_enabled та publication_hours (типово 36).
     Перелік обчислюється довіреним кодом у тому самому знімку БД, не з
     параметрів користувача. Відсутня ціль не відкриває дані.
@@ -257,7 +262,7 @@ def visible_publications_sql(*, targets_parameter: int = 2) -> str:
         SELECT p.run_id, p.chain, p.store_id, r.window_day, r.finished_at AS published_at,
                ttl.publication_until, r.analysis_generation, t.analysis_enabled
         FROM jsonb_to_recordset(${targets_parameter}::jsonb) AS t(
-            chain text, store_id text, selection_revision bigint, registry_revision bigint,
+            chain text, store_id text, selection_revision bigint,
             scope_hash text, format_version integer, analysis_enabled boolean, publication_hours integer
         )
         JOIN catalog_publications p USING (chain, store_id)
@@ -267,8 +272,8 @@ def visible_publications_sql(*, targets_parameter: int = 2) -> str:
         ) ttl
         WHERE r.state = 'complete' AND r.finished_at <= $1::timestamptz
             AND ttl.publication_until > $1::timestamptz
-            AND (r.selection_revision, r.registry_revision, r.scope_hash, r.format_version)
-              = (t.selection_revision, t.registry_revision, t.scope_hash, t.format_version)
+            AND (r.selection_revision, r.scope_hash, r.format_version)
+              = (t.selection_revision, t.scope_hash, t.format_version)
         """
 
 

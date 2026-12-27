@@ -3,17 +3,15 @@
 import asyncio
 import gzip
 import json
-import logging
 import os
 import stat
 import zlib
-from collections.abc import AsyncIterator, Awaitable
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import BinaryIO, Protocol
-from uuid import uuid4
+from typing import TYPE_CHECKING, BinaryIO, Protocol
 
 from aiohttp import web
 from asyncpg import Connection
@@ -22,6 +20,7 @@ from .archive_format import (
     ROW_BYTES, ArchiveInputError, ArchiveRowError, check_header, dump_row, export_card, export_price,
     header, read_card, read_price, read_row,
 )
+from .archive_jobs import ArchiveJob, ArchiveJobs
 from .clock import KYIV, Clock
 from .db import Database
 from .history.contract import DailyPoint, merge_daily
@@ -29,9 +28,11 @@ from .history.reader import iter_archive
 from .history.storage import write_page
 from .products import iter_archive_products, lock_products_for_history, restore_archive_products
 
-LOGGER = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from .scheduler import Scheduler
+
 SHARE_DIR = Path("/share/price_radar")
-_PAGE = 128
+_PAGE = 32
 _ERROR_LIMIT = 20
 _STAGE = "archive_import_stage"
 
@@ -106,11 +107,14 @@ def _source(path: Path, name: str):
         raise
     except OSError as exc:
         raise ArchiveInputError("Небезпечний або недоступний шлях файлу.") from exc
-    with os.fdopen(fd, "rb") as source:
+    try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ArchiveInputError("Файл архіву має бути звичайним файлом без посилань.")
-        yield source
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            yield source
+    finally:
+        os.close(fd)
 
 
 async def _in_thread(func, *args):
@@ -123,9 +127,19 @@ async def _in_thread(func, *args):
         raise
 
 
-def _write_chunk(stream: gzip.GzipFile, rows: list[bytes]) -> None:
+@asynccontextmanager
+async def _thread_context(manager):
+    # ExitStack забирає ресурс навіть якщо запит скасовано в момент його відкриття.
+    stack = ExitStack()
+    try:
+        yield await _in_thread(stack.enter_context, manager)
+    finally:
+        await _in_thread(stack.close)
+
+
+def _write_chunk(stream: gzip.GzipFile, rows: list[dict]) -> None:
     for row in rows:
-        stream.write(row)
+        stream.write(_export_line(row))
 
 
 def _export_line(row: dict) -> bytes:
@@ -145,6 +159,33 @@ def _publish(directory: int, temporary: str, stem: str) -> str:
             suffix += 1
         else:
             return name
+
+
+@contextmanager
+def _export_file(directory: int, temporary: str):
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as file:
+            yield file
+    finally:
+        os.close(fd)
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
+
+
+@contextmanager
+def _compress(file: BinaryIO):
+    with gzip.GzipFile(filename="", fileobj=file, mode="wb", mtime=0) as stream:
+        yield stream
+    file.flush()
+    os.fsync(file.fileno())
+
+
+def _remove_partial(path: Path, job_ids: list[str]) -> None:
+    with suppress(FileNotFoundError), _directory(path) as directory:
+        for job_id in job_ids:
+            with suppress(FileNotFoundError):
+                os.unlink(f".archive-{job_id}.part", dir_fd=directory)
 
 
 def _read_page(stream: gzip.GzipFile, first_line: int, result: _ImportResult, reference: ReferenceArchive | None):
@@ -179,27 +220,35 @@ def _read_page(stream: gzip.GzipFile, first_line: int, result: _ImportResult, re
     return lines, records
 
 
+async def _yield_to_scan(scheduler: "Scheduler", job: ArchiveJob) -> None:
+    while scheduler.running:
+        phase = job.phase
+        job.phase = "paused_for_scan"
+        await scheduler.wait_scan_idle()
+        job.phase = phase
+
+
 async def _stage(connection: Connection, source: BinaryIO, schema_version: int, result: _ImportResult,
-                 reference: ReferenceArchive | None, operation: str) -> int:
+                 reference: ReferenceArchive | None, job: ArchiveJob, scheduler: "Scheduler") -> None:
     try:
         with gzip.GzipFile(fileobj=source, mode="rb") as stream:
             raw = await _in_thread(stream.readline, ROW_BYTES + 1)
             check_header(read_row(raw), schema_version)
             line = 2
             while True:
+                await _yield_to_scan(scheduler, job)
                 lines, records = await _in_thread(_read_page, stream, line, result, reference)
                 if records:
                     await connection.copy_records_to_table(_STAGE, schema_name="pg_temp", records=records)
                 line += lines
+                job.progress("validating", line - 2)
                 if lines < _PAGE:
-                    return line - 2
-                if (line - 2) % (_PAGE * 64) == 0:
-                    LOGGER.info("Імпорт власного архіву %s: перевірено %d рядків.", operation, line - 2)
+                    return
     except (OSError, EOFError, zlib.error) as exc:
         raise ArchiveInputError("Пошкоджений або недоступний gzip-файл архіву.") from exc
 
 
-async def _lock_and_restore_products(connection: Connection, result: _ImportResult) -> None:
+async def _lock_and_restore_products(connection: Connection, result: _ImportResult, job: ArchiveJob) -> None:
     # Скани, каталог і архів беруть продуктові замки у тому ж порядку перед записом історії.
     batch = []
     cards: bool | None = None
@@ -211,6 +260,7 @@ async def _lock_and_restore_products(connection: Connection, result: _ImportResu
             result.skipped += len(batch) - written
         else:
             await lock_products_for_history(connection, batch)
+        job.processed += len(batch)
         batch.clear()
 
     query = f"""
@@ -240,7 +290,7 @@ async def _lock_and_restore_products(connection: Connection, result: _ImportResu
     result.skipped += total_cards - distinct_cards
 
 
-async def _apply_prices(connection: Connection, *, today: date, result: _ImportResult) -> None:
+async def _apply_prices(connection: Connection, *, today: date, result: _ImportResult, job: ArchiveJob) -> None:
     batch: list[DailyPoint] = []
     lines = {}
 
@@ -250,6 +300,7 @@ async def _apply_prices(connection: Connection, *, today: date, result: _ImportR
         result.skipped += len(written.expired)
         for key in written.conflicts:
             result.reject(lines[key], "conflicting_daily_point")
+        job.processed += len(batch)
         lines.clear()
         batch.clear()
 
@@ -287,7 +338,7 @@ async def _apply_prices(connection: Connection, *, today: date, result: _ImportR
 
 
 async def _apply_reference(connection: Connection, reference: ReferenceArchive, *, today: date,
-                           result: _ImportResult) -> None:
+                           result: _ImportResult, job: ArchiveJob) -> None:
     batch = []
 
     async def flush() -> None:
@@ -296,6 +347,7 @@ async def _apply_reference(connection: Connection, reference: ReferenceArchive, 
         result.skipped += skipped
         for line, reason in errors:
             result.reject(line, reason)
+        job.processed += len(batch)
         batch.clear()
 
     query = f"SELECT line, payload FROM pg_temp.{_STAGE} WHERE kind = 'reference' ORDER BY line"
@@ -307,62 +359,106 @@ async def _apply_reference(connection: Connection, reference: ReferenceArchive, 
         await flush()
 
 
+class _ScanStarted(Exception):
+    pass
+
+
 class ArchiveApi:
-    def __init__(self, database: Database, clock: Clock, directory: Path = SHARE_DIR, *,
-                 reference: ReferenceArchive | None = None, reference_csv: ReferenceCsv | None = None) -> None:
+    def __init__(self, database: Database, clock: Clock, directory: Path, *,
+                 scheduler: Callable[[], "Scheduler"], reference: ReferenceArchive | None = None,
+                 reference_csv: ReferenceCsv | None = None) -> None:
         self._database = database
         self._clock = clock
         self._directory = directory
+        self._scheduler = scheduler
         self._reference = reference
         self._reference_csv = reference_csv
-        self._importing = asyncio.Lock()
+        self._jobs = ArchiveJobs(database, self._cleanup_partials)
+        self._export_slot = asyncio.Lock()
+
+    async def _cleanup_partials(self, interrupted: list[str]) -> None:
+        # Недоступний /share не має блокувати старт радара.
+        with suppress(OSError):
+            await _in_thread(_remove_partial, self._directory, interrupted)
+
+    async def open(self) -> None:
+        await self._jobs.open()
+
+    async def context(self, _: web.Application):
+        try:
+            yield
+        finally:
+            await self._jobs.close()
+
+    async def status(self, request: web.Request) -> web.Response:
+        status, payload = await self._jobs.status(request.match_info["id"])
+        return web.json_response(payload, status=status, headers={"Cache-Control": "no-store"})
+
+    async def cancel(self, request: web.Request) -> web.Response:
+        status, payload = await self._jobs.cancel(request.match_info["id"])
+        return web.json_response(payload, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _respond(self, request: web.Request, action: str,
+                       run: Callable[[ArchiveJob, Connection], Awaitable[dict]]) -> web.Response:
+        status, job = self._jobs.start(action, run)
+        if status != 202:
+            return web.json_response(job, status=status)
+        if await asyncio.shield(job.ready) and request.query.get("background") == "1":
+            return web.json_response(job.status(), status=202, headers={"Cache-Control": "no-store"})
+        terminal = await asyncio.shield(job.task)
+        return web.json_response(terminal["result"] if "result" in terminal else {"error": terminal["error"]},
+                                 status=terminal["http_status"])
 
     async def export(self, request: web.Request) -> web.Response:
-        operation = uuid4().hex
+        return await self._respond(request, "export", self._export)
+
+    async def _export(self, job: ArchiveJob, connection: Connection) -> dict:
+        async with self._export_slot:
+            return await self._export_snapshot(job, connection)
+
+    async def _export_snapshot(self, job: ArchiveJob, connection: Connection) -> dict:
         now = self._clock.now()
         today = self._clock.today()
         stem = now.astimezone(KYIV).strftime("price-radar-%Y%m%d-%H%M%S")
         counts = {"products": 0, "prices": 0, "reference": 0}
-        try:
-            with _directory(self._directory, create=True) as directory:
-                temporary = f".archive-{operation}.part"
-                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-                try:
-                    with os.fdopen(fd, "wb") as file, gzip.GzipFile(filename="", fileobj=file, mode="wb", mtime=0) as stream:
-                        rows = [_export_line(header(self._database.schema_version, now))]
+        scheduler = self._scheduler()
+        job.progress("writing")
+        await _yield_to_scan(scheduler, job)
+        async with _thread_context(_directory(self._directory, create=True)) as directory:
+            temporary = f".archive-{job.id}.part"
+            async with _thread_context(_export_file(directory, temporary)) as file:
+                async with _thread_context(_compress(file)) as stream:
+                    rows = [header(self._database.schema_version, now)]
 
-                        async def append(row: dict, kind: str) -> None:
-                            rows.append(_export_line(row))
-                            counts[kind] += 1
-                            if len(rows) == _PAGE:
-                                await _in_thread(_write_chunk, stream, rows)
-                                rows.clear()
-                                count = sum(counts.values()) + 1
-                                if count % (_PAGE * 64) == 0:
-                                    LOGGER.info("Експорт власного архіву %s: записано %d рядків.", operation, count)
+                    async def flush() -> None:
+                        await _yield_to_scan(scheduler, job)
+                        await _in_thread(_write_chunk, stream, rows)
+                        rows.clear()
+                        job.processed = sum(counts.values())
 
-                        async with self._database.acquire() as connection, connection.transaction(
-                            isolation="repeatable_read", readonly=True,
-                        ):
-                            async for card in iter_archive_products(connection):
-                                await append(export_card(card), "products")
-                            async for point in iter_archive(connection, today=today):
-                                await append(export_price(point), "prices")
-                            if self._reference is not None:
-                                async for row in self._reference.export(connection, today=today):
-                                    if row.get("type") != "reference":
-                                        raise ArchiveInputError("Некоректний довідковий запис.")
-                                    await append(row, "reference")
-                        if rows:
-                            await _in_thread(_write_chunk, stream, rows)
-                    name = _publish(directory, temporary, stem)
-                finally:
-                    os.unlink(temporary, dir_fd=directory)
-        except (OSError, ArchiveInputError):
-            return web.json_response({"error": "Не вдалося записати власний архів."}, status=500)
-        LOGGER.info("Експорт власного архіву %s: карток %d, цін %d, довідкових %d.", operation,
-                    counts["products"], counts["prices"], counts["reference"])
-        return web.json_response({"file": name, **counts})
+                    async def append(row: dict, kind: str) -> None:
+                        rows.append(row)
+                        counts[kind] += 1
+                        if len(rows) == _PAGE:
+                            await flush()
+
+                    async with connection.transaction(isolation="repeatable_read", readonly=True):
+                        async for card in iter_archive_products(connection):
+                            await append(export_card(card), "products")
+                        async for point in iter_archive(connection, today=today):
+                            await append(export_price(point), "prices")
+                        if self._reference is not None:
+                            async for row in self._reference.export(connection, today=today):
+                                if row.get("type") != "reference":
+                                    raise ArchiveInputError("Некоректний довідковий запис.")
+                                await append(row, "reference")
+                    if rows:
+                        await flush()
+                await _yield_to_scan(scheduler, job)
+                job.progress("publishing", job.processed, job.processed)
+                job.finishing = True
+                name = await _in_thread(_publish, directory, temporary, stem)
+        return {"file": name, **counts}
 
     async def import_(self, request: web.Request) -> web.Response:
         try:
@@ -370,47 +466,84 @@ class ArchiveApi:
             name = _basename(body.get("file") if isinstance(body, dict) else None)
         except (ValueError, RecursionError):
             return web.json_response({"error": "Потрібне базове ім’я файлу .jsonl.gz або .csv."}, status=400)
-        if self._importing.locked():
-            return web.json_response({"error": "Імпорт уже триває."}, status=409)
-        async with self._importing:
-            try:
-                with _source(self._directory, name) as source:
-                    today = self._clock.today()
-                    async with self._database.acquire() as connection:
-                        if name.endswith(".csv"):
-                            if self._reference_csv is None:
-                                raise ArchiveInputError("Імпорт довідкового CSV недоступний.")
-                            response = await self._reference_csv(connection, source, today=today)
-                        else:
-                            response = await self._restore(connection, source, today=today)
-            except FileNotFoundError:
-                return web.json_response({"error": "Файл архіву не знайдено."}, status=404)
-            except ArchiveInputError as exc:
-                return web.json_response({"error": str(exc)}, status=400)
-        return web.json_response(response)
+        return await self._respond(request, "import", lambda job, connection: self._import(name, job, connection))
 
-    async def _restore(self, connection: Connection, source: BinaryIO, *, today: date) -> dict:
-        result = _ImportResult()
-        operation = uuid4().hex
-        LOGGER.info("Імпорт власного архіву %s: перевірка файлу.", operation)
-        try:
-            async with connection.transaction():
-                await connection.execute(f"""
-                    CREATE TEMP TABLE {_STAGE} (
-                        kind text NOT NULL, line bigint NOT NULL, product_key text, scope_id text, day date,
-                        last_seen timestamptz, payload text NOT NULL
-                    ) ON COMMIT PRESERVE ROWS
-                    """)
-                lines = await _stage(connection, source, self._database.schema_version, result, self._reference, operation)
-                await connection.execute(f"ANALYZE pg_temp.{_STAGE}")
-            LOGGER.info("Імпорт власного архіву %s: застосування %d рядків.", operation, lines)
-            async with connection.transaction():
-                await _lock_and_restore_products(connection, result)
-                await _apply_prices(connection, today=today, result=result)
-                if self._reference is not None:
-                    await _apply_reference(connection, self._reference, today=today, result=result)
-        finally:
-            await connection.execute(f"DROP TABLE IF EXISTS pg_temp.{_STAGE}")
-        LOGGER.info("Імпорт власного архіву %s: карток %d, цін %d, довідкових %d, пропущено %d.",
-                    operation, result.products, result.prices, result.reference, result.skipped)
-        return result.response()
+    async def _import(self, name: str, job: ArchiveJob, connection: Connection) -> dict:
+        async with _thread_context(_source(self._directory, name)) as source:
+            today = self._clock.today()
+            if name.endswith(".csv"):
+                if self._reference_csv is None:
+                    raise ArchiveInputError("Імпорт довідкового CSV недоступний.")
+
+                async def apply_csv() -> dict:
+                    job.progress("reference")
+                    await _in_thread(source.seek, 0)
+                    return await self._reference_csv(connection, source, today=today)
+
+                return await self._apply_with_scan_priority(connection, job, apply_csv)
+            return await self._restore(connection, source, today=today, job=job)
+
+    async def _apply_with_scan_priority(
+        self, connection: Connection, job: ArchiveJob, apply: Callable[[], Awaitable[dict]],
+    ) -> dict:
+        scheduler = self._scheduler()
+
+        async def write() -> dict:
+            result = await apply()
+            await self._jobs.complete_import(connection, job, result)
+            return result
+
+        while True:
+            if scheduler.running:
+                job.progress("paused_for_scan")
+                await scheduler.wait_scan_idle()
+            try:
+                # Лише тіло транзакції скасовується сканом. Rollback та commit не перериваємо,
+                # а курсор/запит asyncpg обов'язково завершуються перед повторним використанням з'єднання.
+                async with connection.transaction():
+                    scan = asyncio.create_task(scheduler.wait_scan_started())
+                    work = asyncio.create_task(write())
+                    try:
+                        await asyncio.wait((work, scan), return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        for task in (work, scan):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(work, scan, return_exceptions=True)
+                    if not scan.cancelled() or scheduler.running:
+                        raise _ScanStarted
+                    result = work.result()
+                    job.finishing = True
+                    return result
+            except _ScanStarted:
+                job.progress("paused_for_scan")
+                await scheduler.wait_scan_idle()
+
+    async def _restore(self, connection: Connection, source: BinaryIO, *, today: date, job: ArchiveJob) -> dict:
+        validation = _ImportResult()
+        scheduler = self._scheduler()
+        job.progress("validating")
+        async with connection.transaction():
+            await connection.execute(f"""
+                CREATE TEMP TABLE {_STAGE} (
+                    kind text NOT NULL, line bigint NOT NULL, product_key text, scope_id text, day date,
+                    last_seen timestamptz, payload text NOT NULL
+                ) ON COMMIT PRESERVE ROWS
+                """)
+            await _stage(connection, source, self._database.schema_version, validation, self._reference,
+                         job, scheduler)
+            await _yield_to_scan(scheduler, job)
+            await connection.execute(f"ANALYZE pg_temp.{_STAGE}")
+
+        async def apply() -> dict:
+            result = _ImportResult(skipped=validation.skipped, errors=validation.errors.copy())
+            job.progress("products")
+            await _lock_and_restore_products(connection, result, job)
+            job.progress("prices")
+            await _apply_prices(connection, today=today, result=result, job=job)
+            if self._reference is not None:
+                job.progress("reference")
+                await _apply_reference(connection, self._reference, today=today, result=result, job=job)
+            return result.response()
+
+        return await self._apply_with_scan_priority(connection, job, apply)

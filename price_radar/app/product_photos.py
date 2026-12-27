@@ -10,7 +10,7 @@ from secrets import token_bytes
 from .clock import Clock
 from .db import Database
 from .discovery import Discovery
-from .media import ImageCache
+from .media import ImageCache, is_provider_cdn
 from .settings import PRODUCTS_ENABLED
 
 _GRANT_AGE = timedelta(minutes=15)
@@ -28,6 +28,20 @@ class ProductPhotos:
     def _sign(self, scope: str) -> str:
         return hmac.digest(self._secret, scope.encode("ascii"), "sha256").hex()
 
+    def _decorate_row(self, row: dict, expires: int, *, card_hash: str | None) -> None:
+        scope = row["chain"], row["store_id"], row["product_key"], expires, card_hash
+        encoded = urlsafe_b64encode(json.dumps(scope, separators=(",", ":")).encode()).decode().rstrip("=")
+        if len(encoded) <= 384:
+            row["photo_token"] = f"{encoded}.{self._sign(encoded)}"
+
+    def decorate_catalog(self, items: list[dict]) -> None:
+        expires = int((self._clock.now() + _GRANT_AGE).timestamp())
+        for item in items:
+            for row in item["offers"]:
+                card = row["card"]
+                if row["source"] != "archive" and is_provider_cdn(card.get("image")):
+                    self._decorate_row(row, expires, card_hash=card["content_hash"])
+
     async def decorate(self, payload: dict, *, from_search: bool) -> None:
         if not (rows := payload.get("offers")):
             return
@@ -38,10 +52,7 @@ class ProductPhotos:
             has_photo = row.pop("_has_photo", False)
             if not (has_photo if saved is None else row["product_key"] in saved):
                 continue
-            scope = row["chain"], row["store_id"], row["product_key"], expires, row.get("card_version")
-            encoded = urlsafe_b64encode(json.dumps(scope, separators=(",", ":")).encode()).decode().rstrip("=")
-            if len(encoded) <= 384:
-                row["photo_token"] = f"{encoded}.{self._sign(encoded)}"
+            self._decorate_row(row, expires, card_hash=row.get("card_version"))
 
     async def _current(self, chain: str, store_id: str, expires: int) -> bool:
         if expires <= self._clock.now().timestamp():

@@ -2,14 +2,17 @@
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .bootstrap_options import PENDING as BOOTSTRAP_PENDING
 from .client import AddonClient, AddonError
 from .const import (
     CONF_POLL_INTERVAL, CONF_RECIPE_SENSOR, CONF_TODO_ENTITY, DEFAULT_POLL_MINUTES,
@@ -36,6 +39,14 @@ class RecipeSummary:
     options_revision: int
 
 
+@dataclass(frozen=True, slots=True)
+class CatalogFakes:
+    total: int
+    items: list[dict]
+    truncated: bool
+    valid_until: datetime
+
+
 @dataclass(slots=True)
 class RadarData:
     health: dict
@@ -45,6 +56,7 @@ class RadarData:
     fakes: list[dict]
     accounts: dict[str, dict]
     recipe_summary: RecipeSummary | None
+    catalog_fakes: CatalogFakes | None = None
 
 
 def _deal_details(deal: dict, stores: dict[tuple[str, str], dict]) -> dict:
@@ -54,9 +66,12 @@ def _deal_details(deal: dict, stores: dict[tuple[str, str], dict]) -> dict:
         "image_url": offer.get("image"),
         "product_url": offer.get("url"),
         "chart_path": chart_path(offer["product_key"], offer.get("store_id")),
-        "card_path": card_path(deal["id"]),
         "price_label": PRICE_LABEL,
     }
+    if deal.get("source") == "catalog":
+        details["source_label"] = "Каталог"
+    else:
+        details["card_path"] = card_path(deal["id"])
     if store := stores.get((offer["chain"], offer["store_id"])):
         details.update(store_address=store["address"], distance_km=store["distance_km"])
     return details
@@ -89,6 +104,79 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         self._scan_request = 0
         self.recipe_sensor_enabled = entry.options.get(CONF_RECIPE_SENSOR, False)
         self._recipe_sensor_revision = 0
+        self._catalog_epoch = 0
+        self._catalog_min_policy = 0
+        self._catalog_not_before: datetime | None = None
+        self._catalog_latest: datetime | None = None
+        self._catalog_cancel_expiry: Callable[[], None] | None = None
+        entry.async_on_unload(self._async_cancel_catalog_expiry)
+
+    @property
+    def catalog_fakes(self) -> CatalogFakes | None:
+        if self.data is not None and (summary := self.data.catalog_fakes) is not None:
+            if summary.valid_until > dt_util.utcnow():
+                return summary
+        return None
+
+    @callback
+    def _async_cancel_catalog_expiry(self) -> None:
+        if self._catalog_cancel_expiry is not None:
+            self._catalog_cancel_expiry()
+            self._catalog_cancel_expiry = None
+
+    @callback
+    def _async_expire_catalog(self, _now: datetime) -> None:
+        self._catalog_cancel_expiry = None
+        if self.data is not None and self.data.catalog_fakes is not None:
+            self.data = replace(self.data, catalog_fakes=None)
+            self.async_update_listeners()
+
+    @callback
+    def async_catalog_selection_changed(self, *, policy_revision: int | None = None) -> None:
+        """Старі результати не переживають підтверджену зміну політики чи магазину."""
+        self._catalog_epoch += 1
+        if policy_revision is None:
+            self._catalog_not_before = dt_util.utcnow()
+        else:
+            self._catalog_min_policy = max(self._catalog_min_policy, policy_revision)
+        self._async_cancel_catalog_expiry()
+        self._async_expire_catalog(dt_util.utcnow())
+
+    @callback
+    def _async_catalog_fakes(self, payload, stores: dict[tuple[str, str], dict],
+                             epoch: int, requested_at: datetime) -> CatalogFakes | None:
+        if epoch != self._catalog_epoch:
+            return self.catalog_fakes
+        if not isinstance(payload, dict):
+            # Стара версія API або вимкнений збір не мають секції каталогу.
+            if self._catalog_latest is not None:
+                self._catalog_latest = max(self._catalog_latest, requested_at)
+            return None
+        observed, until, policy = payload.get("observed_at"), payload.get("valid_until"), payload.get("policy_revision")
+        try:
+            observed = dt_util.parse_datetime(observed) if isinstance(observed, str) else None
+            until = dt_util.parse_datetime(until) if isinstance(until, str) else None
+        except ValueError:
+            return None
+        if observed is None or observed.utcoffset() is None or type(policy) is not int:
+            return None
+        if (policy < self._catalog_min_policy
+                or (self._catalog_not_before is not None and observed < self._catalog_not_before)
+                or (self._catalog_latest is not None and observed < self._catalog_latest)):
+            return self.catalog_fakes
+
+        self._catalog_latest = observed
+        self._catalog_min_policy = policy
+        total, items = payload.get("total"), payload.get("items")
+        if (until is None or until.utcoffset() is None or until <= dt_util.utcnow() or until <= observed
+                or type(total) is not int or not isinstance(items, list) or not 0 <= len(items) <= total
+                or not isinstance(payload.get("revision"), str)):
+            return None
+        try:
+            details = [_deal_details(deal, stores) for deal in items]
+        except (KeyError, TypeError, AttributeError):
+            return None
+        return CatalogFakes(total, details, payload.get("truncated") is True, until)
 
     @property
     def recipe_summary(self) -> RecipeSummary | None:
@@ -207,6 +295,7 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
                 raise AddonError("incompatible_addon")
             if health["database"] != "ok":
                 raise AddonError("database_unavailable")
+            entry = self.config_entry
             if self._settings_pending:
                 sent = self._settings
                 payload = {**sent, "latitude": self.hass.config.latitude, "longitude": self.hass.config.longitude}
@@ -220,11 +309,24 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
                             self.hass.config_entries.async_update_entry(entry, options=local)
                 else:
                     scan_pending = await self.client.async_set_settings(payload)
+                    self.async_catalog_selection_changed()
                 self._settings_pending = not self._addon_owns_discovery and self._settings != sent
                 if scan_pending:
                     self.async_refresh_after_scan()
+            # Спочатку синхронізуємо вибір мереж: не запускати архів зі старою областю.
+            if (not self._settings_pending and isinstance(health.get("bootstrap"), dict)
+                    and (choice := entry.data.get(BOOTSTRAP_PENDING)) is not None):
+                try:
+                    await self.client.async_bootstrap_choose(download=choice["download"], since=choice["since"])
+                except AddonError:
+                    _LOGGER.debug("Не підтверджено вибір стартового архіву; повторимо під час наступного опитування.")
+                else:
+                    self.hass.config_entries.async_update_entry(
+                        entry, data={key: value for key, value in entry.data.items() if key != BOOTSTRAP_PENDING},
+                    )
             if self._shopping:
                 await self._shopping.async_sync()
+            catalog_epoch, catalog_requested_at = self._catalog_epoch, dt_util.utcnow()
             watches, stores, snapshot, accounts = await asyncio.gather(
                 self.client.async_watchlist(), self.client.async_stores(), self.client.async_deals(),
                 self.client.async_accounts(),
@@ -251,7 +353,14 @@ class RadarCoordinator(DataUpdateCoordinator[RadarData]):
         await self._notifications.async_update(health.get("last_scan"), deals, fakes)
         await self._target_delivery.async_poll()
         recipe_summary = await self._async_recipe_summary(health)
+        catalog = self._async_catalog_fakes(snapshot.get("catalog_fakes"), stores_by_id,
+                                            catalog_epoch, catalog_requested_at)
+        self._async_cancel_catalog_expiry()
+        if catalog is not None:
+            self._catalog_cancel_expiry = async_track_point_in_utc_time(
+                self.hass, self._async_expire_catalog, catalog.valid_until,
+            )
         return RadarData(
             health, {watch["id"]: watch for watch in watches}, stores_by_id, deals, fakes, accounts_by_chain,
-            recipe_summary,
+            recipe_summary, catalog,
         )

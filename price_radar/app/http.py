@@ -30,6 +30,17 @@ _LOGGER = logging.getLogger(__name__)
 
 _attempt_budget: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("http_attempt_budget", default=None)
 _catalog_budget: ContextVar[Callable[[str], Awaitable[None]] | None] = ContextVar("catalog_attempt_budget", default=None)
+_collection_admission: ContextVar[tuple[Callable[[], Awaitable[None]], bool] | None] = ContextVar(
+    "http_collection_admission", default=None)
+
+
+@contextmanager
+def http_collection_admission(check: Callable[[], Awaitable[None]], *, allow_browser: bool):
+    token = _collection_admission.set((check, allow_browser))
+    try:
+        yield
+    finally:
+        _collection_admission.reset(token)
 
 
 @contextmanager
@@ -425,13 +436,15 @@ class HttpClient:
         method, url = method.upper(), str(target)
         headers = {"User-Agent": USER_AGENT, **(headers or {})}
         charge_catalog = _catalog_budget.get()
+        admission = _collection_admission.get()
         async with state.lock:
             pause = await self._pauses.get(host)
             if pause is not None and pause.until > self._clock.now():
                 raise HostPaused(pause.until)
             browser = False
-            # ABKit може створювати власні навігації та повтори поза обліком.
-            may_use_browser = charge_catalog is None and browser_fallback and self._browser is not None
+            # ABKit може створювати власні навігації та повтори поза обліком і перевіркою обсягу.
+            may_use_browser = (charge_catalog is None and browser_fallback and self._browser is not None
+                               and (admission is None or admission[1]))
             if may_use_browser:
                 browser_until = await self._pauses.browser_until(host)
                 browser = browser_until is not None and browser_until > self._clock.now()
@@ -449,6 +462,8 @@ class HttpClient:
                     await before_send()
                 if charge_catalog is not None:
                     await charge_catalog(host)
+                if admission is not None:
+                    await admission[0]()
                 state.last_start = self._clock.now()
                 transport = self._browser if browser else plain_transport
                 request_headers = headers
