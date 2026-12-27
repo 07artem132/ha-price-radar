@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from aiohttp import ClientError
 
+from ..catalog.varus_categories import VARUS_CATEGORIES
 from ..clock import KYIV, Clock
 from ..geo import distance_km
 from ..http import HostBlocked, HostPaused, HttpClient, HttpResponse
@@ -25,7 +26,10 @@ _MULTISEARCH = "https://api.multisearch.io/"
 _CONFIG = re.compile(rb'"multisearch"\s*:\s*(\{[^{}]*\})')
 _MAX_PRODUCTS = 40
 _MAX_CATALOG_PAGE = 2500
-_PRODUCT_FIELDS = "id,sku,name,url_path,brand_data.name,barCode,fv_image_timestamp"
+_PRODUCT_FIELDS = (
+    "id,sku,name,url_path,brand_data.name,barCode,fv_image_timestamp,"
+    "category.category_id,category.level,category.is_product_category"
+)
 _FORMAT_ERRORS = (AttributeError, KeyError, TypeError, ValueError, InvalidOperation, OverflowError)
 
 
@@ -41,6 +45,35 @@ def _id(value: object) -> str:
     if isinstance(value, str) and value.isascii() and value.isdecimal() and value[0] != "0":
         return value
     raise ValueError
+
+
+def _category(row: dict) -> str | None:
+    nodes = row.get("category")
+    if not isinstance(nodes, list):
+        return None
+
+    # Фід дає рівні без батьківських ID. Два товарні вузли одного рівня
+    # не дозволяють довести єдину гілку, навіть якщо глибший рівень лише один.
+    by_level: dict[int, str] = {}
+    for node in nodes:
+        if not isinstance(node, dict):
+            return None
+        is_product = node.get("is_product_category")
+        if is_product is False:
+            continue
+        level = node.get("level")
+        if is_product is not True or type(level) is not int or level < 1:
+            return None
+        try:
+            category = _id(node.get("category_id"))
+        except ValueError:
+            return None
+        if by_level.setdefault(level, category) != category:
+            return None
+
+    category = by_level[max(by_level)] if by_level else None
+    # Не підміняємо невідомий кінцевий вузол відомим предком.
+    return category if category in VARUS_CATEGORIES else None
 
 
 def _coordinates(row: dict) -> Coordinates:
@@ -143,7 +176,8 @@ def _image(row: dict) -> str | None:
 
 
 def _offer(
-    store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime, *, catalog: bool = False,
+    store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime, *,
+    category: str | None, catalog: bool = False,
 ) -> Offer:
     regular = _amount(local["price"])
     special, promo_from, promo_until = _active_price(local, "special_price", today)
@@ -168,7 +202,7 @@ def _offer(
         title=title, url=_SITE + quote(path.lstrip("/")), image=_image(row),
         brand=(row.get("brand_data") or {}).get("name"),
         price=item.price, old_price=item.old_price, size_value=item.size_value, size_unit=item.size_unit,
-        unit_price=item.unit_price, unit_price_unit=item.unit_price_unit, stock=stock, stock_qty=qty,
+        unit_price=item.unit_price, unit_price_unit=item.unit_price_unit, stock=stock, stock_qty=qty, category=category,
         ean=gtin13(row.get("barCode") or ""), conditional_offer=condition.text if condition else None, seen_at=now,
         public_quantity=condition,
         weighted=weighted, sale_kind=item.sale_kind, pack_count=item.pack_count,
@@ -178,11 +212,12 @@ def _offer(
 
 
 def _catalog_offer(store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime) -> Offer | CatalogSkip:
+    category = _category(row)
     regular = local.get("price")
     if regular is None:
-        return CatalogSkip(product_id, None, "no_price")
+        return CatalogSkip(product_id, category, "no_price")
     try:
-        offer = _offer(store, product_id, row, local, today, now, catalog=True)
+        offer = _offer(store, product_id, row, local, today, now, category=category, catalog=True)
     except _FORMAT_ERRORS:
         # Якщо рядок не нормалізувався, відрізняємо нечислову ціну від пошкоджених метаданих.
         try:
@@ -190,10 +225,10 @@ def _catalog_offer(store: Store, product_id: str, row: dict, local: dict, today:
             if (special := local.get("special_price")) is not None:
                 _amount(special)
         except (InvalidOperation, ValueError):
-            return CatalogSkip(product_id, None, "invalid_price")
-        return CatalogSkip(product_id, None, "invalid_row")
+            return CatalogSkip(product_id, category, "invalid_price")
+        return CatalogSkip(product_id, category, "invalid_row")
     if offer.price == 0:
-        return CatalogSkip(product_id, None, "no_price")
+        return CatalogSkip(product_id, category, "no_price")
     return offer
 
 
@@ -377,7 +412,7 @@ class VarusProvider:
             for row in rows:
                 product_id = _id(row["id"])
                 if field in row:
-                    offers[product_id] = _offer(store, product_id, row, row[field], today, now)
+                    offers[product_id] = _offer(store, product_id, row, row[field], today, now, category=_category(row))
         except _FORMAT_ERRORS as exc:
             raise ProviderError("format_changed") from exc
         return offers

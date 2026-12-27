@@ -4,6 +4,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from .atb_categories import ATB_SECTIONS
+from .varus_categories import VARUS_CATEGORIES
+from .zakaz_categories import ZAKAZ_CATEGORIES, ZAKAZ_ROOT_COVERAGE
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,9 +81,11 @@ def provider_category_keys(parents: Mapping[str, str | None]) -> set[str]:
 
 
 # Версію змінюємо разом із деревом або відповідностями: старі курсори несумісні.
-CLASSIFICATION_VERSION = 3
+CLASSIFICATION_VERSION = 4
 
 _PROVIDER_CATEGORIES = {
+    **ZAKAZ_CATEGORIES,
+    'varus': VARUS_CATEGORIES,
     'atb': {name: key for section in ATB_SECTIONS.values() for name, key in section.categories.items()},
     # sectionSlug із товарних відповідей та slug із v1/uk/branches/{id}/categories на sf-ecom-api.silpo.ua.
     'silpo': {
@@ -187,8 +191,11 @@ _PROVIDER_CATEGORIES = {
     'maudau': {'tualetnyi-papir': 'toilet_paper'},
 }
 
+PROVIDER_GROUPS = {chain: frozenset(codes.values()) for chain, codes in _PROVIDER_CATEGORIES.items()}
+
 # Тут лише гілки з відомим охопленням. «Акції» й змішані корені не доводять категорії товару.
 ROOT_COVERAGE = {
+    **ZAKAZ_ROOT_COVERAGE,
     'atb': {
         '436-tovari-dlya-tvarin': ('pets',),
         '415-yapons-ka-kukhnya': ('japanese_food',),

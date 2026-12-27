@@ -65,7 +65,8 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
     catalog.responses.update(atb_replay(clock)[2])
     api = await open_client(postgres_dsn, data_dir=tmp_path, transport=catalog.transport)
     await ready(api)
-    await drive(clock, catalog.settings(api, chains=['atb', 'metro'], store_overrides={'atb': '1262', 'metro': METRO}))
+    stores = {'atb': '1262', 'metro': METRO, 'masterzoo': '482917587'}
+    await drive(clock, catalog.settings(api, chains=list(stores), store_overrides=stores))
     await wait_for_scan(api, clock=clock, timeout=15)
     await settings(api, catalog_enabled_overrides={'atb': True})
     calls = catalog.transport.requests.copy()
@@ -83,6 +84,8 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
         assert every['atb']['reason'] == 'full_store_inventory_unverified'
         assert (await health(api))['catalog']['chains']['atb']['reason'] == every['atb']['reason']
         assert 'pet_food' not in every['metro']['groups'] and 'milk' in every['metro']['groups']
+        assert every['masterzoo']['reason'] == 'selected_roots_unverified'
+        assert not every['masterzoo']['groups']
         limited = await impacts(collection_mode='selected', included_categories=['milk', 'hard_cheese', 'dog_food'])
         assert limited['atb']['showcase'] and limited['atb']['groups'] == ['milk', 'hard_cheese']
         assert limited['atb']['reason'] is None
@@ -91,6 +94,7 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
         only_cats = await impacts(collection_mode='selected', included_categories=['cat_food'], excluded_categories=[])
         assert only_cats['atb']['reason'] == 'selected_roots_unverified' and not only_cats['atb']['groups']
         assert only_cats['metro']['groups'] == ['cat_food']
+        assert only_cats['masterzoo']['groups'] == ['cat_food']
         empty = await impacts(collection_mode='selected', included_categories=['dog_food'])
         assert all(row['reason'] == 'empty_scope' and not row['groups'] for row in empty.values())
         assert await body(panel, 'GET', SETTINGS, headers=ADMIN) == current

@@ -74,6 +74,19 @@ def test_provider_category_evidence_is_exact_and_namespaced():
     assert 'molocni-produkti-ta-ajca' not in scope('eggs').excluded_roots('atb')
 
 
+def test_varus_product_groups_are_exact_and_mixed_cheeses_do_not_bypass_exclusions():
+    selected = scope('milk', 'cheese', 'cat_food', 'rice', excluded=['cream_cheese', 'pets'])
+    categories = ['53047', '59280', '59282', '59283', '53246', '59505', '52902', None]
+    result = selected.select(categories, lambda native: (selected.provider_category('varus', native),))
+    assert result.items == ('53047', '59282', '52902')
+    assert (result.excluded, result.unclassified) == (2, 3)
+    assert scope('cat_food').includes_native('varus', '53246')
+    assert not scope('cat_food').includes_native('varus', '59505')
+    assert not scope('hard_cheese').includes_native('varus', '59280')
+    assert not scope('flour').includes_native('varus', '52913')
+    assert not scope('milk').includes_native('metro', '53047')
+
+
 def test_mixed_page_keeps_counters_and_never_returns_hidden_rows():
     selection = scope('dairy', excluded=['yogurt'])
     rows = ['Йогурти', 'Молоко', 'Згущене молоко', None, 'Норі і Паніровка']

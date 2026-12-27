@@ -523,6 +523,61 @@ async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
     assert coverage['modes']['full']['complete'] == 0
 
 
+async def test_masterzoo_respects_local_exclusions_before_the_first_catalog_request(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    from dataclasses import replace
+
+    from test_price_collection import Catalogue
+    from test_zakaz_catalog import METRO, category, envelope, products_url, tree_url
+
+    branch = replace(METRO, chain='masterzoo', store_id='482917587')
+    root = 'cats-masterzoo'
+    # Одна картка з широким кодом кореня, не доказ виду корму.
+    item = {'ean': '08595602581528', 'title': 'Carnilove 400g', 'price': 47900,
+            'category_id': root, 'parent_category_id': root, 'weight': 400, 'unit': 'pcs',
+            'web_url': 'https://masterzoo.zakaz.ua/en/products/korm-karnilav-400g-chekhiia--08595602581528/',
+            'in_stock': True, 'available_for_cart': True, 'verbose_stock': 'in_stock'}
+    tree = 'GET', tree_url(branch)
+    listing = 'GET', products_url(branch, root, size=100)
+    replies = Catalogue().responses
+    replies[tree] = replay_json(200, [category(root)])
+    replies[listing] = replay_json(200, envelope(root, 1, item, available=1))
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, replies)
+    last = (await health(api))['last_scan']
+    clock.advance(timedelta(seconds=1))
+    selected = await drive(clock, body(api, 'POST', '/api/settings?scan=true', json={
+        **CENTER, 'chains': [branch.chain], 'store_overrides': {branch.chain: branch.store_id},
+    }))
+    assert [s['store_id'] for s in selected['stores']] == [branch.store_id]
+    await wait_for_scan(api, last, clock=clock, timeout=15)
+    baseline = len(transport.requests)
+    await choose(api, clock, tmp_path, ['milk', 'cat_food'], ['pets'])
+    await enable(api)
+    async with asyncio.timeout(8):
+        while not await rows(api, '''
+            SELECT revision FROM catalog_schedule_history
+            WHERE schedule @> '{"targets":[{"id":"masterzoo:482917587","mode":"sample"}]}'
+        '''):
+            await asyncio.sleep(0.02)
+    report = (await health(api))['catalog']['chains'][branch.chain]
+    assert (report['state'], report['reason']) == ('unsupported', 'selected_roots_unverified')
+    assert not await rows(api, 'SELECT id FROM catalog_runs')
+    assert len(transport.requests) == baseline
+
+    await choose(api, clock, tmp_path, ['pets'])
+    async with asyncio.timeout(15):
+        while True:
+            report = (await health(api))['catalog']['chains'][branch.chain]
+            if report['state'] in ('incomplete', 'complete'):
+                break
+            await asyncio.sleep(0.02)
+            clock.advance(timedelta(seconds=1))
+    assert (report['state'], report['accepted']) == ('complete', 1)
+    assert transport.requests[baseline:] == [tree, listing]
+    assert await rows(api, 'SELECT product_key, scope_id FROM prices') == [('masterzoo:08595602581528', branch.store_id)]
+
+
 async def test_zakaz_shared_allowance_finishes_one_store_and_prioritizes_the_other_next_night(
     open_client, postgres_dsn, clock, tmp_path,
 ):

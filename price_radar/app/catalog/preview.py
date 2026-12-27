@@ -21,14 +21,13 @@ def scope_patch(data: dict) -> dict:
 
 def _chain_impact(discovery, chains, view, scope, tree):
     result = []
-    native = scope.native_categories() if chains and scope.restricted and not scope.empty else None
     for chain in sorted(chains, key=lambda key: discovery.registry[key].name):
         provider = discovery.registry[chain]
-        reason = 'empty_scope' if scope.empty else unsupported_reason(provider.catalog, view, scope)
+        reason = 'empty_scope' if scope.empty else unsupported_reason(provider, view, scope)
         groups = []
-        if not reason and native is not None:
+        if not reason and scope.restricted:
             # Лише точні відповідності активного дерева, а не всі нащадки вибраного вузла.
-            keys = {scope.provider_category(chain, code) for code in native.get(chain, ())}
+            keys = scope.mapped_groups(chain)
             groups = [node.key for node in tree if node.key in keys]
         result.append({
             'chain': chain, 'name': provider.name,

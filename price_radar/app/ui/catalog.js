@@ -191,8 +191,6 @@ if (!document.body.classList.contains("public-catalog")) {
         info.textContent = messages[source.reason] ?? "Тільки пошук і стеження. Фоновий обхід не підтримується.";
       } else if (!view.restricted) {
         info.textContent = "Усі категорії магазину.";
-      } else if (!source.groups.length) {
-        info.textContent = "У змішаному списку ще не розпізнаємо жодної вибраної групи.";
       } else {
         const label = source.showcase ? "Вибіркова вітрина" : "Розпізнаємо";
         if (source.groups.length > 4) {
@@ -334,6 +332,7 @@ if (!document.body.classList.contains("public-catalog")) {
     quarantine_rejected: "обхід у карантині відхилено адміністратором",
     completion_after_deadline: "завершено запізно", host_paused: "джерело на паузі",
     unavailable: "джерело недоступне", unsupported: "обхід не підтверджено",
+    empty_scope: "усі розділи магазину поза вибором",
   };
   let coverageRequest;
   function addLine(parent, tag, text) {

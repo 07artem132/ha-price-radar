@@ -1,0 +1,91 @@
+[
+  {"_source": {
+    "id": 6, "name": "Молоко Яготинське 3.2% ультрапастеризоване для дітей 500 г",
+    "url_path": "moloko-yagotinske-3-2-ultrapasterizovane-dlya-ditey-500-g",
+    "category": [
+      {"category_id": 2, "name": "Головна", "level": 1, "is_product_category": true},
+      {"category_id": 58819, "name": "Національний кешбек", "level": 2, "is_product_category": false},
+      {"category_id": 53036, "name": "Молочні продукти та яйця", "level": 2, "is_product_category": true},
+      {"category_id": 53047, "name": "Молоко", "level": 3, "is_product_category": true}
+    ],
+    "sqpp_data_130723": {"price": 53.4}
+  }},
+  {"_source": {
+    "id": 162, "name": "Сухий корм Purina Friskies для дорослих котів з лососем та овочами 1.5 кг",
+    "url_path": "korm-dlya-kotiv-losos-ovoch-friskies-1-5kg",
+    "category": [
+      {"category_id": 2, "name": "Головна", "level": 1, "is_product_category": true},
+      {"category_id": 53244, "name": "Товари для тварин", "level": 2, "is_product_category": true},
+      {"category_id": 59499, "name": "Товари для котів", "level": 3, "is_product_category": true},
+      {"category_id": 53246, "name": "Корм для котів", "level": 4, "is_product_category": true}
+    ],
+    "sqpp_data_130723": {"price": 265}
+  }},
+  {"_source": {
+    "id": 353, "name": "Сосиски Ятрань Студентські варені 435 г",
+    "url_path": "sosiski-yatran-studencheskie-varenye-435-g",
+    "category": [
+      {"category_id": 2, "name": "Головна", "level": 1, "is_product_category": true},
+      {"category_id": 58819, "name": "Національний кешбек", "level": 2, "is_product_category": false},
+      {"category_id": 53029, "name": "Ковбаси, сосиски, делікатеси", "level": 2, "is_product_category": true},
+      {"category_id": 53034, "name": "Сосиски та сардельки", "level": 3, "is_product_category": true}
+    ],
+    "sqpp_data_130723": {"price": 55.5}
+  }},
+  {"_source": {
+    "id": 100306, "name": "Корм для собак Pedigree Асорті з овочами, з яловичиною та печінкою, з куркою в соусі 4х100 г",
+    "url_path": "korm-dlya-sobak-pedigree-asorti-z-ovochami-z-yalovichinoyu-ta-pechinkoyu-z-kurkoyu-v-sousi-4h100-g",
+    "category": [
+      {"category_id": 2, "name": "Головна", "level": 1, "is_product_category": true},
+      {"category_id": 53244, "name": "Товари для тварин", "level": 2, "is_product_category": true},
+      {"category_id": 59501, "name": "Товари для собак", "level": 3, "is_product_category": true},
+      {"category_id": 59505, "name": "Корм для собак", "level": 4, "is_product_category": true}
+    ],
+    "sqpp_data_130723": {"price": 0, "qty": 0, "in_stock": false}
+  }},
+  {"_source": {
+    "id": 102342, "name": "Рис Сто пудів довгозернистий 1 кг", "url_path": "rys-sto-pudiv-dovhozernystyi-1-kh",
+    "category": [
+      {"category_id": 2, "name": "Головна", "level": 1, "is_product_category": true},
+      {"category_id": 59856, "name": "Ціна тижня", "level": 2, "is_product_category": false},
+      {"category_id": 52876, "name": "Бакалія", "level": 2, "is_product_category": true},
+      {"category_id": 52892, "name": "Крупи", "level": 3, "is_product_category": true},
+      {"category_id": 52902, "name": "Рис", "level": 4, "is_product_category": true}
+    ],
+    "sqpp_data_130723": {"price": 99.9, "qty": 0, "in_stock": false}
+  }},
+  {"_source": {
+    "id": 102848, "name": "Сир Комо InSalata 50% без лактози 170 г", "url_path": "syr-komo-insalata-50-bez-laktozy-170-h",
+    "category": [
+      {"category_id": 2, "name": "Головна", "level": 1, "is_product_category": true},
+      {"category_id": 58819, "name": "Національний кешбек", "level": 2, "is_product_category": false},
+      {"category_id": 53048, "name": "Сири", "level": 2, "is_product_category": true},
+      {"category_id": 59543, "name": "Здорове харчування та Еко товари", "level": 2, "is_product_category": true},
+      {"category_id": 59282, "name": "Розсільні сири", "level": 3, "is_product_category": true},
+      {"category_id": 59547, "name": "Безлактозні продукти", "level": 3, "is_product_category": false}
+    ],
+    "sqpp_data_130723": {"price": 97.9}
+  }},
+  {"_source": {
+    "id": 104023, "name": "Крем-сир Cremette вершковий 60% 200 г", "url_path": "krem-syr-hochland-cremette-vershkovyi-60-200-h",
+    "category": [
+      {"category_id": 2, "name": "Головна", "level": 1, "is_product_category": true},
+      {"category_id": 60082, "name": "Святковий експрес", "level": 2, "is_product_category": false},
+      {"category_id": 53048, "name": "Сири", "level": 2, "is_product_category": true},
+      {"category_id": 59283, "name": "Кремові та м'які сири", "level": 3, "is_product_category": true},
+      {"category_id": 59289, "name": "Сири для суші", "level": 3, "is_product_category": false}
+    ],
+    "sqpp_data_130723": {"price": 132.9}
+  }},
+  {"_source": {
+    "id": 104679, "name": "Суміш для випікання Otti Вівсяні млинці 205 г",
+    "url_path": "sumish-dlia-vypikannia-otti-vivsiani-mlyntsi-205-h",
+    "category": [
+      {"category_id": 2, "name": "Головна", "level": 1, "is_product_category": true},
+      {"category_id": 52876, "name": "Бакалія", "level": 2, "is_product_category": true},
+      {"category_id": 52911, "name": "Продукти для випічки", "level": 3, "is_product_category": true},
+      {"category_id": 52913, "name": "Борошно", "level": 4, "is_product_category": true}
+    ],
+    "sqpp_data_130723": {"price": 91.9, "qty": 12, "in_stock": true}
+  }}
+]

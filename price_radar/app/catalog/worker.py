@@ -111,10 +111,10 @@ class CatalogWorker:
                 await self._wait(self.clock.now() + _RECHECK)
 
     def _route(self, chain, selection):
-        catalog = self.discovery.registry[chain].catalog
-        if unsupported_reason(catalog, selection.policy, selection.scope):
+        provider = self.discovery.registry[chain]
+        if unsupported_reason(provider, selection.policy, selection.scope):
             return None
-        return PAGE_ROUTES[catalog]
+        return PAGE_ROUTES[provider.catalog]
 
     async def _candidates(self, stores, selection):
         windows = self.runs.windows
@@ -372,7 +372,7 @@ class CatalogWorker:
             chain = store.chain
             if not selection.value('catalog_enabled', chain):
                 result[chain] = {'state': 'disabled', 'last_complete': None}
-            elif reason := unsupported_reason(self.discovery.registry[chain].catalog, selection.policy, selection.scope):
+            elif reason := unsupported_reason(self.discovery.registry[chain], selection.policy, selection.scope):
                 result[chain] = {'state': 'unsupported', 'last_complete': None, 'reason': reason}
             elif selection.scope.empty:
                 result[chain] = {'state': 'paused', 'reason': 'empty_scope', 'last_complete': None}

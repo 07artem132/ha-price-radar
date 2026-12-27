@@ -1,0 +1,178 @@
+{
+  "alcohub": {
+    "store_id": "482779003",
+    "categories": [
+      {
+        "id": "food-drink-alcohub",
+        "title": "Gastronomy",
+        "children": [
+          {
+            "id": "meat-and-cheeses-alcohub",
+            "title": "Meat products and cheeses",
+            "children": [
+              {"id": "cheeses-alcohub", "title": "Cheese", "children": [], "parent_id": "meat-and-cheeses-alcohub"},
+              {"id": "jamon-alcohub", "title": "Jamon and prosciutto", "children": [], "parent_id": "meat-and-cheeses-alcohub"}
+            ],
+            "parent_id": "food-drink-alcohub"
+          }
+        ],
+        "parent_id": null
+      }
+    ]
+  },
+  "biotus": {
+    "store_id": "482918001",
+    "categories": [
+      {
+        "id": "medicinal-mushrooms-and-herbs-biotus",
+        "title": "Medicinal mushrooms and herbs",
+        "children": [
+          {
+            "id": "medicinal-herbs-biotus",
+            "title": "Medicinal herbs",
+            "children": [
+              {"id": "milk-thistle-biotus", "title": "Milk thistle (silymarin)", "children": [], "parent_id": "medicinal-herbs-biotus"}
+            ],
+            "parent_id": "medicinal-mushrooms-and-herbs-biotus"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "pet-supplement-biotus", "title": "Pet supplement", "children": [], "parent_id": null}
+    ]
+  },
+  "masterzoo": {
+    "store_id": "482917587",
+    "categories": [
+      {
+        "id": "dogs-masterzoo",
+        "title": "Dogs ",
+        "children": [
+          {
+            "id": "dog-food-masterzoo",
+            "title": "Dog food",
+            "children": [
+              {"id": "wet-dog-food-masterzoo", "title": "Wet dog food", "children": [], "parent_id": "dog-food-masterzoo"}
+            ],
+            "parent_id": "dogs-masterzoo"
+          },
+          {
+            "id": "dog-gear-masterzoo",
+            "title": "Dog gear",
+            "children": [
+              {"id": "flexi-leash-for-dogs", "title": "Flexi leashes for dogs", "children": [], "parent_id": "dog-gear-masterzoo"}
+            ],
+            "parent_id": "dogs-masterzoo"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "cats-masterzoo",
+        "title": "Сats",
+        "children": [
+          {
+            "id": "cat-food-masterzoo",
+            "title": "Cat food",
+            "children": [
+              {"id": "dry-cat-food-masterzoo", "title": "Dry cat food", "children": [], "parent_id": "cat-food-masterzoo"},
+              {"id": "cat-milk-replacers-masterzoo", "title": "Milk replacer for cats", "children": [], "parent_id": "cat-food-masterzoo"}
+            ],
+            "parent_id": "cats-masterzoo"
+          },
+          {"id": "cat-litter-masterzoo", "title": "Litter for cats", "children": [], "parent_id": "cats-masterzoo"}
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "birds-masterzoo",
+        "title": "Birds",
+        "children": [
+          {"id": "bird-food-masterzoo", "title": "Bird food", "children": [], "parent_id": "birds-masterzoo"}
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "rodents-masterzoo",
+        "title": "Rodents",
+        "children": [
+          {"id": "rodent-food-masterzoo", "title": "Food for rodents", "children": [], "parent_id": "rodents-masterzoo"}
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "fishkeeping-masterzoo",
+        "title": "Fishkeeping",
+        "children": [
+          {"id": "fish-food-masterzoo", "title": "Fish food", "children": [], "parent_id": "fishkeeping-masterzoo"}
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "terrarium-masterzoo",
+        "title": "Terrarium",
+        "children": [
+          {
+            "id": "reptile-food-supplements-masterzoo",
+            "title": "Food and supplements for reptiles",
+            "children": [
+              {"id": "reptile-supplements-masterzoo", "title": "Mineral supplement for reptiles", "children": [], "parent_id": "reptile-food-supplements-masterzoo"},
+              {"id": "dry-reptile-food-masterzoo", "title": "Dry food for reptiles", "children": [], "parent_id": "reptile-food-supplements-masterzoo"}
+            ],
+            "parent_id": "terrarium-masterzoo"
+          }
+        ],
+        "parent_id": null
+      }
+    ],
+    "product_categories": [
+      {"category_id": "cats-masterzoo"},
+      {"category_id": "cats-masterzoo"},
+      {"category_id": "cats-masterzoo"}
+    ]
+  },
+  "okwine": {
+    "store_id": "482659678",
+    "categories": [
+      {
+        "id": "food-products-okwine",
+        "title": "Food Products",
+        "children": [
+          {
+            "id": "meat-and-cheeses-okwine",
+            "title": "Meat products and cheeses",
+            "children": [
+              {"id": "cheeses-okwine", "title": "Cheeses", "children": [], "parent_id": "meat-and-cheeses-okwine"},
+              {"id": "sausages-okwine", "title": "Sausages", "children": [], "parent_id": "meat-and-cheeses-okwine"}
+            ],
+            "parent_id": "food-products-okwine"
+          },
+          {
+            "id": "hot-drinks-okwine",
+            "title": "Tea, coffee",
+            "children": [
+              {
+                "id": "tea-okwine",
+                "title": "Tea",
+                "children": [
+                  {"id": "loose-tea-okwine", "title": "Loose tea", "children": [], "parent_id": "tea-okwine"}
+                ],
+                "parent_id": "hot-drinks-okwine"
+              },
+              {
+                "id": "coffee-okwine",
+                "title": "Coffee",
+                "children": [
+                  {"id": "coffee-bean-okwine", "title": "Coffee bean", "children": [], "parent_id": "coffee-okwine"}
+                ],
+                "parent_id": "hot-drinks-okwine"
+              }
+            ],
+            "parent_id": "food-products-okwine"
+          }
+        ],
+        "parent_id": null
+      }
+    ]
+  }
+}

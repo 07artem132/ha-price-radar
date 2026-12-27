@@ -168,7 +168,8 @@ def _catalog_roots(tree: object, excluded: frozenset[str]) -> list[str]:
         raise ProviderError("format_changed")
     roots = [_tree_id(node, None) for node in tree]
     root_ids = set(roots)
-    if len(roots) != len(root_ids) or not excluded <= root_ids:
+    # В одній філії може не бути частини розділів мережі. Вкладений замість кореневого — зміна схеми.
+    if len(roots) != len(root_ids):
         raise ProviderError("format_changed")
 
     # Дерево доводить, що корінь не є дочірнім вузлом іншої гілки.
@@ -177,13 +178,13 @@ def _catalog_roots(tree: object, excluded: frozenset[str]) -> list[str]:
         node, ancestors = pending.pop()
         for child in node["children"]:
             child_id = _tree_id(child, node["id"])
-            if child_id in root_ids or child_id in ancestors:
+            if child_id in root_ids or child_id in ancestors or child_id in excluded:
                 raise ProviderError("format_changed")
             pending.append((child, ancestors | {child_id}))
 
     allowed = [root for root in roots if root not in excluded]
     if not allowed:
-        raise ProviderError("format_changed")
+        raise ProviderError("empty_scope")
     return allowed
 
 
