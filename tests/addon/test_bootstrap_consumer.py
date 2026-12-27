@@ -23,6 +23,7 @@ from price_radar.app.catalog.scope import taxonomy_version
 from price_radar.app.catalog.taxonomy import CATEGORIES
 from price_radar.app.clock import ManualClock
 from price_radar.app.history.storage import write_page
+from price_radar.app.providers.base import Offer
 from price_radar.app.reference.public import read_history
 from price_radar.app.reference.storage import write_page as write_reference
 from price_radar.app.server import DATABASE, DISCOVERY, REFERENCE_SESSION
@@ -208,6 +209,46 @@ async def test_rejects_signed_envelope_before_checkpoint(open_client, postgres_d
     assert await rows(api, 'SELECT head_revision, applied_revision FROM bootstrap_state') == [(None, None)]
     assert await rows(api, 'SELECT * FROM bootstrap_parts') == []
     assert not (tmp_path / 'staging' / 'bootstrap-head.json').exists()
+
+
+@pytest.mark.parametrize('cold', [True, False])
+async def test_signed_history_and_same_sku_scan_commit_without_deadlock(open_client, postgres_dsn, clock, tmp_path, cold):
+    api, _ = await _setup(open_client, postgres_dsn, clock, tmp_path)
+    db = api.app[DATABASE]
+    key, directory = Ed25519PrivateKey.generate(), tmp_path / 'release'
+    older = dict(day='2024-12-30', seen_at='2024-12-30T08:00:00+00:00') if cold else {}
+    _release(directory, key, [_card('honey', 'honey'), _price('honey', 'honey', **older)])
+    consumer = _consumer(api, clock, directory, key, tmp_path / 'stage')
+    await consumer.start()
+    seen = datetime.fromisoformat(_SEEN) + timedelta(hours=2)
+    offer = Offer(chain='silpo', product_id='honey', title='Мед', price=Decimal('135'), store_id=LOCAL,
+                  price_scope='store', stock='in_stock', seen_at=seen, url='https://example.org/honey')
+    await db.record_observation(offer, seen)
+    later = seen + timedelta(hours=1)
+    async with asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+        async with db.acquire() as blocker, blocker.transaction():
+            # Імпорт уже заблокував SKU, але ще не створив тиждень. Скан цього ж SKU
+            # записує ціну в готовий тиждень. Чекаємо саме обох учасників, не таймера.
+            await blocker.execute('LOCK TABLE ONLY prices IN SHARE MODE')
+            tasks.create_task(consumer.refresh())
+            while not (importer := await blocker.fetchval('''
+                SELECT pid FROM pg_locks WHERE relation='prices'::regclass AND NOT granted
+                    AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+            ''')):
+                await asyncio.sleep(0.01)
+            if not cold:
+                await db.remember_products([replace(offer, product_id='another')])
+            tasks.create_task(db.record_observation(replace(offer, price=Decimal('142'), seen_at=later), later))
+            while not await blocker.fetchval('''
+                SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))
+            ''', importer):
+                await asyncio.sleep(0.01)
+    assert (await consumer.status())['state'] == 'complete'
+    expected = [(date(2024, 12, 30), Decimal('100'), False, True)] if cold else []
+    expected.append((_DAY, Decimal('142'), True, not cold))
+    assert await rows(api, '''
+        SELECT day, price, watch_seen, catalog_seen FROM prices WHERE product_key='silpo:honey' ORDER BY day
+    ''') == expected
 
 
 async def test_stop_rolls_back_part_and_resume_keeps_checkpoint_and_local_winner(open_client, postgres_dsn, clock,
@@ -427,6 +468,9 @@ async def test_empty_chain_list_keeps_confirmed_chain_wide_scope_not_branch(open
     await service.start()
     await choose(api, clock, tmp_path, [])
     await service.refresh()
+    offline = _consumer(api, clock)
+    await offline.refresh()
+    assert (await offline.status())['reason'] == 'no_archive'
     assert (await service.status())['reason'] == 'empty_scope'
     assert not stage.exists()
 
@@ -434,6 +478,7 @@ async def test_empty_chain_list_keeps_confirmed_chain_wide_scope_not_branch(open
     preview = await service.preview(chains=[])
     assert preview['state'] == 'ready' and {'avrora', 'silpo'} <= set(preview['policy']['chains'])
     await service.refresh()
+    await offline.refresh()
     assert (await service.status())['state'] == 'complete'
     assert await rows(api, 'SELECT product_key, scope_id FROM prices ORDER BY product_key') == [
         ('avrora:123', '*'), ('silpo:honey', LOCAL),

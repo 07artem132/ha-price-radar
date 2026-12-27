@@ -37,7 +37,7 @@ def _lookup(ean):
 
 def _card(sku, ean=_EAN, **patch):
     return product(sku, **{'title': f'{_TITLE} 250 г', 'barcodes': [ean], 'brandTitle': _BRAND,
-                          'displayRatio': '250 г', 'weighted': False, 'ratio': 'шт', 'media': [],
+                          'displayRatio': '250 г', 'weighted': False, 'ratio': 'шт', 'media': [], 'stock': 9,
                           'icon': None, 'guestProductRating': 4.5, 'guestProductRatingCount': 16, **patch})
 
 
@@ -78,6 +78,13 @@ async def _query(api, sku):
     return {'chain': 'silpo', 'store_id': LOCAL, 'product_key': f'silpo:{sku}', 'card_version': version}
 
 
+async def _recommendations(client):
+    page = await body(client, 'POST', '/api/catalog/query', json={
+        'version': 1, 'mode': 'recommendations', 'text': 'Мед', 'page_size': 6,
+    })
+    return {o['product_key']: o['card'].get('label_evidence') for it in page['items'] for o in it['offers']}
+
+
 async def test_disabled_budget_and_cursor_survive_restart_without_mutating_prices(open_client, postgres_dsn, clock, tmp_path):
     first, second = _lookup(_EAN), _lookup(_SECOND)
     api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {
@@ -94,6 +101,7 @@ async def test_disabled_budget_and_cursor_survive_restart_without_mutating_price
         return offer['card']
 
     assert 'catalog_enrichment' not in await catalog_card(api)
+    assert await _recommendations(api) == {'silpo:777': None, 'silpo:778': None}
     price_sql = 'SELECT to_jsonb(p) FROM prices p ORDER BY product_key, scope_id'
     stock_sql = 'SELECT to_jsonb(s) FROM catalog_snapshot s ORDER BY run_id, product_key'
     products_sql = 'SELECT to_jsonb(p) FROM products p ORDER BY product_key'
@@ -119,6 +127,13 @@ async def test_disabled_budget_and_cursor_survive_restart_without_mutating_price
         assert ingredients['confidence'] == 'exact_variant'
         assert data['fields']['rating']['evidence'][0]['value'] == {'mean': 4.5, 'count': 16, 'scale': 5}
         assert set(data['fields']) == {'ingredients', 'allergens', 'rating'}
+        requests = list(transport.requests)
+        assert 'label_evidence' not in version
+        labels = await _recommendations(restarted)
+        assert labels['silpo:777'] == {key: data['fields'][key] for key in ('ingredients', 'allergens')}
+        assert labels['silpo:778'] is None
+        assert ingredients['attribution'] == 'Open Food Facts' and ingredients['license'] == 'ODbL / DbCL'
+        assert transport.requests == requests
         assert (await panel.get(_PATH, params={**query, 'card_version': 'bad'}, headers=MEMBER)).status == 404
     assert transport.requests.count(first) == 1 and second not in transport.requests
     assert await rows(restarted, 'SELECT attempts FROM catalog_enrichment_budget') == [(1,)]
@@ -246,8 +261,15 @@ async def test_lookup_retry_keeps_evidence_and_never_collapses_conflict_or_leaks
         field = result['fields']['ingredients']
         assert field['state'] == 'conflict'
         assert {entry['value'] for entry in field['evidence']} == {'Липовий мед', 'Мед, вода'}
+        labels = (await _recommendations(api))['silpo:777']
+        assert labels['ingredients'] == field and set(labels) == {'ingredients', 'allergens'}
+        async with api.app[DATABASE].acquire() as conn:
+            await conn.execute("UPDATE catalog_enrichment_evidence SET valid_until=$1 WHERE field='ingredients'",
+                               clock.now())
+        assert set((await _recommendations(api))['silpo:777']) == {'allergens'}
+        await settings(api, catalog_enrichment_enabled=False)
+        assert (await _recommendations(api))['silpo:777'] is None
         assert transport.requests.count(lookup) == 3 and transport.requests.count(_OFF_PHOTO) == 1
-
 
 async def test_inflight_lookup_is_cancelled_after_category_scope_changes(open_client, postgres_dsn, clock, tmp_path):
     pending = asyncio.get_running_loop().create_future()

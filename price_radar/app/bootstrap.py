@@ -487,10 +487,16 @@ def _part_row(line: bytes, part: Part, manifest: Manifest, released_on: date) ->
     return row
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedPart:
+    rows: Iterator[Record | dict]
+    price_days: tuple[date, ...]
+
+
 @contextmanager
 def verify_part(path: Path, manifest: Manifest, part: Part, *, staging_dir: Path | None = None,
-                cancelled: Callable[[], bool] | None = None) -> Iterator[Iterator[Record | dict]]:
-    """Видає ітератор лише після повної перевірки частини; тимчасовий файл поза активацією.
+                cancelled: Callable[[], bool] | None = None) -> Iterator[VerifiedPart]:
+    """Видає рядки й дні цін лише після повної перевірки частини.
 
     Ітератор діє в межах `with`. Споживач перевіряє залежності та атомарно
     активує дані з контрольною точкою. Не виконує мережевих або SQL операцій.
@@ -500,6 +506,7 @@ def verify_part(path: Path, manifest: Manifest, part: Part, *, staging_dir: Path
     released_on = day(manifest.released_on)
     with TemporaryFile(dir=staging_dir) as staged:
         categories = set()
+        price_days = set() if part.kind == "price" else None
         has_uncategorized = False
         size = count = 0
         previous = None
@@ -519,6 +526,8 @@ def verify_part(path: Path, manifest: Manifest, part: Part, *, staging_dir: Path
                             if previous is not None and row.key <= previous:
                                 raise BootstrapError("duplicate_or_unordered_key")
                             previous = row.key
+                            if price_days is not None:
+                                price_days.add(row.record["day"])
                             if row.category is None:
                                 has_uncategorized = True
                             else:
@@ -535,4 +544,5 @@ def verify_part(path: Path, manifest: Manifest, part: Part, *, staging_dir: Path
         except (gzip.BadGzipFile, EOFError, zlib.error):
             raise BootstrapError("bad_gzip") from None
         staged.seek(0)
-        yield (_part_row(line, part, manifest, released_on) for line in staged)
+        rows = (_part_row(line, part, manifest, released_on) for line in staged)
+        yield VerifiedPart(rows, tuple(map(day, price_days)) if price_days else ())
