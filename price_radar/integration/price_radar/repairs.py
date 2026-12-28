@@ -51,7 +51,8 @@ class RadarRepairs:
 
     @callback
     def async_clear(self) -> None:
-        for issue in ("restart_required", "api_version_unsupported", "addon_outdated", "database_unavailable"):
+        for issue in ("restart_required", "api_version_unsupported", "addon_outdated",
+                      "database_unavailable", "database_version_unsupported"):
             self._set_issue(issue, False)
         for chain in ACCOUNT_CHAINS:
             ir.async_delete_issue(self.hass, DOMAIN, f"account_expired_{chain}")
@@ -88,6 +89,7 @@ class RadarRepairs:
         outdated = version < API_VERSION or database == "schema_newer"
         self._set_issue("api_version_unsupported", newer)
         self._set_issue("addon_outdated", outdated and not newer)
+        self._set_issue("database_version_unsupported", database == "version_unsupported")
         if database == "unavailable":
             now = dt_util.utcnow()
             if self._database_since is None:
