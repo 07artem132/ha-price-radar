@@ -52,7 +52,7 @@ async def isolated_storage(dsn, schema, *, plain):
     setup = await asyncpg.connect(dsn, server_settings={"search_path": f'"{schema}"'})
     try:
         major = setup.get_server_version().major
-        assert (major >= 14 if plain else major == 17)
+        assert (major >= 17 if plain else major == 18)
         assert not await setup.fetchval("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
         if not plain:
             assert int(await setup.fetchval("SHOW timescaledb.max_background_workers")) >= 3
