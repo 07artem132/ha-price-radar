@@ -17,8 +17,8 @@ from test_product_panel import PREFIX
 from test_product_panel_filters import catalog_get, metro_offer
 from test_product_panel_search import MILK, configure, search, set_enabled
 from test_providers import replay_json
-from test_silpo import LOCAL, catalog, catalog_ready, control, fixture, search_route
-from test_store_discovery import drive
+from test_silpo import LOCAL, catalog, catalog_ready, control, detail_route, fixture, search_route
+from test_store_discovery import body, drive
 
 PATH = "/products/reviews"
 GTIN = "4820272180196"
@@ -158,3 +158,72 @@ async def test_external_result_is_discarded_when_the_variant_changes_in_flight(o
         assert await drive(clock, review(panel, body, status=404)) == {"error": "invalid_product"}
         newer, = (await catalog_get(panel))["offers"]
         assert newer["group_key"] != body["group_key"]
+
+
+async def test_assistant_fresh_reviews_are_variant_specific_and_external_is_opt_in(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    catalogue = Catalogue()
+    listing = {**fixture("product"), "title": "Молоко тестове 840 г", "displayRatio": "840г", "stock": 3,
+               "barcodes": [GTIN], "guestProductRating": 4.6, "guestProductRatingCount": 32}
+    key = "silpo:994247"
+    lookup = detail_route(LOCAL, 994247)
+    catalogue.responses.update({
+        **catalog(), control(LOCAL): catalog_ready(LOCAL), **listex_responses(),
+        search_route(LOCAL, MILK, 20): replay_json(200, {"items": [listing, {
+            **listing, "externalProductId": 994248, "barcodes": [], "guestProductRatingCount": 0,
+        }]}), lookup: replay_json(200, listing),
+    })
+    api = await open_client(postgres_dsn, transport=catalogue.transport, scan_times=("01:00",), data_dir=tmp_path)
+    await configure(api, clock, catalogue, chains=["silpo"], store_overrides={"silpo": LOCAL})
+    params = {"product_key": key, "review_source": "listex"}
+
+    async def compare():
+        return await drive(clock, body(api, "GET", "/api/compare", params=params))
+
+    def external():
+        return [url for _, url in catalogue.transport.requests if url.startswith("https://listex.info/")]
+
+    search_result = await drive(clock, body(api, "GET", "/api/search", params={"q": MILK, "evaluate": "true"}))
+    first, second = search_result["offers"]
+    assert first["review"] == {"source": "silpo", "mean": 4.6, "count": 32,
+                               "observed_at": first["seen_at"], "scale": 5}
+    assert second["review"] is None
+    basic = await drive(clock, body(api, "GET", "/api/compare", params={"product_key": key}))
+    assert basic["offers"][0]["review"]["count"] == 32 and "independent_review" not in basic
+    for bad in ({"q": MILK, "review_source": "listex"}, {**params, "gtin": GTIN}, {**params, "url": PRODUCT}):
+        assert (await api.get("/api/compare", params=bad)).status == 400
+    catalogue.responses[lookup] = replay_json(200, {**listing, "stock": 0})
+    assert (await compare())["independent_review"]["status"] == "unverified"
+    catalogue.responses[lookup] = replay_json(200, {**listing, "barcodes": []})
+    assert (await compare())["independent_review"]["status"] == "unverified"
+    assert external() == []
+
+    catalogue.responses[lookup] = replay_json(200, listing)
+    rated = await compare()
+    checked = rated["independent_review"]
+    assert external() == [ROBOTS, SEARCH, PRODUCT]
+    assert checked["status"] == "found" and checked["for_product_key"] == key
+    assert checked["review"] == {"source": "Listex", "mean": 5, "count": 1, "scale": 5,
+                                 "observed_at": checked["review"]["observed_at"]}
+    assert rated["offers"][0]["review"]["count"] == 32
+
+    async def new_package():
+        now = clock.now()
+        changed = replace(metro_offer(now, "994247", 55, ean=GTIN), chain="silpo", store_id=LOCAL,
+                          title="Молоко тестове 500 г", size_value=Decimal(500), size_unit="g")
+        await api.app[DATABASE].record_observation(changed, now)
+        return listex_responses()["GET", PRODUCT]
+
+    catalogue.responses["GET", PRODUCT] = new_package()
+    changed = (await compare())["independent_review"]
+    assert changed["status"] == "changed" and "review" not in changed
+    catalogue.responses["GET", PRODUCT] = HttpResponse(
+        200, f'<script type="application/ld+json">{{"@type":"Product","gtin13":"{GTIN}"}}</script>'.encode(),
+        {"Content-Type": "text/html"},
+    )
+    assert (await compare())["independent_review"]["status"] == "no_rating"
+    catalogue.responses["GET", PRODUCT] = HttpResponse(403, b"", {})
+    failed = await compare()
+    assert failed["independent_review"]["status"] == "unavailable"
+    assert failed["offers"][0]["price"] == listing["price"]

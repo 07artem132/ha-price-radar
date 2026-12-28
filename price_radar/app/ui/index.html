@@ -98,14 +98,16 @@
     #product-status:empty { margin: 0; }
     #product-warning:empty, #product-stores:empty { display: none; }
     #product-stores { display: flex; flex-wrap: wrap; gap: .45rem; margin: .75rem 0; padding: 0; list-style: none; }
-    #product-stores > li {
-      min-width: 0; margin: 0; padding: .3rem .6rem; overflow-wrap: anywhere;
-      border: 1px solid var(--line); border-radius: .6rem; color: var(--muted); background: var(--surface);
+    #product-stores > li { display: flex; min-width: 0; margin: 0; }
+    #product-stores button { padding: .4rem .7rem; border-radius: 1.4rem; font-weight: 600; }
+    #product-stores button[aria-pressed="true"] {
+      background: var(--green); color: var(--paper); border-color: var(--green);
     }
     #product-list {
       display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
       gap: .75rem; list-style: none; padding: 0; margin: .75rem 0;
     }
+    #product-list[inert] { opacity: .6; }
     #product-list > li { margin: 0; overflow-wrap: anywhere; }
     .product-family {
       grid-column: 1 / -1; display: grid; gap: .75rem;
@@ -144,12 +146,20 @@
     @media (max-width: 40rem) {
       .product-photo-option { float: right; font-size: .9rem; }
       #product-status { clear: both; margin-block: .5rem; }
-      #product-stores { margin-block: .5rem; font-size: .85rem; }
+      #product-stores {
+        position: relative; flex-wrap: nowrap; gap: .3rem; margin-block: .4rem; font-size: .85rem;
+        overflow-x: auto; scrollbar-width: thin; overscroll-behavior-inline: contain;
+      }
+      #product-stores > li { flex: none; min-width: 44px; max-width: 92%; }
+      #product-stores button { padding: .3rem .48rem; font-weight: 500; }
+      #product-list { margin-block-start: .45rem; }
+      #product-stores button:focus-visible { outline-offset: -4px; }
+      #product-stores button span { display: none; }
       #product-filters { margin-block: .5rem; }
       #product-search { margin-bottom: .5rem; }
       #product-search label { flex-basis: 100%; }
       #product-search button { font-size: .9rem; min-height: 44px; padding-inline: .6rem; flex: 1; }
-      .product-coverage { margin-bottom: .65rem; }
+      .product-coverage { margin-bottom: .45rem; }
     }
     #product-list button {
       border: 0; padding: 0; text-align: start; background: transparent; font-weight: 700;
@@ -403,6 +413,44 @@
     @media (min-width: 60rem) {
       #cart-online .online-results { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
+    #receipt-section { max-width: 64rem; overflow-wrap: anywhere; }
+    #receipt-section h3, #receipt-section h4 { margin: 0 0 .45rem; }
+    #receipt-section p { margin: .45rem 0; }
+    #receipt-section [role="status"]:empty { margin: 0; }
+    .receipt-card, #receipts-import {
+      margin-block: .8rem; padding: clamp(.65rem, 2vw, 1rem);
+      border: 1px solid var(--line); border-radius: .8rem; background: var(--surface);
+    }
+    .receipt-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem .75rem; }
+    .receipt-actions [aria-disabled="true"] { cursor: default; opacity: .65; }
+    .receipt-note { color: var(--muted); }
+    #receipt-section summary { cursor: pointer; color: var(--green); font-weight: 650; }
+    #receipts-import-form { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: .5rem; margin-top: .65rem; }
+    #receipts-import-form label { display: grid; grid-template-columns: minmax(0, 1fr); gap: .25rem; width: min(100%, 36rem); font-weight: 650; }
+    #receipts-import-form :is(select, input, textarea) {
+      width: 100%; min-width: 0; min-height: 44px; padding: .45rem .65rem;
+      color: inherit; font: inherit; background: var(--surface);
+      border: 1px solid var(--line); border-radius: .6rem;
+    }
+    #receipts-import-form textarea { resize: vertical; }
+    .receipt-frequencies { display: grid; gap: .85rem; }
+    @media (min-width: 40rem) {
+      .receipt-frequencies { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .receipt-frequencies ul, #receipts-list, .receipt-items { list-style: none; padding: 0; margin: 0; }
+    .receipt-frequencies li, #receipts-list > li, .receipt-items > li {
+      margin: 0; padding-block: .45rem; border-bottom: 1px solid var(--line);
+    }
+    .receipt-frequency, .receipt-details > summary > span {
+      display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .15rem .65rem;
+    }
+    .receipt-details > summary { min-height: 44px; padding-block: .55rem; }
+    .receipt-details > summary > span { display: inline-flex; width: calc(100% - 1.5em); vertical-align: top; }
+    .receipt-items { padding-inline-start: .75rem; }
+    .receipt-items > li:last-child { border-bottom: 0; }
+    #receipts-pagination { margin-top: .65rem; }
+    #account-section > h2 { display: inline-block; margin-inline-end: .65rem; vertical-align: middle; }
+    #account-receipts { vertical-align: middle; }
   </style>
   <script src="packages.js" defer></script>
   <script src="product-priorities.js" defer></script>
@@ -411,6 +459,7 @@
   <script src="cart.js" defer></script>
   <script src="targets.js" defer></script>
   <script src="plans.js" defer></script>
+  <script src="receipts.js" defer></script>
   <script src="panel.js" defer></script>
   <script src="catalog.js" defer></script>
   <script src="catalog-review.js" defer></script>
@@ -425,6 +474,7 @@
         <button id="show-more" type="button" aria-expanded="false" aria-controls="more-options">Ще</button>
         <div id="more-options" hidden>
           <button id="show-accounts" type="button" aria-controls="account-section">Акаунти мереж</button>
+          <button id="show-receipts" type="button" aria-controls="receipt-section">Чеки</button>
           <button id="show-plans" type="button" aria-controls="plan-section">План покупок</button>
           <button id="show-packages" type="button" aria-controls="package-section">Історія фасування</button>
           <button id="show-targets" type="button" aria-controls="target-section">Цілі ціни</button>
@@ -447,8 +497,8 @@
       <div class="catalog-tools">
       <details id="catalog-admin">
         <summary><span class="wide-label">Фоновий збір цін</span><span class="short-label">Збір цін</span></summary>
-        <p id="catalog-admin-status" role="status"></p>
         <section id="catalog-review" aria-labelledby="catalog-review-title" hidden></section>
+        <p id="catalog-admin-status" role="status"></p>
         <form id="catalog-scope">
           <fieldset disabled>
             <legend>Що збирати в цій інсталяції Home Assistant?</legend>
@@ -675,7 +725,7 @@
           </details>
           <p id="product-status" role="status"></p>
           <p id="product-warning" role="status"></p>
-          <ul id="product-stores" aria-label="Вибрані магазини"></ul>
+          <ul id="product-stores" aria-label="Фільтр за магазином"></ul>
           <a id="product-settings" href="/config/integrations/integration/price_radar" target="_blank" rel="noopener" hidden>Налаштувати магазини в Home Assistant</a>
           <button id="product-retry" type="button" hidden>Спробувати ще раз</button>
           <ul id="product-list" aria-label="Відомі пропозиції"></ul>
@@ -796,8 +846,69 @@
       <p id="plan-status" role="status"></p>
       <div id="plan-result"></div>
     </section>
+    <section id="receipt-section" aria-labelledby="receipt-title" hidden>
+      <h2 id="receipt-title" tabindex="-1">Чеки</h2>
+      <p>Сільпо: перше оновлення за 90 днів, далі — нові покупки. Чеки інших мереж додайте вручну.</p>
+      <div class="receipt-actions">
+        <button id="receipts-sync" type="button" aria-describedby="receipts-account" aria-disabled="true">Підтягнути чеки</button>
+        <p id="receipts-account" class="receipt-note"></p>
+      </div>
+      <p id="receipts-sync-status" role="status"></p>
+      <details id="receipts-import">
+        <summary>Додати чек вручну</summary>
+        <p class="receipt-note">Нова незіставлена позиція з двох різних чеків може додати потребу. Видалені потреби не відновлюються.</p>
+        <form id="receipts-import-form" method="post" autocomplete="off">
+          <label>Спосіб імпорту
+            <select id="receipts-import-kind">
+              <option value="text">Текст е-чека</option>
+              <option value="url">Публічне посилання Checkbox</option>
+            </select>
+          </label>
+          <label id="receipts-text-field">Текст е-чека
+            <textarea id="receipts-text" rows="5" spellcheck="false" autocapitalize="off" required></textarea>
+          </label>
+          <label id="receipts-url-field" hidden>Публічне посилання Checkbox
+            <input id="receipts-url" type="text" inputmode="url" spellcheck="false" autocapitalize="off" disabled>
+          </label>
+          <button id="receipts-import-submit" type="submit">Імпортувати чек</button>
+        </form>
+        <p id="receipts-import-status" role="status"></p>
+      </details>
+      <p id="receipts-status" role="status"></p>
+      <button id="receipts-retry" type="button" hidden>Спробувати ще раз</button>
+      <div id="receipts-overview" hidden>
+        <section class="receipt-card" aria-labelledby="receipts-frequencies-title">
+          <h3 id="receipts-frequencies-title">Купуєте регулярно</h3>
+          <p class="receipt-note">До 10 товарів і категорій з двох або більше різних чеків. Категорії визначаємо тільки за картками каталогу.</p>
+          <div class="receipt-frequencies">
+            <div>
+              <h4 id="receipts-products-title">Повторні товари</h4>
+              <ul id="receipts-products" aria-labelledby="receipts-products-title"></ul>
+              <p id="receipts-products-empty" class="receipt-note" hidden>Поки немає повторних товарів.</p>
+            </div>
+            <div>
+              <h4 id="receipts-categories-title">Повторні категорії</h4>
+              <ul id="receipts-categories" aria-labelledby="receipts-categories-title"></ul>
+              <p id="receipts-categories-empty" class="receipt-note" hidden>Поки немає повторних категорій.</p>
+            </div>
+          </div>
+        </section>
+        <section class="receipt-card" aria-labelledby="receipts-recent-title">
+          <h3 id="receipts-recent-title" tabindex="-1">Останні чеки</h3>
+          <p class="receipt-note">Суми лише за розпізнаними позиціями, а не фіскальні підсумки з урахуванням знижок.</p>
+          <ol id="receipts-list" aria-labelledby="receipts-recent-title"></ol>
+          <p id="receipts-empty" hidden>За цей період чеків ще немає. Підтягніть їх із Сільпо або додайте чек вручну.</p>
+          <nav id="receipts-pagination" class="receipt-actions" aria-label="Сторінки чеків" hidden>
+            <button id="receipts-previous" type="button">Попередня</button>
+            <button id="receipts-next" type="button">Наступна</button>
+            <p id="receipts-page"></p>
+          </nav>
+        </section>
+      </div>
+    </section>
     <section id="account-section" aria-labelledby="account-title" hidden>
       <h2 id="account-title" tabindex="-1">Акаунти мереж</h2>
+      <button id="account-receipts" type="button" aria-controls="receipt-section">Переглянути чеки</button>
       <ul id="accounts"></ul>
       <p id="status" role="status"></p>
       <section id="browser" hidden aria-labelledby="browser-title">

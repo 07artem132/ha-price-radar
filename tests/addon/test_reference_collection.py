@@ -66,13 +66,16 @@ async def morning(api, clock, source, *, hours=24):
     previous = await health(api)
     clock.advance(timedelta(hours=hours))
     await wait_for_scan(api, since=previous['last_scan'], clock=clock, timeout=10)
-    async with asyncio.timeout(10):
-        while True:
-            current = (await health(api))['reference'][source]
-            if current['last_run'] != previous['reference'][source]['last_run']:
-                return current
-            clock.advance(timedelta(milliseconds=250))
-            await asyncio.sleep(0.01)
+    # Джерела послідовні: оновлення індексу й завершення кожного джерела — окремі ознаки поступу.
+    reference = previous['reference']
+    while reference[source]['last_run'] == previous['reference'][source]['last_run']:
+        baseline = reference
+        async with asyncio.timeout(10):
+            while reference == baseline:
+                clock.advance(timedelta(seconds=1))
+                await asyncio.sleep(0.05)
+                reference = (await health(api))['reference']
+    return reference[source]
 
 
 async def configure(open_client, dsn, clock, tmp_path, catalog, *, sources, browser=None):
