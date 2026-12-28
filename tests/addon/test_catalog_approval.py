@@ -251,7 +251,16 @@ async def test_quarantine_dialog_requires_fresh_review_after_refusal_or_d13_chan
     panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], app[DATABASE], allowed_peer='127.0.0.1',
                          matching=app[MATCHING], discovery=app[DISCOVERY], clock=clock,
                          catalog_access=CatalogAccess(roles, 'test-supervisor-token'))
-    async with Ingress().serve(panel) as ingress:
+    release = asyncio.Event()
+
+    class DelayedSettings(Ingress):
+        async def forward(self, request):
+            response = await super().forward(request)
+            if request.match_info.get('path') == 'products/catalog/storage':
+                await release.wait()
+            return response
+
+    async with DelayedSettings().serve(panel) as ingress:
         host = await AbHost.start(abkit_host, tmp_path / 'catalog-approval-browser')
         try:
             opened = await host.call('open', width=390, height=740)
@@ -263,11 +272,22 @@ async def test_quarantine_dialog_requires_fresh_review_after_refusal_or_d13_chan
             await tab.shown(f'{review} article')
             await tab.until(f"document.querySelector('{review} article').textContent.includes('2 товарів')")
             await tab.until(f"[...document.querySelectorAll('{review} article button')].every(button => button.disabled)")
+            # Налаштування й карантин завантажуються незалежно. Палець уже над кнопкою.
+            point = await tab.js("""() => {
+                const button = document.querySelector('#catalog-review > button');
+                button.scrollIntoView({block: 'center'});
+                const rect = button.getBoundingClientRect();
+                return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+            }""")
+            release.set()
+            await tab.until("!document.querySelector('#catalog-scope fieldset').disabled")
+            assert await tab.js("(x, y) => document.elementFromPoint(x, y)?.matches('#catalog-review > button')", *point)
+            await tab.capture('review', 390, 740, slice_='scope')
             await tab.click(f'{review} input')
             decisions[ROLE] = _DENIED
             await tab.click(f'{review} article button', accept)
             await tab.until(f"document.querySelector('{review} [role=status]').textContent.includes('права адміністратора')")
-            await tab.until(f"!document.querySelector('{review} article')")
+            await tab.until(f"!document.querySelector('{review} article') && !document.querySelector('{review} > button').disabled")
             assert (REVIEW_PATH, 403, 'no-store') in ingress.responses
             decisions[ROLE] = _ACCEPTED
             await tab.click(f'{review} button', 'Оновити карантин')
@@ -280,5 +300,6 @@ async def test_quarantine_dialog_requires_fresh_review_after_refusal_or_d13_chan
             await tab.until(f"!document.querySelector('{review} article') && !document.querySelector('{review} > button').disabled")
             assert (REVIEW_PATH, 409, 'no-store') in ingress.responses
         finally:
+            release.set()
             await host.close()
     assert await rows(api, _PUBLICATION) == before

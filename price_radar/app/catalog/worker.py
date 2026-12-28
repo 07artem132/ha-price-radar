@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Container
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable
@@ -16,7 +17,7 @@ from ..online.service import OnlineBudgetDenied, OnlineService
 from ..providers.atb_selection import select_atb_catalog
 from ..providers.base import ProviderError, Store
 from .calendar import Calendar
-from .capacity import PAGE_ROUTES, HostLimit, Root, Target, plan_window, record_target, storage_gate
+from .capacity import PAGE_ROUTES, HostLimit, Root, Target, plan_window, storage_gate
 from .eligibility import unsupported_reason
 from .enrichment import CatalogEnrichment
 from .pages import IncompletePage
@@ -299,37 +300,26 @@ class CatalogWorker:
         work = await self.runs.acquire(store, state.window_day, selection)
         if work is None:
             return self.clock.now() + _RECHECK
+        revision = self.calendar.revision
         try:
             if work.row['collected']:
-                await self.runs.finish(store, work)
-            elif not self._yields(selection):
-                page = await self._request_page(self._fetch(store, work, candidate.limit))
+                await self.runs.finish(store, work, schedule_revision=revision)
+            else:
+                page = None if self._yields(selection) else await self._request_page(
+                    self._fetch(store, work, candidate.limit))
                 if page is not None and not self._yields(selection):
-                    await self.runs.write(store, work, page)
+                    await self.runs.write(store, work, page, schedule_revision=revision)
+                else:
+                    await self.runs.interrupted(work, schedule_revision=revision)
         except CatalogAttemptDenied as denied:
-            await self.runs.failed(work, denied.state.reason, retry_at=denied.state.next_at)
+            await self.runs.failed(work, denied.state.reason, schedule_revision=revision, retry_at=denied.state.next_at)
         except ProviderError as error:
             retry = error.until
             if error.kind == 'unavailable':
                 retry = self.clock.now() + _RECHECK
-            await self.runs.failed(work, error.kind, retry_at=retry)
+            await self.runs.failed(work, error.kind, schedule_revision=revision, retry_at=retry)
         except IncompletePage as error:
-            await self.runs.failed(work, str(error))
-        await self._progress(candidate, selection, state.window_day)
-
-    async def _progress(self, candidate, selection, day):
-        async with self.db.acquire() as conn:
-            row = await self.runs.current(conn, candidate.store, day, selection)
-            if not row:
-                return
-            start, attempts = await conn.fetchrow('''
-                SELECT w.starts_at, c.attempts FROM catalog_windows w JOIN catalog_chain_windows c USING (window_day)
-                WHERE w.window_day=$1 AND c.chain=$2
-            ''', day, candidate.store.chain)
-            status = 'missed' if row['state'] == 'incomplete' else row['state']
-            await record_target(conn, start, candidate.key, attempts=attempts, pages=row['pages'], status=status,
-                                reason=row['reason'], schedule_revision=self.calendar.revision,
-                                fresh=row['accepted'] if status == 'complete' else 0, now=self.clock.now())
+            await self.runs.failed(work, str(error), schedule_revision=revision)
 
     async def _fetch(self, store, work, limit):
         chain = self.discovery.registry[store.chain]
@@ -355,7 +345,7 @@ class CatalogWorker:
         with catalog_attempt_budget(admit):
             return await chain.provider.catalog_page(store, work.row['cursor'], limit, **params)
 
-    async def health(self):
+    async def health(self, paused_hosts: Container[str]):
         if self.db.schema_version < 45:
             return {'chains': {}}
         # health не чекає discovery._lock, поки мережа відповідає на зміну магазину.
@@ -383,6 +373,9 @@ class CatalogWorker:
                 state = row['state'] if row else 'paused'
                 reason = row['reason'] if row else None
                 if state not in ('complete', 'incomplete'):
+                    # HTTP зберігає паузу до запису результату обходу. Після останньої сторінки мережа не потрібна.
+                    if not reason and candidate.host in paused_hosts and not (row and row['collected']):
+                        reason = 'paused'
                     reason = reason or self._diagnostics.get(chain) or budget.reason
                     if reason:
                         state = 'paused'

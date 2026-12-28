@@ -2911,12 +2911,14 @@ const sections = new Map([
   ["cart", document.getElementById("cart-section")],
   ["recipes", recipeSection],
   ["accounts", accountSection],
+  ["receipts", document.getElementById("receipt-section")],
   ["plans", document.getElementById("plan-section")],
   ["packages", document.getElementById("package-section")],
   ["targets", document.getElementById("target-section")],
   ["recipe-settings", recipeSettingsSection],
 ]);
 const priceTargets = createPriceTargetView(sections.get("targets"));
+let receiptView;
 const entries = new Map();
 let nextEntry = 0;
 let currentEntry;
@@ -2963,6 +2965,7 @@ function leave({ route, savedView }) {
   if (route === "plans") planView.leave();
   if (route === "packages") packageHistory.leave();
   if (route === "targets") priceTargets.leave();
+  if (route === "receipts") receiptView.leave();
   if (route === "accounts") {
     accountsRequest?.abort();
     socket?.close();
@@ -3007,8 +3010,9 @@ async function renderRoute(entry, { restore = false, initial = false, focus, cal
   if (entry.route === "products") {
     target = products.select(entry.detail ?? null);
     if (entry.detail == null && (previous?.detail || previous?.route !== "products")) {
-      const loading = products.load();
-      if (restore && previous?.detail) {
+      const returning = restore && previous?.detail != null;
+      const loading = products.load({ reorder: returning });
+      if (returning) {
         await loading;
         if (currentEntry !== entry) return;
       }
@@ -3037,6 +3041,9 @@ async function renderRoute(entry, { restore = false, initial = false, focus, cal
       await loading;
       if (currentEntry !== entry) return;
     }
+  } else if (entry.route === "receipts") {
+    receiptView ??= createReceiptView(section, navigate);
+    receiptView.enter();
   } else if (entry.route === "accounts") {
     void refresh();
   } else if (entry.route === "recipes") {
@@ -3121,6 +3128,10 @@ for (const [savedView, { button }] of Object.entries(savedViews)) {
 }
 showRecipes.addEventListener("click", () => navigate("recipes"));
 showAccounts.addEventListener("click", () => navigate("accounts", { trigger: showMore }));
+document.getElementById("show-receipts").addEventListener("click", () => navigate("receipts", { trigger: showMore }));
+document.getElementById("account-receipts").addEventListener("click", event => {
+  navigate("receipts", { trigger: event.currentTarget });
+});
 document.getElementById("show-plans").addEventListener("click", () => navigate("plans", { trigger: showMore }));
 document.getElementById("show-packages").addEventListener("click", () => navigate("packages", { trigger: showMore }));
 document.getElementById("show-targets").addEventListener("click", () => navigate("targets", { trigger: showMore }));
@@ -3154,7 +3165,7 @@ if (window.parent !== window) {
     if (event.source !== window.parent || event.origin !== location.origin ||
         event.data?.type !== "home-assistant/properties") return;
     const route = event.data.route?.path?.slice(1);
-    if (route !== parentRoute && (route === "recipe-settings" || route === "accounts")) {
+    if (route !== parentRoute && (route === "recipe-settings" || route === "accounts" || route === "receipts")) {
       navigate(route, { replace: true });
     }
     parentRoute = route;
