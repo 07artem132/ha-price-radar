@@ -15,8 +15,9 @@ import asyncpg
 from .catalog.capacity import configure_storage
 from .catalog.worker import CatalogWorker
 from .clock import Clock
-from .db import Database, DatabaseUnavailable, PostgresPauseStore, StoreSelection
+from .db import Database, DatabaseUnavailable, PostgresPauseStore, StoreSelection, postgres_version_error
 from .discovery import Discovery
+from .history_timescale import price_chunk_oids
 from .http import HttpClient, HttpResponse, ReplayTransport
 from .providers.base import Registry, Store
 from .providers.registry import create_registry
@@ -133,21 +134,24 @@ async def _dedicated_database(dsn: str):
     try:
         connection = await asyncpg.connect(dsn, timeout=5, command_timeout=5)
         try:
+            if postgres_version_error(connection):
+                raise ArchiveReplayError('version_unsupported')
             # Тримаємо блокування сеансу до закриття пулу worker; ключ міграцій окремий.
             if not await connection.fetchval(
                 "SELECT pg_try_advisory_lock(hashtext($1), hashtext('collector'))", ARCHIVE_REPLAY_SCHEMA,
             ):
                 raise ArchiveReplayError('archive_database_in_use')
             # Окрема схема у БД зі сторонніми таблицями не є окремою БД.
+            chunks = await price_chunk_oids(connection, ARCHIVE_REPLAY_SCHEMA)
             if await connection.fetchval('''
                 SELECT EXISTS (
                     SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
                     WHERE c.relkind IN ('r','p','m','f','v','S') AND n.nspname<>$1 AND n.nspname !~ '^pg_'
-                      AND n.nspname <> 'information_schema'
+                      AND n.nspname <> 'information_schema' AND c.oid <> ALL($2::oid[])
                       AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass
                                       AND d.objid=c.oid AND d.deptype='e')
                 )
-            ''', ARCHIVE_REPLAY_SCHEMA):
+            ''', ARCHIVE_REPLAY_SCHEMA, chunks):
                 raise ArchiveReplayError('archive_database_not_dedicated')
             yield
         finally:
@@ -210,7 +214,8 @@ async def _monitor(worker: CatalogWorker, db: Database, clock: Clock, scopes: di
     while True:
         if task.done():
             task.result()
-        health = (await worker.health())['chains']
+        pauses = {host: pause.until.isoformat() for host, pause in (await db.active_host_pauses()).items()}
+        health = (await worker.health(pauses))['chains']
         targets = {chain: {'scope': scope, **health[chain]} for chain, scope in scopes.items()}
         states = {target['state'] for target in targets.values()}
         finished = states.issubset(_TERMINAL)
@@ -220,7 +225,6 @@ async def _monitor(worker: CatalogWorker, db: Database, clock: Clock, scopes: di
             state = 'incomplete'
         else:
             state = 'running' if 'running' in states else 'paused'
-        pauses = {host: pause.until.isoformat() for host, pause in (await db.active_host_pauses()).items()}
         if task.done():
             task.result()
         report = {'mode': 'replay', 'source': 'catalog', 'price_class': 'B', 'state': state,

@@ -9,8 +9,7 @@ case ${1:-storage} in
     search|search-small) trials=("$1"); probe=catalog_search_probe.py ;;
     *) echo 'Використання: catalog-storage-peak.sh [storage|search|search-small]' >&2; exit 2 ;;
 esac
-bin=$(uv run --no-project -q -p 3.12 --with pgserver==0.1.4 python -c \
-    'from pathlib import Path; import pgserver; print(Path(pgserver.__file__).parent / "pginstall" / "bin")')
+bin=$(bash tools/test-pg.sh bin)
 export PATH="$bin:$PATH"
 work=$(mktemp -d /tmp/catalog-peak.XXXXXXXX)
 port=55450

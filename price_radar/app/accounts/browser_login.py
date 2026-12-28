@@ -77,9 +77,19 @@ class _LoginSession:
         finally:
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            if self._host is not None:
-                await self._host.close()
+            # Після закриття WebSocket aiohttp може скасувати обробник уже під час прибирання.
+            # Не віддаємо профіль наступній сесії, поки поточний ABKit ще працює.
+            cleanup = asyncio.create_task(self._close(tasks))
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
+
+    async def _close(self, tasks: tuple[asyncio.Task, ...]) -> None:
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self._host is not None:
+            await self._host.close()
 
     async def _idle(self) -> LoginStatus:
         while (remaining := (self._deadline - self._clock.now()).total_seconds()) > 0:
