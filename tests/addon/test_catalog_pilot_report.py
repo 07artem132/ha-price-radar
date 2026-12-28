@@ -135,7 +135,8 @@ def test_online_aggregate_is_not_seven_bound_selection_windows(tmp_path, capsys)
                   for days in (7, 30)], freshness=[dict(source='prom', mode='selection', fresh=1, stale=3)]))
     assert main(['--stage', 'O.4', '--at', NOW, '--coverage', catalog, '--diagnostics', online]) == 1
     out = capsys.readouterr().out
-    assert 'Rozetka: вибірка не підтримується' in out and 'повний обхід не підтверджено' in out
+    assert 'Rozetka: вибірка підтримується; повний обхід не підтверджено' in out
+    assert 'OLX: вибірка не підтримується; повний обхід не підтверджено' in out
     assert '7 діб, вибірка: записів 7, успішних 7' in out and 'застарілі 3' in out
     assert '0 з потрібних 7' in out and PRIVATE not in out
 

@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import timedelta
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 
@@ -450,12 +451,59 @@ async def test_host_pause_preserves_last_complete_and_budget_across_restart(
     assert await rows(restarted, 'SELECT product_key FROM prices') == [('silpo:61',)]
 
 
+async def test_selected_silpo_families_skip_pets_and_do_not_request_children_twice(
+        open_client, postgres_dsn, clock, tmp_path):
+    recorded = fixture('catalog-staples')
+    requests = {selected_route(root, 0, 100, children=True): page(*recorded[root])
+                for root in ('kovbasy-4735', 'yaitsia-528')}
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, requests)
+    await choose(api, clock, tmp_path, ['cat_food', 'sausage', 'eggs', 'dog_food'], ['pets'])
+    start = len(transport.requests)
+    await enable(api, catalog_host_budget=2)
+    result = await until(api, clock, lambda state: state['state'] == 'complete')
+    assert (result['pages'], result['accepted'], result['remaining'], result['coverage']) == (2, 9, 0, 'selected')
+    assert transport.requests[start:] == list(requests)
+    assert await rows(api, """
+        SELECT product_key, price FROM prices WHERE product_key IN ('silpo:1017680', 'silpo:931825')
+        ORDER BY product_key
+    """) == [
+        ('silpo:1017680', Decimal('128.40')), ('silpo:931825', Decimal('42.99')),
+    ]
+
+
+async def test_fish_exclusion_skips_cans_and_never_relabels_preserves(open_client, postgres_dsn, clock, tmp_path):
+    request = selected_route('slabosolena-ryba-4441', 0, 100)
+    salted, neighbour = fixture('catalog-fish')['salted']
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {request: page(salted, neighbour)})
+    await choose(api, clock, tmp_path, ['fish'], ['canned_fish'])
+    start = len(transport.requests)
+    await enable(api, catalog_host_budget=1)
+    state = await until(api, clock, lambda result: result['state'] == 'incomplete')
+    assert (state['accepted'], state['unclassified']) == (1, 1)
+    assert await rows(api, 'SELECT product_key FROM prices') == [('silpo:549775',)]
+    assert transport.requests[start:] == [request]
+
+
+async def test_silpo_cheese_selection_does_not_treat_sauces_as_cheese(open_client, postgres_dsn, clock, tmp_path):
+    mixed = page(*fixture('catalog-staples')['syry-1468'])
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): mixed})
+    await choose(api, clock, tmp_path, ['cheese'])
+    start = len(transport.requests)
+    await enable(api)
+    result = await until(api, clock, lambda state: state['state'] == 'incomplete')
+    assert (result['accepted'], result['unclassified']) == (4, 1)
+    assert transport.requests[start:] == [route()]
+    assert {key for key, in await rows(api, 'SELECT product_key FROM prices')} == {
+        'silpo:571255', 'silpo:571805', 'silpo:1024458', 'silpo:1011259',
+    }
+
+
 async def test_duplicate_filtered_sku_cannot_prove_completeness(open_client, postgres_dsn, clock, tmp_path):
     first = page(product(1, 'maslo-4980'), *(product(i) for i in range(2, 101)), total=102)
     last = page(product(1, 'maslo-4980'), product(102), offset=100, total=102)
     api, _, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): first, route(offset=100): last})
-    # Рис не має прямої вибірки; SKU поза вибором теж входять до звірки спільного списку.
-    await choose(api, clock, tmp_path, ['honey', 'rice'])
+    # Кава не має прямої вибірки; SKU поза вибором теж входять до звірки спільного списку.
+    await choose(api, clock, tmp_path, ['honey', 'coffee'])
     await enable(api)
     report = await until(api, clock, lambda state: state['state'] == 'incomplete')
     assert report['reason'] == 'duplicate_sku' and report['last_complete'] is None
@@ -507,6 +555,39 @@ async def test_night_budget_charges_one_page_for_multiple_online_targets(open_cl
         ('not_seen', 0, 0), ('observed', 0, 1), ('partial', 1, 2),
     ]
     assert transport.requests.count(request) == 1
+
+
+async def test_prom_batch_yields_to_a_manual_scan_during_the_second_card(open_client, postgres_dsn, clock, tmp_path):
+    from test_online_service import PROM, PROM_IDS, PROM_STOREFRONT, _prom_listing, _prom_url, _response
+
+    storefront = ('GET', PROM_STOREFRONT)
+    first, second = ('GET', PROM), ('GET', _prom_url(PROM_IDS[1]))
+    blocked = asyncio.get_running_loop().create_future()
+    api, transport, replies = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): page(product(71)), storefront: _response('prom/category.html'),
+        first: _response('prom/retail-and-wholesale.html'), second: blocked,
+    })
+    service = api.app[SCHEDULER].catalog.online
+    await service.save_selection({'revision': 0, 'targets': list(map(_prom_listing, PROM_IDS[:2]))})
+    prior = (await health(api))['last_scan']
+    await enable(api, catalog_host_budget=4)
+    await until(api, clock, lambda _: second in transport.requests)
+    assert await rows(api, "SELECT product_key FROM online_observations WHERE source = 'prom'") == []
+
+    replies[second] = _response(f'prom/{PROM_IDS[1]}.html')
+    assert (await body(api, 'POST', '/api/scan'))['started']
+    await wait_for_scan(api, since=prior, clock=clock, timeout=10)
+    await until(api, clock, lambda state: state['state'] == 'complete')
+    assert blocked.cancelled()
+    assert [request for request in transport.requests if request in (storefront, first, second)] == [
+        storefront, first, second, storefront, first, second,
+    ]
+    assert await rows(api, "SELECT status, requests FROM online_runs WHERE source = 'prom' ORDER BY requests") == [
+        ('observed', 1), ('observed', 2),
+    ]
+    assert await rows(api, "SELECT host, attempts FROM catalog_host_attempts WHERE host LIKE '%prom.ua' ORDER BY host") == [
+        ('prom.ua', 4), ('welvart.prom.ua', 2),
+    ]
 
 
 @pytest.mark.parametrize('collect_food', [False, True])
