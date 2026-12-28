@@ -68,8 +68,33 @@ if (!document.body.classList.contains("public-catalog")) {
       resetForm.querySelector("fieldset").disabled = !reset?.changed;
       storageForm.querySelector("fieldset").disabled = !storage;
       busy = false;
+      if (requestedCategory) focusCategory();
     }
   }
+
+  // Перехід з чеків лише знаходить чинну категорію в редакторі. Режим і чернетку не змінюємо.
+  let requestedCategory;
+  function focusCategory() {
+    if (busy) return;
+    const row = rows.get(requestedCategory);
+    requestedCategory = undefined;
+    if (!catalogAdmin.open || catalogAdmin.closest("[hidden]") || !settings) return;
+    if (!row) {
+      status.textContent = "Цієї категорії вже немає в чинному довіднику.";
+      return;
+    }
+    search.value = "";
+    for (let item = row; item.parent; item = rows.get(item.parent)) open.add(item.parent);
+    filterTree();
+    row.control.focus({ preventScroll: true });
+    row.control.scrollIntoView({ block: "center" });
+  }
+
+  document.addEventListener("catalog-focus-category", event => {
+    requestedCategory = event.detail;
+    if (catalogAdmin.open) focusCategory();
+    else catalogAdmin.open = true;
+  });
 
   function filterTree() {
     const query = search.value.trim().toLocaleLowerCase("uk");

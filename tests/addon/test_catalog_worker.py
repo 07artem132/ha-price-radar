@@ -394,6 +394,37 @@ async def test_obsolete_paid_response_is_not_published_after_handoff(
         assert night['window_start'] == (await rows(api, 'SELECT starts_at FROM catalog_windows'))[0][0].isoformat()
 
 
+async def test_interrupted_catalog_shows_shared_host_pause_until_it_can_resume(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    blocked = asyncio.get_running_loop().create_future()
+    search = search_route(LOCAL, 'гречка', 20)
+    api, transport, replies = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): blocked, search: HttpResponse(429, b'', {}),
+    })
+    await enable(api, catalog_host_budget=2)
+    await until(api, clock, lambda entry: route() in transport.requests)
+    await settings(api, catalog_enabled=False)
+    await until(api, clock, lambda entry: entry['state'] == 'disabled' and blocked.cancelled())
+    # Пауза записана для хоста, але перерваний обхід не отримував цієї відповіді.
+    await drive(clock, body(api, 'GET', '/api/search?q=гречка&chain=silpo&limit=20'))
+    assert 'sf-ecom-api.silpo.ua' in (await health(api))['host_pauses']
+    await api.close()
+
+    replies[route()] = page(product(71))
+    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
+                                 reference_sources=())
+    clock.advance(timedelta(minutes=1))
+    await enable(restarted, catalog_host_budget=2)
+    current = (await health(restarted))['catalog']['chains']['silpo']
+    assert (current['state'], current['reason'], current['remaining']) == ('paused', 'paused', 1)
+    assert transport.requests.count(route()) == 1
+    clock.advance(timedelta(hours=1))
+    resumed = await until(restarted, clock, lambda entry: entry['state'] == 'complete')
+    assert (resumed['remaining'], resumed['pages'], resumed['accepted']) == (0, 1, 1)
+    assert transport.requests.count(route()) == 2
+
+
 async def test_host_pause_preserves_last_complete_and_budget_across_restart(
     open_client, postgres_dsn, clock, tmp_path,
 ):
@@ -671,7 +702,33 @@ async def test_missed_nights_use_their_own_selection_even_after_restart(open_cli
     restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
                                  reference_sources=())
     await until(restarted, clock, lambda entry: entry['state'] == 'complete')
-    await choose(restarted, clock, tmp_path, ['pantry'])
+    async with restarted.app[DATABASE].acquire() as conn:
+        # Зупиняємо саме кінцевий запис вибіркової цілі, не збір і не аналіз.
+        await conn.execute('''
+            CREATE FUNCTION hold_sample_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(hashtext(current_schema()), 1);
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER hold_sample_completion BEFORE UPDATE ON catalog_capacity_targets
+            FOR EACH ROW WHEN (NEW.mode = 'sample' AND NEW.status = 'complete')
+            EXECUTE FUNCTION hold_sample_completion();
+        ''')
+        async with conn.transaction():
+            pid = await conn.fetchval('''
+                SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtext(current_schema()), 1)
+            ''')
+            await choose(restarted, clock, tmp_path, ['pantry'])
+            async with asyncio.timeout(20):
+                while not await conn.fetchval('''
+                    SELECT EXISTS (SELECT FROM pg_locks
+                        WHERE locktype = 'advisory' AND NOT granted AND $1 = ANY(pg_blocking_pids(pid)))
+                ''', pid):
+                    await asyncio.sleep(0.02)
+                    clock.advance(timedelta(milliseconds=250))
+            entry = (await health(restarted))['catalog']['chains']['silpo']
+            assert (entry['state'], entry['coverage']) == ('running', 'selected')
     await until(restarted, clock, lambda entry: entry['state'] == 'complete' and entry['coverage'] == 'selected')
     access = {ROLE: HttpResponse(204, b'', {})}
     roles = ReplayTransport(access)

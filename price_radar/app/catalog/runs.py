@@ -9,12 +9,12 @@ from hashlib import sha256
 from asyncpg import Record
 
 from ..catalog_registry import active_catalog_tree, active_catalog_version
-from ..clock import Clock
+from ..clock import KYIV, Clock
 from ..db import Database
 from ..http import http_collection_admission
 from ..providers.base import Store
 from ..settings import PolicyRegistry
-from .capacity import storage_gate
+from .capacity import record_target, storage_gate
 from .pages import commit_page
 from .publication import analyze_batch, publish
 from .scope import CollectionScope
@@ -181,12 +181,15 @@ class Runs:
             if not await self.windows.permits_commit(conn, store.chain, expected['window_day']):
                 raise StaleWork
 
-    async def write(self, store, work, page):
+    async def write(self, store, work, page, *, schedule_revision: int):
         async with self.guarded(store, work) as (conn, row):
+            if self.db.history_storage == 'timescaledb' and page.offers:
+                await self.db.prepare_price_write(conn, {o.seen_at.astimezone(KYIV).date() for o in page.offers})
             await commit_page(conn, row, page, work.selection.scope, now=self.clock.now(),
                               package=work.selection.value('package_history_enabled'))
+            await self._record_progress(conn, work, schedule_revision)
 
-    async def finish(self, store, work):
+    async def finish(self, store, work, *, schedule_revision: int):
         kwargs = dict(min_real_discount=work.selection.value('min_real_discount', store.chain),
                       enabled=work.selection.value('catalog_analysis_enabled', store.chain))
         async with self.guarded(store, work) as (conn, row):
@@ -198,16 +201,42 @@ class Runs:
             now = self.clock.now()
             if await analyze_batch(conn, row['id'], now=now, **kwargs):
                 await publish(conn, row['id'], now=now)
+                # Публікація та звіт мають пережити зупинку лише разом.
+                await self._record_progress(conn, work, schedule_revision)
 
-    async def failed(self, work: Work, reason: str, *, retry_at: datetime | None = None):
+    async def failed(self, work: Work, reason: str, *, schedule_revision: int, retry_at: datetime | None = None):
         row = work.row
-        async with self.db.acquire() as conn:
-            await conn.execute("""
+        async with self.db.acquire() as conn, conn.transaction():
+            if await conn.fetchval("""
                 UPDATE catalog_runs SET updated_at=$3, reason=$4, retry_at=$5,
                   state=CASE WHEN $5::timestamptz IS NULL THEN 'incomplete' ELSE 'paused' END,
                   finished_at=CASE WHEN $5::timestamptz IS NULL THEN $3::timestamptz END
                 WHERE id=$1 AND lease=$2 AND state='running' AND pages=$6
-            """, row['id'], row['lease'], self.clock.now(), reason, retry_at, row['pages'])
+                RETURNING true
+            """, row['id'], row['lease'], self.clock.now(), reason, retry_at, row['pages']):
+                await self._record_progress(conn, work, schedule_revision)
+
+    async def interrupted(self, work: Work, *, schedule_revision: int):
+        # Спробу могли списати до скасування запиту, навіть якщо сторінку не збережено.
+        async with self.db.acquire() as conn:
+            await self._record_progress(conn, work, schedule_revision)
+
+    @staticmethod
+    async def _record_progress(conn, work: Work, schedule_revision: int):
+        row = await conn.fetchrow("""
+            SELECT r.chain, r.store_id, r.state, r.reason, r.pages, r.accepted, r.finished_at,
+                   w.starts_at, c.attempts
+            FROM catalog_runs r JOIN catalog_windows w USING (window_day)
+            JOIN catalog_chain_windows c USING (window_day, chain)
+            WHERE r.id=$1 AND r.lease=$2
+        """, work.row['id'], work.row['lease'])
+        if row is None:
+            return
+        status = 'missed' if row['state'] == 'incomplete' else row['state']
+        await record_target(conn, row['starts_at'], f"{row['chain']}:{row['store_id']}",
+                            attempts=row['attempts'], pages=row['pages'], status=status, reason=row['reason'],
+                            schedule_revision=schedule_revision, fresh=row['accepted'] if status == 'complete' else 0,
+                            now=row['finished_at'])
 
     @staticmethod
     async def current(conn, store, day, selection):
