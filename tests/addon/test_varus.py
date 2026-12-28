@@ -39,7 +39,8 @@ def catalog_route(index, **params):
 
 def product_route(*ids):
     return catalog_route("product_v2", q=f"id:({' OR '.join(ids)})", size=len(ids),
-                         _source_include="id,sku,name,url_path,brand_data.name,barCode,fv_image_timestamp,sqpp_data_130723")
+                         _source_include="id,sku,name,url_path,brand_data.name,barCode,fv_image_timestamp,"
+                                         "category.category_id,category.level,category.is_product_category,sqpp_data_130723")
 
 
 def search_route(query="гречка", key="redacted", site=12138):
@@ -120,6 +121,19 @@ async def test_varus_search_ean_reads_grouped_variants_as_one_product():
     offer, = await run_with_clock(provider.search(STORE, "4820153600164", 5), clock)
     assert (offer.product_key, offer.ean, offer.price) == ("varus:69607", "4820153600164", Decimal("46.10"))
     assert (offer.sale_kind, offer.size_value, offer.size_unit, offer.pack_count) == ("packaged", 400, "g", None)
+
+
+async def test_varus_search_and_refresh_keep_the_catalog_category():
+    milk = document("catalog-category-samples")[0]
+    provider, clock = provider_for({
+        route(SITE): config(),
+        search_route("молоко"): replay_json(200, {"results": [{"items": [{"id": "6"}]}]}),
+        product_route("6"): replay_json(200, {"hits": {"hits": [milk]}}),
+    })
+    found, = await run_with_clock(provider.search(STORE, "молоко", 1), clock)
+    refreshed = await run_with_clock(provider.fetch_offer(STORE, found.product_id), clock)
+
+    assert (found.category, refreshed.category) == ("53047", "53047")
 
 
 async def test_varus_refresh_offer_obeys_kyiv_dates_and_keeps_conditional_price_separate():

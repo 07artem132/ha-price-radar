@@ -7,7 +7,7 @@ import json
 from typing import Generic, Literal, TypeVar
 
 from .taxonomy import (
-    CATEGORIES, CLASSIFICATION_VERSION, ROOT_COVERAGE, Category, category_for,
+    CATEGORIES, CLASSIFICATION_VERSION, PROVIDER_GROUPS, ROOT_COVERAGE, Category, category_for,
     native_categories_for, provider_category_keys,
 )
 
@@ -58,6 +58,7 @@ class CollectionScope:
             elif mode == 'all' or not path.isdisjoint(included):
                 allowed.add(key)
         self._allowed = allowed - partial
+        self._mapped: dict[str, frozenset[str]] = {}
         for key in self._allowed:
             while key is not None and key not in possible:
                 possible.add(key)
@@ -95,6 +96,13 @@ class CollectionScope:
 
     def includes_native(self, source: str, native: str | None) -> bool:
         return not self.restricted or self.provider_category(source, native) in self._allowed
+
+    def mapped_groups(self, chain: str) -> frozenset[str]:
+        """Підтверджені групи цієї мережі, які обсяг і поточне дерево дозволяють записати."""
+        if chain not in self._mapped:
+            groups = PROVIDER_GROUPS.get(chain, frozenset())
+            self._mapped[chain] = groups.intersection(self._allowed, self._provider_keys)
+        return self._mapped[chain]
 
     def native_categories(self) -> dict[str, list[str]] | None:
         return native_categories_for(self._allowed & self._provider_keys) if self.restricted else None

@@ -120,14 +120,32 @@ async def test_d13_does_not_request_excluded_root_and_binds_cursor_to_policy(clo
                                   ("GET", products_url(BIOTUS, root, 2, 1))]
 
 
+async def test_excluded_branch_can_be_absent_from_one_store_without_hiding_unknown_roots(clock, recorded):
+    store_row = recorded["metro"]["first"]["results"][0]
+    provider, transport = provider_at(clock, {
+        tree_url(METRO): (200, [category(SPECIAL), category(NEW_YEAR)]),
+        products_url(METRO, NEW_YEAR): (200, envelope(NEW_YEAR, 1, store_row)),
+    })
+    excluded = frozenset({SPECIAL, "for-animals-metro"})
+    page = await run_with_clock(provider.catalog_page(METRO, None, 2, excluded_roots=excluded), clock)
+    assert page.root == NEW_YEAR and page.next_cursor is None and page.row_count == 1
+    assert transport.requests == [("GET", tree_url(METRO)), ("GET", products_url(METRO, NEW_YEAR))]
+
+
+async def test_all_present_roots_excluded_is_not_a_broken_format_or_a_successful_empty_store(clock):
+    provider, transport = provider_at(clock, {tree_url(METRO): (200, [category(SPECIAL)])})
+    with pytest.raises(ProviderError, match="empty_scope"):
+        await provider.catalog_page(METRO, None, 2, excluded_roots=frozenset({SPECIAL}))
+    assert transport.requests == [("GET", tree_url(METRO))]
+
+
 @pytest.mark.parametrize("roots,excluded", [
     ([], frozenset()),
     ([category(SPECIAL), category(SPECIAL)], frozenset()),
     ([category(SPECIAL, children=[category(SPECIAL, SPECIAL)])], frozenset()),
     ([category(SPECIAL, children=[category(CHILD, SPECIAL)])], frozenset({CHILD})),
-    ([category(SPECIAL)], frozenset({SPECIAL})),
 ])
-async def test_unproven_or_empty_scope_does_not_request_products(clock, roots, excluded):
+async def test_malformed_tree_does_not_request_products(clock, roots, excluded):
     provider, transport = provider_at(clock, {tree_url(METRO): (200, roots)})
     with pytest.raises(ProviderError, match="format_changed"):
         await provider.catalog_page(METRO, None, 2, excluded_roots=excluded)

@@ -21,7 +21,8 @@ def page_route(size, after=None):
         query += f" AND id:>{after}"
     return catalog_route(
         "product_v2", q=query, sort="id:asc", size=size, track_total_hits="true",
-        _source_include=f"id,sku,name,url_path,brand_data.name,barCode,fv_image_timestamp,{SHOP}",
+        _source_include="id,sku,name,url_path,brand_data.name,barCode,fv_image_timestamp,"
+                        f"category.category_id,category.level,category.is_product_category,{SHOP}",
     )
 
 
@@ -96,6 +97,39 @@ async def test_varus_catalog_last_page_finishes_without_extra_request():
     offer, = final.offers
     assert (offer.product_id, offer.price, offer.stock) == ("107766", Decimal("465"), "out_of_stock")
     assert transport.requests == list(responses)
+
+
+async def test_varus_catalog_uses_structured_categories_not_titles_or_promotions():
+    rows = document("catalog-category-samples")
+    route = page_route(len(rows))
+    provider, clock, transport = catalog_for({route: page_response(rows, len(rows))})
+
+    page = await run_with_clock(provider.catalog_page(STORE, None, len(rows)), clock)
+
+    assert [(offer.product_id, offer.category) for offer in page.offers] == [
+        ("6", "53047"), ("162", "53246"), ("353", "53034"), ("102342", "52902"),
+        ("102848", None), ("104023", "59283"), ("104679", "52913"),
+    ]
+    skipped, = page.skipped
+    assert (skipped.product_id, skipped.category, skipped.reason) == ("100306", "59505", "no_price")
+    assert transport.requests == [route]
+
+
+@pytest.mark.parametrize(("price", "reason"), [(None, "no_price"), ("NaN", "invalid_price")])
+async def test_varus_catalog_retains_category_when_price_cannot_be_recorded(price, reason):
+    milk = document("catalog-category-samples")[0]
+    local = milk["_source"][SHOP]
+    if price is None:
+        del local["price"]
+    else:
+        local["price"] = price
+    provider, clock, _ = catalog_for({page_route(1): page_response([milk], 1)})
+
+    page = await run_with_clock(provider.catalog_page(STORE, None, 1), clock)
+
+    assert not page.offers
+    skipped, = page.skipped
+    assert (skipped.product_id, skipped.category, skipped.reason) == ("6", "53047", reason)
 
 
 @pytest.mark.parametrize("bad_price", [-1, "NaN", "невідомо"])

@@ -15,7 +15,7 @@ Coordinates = tuple[float, float]
 Stock = Literal["in_stock", "running_out", "out_of_stock", "unknown"]
 PriceScope = Literal["store", "chain"]
 PickupMode = Literal["shelf", "online_pickup"]
-ErrorKind = Literal["paused", "blocked", "format_changed", "unavailable"]
+ErrorKind = Literal["paused", "blocked", "format_changed", "unavailable", "empty_scope"]
 
 
 class ProviderError(Exception):

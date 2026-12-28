@@ -1,0 +1,1000 @@
+{
+  "auchan": {
+    "store_id": "48246415",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-auchan",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheese-auchan",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-auchan", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheese-auchan"},
+              {"id": "pickled-cheese-auchan", "title": "Pickled cheese", "children": [], "parent_id": "cheese-auchan"},
+              {"id": "cream-cheese-auchan", "title": "Cream-cheese", "children": [], "parent_id": "cheese-auchan"}
+            ],
+            "parent_id": "dairy-and-eggs-auchan"
+          },
+          {
+            "id": "milk-auchan",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-auchan", "title": "Pasteurized milk", "children": [], "parent_id": "milk-auchan"},
+              {"id": "vegetable-milk-auchan", "title": "Vegetable milk", "children": [], "parent_id": "milk-auchan"}
+            ],
+            "parent_id": "dairy-and-eggs-auchan"
+          },
+          {"id": "butter-auchan", "title": "Butter and margarine", "children": [], "parent_id": "dairy-and-eggs-auchan"}
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-auchan",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-and-burgers-auchan",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-auchan", "title": "Smoked sausage", "children": [], "parent_id": "sausages-and-burgers-auchan"}
+            ],
+            "parent_id": "meat-fish-poultry-auchan"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "fish-and-seafood-auchan", "title": "Fish and seafood", "children": [], "parent_id": null},
+      {
+        "id": "grocery-and-sweets-auchan",
+        "title": "Grocery",
+        "children": [
+          {
+            "id": "pulses-and-grain-auchan",
+            "title": "Pulses and grain",
+            "children": [
+              {"id": "rice-auchan", "title": "Rice", "children": [], "parent_id": "pulses-and-grain-auchan"}
+            ],
+            "parent_id": "grocery-and-sweets-auchan"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "household-and-pets-care-auchan", "title": "Household goods ", "children": [], "parent_id": null},
+      {"id": "bakery-auchan", "title": "Bakery", "children": [], "parent_id": null},
+      {
+        "id": "canned-food-auchan",
+        "title": "Canned food",
+        "children": [
+          {"id": "canned-fish-auchan", "title": "Canned fish", "children": [], "parent_id": "canned-food-auchan"}
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "for-animals-auchan",
+        "title": "Pets",
+        "children": [
+          {
+            "id": "for-cats-auchan",
+            "title": "Feed for cats",
+            "children": [
+              {"id": "food-cat-auchan", "title": "Dry cat food", "children": [], "parent_id": "for-cats-auchan"}
+            ],
+            "parent_id": "for-animals-auchan"
+          },
+          {
+            "id": "for-dogs-auchan",
+            "title": "Feed for dogs",
+            "children": [
+              {"id": "food-dog-auchan", "title": "Dry dog food", "children": [], "parent_id": "for-dogs-auchan"}
+            ],
+            "parent_id": "for-animals-auchan"
+          },
+          {"id": "filler-animals-auchan", "title": "Hygienic toilet fillers", "children": [], "parent_id": "for-animals-auchan"}
+        ],
+        "parent_id": null
+      }
+    ],
+    "product_categories": [
+      {"category_id": "for-animals-auchan"},
+      {"category_id": "for-animals-auchan"},
+      {"category_id": "for-animals-auchan"}
+    ]
+  },
+  "megamarket": {
+    "store_id": "482676003",
+    "categories": [
+      {"id": "discount-love-megamarket", "title": "Discount Love", "children": [], "parent_id": null},
+      {
+        "id": "dairy-and-eggs-megamarket",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-megamarket",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-megamarket", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-megamarket"},
+              {"id": "pickled-cheese-megamarket", "title": "Pickled cheese", "children": [], "parent_id": "cheeses-megamarket"},
+              {"id": "cream-cheese-megamarket", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-megamarket"}
+            ],
+            "parent_id": "dairy-and-eggs-megamarket"
+          },
+          {
+            "id": "milk-megamarket",
+            "title": "Milk",
+            "children": [
+              {"id": "vegetable-milk-megamarket", "title": "Vegetable milk", "children": [], "parent_id": "milk-megamarket"},
+              {"id": "pasteurized-milk-megamarket", "title": "Pasteurized milk", "children": [], "parent_id": "milk-megamarket"}
+            ],
+            "parent_id": "dairy-and-eggs-megamarket"
+          },
+          {"id": "butter-and-margarine-megamarket", "title": "Butter and margarine", "children": [], "parent_id": "dairy-and-eggs-megamarket"}
+        ],
+        "parent_id": null
+      },
+      {"id": "fish-and-seafood-megamarket", "title": "Fish and seafood", "children": [], "parent_id": null},
+      {
+        "id": "meat-fish-poultry-megamarket",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-megamarket",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-megamarket", "title": "Smoked sausage", "children": [], "parent_id": "sausages-megamarket"}
+            ],
+            "parent_id": "meat-fish-poultry-megamarket"
+          },
+          {"id": "vegan-sausages-megamarket", "title": "Vegan sausage", "children": [], "parent_id": "meat-fish-poultry-megamarket"}
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "grocery-megamarket",
+        "title": "Grocery",
+        "children": [
+          {
+            "id": "pulses-and-grain-megamarket",
+            "title": "Pulses and grain",
+            "children": [
+              {"id": "rice-megamarket", "title": "Rice", "children": [], "parent_id": "pulses-and-grain-megamarket"}
+            ],
+            "parent_id": "grocery-megamarket"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "canned-food-megamarket",
+        "title": "Canned food",
+        "children": [
+          {"id": "canned-fish-megamarket", "title": "Canned fish", "children": [], "parent_id": "canned-food-megamarket"}
+        ],
+        "parent_id": null
+      },
+      {"id": "bakery-megamarket", "title": "Bakery", "children": [], "parent_id": null},
+      {
+        "id": "for-animals-megamarket",
+        "title": "Pets",
+        "children": [
+          {
+            "id": "cat-food-megamarket",
+            "title": "Cat food",
+            "children": [
+              {"id": "food-cat-megamarket", "title": "Dry cat food", "children": [], "parent_id": "cat-food-megamarket"}
+            ],
+            "parent_id": "for-animals-megamarket"
+          },
+          {
+            "id": "dog-food-megamarket",
+            "title": "Dog food",
+            "children": [
+              {"id": "food-dog-megamarket", "title": "Dry dog food", "children": [], "parent_id": "dog-food-megamarket"}
+            ],
+            "parent_id": "for-animals-megamarket"
+          },
+          {"id": "pets-litter-megamarket", "title": "Toilet litter for pets", "children": [], "parent_id": "for-animals-megamarket"}
+        ],
+        "parent_id": null
+      }
+    ]
+  },
+  "ekomarket": {
+    "store_id": "482800030",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-ekomarket",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-ekomarket",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-ekomarket", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-ekomarket"},
+              {"id": "pickled-cheese-ekomarket", "title": "Pickled cheese", "children": [], "parent_id": "cheeses-ekomarket"},
+              {"id": "cream-cheese-ekomarket", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-ekomarket"}
+            ],
+            "parent_id": "dairy-and-eggs-ekomarket"
+          },
+          {
+            "id": "milk-ekomarket",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-ekomarket", "title": "Pasteurized milk", "children": [], "parent_id": "milk-ekomarket"},
+              {"id": "vegetable-milk-ekomarket", "title": "Vegetable milk", "children": [], "parent_id": "milk-ekomarket"}
+            ],
+            "parent_id": "dairy-and-eggs-ekomarket"
+          },
+          {"id": "butter-and-margarine-ekomarket", "title": "Butter and margarine", "children": [], "parent_id": "dairy-and-eggs-ekomarket"}
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "grocery-ekomarket",
+        "title": "Grocery",
+        "children": [
+          {
+            "id": "pulses-and-grain-ekomarket",
+            "title": "Pulses and grain",
+            "children": [
+              {"id": "rice-ekomarket", "title": "Rice", "children": [], "parent_id": "pulses-and-grain-ekomarket"}
+            ],
+            "parent_id": "grocery-ekomarket"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-ekomarket",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-ekomarket",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-ekomarket", "title": "Smoked sausage", "children": [], "parent_id": "sausages-ekomarket"}
+            ],
+            "parent_id": "meat-fish-poultry-ekomarket"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "fish-and-seafood-ekomarket", "title": "Fish and seafood", "children": [], "parent_id": null},
+      {"id": "bakery-ekomarket", "title": "Bakery", "children": [], "parent_id": null},
+      {
+        "id": "canned-food-ekomarket",
+        "title": "Canned food",
+        "children": [
+          {"id": "canned-fish-ekomarket", "title": "Canned fish", "children": [], "parent_id": "canned-food-ekomarket"}
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "for-animals-ekomarket",
+        "title": "Pets",
+        "children": [
+          {
+            "id": "cat-food-ekomarket",
+            "title": "Cat food",
+            "children": [
+              {"id": "food-cat-ekomarket", "title": "Dry cat food", "children": [], "parent_id": "cat-food-ekomarket"}
+            ],
+            "parent_id": "for-animals-ekomarket"
+          },
+          {
+            "id": "dog-food-ekomarket",
+            "title": "Dog food",
+            "children": [
+              {"id": "food-dog-ekomarket", "title": "Dry dog food", "children": [], "parent_id": "dog-food-ekomarket"}
+            ],
+            "parent_id": "for-animals-ekomarket"
+          },
+          {"id": "pets-litter-ekomarket", "title": "Toilet litter for pets", "children": [], "parent_id": "for-animals-ekomarket"}
+        ],
+        "parent_id": null
+      },
+      {"id": "special-offers-ekomarket", "title": "Special offers", "children": [], "parent_id": null}
+    ]
+  },
+  "ultramarket": {
+    "store_id": "482776003",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-ultramarket",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-ultramarket",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-ultramarket", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-ultramarket"},
+              {"id": "pickled-cheese-ultramarket", "title": "Pickled cheese", "children": [], "parent_id": "cheeses-ultramarket"},
+              {"id": "cream-cheese-ultramarket", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-ultramarket"}
+            ],
+            "parent_id": "dairy-and-eggs-ultramarket"
+          },
+          {
+            "id": "milk-ultramarket",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-ultramarket", "title": "Pasteurized milk", "children": [], "parent_id": "milk-ultramarket"},
+              {"id": "vegetable-milk-ultramarket", "title": "Vegetable milk", "children": [], "parent_id": "milk-ultramarket"}
+            ],
+            "parent_id": "dairy-and-eggs-ultramarket"
+          },
+          {"id": "butter-and-margarine-ultramarket", "title": "Butter and margarine", "children": [], "parent_id": "dairy-and-eggs-ultramarket"}
+        ],
+        "parent_id": null
+      },
+      {"id": "fish-and-seafood-ultramarket", "title": "Fish and seafood", "children": [], "parent_id": null},
+      {
+        "id": "meat-fish-poultry-ultramarket",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-ultramarket",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-ultramarket", "title": "Smoked sausage", "children": [], "parent_id": "sausages-ultramarket"}
+            ],
+            "parent_id": "meat-fish-poultry-ultramarket"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "grocery-ultramarket",
+        "title": "Grocery",
+        "children": [
+          {
+            "id": "pulses-and-grain-ultramarket",
+            "title": "Pulses and grain",
+            "children": [
+              {"id": "rice-ultramarket", "title": "Rice", "children": [], "parent_id": "pulses-and-grain-ultramarket"}
+            ],
+            "parent_id": "grocery-ultramarket"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "canned-food-ultramarket",
+        "title": "Canned food",
+        "children": [
+          {"id": "canned-fish-ultramarket", "title": "Canned fish", "children": [], "parent_id": "canned-food-ultramarket"}
+        ],
+        "parent_id": null
+      },
+      {"id": "bakery-ultramarket", "title": "Bakery", "children": [], "parent_id": null},
+      {
+        "id": "for-animals-ultramarket",
+        "title": "Pets",
+        "children": [
+          {
+            "id": "cat-food-ultramarket",
+            "title": "Cat food",
+            "children": [
+              {"id": "food-cat-ultramarket", "title": "Dry cat food", "children": [], "parent_id": "cat-food-ultramarket"}
+            ],
+            "parent_id": "for-animals-ultramarket"
+          },
+          {
+            "id": "dog-food-ultramarket",
+            "title": "Dog food",
+            "children": [
+              {"id": "food-dog-ultramarket", "title": "Dry dog food", "children": [], "parent_id": "dog-food-ultramarket"}
+            ],
+            "parent_id": "for-animals-ultramarket"
+          },
+          {"id": "pets-litter-ultramarket", "title": "Toilet litter for pets", "children": [], "parent_id": "for-animals-ultramarket"}
+        ],
+        "parent_id": null
+      }
+    ]
+  },
+  "zaraz": {
+    "store_id": "482778003",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-zaraz",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "eggs-zaraz",
+            "title": "Eggs",
+            "children": [
+              {"id": "quail-eggs-zakaz", "title": "Quail eggs", "children": [], "parent_id": "eggs-zaraz"}
+            ],
+            "parent_id": "dairy-and-eggs-zaraz"
+          },
+          {
+            "id": "cheeses-zaraz",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-zaraz", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-zaraz"},
+              {"id": "cream-cheese-zaraz", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-zaraz"}
+            ],
+            "parent_id": "dairy-and-eggs-zaraz"
+          },
+          {
+            "id": "milk-zaraz",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-zaraz", "title": "Pasteurized milk", "children": [], "parent_id": "milk-zaraz"},
+              {"id": "vegetable-milk-zaraz", "title": "Vegetable milk", "children": [], "parent_id": "milk-zaraz"}
+            ],
+            "parent_id": "dairy-and-eggs-zaraz"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-zaraz",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-zaraz",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-zaraz", "title": "Smoked sausage", "children": [], "parent_id": "sausages-zaraz"}
+            ],
+            "parent_id": "meat-fish-poultry-zaraz"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-zaraz", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  },
+  "cosmos": {
+    "store_id": "48225531",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-cosmos",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-cosmos",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-cosmos", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-cosmos"},
+              {"id": "cream-cheese-cosmos", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-cosmos"}
+            ],
+            "parent_id": "dairy-and-eggs-cosmos"
+          },
+          {
+            "id": "milk-cosmos",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-cosmos", "title": "Pasteurized milk", "children": [], "parent_id": "milk-cosmos"},
+              {"id": "vegetable-milk-cosmos", "title": "Vegetable milk", "children": [], "parent_id": "milk-cosmos"}
+            ],
+            "parent_id": "dairy-and-eggs-cosmos"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-cosmos",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-cosmos",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-cosmos", "title": "Smoked sausage", "children": [], "parent_id": "sausages-cosmos"}
+            ],
+            "parent_id": "meat-fish-poultry-cosmos"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-cosmos", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  },
+  "epicentr": {
+    "store_id": "482374001",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-epicentr",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-epicentr",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-epicentr", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-epicentr"},
+              {"id": "cream-cheese-epicentr", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-epicentr"}
+            ],
+            "parent_id": "dairy-and-eggs-epicentr"
+          },
+          {
+            "id": "milk-epicentr",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-epicentr", "title": "Pasteurized milk", "children": [], "parent_id": "milk-epicentr"},
+              {"id": "vegetable-milk-epicentr", "title": "Vegetable milk", "children": [], "parent_id": "milk-epicentr"}
+            ],
+            "parent_id": "dairy-and-eggs-epicentr"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-epicentr",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-epicentr",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-epicentr", "title": "Smoked sausage", "children": [], "parent_id": "sausages-epicentr"}
+            ],
+            "parent_id": "meat-fish-poultry-epicentr"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-epicentr", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  },
+  "winetime": {
+    "store_id": "482550001",
+    "categories": [
+      {
+        "id": "meat-fish-poultry-winetime",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-winetime",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-winetime", "title": "Smoked sausage", "children": [], "parent_id": "sausages-winetime"}
+            ],
+            "parent_id": "meat-fish-poultry-winetime"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "dairy-and-eggs-winetime",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-winetime",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-winetime", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-winetime"},
+              {"id": "cream-cheese-winetime", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-winetime"}
+            ],
+            "parent_id": "dairy-and-eggs-winetime"
+          },
+          {
+            "id": "milk-winetime",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-winetime", "title": "Pasteurized milk", "children": [], "parent_id": "milk-winetime"},
+              {"id": "vegetable-milk-winetime", "title": "Vegetable milk", "children": [], "parent_id": "milk-winetime"}
+            ],
+            "parent_id": "dairy-and-eggs-winetime"
+          }
+        ],
+        "parent_id": null
+      }
+    ]
+  },
+  "grono": {
+    "store_id": "482476001",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-grono",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-grono",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-grono", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-grono"},
+              {"id": "cream-cheese-grono", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-grono"}
+            ],
+            "parent_id": "dairy-and-eggs-grono"
+          },
+          {
+            "id": "milk-grono",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-grono", "title": "Pasteurized milk", "children": [], "parent_id": "milk-grono"},
+              {"id": "vegetable-milk-grono", "title": "Vegetable milk", "children": [], "parent_id": "milk-grono"}
+            ],
+            "parent_id": "dairy-and-eggs-grono"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-grono",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-grono",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-grono", "title": "Smoked sausage", "children": [], "parent_id": "sausages-grono"}
+            ],
+            "parent_id": "meat-fish-poultry-grono"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-grono", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  },
+  "torba": {
+    "store_id": "482867220",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-torba",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-torba",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-torba", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-torba"},
+              {"id": "cream-cheese-torba", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-torba"}
+            ],
+            "parent_id": "dairy-and-eggs-torba"
+          },
+          {
+            "id": "milk-torba",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-torba", "title": "Pasteurized milk", "children": [], "parent_id": "milk-torba"},
+              {"id": "vegetable-milk-torba", "title": "Vegetable milk", "children": [], "parent_id": "milk-torba"}
+            ],
+            "parent_id": "dairy-and-eggs-torba"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-torba",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-torba",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-torba", "title": "Smoked sausage", "children": [], "parent_id": "sausages-torba"}
+            ],
+            "parent_id": "meat-fish-poultry-torba"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-torba", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  },
+  "onde": {
+    "store_id": "482663071",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-onde",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-onde",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-onde", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-onde"},
+              {"id": "cream-cheese-onde", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-onde"}
+            ],
+            "parent_id": "dairy-and-eggs-onde"
+          },
+          {
+            "id": "milk-onde",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-onde", "title": "Pasteurized milk", "children": [], "parent_id": "milk-onde"},
+              {"id": "vegetable-milk-onde", "title": "Vegetable milk", "children": [], "parent_id": "milk-onde"}
+            ],
+            "parent_id": "dairy-and-eggs-onde"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-onde",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-onde",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-onde", "title": "Smoked sausage", "children": [], "parent_id": "sausages-onde"}
+            ],
+            "parent_id": "meat-fish-poultry-onde"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-onde", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  },
+  "vostorg": {
+    "store_id": "48231001",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-vostorg",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-vostorg",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-vostorg", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-vostorg"},
+              {"id": "cream-cheese-vostorg", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-vostorg"}
+            ],
+            "parent_id": "dairy-and-eggs-vostorg"
+          },
+          {
+            "id": "milk-vostorg",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-vostorg", "title": "Pasteurized milk", "children": [], "parent_id": "milk-vostorg"},
+              {"id": "vegetable-milk-vostorg", "title": "Vegetable milk", "children": [], "parent_id": "milk-vostorg"}
+            ],
+            "parent_id": "dairy-and-eggs-vostorg"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-vostorg",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-vostorg",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-vostorg", "title": "Smoked sausage", "children": [], "parent_id": "sausages-vostorg"}
+            ],
+            "parent_id": "meat-fish-poultry-vostorg"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-vostorg", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  },
+  "kharkiv": {
+    "store_id": "482320001",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-kharkiv",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-kharkiv",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-kharkiv", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-kharkiv"},
+              {"id": "cream-cheese-kharkiv", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-kharkiv"}
+            ],
+            "parent_id": "dairy-and-eggs-kharkiv"
+          },
+          {
+            "id": "milk-kharkiv",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-kharkiv", "title": "Pasteurized milk", "children": [], "parent_id": "milk-kharkiv"},
+              {"id": "vegetable-milk-kharkiv", "title": "Vegetable milk", "children": [], "parent_id": "milk-kharkiv"}
+            ],
+            "parent_id": "dairy-and-eggs-kharkiv"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-kharkiv",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-kharkiv",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-kharkiv", "title": "Smoked sausage", "children": [], "parent_id": "sausages-kharkiv"}
+            ],
+            "parent_id": "meat-fish-poultry-kharkiv"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-kharkiv", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  },
+  "tavriav": {
+    "store_id": "48221130",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-tavriav",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-tavriav",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-tavriav", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-tavriav"},
+              {"id": "cream-cheese-tavriav", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-tavriav"}
+            ],
+            "parent_id": "dairy-and-eggs-tavriav"
+          },
+          {
+            "id": "milk-tavriav",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-tavriav", "title": "Pasteurized milk", "children": [], "parent_id": "milk-tavriav"},
+              {"id": "vegetable-milk-tavriav", "title": "Vegetable milk", "children": [], "parent_id": "milk-tavriav"}
+            ],
+            "parent_id": "dairy-and-eggs-tavriav"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-tavriav",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-tavriav",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-tavriav", "title": "Smoked sausage", "children": [], "parent_id": "sausages-tavriav"}
+            ],
+            "parent_id": "meat-fish-poultry-tavriav"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-tavriav", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  },
+  "chudomarket": {
+    "store_id": "482330018",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-chudomarket",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-chudomarket",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-chudomarket", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-chudomarket"},
+              {"id": "cream-cheese-chudomarket", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-chudomarket"}
+            ],
+            "parent_id": "dairy-and-eggs-chudomarket"
+          },
+          {
+            "id": "milk-chudomarket",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-chudomarket", "title": "Pasteurized milk", "children": [], "parent_id": "milk-chudomarket"},
+              {"id": "vegetable-milk-chudomarket", "title": "Vegetable milk", "children": [], "parent_id": "milk-chudomarket"}
+            ],
+            "parent_id": "dairy-and-eggs-chudomarket"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-chudomarket",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-chudomarket",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-chudomarket", "title": "Smoked sausage", "children": [], "parent_id": "sausages-chudomarket"}
+            ],
+            "parent_id": "meat-fish-poultry-chudomarket"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-chudomarket", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  },
+  "klass": {
+    "store_id": "482350007",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-klass",
+        "title": "Eggs and dairy products",
+        "children": [
+          {
+            "id": "cheeses-klass",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-klass", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-klass"},
+              {"id": "cream-cheese-klass", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-klass"}
+            ],
+            "parent_id": "dairy-and-eggs-klass"
+          },
+          {
+            "id": "milk-klass",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-klass", "title": "Pasteurized milk", "children": [], "parent_id": "milk-klass"},
+              {"id": "vegetable-milk-klass", "title": "Vegetable milk", "children": [], "parent_id": "milk-klass"}
+            ],
+            "parent_id": "dairy-and-eggs-klass"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-klass",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-klass",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-klass", "title": "Smoked sausage", "children": [], "parent_id": "sausages-klass"}
+            ],
+            "parent_id": "meat-fish-poultry-klass"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-klass", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  },
+  "ideal": {
+    "store_id": "482596001",
+    "categories": [
+      {
+        "id": "dairy-and-eggs-ideal",
+        "title": "Eggs and dairy products ",
+        "children": [
+          {
+            "id": "cheeses-ideal",
+            "title": "Cheeses",
+            "children": [
+              {"id": "hard-cheese-ideal", "title": "Hard and semi-hard cheese", "children": [], "parent_id": "cheeses-ideal"},
+              {"id": "cream-cheese-ideal", "title": "Cream-cheese", "children": [], "parent_id": "cheeses-ideal"}
+            ],
+            "parent_id": "dairy-and-eggs-ideal"
+          },
+          {
+            "id": "milk-ideal",
+            "title": "Milk",
+            "children": [
+              {"id": "pasteurized-milk-ideal", "title": "Pasteurized milk", "children": [], "parent_id": "milk-ideal"},
+              {"id": "vegetable-milk-ideal", "title": "Vegetable milk", "children": [], "parent_id": "milk-ideal"}
+            ],
+            "parent_id": "dairy-and-eggs-ideal"
+          }
+        ],
+        "parent_id": null
+      },
+      {
+        "id": "meat-fish-poultry-ideal",
+        "title": "Meat and sausage products",
+        "children": [
+          {
+            "id": "sausages-ideal",
+            "title": "Sausages",
+            "children": [
+              {"id": "smoked-sausage-ideal", "title": "Smoked sausage", "children": [], "parent_id": "sausages-ideal"}
+            ],
+            "parent_id": "meat-fish-poultry-ideal"
+          }
+        ],
+        "parent_id": null
+      },
+      {"id": "for-animals-ideal", "title": "Pets", "children": [], "parent_id": null}
+    ]
+  }
+}
