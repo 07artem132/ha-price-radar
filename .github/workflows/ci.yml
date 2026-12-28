@@ -110,6 +110,7 @@ jobs:
           export PRICE_RADAR_TEST_DSN="$PRICE_RADAR_TEST_TIMESCALE_DSN"
           python -m pytest -q tests/addon/test_timescale_storage.py \
             tests/addon/test_catalog_publication.py::test_publication_evaluates_previous_public_days_and_keeps_exact_card \
+            tests/addon/test_bootstrap_consumer.py::test_signed_history_and_same_sku_scan_commit_without_deadlock \
             tests/addon/test_catalog_publication.py::test_quarantine_requires_another_complete_window
 
   ci-ok:
