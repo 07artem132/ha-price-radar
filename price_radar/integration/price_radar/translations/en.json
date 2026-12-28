@@ -616,6 +616,10 @@
       "title": "Update the Price Radar add-on",
       "description": "The current add-on does not support the API or database schema version. Update the Price Radar add-on."
     },
+    "database_version_unsupported": {
+      "title": "Upgrade the PostgreSQL server for Price Radar",
+      "description": "PostgreSQL 17 or later is required. We recommend PostgreSQL 18. Scans are paused until you upgrade. Back up your database and test restoring it to a separate database before switching."
+    },
     "database_unavailable": {
       "title": "The Price Radar database is unavailable",
       "description": "Check that the PostgreSQL add-on is running and that `database_url` is correct in the Price Radar add-on settings."
