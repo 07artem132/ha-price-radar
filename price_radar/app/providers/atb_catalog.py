@@ -4,18 +4,11 @@ import re
 from dataclasses import dataclass, field
 from hashlib import sha256
 
+from ..catalog.atb_categories import ATB_SECTIONS
 from .base import ProviderError
 
-DAIRY_ROOT = "molocni-produkti-ta-ajca"
-JAPANESE_ROOT = "415-yapons-ka-kukhnya"
-CHEESE_ROOT = "siri"
-MEAT_ROOT = "360-kovbasa-i-m-yasni-delikatesi"
-PETS_ROOT = "436-tovari-dlya-tvarin"
 PAGE_WIDTH = 36
-_BRANCH_IDS = {
-    DAIRY_ROOT: "585", JAPANESE_ROOT: "415", CHEESE_ROOT: "591", MEAT_ROOT: "360", PETS_ROOT: "436",
-}
-PROVEN_ROOTS = frozenset(_BRANCH_IDS)
+PROVEN_ROOTS = frozenset(ATB_SECTIONS)
 
 _COLLECTIONS = {"economy", "novetly", "388-aktsiya-7-dniv"}
 _ROOT = re.compile(r"/catalog/([a-z0-9]+(?:-[a-z0-9]+)*)")
@@ -149,7 +142,7 @@ class CatalogNavigation:
         path = "/catalog/" + state.root
         if (state.root not in roots or state.menu != _digest(self.roots)
                 or not self._filters
-                or any(form != (path, store_id, _BRANCH_IDS[state.root]) for form in self._filters.values())
+                or any(form != (path, store_id, ATB_SECTIONS[state.root].category_id) for form in self._filters.values())
                 or self._lists != 1 or self._navs != 1 or self._inside_nav
                 or self._counts != 1 or self._counting or self._items != self._links.keys()):
             raise ProviderError("format_changed")

@@ -520,14 +520,14 @@ async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
         'state': 'unsupported', 'reason': 'selected_roots_unverified', 'last_complete': None,
     }
     assert len(transport.requests) == baseline
-    await choose(api, clock, tmp_path, ['pantry', 'pets'], ['japanese_food', 'pets'])
+    await choose(api, clock, tmp_path, ['japanese_food', 'pets'], ['japanese_food', 'pets'])
     assert (await health(api))['catalog']['chains']['atb']['state'] == 'unsupported'
     assert len(transport.requests) == baseline
     assert await rows(api, 'SELECT product_key FROM prices') == []
     if collect_food:
         await choose(api, clock, tmp_path, ['pet_food'])
     else:
-        await choose(api, clock, tmp_path, ['pantry', 'pets'], ['pets'])
+        await choose(api, clock, tmp_path, ['japanese_food', 'pets'], ['pets'])
     async with asyncio.timeout(15):
         while True:
             report = (await health(api))['catalog']['chains']['atb']

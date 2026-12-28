@@ -207,9 +207,9 @@ async def test_atb_host_pause_stops_catalog_and_search(clock):
     assert transport.requests[-1] == route(MILK)
 
 
-@pytest.mark.parametrize('roots', [frozenset(), frozenset({'maso'}), frozenset({MILK, 'economy'})])
+@pytest.mark.parametrize('roots', [frozenset(), frozenset({'322-zamorozheni-produkti'}), frozenset({MILK, 'economy'})])
 async def test_atb_rejects_empty_or_unproven_allowlist_without_requests(clock, roots):
-    provider, transport = replay(clock, ['maso', MILK, SUSHI], {})
+    provider, transport = replay(clock, ['322-zamorozheni-produkti', MILK, SUSHI], {})
     with pytest.raises(ProviderError, match='format_changed'):
         await run_with_clock(provider.catalog_page(STORE, None, 36, selected_roots=roots), clock)
     assert not transport.requests

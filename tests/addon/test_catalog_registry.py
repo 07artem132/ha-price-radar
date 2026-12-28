@@ -342,13 +342,13 @@ async def test_taxonomy_upgrade_preserves_published_tree_checked_draft_policy_an
         assert await _get(panel, SETTINGS) == settings
 
         preview = await _post(panel, preview_url, settings)
-        assert preview['classification_version'] == 2
         outcomes = {node['key']: node['outcome'] for node in preview['categories']}
         assert outcomes['aged_cheese'] == 'accepted' and outcomes['soft_cheese'] == 'excluded'
         assert outcomes['frankfurters'] == 'unselected'
         scope = CollectionScope((Category(**node) for node in active['categories']), mode='selected',
                                 included=('cheese', 'meat'), excluded=())
         assert scope.provider_category('atb', "Сири м'які") is None
+        assert scope.taxonomy_version.startswith(f"{preview['classification_version']}.")
 
         async with upgraded.app[DATABASE].acquire() as connection:
             assert await read_food_state(connection, offer.product_key, card, registry_version=old['version'],
