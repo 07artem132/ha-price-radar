@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import asyncpg
 
 from price_radar.app.catalog.calendar import coverage, measured_volumes
-from price_radar.app.catalog.capacity import HostLimit, Root, ScheduleWindow, Target, forecast_window
+from price_radar.app.catalog.capacity import HostLimit, Root, ScheduleWindow, Target, forecast_window, storage_reserve
 from price_radar.app.clock import KYIV
 from price_radar.app.db import postgres_version_error, read_active_host_pauses
 from price_radar.app.online.selection import source_status
@@ -77,7 +77,8 @@ _HELP = '''
       {received, accepted, excluded, unselected, unclassified, invalid, missing,
       duplicate_count}} — зафіксований відсів, нулі лише для виміряних нулів.
     capacity: {window_start, window_end, attempt_limit, disk: {database_bytes,
-      quota_bytes, reserve_bytes, doubled_reserve_bytes}, hosts: {псевдонім:
+      quota_bytes, reserve_bytes, doubled_reserve_bytes, peak_growth_bytes,
+      backup_bytes}, hosts: {псевдонім:
       {seconds_per_attempt, attempt_limit, scan_seconds, scan_blocks,
       paused_until}}, shared_attempts: {псевдонім: ліміт}, targets:
       [{target_id, target_revision, host, opens_at, deadline, supported, roots: [{count, page_size}],
@@ -86,6 +87,10 @@ _HELP = '''
       Він використовується для звірки вибору, але не друкується.
       Фактичні count до дедуплікації; scan_blocks — пари меж з часовою зоною;
       явний null означає відсутню паузу або відсутній окремий спільний ліміт.
+      До першого пілоту (3.8) на цільовій БД виміряйте peak_growth_bytes
+      (пік приросту без копії, з WAL і відновленням) і backup_bytes (зайняті
+      копією байти). Потрібен reserve_bytes ≥ 2 × peak_growth_bytes + backup_bytes.
+      Синтетичний --storage-peak не замінює вимірів середовища.
       Для ×2 множаться тільки count; резерв диска ×2 має бути виміряним,
       а накладні спроби, паузи та ліміти лишаються тими самими.
 Вихід: 0 — автоматизовані технічні умови підтверджені (не дозвіл);
@@ -551,6 +556,19 @@ def measured_capacity(data, stage, catalog, *, volumes=None):
         plan = forecast_window(ScheduleWindow(start, end, 0, targets), remaining_attempts=count(data['attempt_limit']),
                                host_limits=hosts, shared_attempts=shared)
         reserve = reading(disk.get(reserve_key), integer=True)
+        if stage == '3.8':
+            growth = reading(disk.get('peak_growth_bytes'), integer=True)
+            backup = reading(disk.get('backup_bytes'), integer=True)
+            minimum = storage_reserve(growth, backup) if growth and backup else None
+            print(f'  Резерв до пілоту: пік понад старт без копії {print_value(growth)} Б, '
+                  f'копія {print_value(backup)} Б, мінімум {print_value(minimum)} Б, '
+                  f'налаштовано {print_value(reserve)} Б.')
+            if minimum is None or reserve is None:
+                reserve = None
+            elif reserve < minimum:
+                print(f'  Налаштований резерв замалий на {minimum - reserve} Б.')
+                valid = False
+                reserve = minimum
         deficit = max(0, used + reserve - quota) if None not in (used, reserve, quota) else None
         print(f'  Прогноз ×{scale}: підтримуваних цілей {len(targets)}, непокритих {len(raw_targets) - len(targets)}, '
               f'дефіцит диска {print_value(deficit)} Б.')

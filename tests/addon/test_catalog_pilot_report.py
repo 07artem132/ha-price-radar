@@ -139,6 +139,40 @@ def test_online_aggregate_is_not_seven_bound_selection_windows(tmp_path, capsys)
     assert '0 з потрібних 7' in out and PRIVATE not in out
 
 
+def test_first_pilot_requires_twice_the_peak_growth_and_the_backup(tmp_path, capsys):
+    start, end = '2025-01-23T01:00:00+02:00', '2025-01-23T01:01:00+02:00'
+    disk = dict(database_bytes=100, quota_bytes=125, reserve_bytes=25, peak_growth_bytes=10, backup_bytes=5)
+    cap = dict(window_start=start, window_end=end, attempt_limit=10, disk=disk, shared_attempts={},
+               hosts={'test': dict(seconds_per_attempt=1, attempt_limit=10, scan_seconds=0,
+                                   scan_blocks=[], paused_until=None)},
+               targets=[dict(target_id=STORE, target_revision=31, host='test', opens_at=start, deadline=end,
+                             supported=True, roots=[dict(count=100, page_size=100)], overhead_attempts=0,
+                             retry_attempts=1, attempt_limit=10, budget_key=None)])
+    data = dict(version=1, capacity=cap, checks=dict(p0=True, recovery=True, rollback=True), arch='amd64',
+                benchmark=dict(pairs=60_000, extra_rss_bytes=64 * 1024**2, warm_search_p95_ms=300))
+
+    def assess(**changes):
+        cap['disk'] = {**disk, **changes}
+        document = save(tmp_path, 'measurement.json', data)
+        code = main(['--stage', '3.8', '--at', NOW, '--measurements', document])
+        return code, capsys.readouterr().out
+
+    assert assess()[0] == 0
+    assert assess(reserve_bytes=24)[0] == 1
+    assert assess(quota_bytes=124)[0] == 1
+    assert assess(peak_growth_bytes=11)[0] == 1
+    assert assess(backup_bytes=6)[0] == 1
+    assert assess(peak_growth_bytes=None)[0] == 1
+    assert assess(backup_bytes=None, reserve_bytes=1)[0] == 1
+    assert assess(peak_growth_bytes=0)[0] == 1
+    assert assess(backup_bytes=True)[0] == 1
+    assert assess(reserve_bytes=26)[0] == 1
+    assert assess(reserve_bytes=26, quota_bytes=126)[0] == 0
+    code, text = assess(reserve_bytes=1, quota_bytes=110)
+    assert code == 1 and 'дефіцит диска 15 Б' in text and 'мінімум 25 Б' in text
+    assert STORE not in text and PRIVATE not in text
+
+
 def test_cli_rejects_external_database_and_does_not_print_secret(capsys, monkeypatch):
     monkeypatch.setenv('PRICE_RADAR_PILOT_DSN', 'postgresql://user:secret@example.invalid/catalog')
     assert main(['--stage', '3.8', '--database']) == 2
