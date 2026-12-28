@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Container
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable
@@ -347,7 +348,7 @@ class CatalogWorker:
         with catalog_attempt_budget(admit):
             return await chain.provider.catalog_page(store, work.row['cursor'], limit, **params)
 
-    async def health(self):
+    async def health(self, paused_hosts: Container[str]):
         if self.db.schema_version < 45:
             return {'chains': {}}
         # health не чекає discovery._lock, поки мережа відповідає на зміну магазину.
@@ -382,6 +383,9 @@ class CatalogWorker:
                 state = row['state'] if row else 'paused'
                 reason = row['reason'] if row else None
                 if state not in ('complete', 'incomplete'):
+                    # HTTP зберігає паузу до запису результату обходу. Після останньої сторінки мережа не потрібна.
+                    if not reason and candidate.host in paused_hosts and not (row and row['collected']):
+                        reason = 'paused'
                     reason = reason or self._diagnostics.get(chain) or budget.reason
                     if reason:
                         state = 'paused'

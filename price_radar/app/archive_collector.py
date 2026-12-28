@@ -212,7 +212,8 @@ async def _monitor(worker: CatalogWorker, db: Database, clock: Clock, scopes: di
     while True:
         if task.done():
             task.result()
-        health = (await worker.health())['chains']
+        pauses = {host: pause.until.isoformat() for host, pause in (await db.active_host_pauses()).items()}
+        health = (await worker.health(pauses))['chains']
         targets = {chain: {'scope': scope, **health[chain]} for chain, scope in scopes.items()}
         states = {target['state'] for target in targets.values()}
         finished = states.issubset(_TERMINAL)
@@ -222,7 +223,6 @@ async def _monitor(worker: CatalogWorker, db: Database, clock: Clock, scopes: di
             state = 'incomplete'
         else:
             state = 'running' if 'running' in states else 'paused'
-        pauses = {host: pause.until.isoformat() for host, pause in (await db.active_host_pauses()).items()}
         if task.done():
             task.result()
         report = {'mode': 'replay', 'source': 'catalog', 'price_class': 'B', 'state': state,
