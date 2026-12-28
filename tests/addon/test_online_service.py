@@ -304,6 +304,112 @@ async def test_maudau_mixed_feed_preserves_only_the_allowed_species(open_client,
     assert replay.requests == [request]
 
 
+async def test_admin_labels_use_only_current_confirmed_target_data(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    route = ("GET", MAU_LIST)
+    service, replay = _online(api, clock, {route: _response("maudau/category.html")})
+    targets = [_target("maudau", MAU, category=MAU_SECTION), _target("maudau", MAU_SECTION, kind="category"),
+               _target("maudau", "sukhyi-korm-dlia-kotiv", kind="category"),
+               _target("prom", "1357829570", category=PROM_STOREFRONT),
+               _target("epicentr_online", CATEGORY, kind="category"),
+               _target("maudau", "other", kind="category"),
+               _target("maudau", MAU, category=MAU_SECTION, zone="another")]
+    initial = await service.save_selection({"revision": 0, "targets": targets})
+    assert [t.get("section_title") for t in initial["targets"]] == [
+        "Туалетний папір", "Туалетний папір", None, "Чай", "Туалетний папір", None, "Туалетний папір"]
+    assert all("display_title" not in item for item in initial["targets"]) and not replay.requests
+    first, *_ = await service.jobs(clock.today())
+    await service.run(first, budget=_budget)
+    selected = (await service.selection())["targets"]
+    assert "Каховинська папірня Смарагд" in selected[0]["display_title"]
+    assert all("display_title" not in item for item in selected[1:])
+    # Ідентифікатори залишаються стабільними після зміни порядку та перезапуску.
+    restarted, offline = _online(api, clock, {})
+    saved = await restarted.save_selection({"revision": 1, "targets": targets[::-1]})
+    assert saved["targets"][-1]["display_title"] == selected[0]["display_title"]
+    async with api.app[DATABASE].acquire() as conn:
+        assert await conn.fetchval("SELECT targets FROM online_selection") == targets[::-1]
+    clock.advance(timedelta(hours=24))
+    after = (await restarted.selection())["targets"][-1]
+    assert "display_title" not in after and after["section_title"] == "Туалетний папір"
+    assert replay.requests == [route] and not offline.requests
+
+
+async def test_a_different_zone_cannot_renew_a_target_display_title(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    route = ("GET", MAU_LIST)
+    service, replay = _online(api, clock, {route: _response("maudau/category.html")})
+    await service.save_selection({"revision": 0, "targets": [
+        _target("maudau", MAU, category=MAU_SECTION, zone=zone) for zone in ("kyiv", "another")]})
+    first, second = await service.jobs(clock.today())
+    await service.run(first, budget=_budget)
+    clock.advance(timedelta(hours=2))
+    await service.run(second, budget=_budget)
+    assert all("display_title" in item for item in (await service.selection())["targets"])
+    clock.advance(timedelta(hours=22))
+    old, current = (await service.selection())["targets"]
+    assert "display_title" not in old and "Смарагд" in current["display_title"]
+    assert replay.requests == [route, route]
+
+
+async def test_ambiguous_sellers_do_not_supply_a_target_title(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    route = ("GET", MAU_LIST)
+    page = _response("maudau/category.html")
+    replies = {route: page}
+    service, replay = _online(api, clock, replies)
+    await service.save_selection({"revision": 0, "targets": [_target("maudau", MAU, category=MAU_SECTION)]})
+    initial, = await service.jobs(clock.today() - timedelta(days=1))
+    await service.run(initial, budget=_budget)
+    assert "display_title" in (await service.selection())["targets"][0]
+    clock.advance(timedelta(minutes=5))
+    replies[route] = HttpResponse(200, page.body.replace(b"600}", b"777}"), {})
+    current, = await service.jobs(clock.today())
+    await service.run(current, budget=_budget)
+    assert {o["seller_id"] for o in (await service.read())["offers"]} == {"600", "777"}
+    assert "display_title" not in (await service.selection())["targets"][0]
+    assert replay.requests == [route, route]
+
+
+@pytest.mark.parametrize("exclude", [True, False])
+async def test_inactive_or_out_of_scope_product_is_never_used_as_an_admin_title(
+    open_client, postgres_dsn, clock, exclude,
+):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    route = ("GET", MAU_LIST)
+    page = _response("maudau/category.html")
+    replies = {route: page}
+    service, replay = _online(api, clock, replies)
+    await service.save_selection({"revision": 0, "targets": [_target("maudau", MAU, category=MAU_SECTION)]})
+    initial, = await service.jobs(clock.today() - timedelta(days=1))
+    await service.run(initial, budget=_budget)
+    assert "display_title" in (await service.selection())["targets"][0]
+    if exclude:
+        async with api.app[DATABASE].acquire() as conn:
+            await conn.execute("""
+                INSERT INTO settings (key,value) VALUES ('policy_revision','1'),
+                    ('policy.catalog_excluded_categories','["toilet_paper"]')
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """)
+    else:
+        clock.advance(timedelta(minutes=1))
+        replies[route] = HttpResponse(200, page.body.replace(MAU.encode(), b"other-item"), {})
+        job, = await service.jobs(clock.today())
+        assert (await service.run(job, budget=_budget))["status"] == "not_seen"
+    row, = (await service.selection())["targets"]
+    assert "display_title" not in row
+    if exclude:
+        assert row["scope_reason"] == "outside_scope" and "section_title" not in row
+    saved = await service.save_selection({"revision": 1, "targets": [_target("maudau", MAU, category=MAU_SECTION)]})
+    assert "display_title" not in saved["targets"][0]
+    assert "display_title" not in (await service.selection())["targets"][0]
+    assert replay.requests == [route] * (1 if exclude else 2)
+
+
 async def test_same_page_links_and_results_survive_restart_and_target_removal(open_client, postgres_dsn, clock):
     api = await open_client(postgres_dsn)
     await ready(api)
