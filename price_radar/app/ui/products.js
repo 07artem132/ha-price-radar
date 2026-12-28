@@ -1,5 +1,121 @@
 "use strict";
 
+function createProductThumbnails(photos, list, selector) {
+  function photoUrl(token) {
+    return new URL(`products/photo/${encodeURIComponent(token)}`, document.baseURI);
+  }
+
+  function enrichmentUrl(offer, photo = false) {
+    const request = new URL("products/enrichment", document.baseURI);
+    request.search = new URLSearchParams({
+      chain: offer.chain, store_id: offer.store_id, product_key: offer.product_key, card_version: offer.card_version,
+    });
+    if (photo) request.pathname += "/photo";
+    return request;
+  }
+
+  async function loadPhoto(url, signal, cached = false) {
+    const response = await fetch(url, cached ? { signal, cache: "no-store" } : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+      signal, cache: "no-store",
+    });
+    if (!response.ok || response.headers.get("Content-Type") !== "image/jpeg") throw new Error();
+    return await response.blob();
+  }
+
+  const visiblePhotos = new Set();
+  const loadingPhotos = new Map();
+  const observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const image = entry.target.querySelector("img");
+      if (!image) continue;
+      if (entry.isIntersecting && entry.target.isConnected) visiblePhotos.add(image);
+      else visiblePhotos.delete(image);
+    }
+    fillPhotos();
+  });
+
+  function fillPhotos() {
+    if (!photos.checked) return;
+    for (const image of visiblePhotos) {
+      if (loadingPhotos.size >= 2) break;
+      if (!image.isConnected || !image.complete || image.naturalWidth || image.dataset.attempted || image.dataset.cached) continue;
+      const controller = new AbortController();
+      loadingPhotos.set(image, controller);
+      image.dataset.attempted = "true";
+      loadPhoto(image.src, controller.signal).then(blob => {
+        if (controller.signal.aborted || !image.isConnected) return;
+        const url = URL.createObjectURL(blob);
+        const release = () => URL.revokeObjectURL(url);
+        image.addEventListener("load", release, { once: true });
+        image.addEventListener("error", release, { once: true });
+        image.src = url;
+      }).catch(() => {
+        if (!controller.signal.aborted) image.classList.remove("ready");
+      }).finally(() => {
+        loadingPhotos.delete(image);
+        fillPhotos();
+      });
+    }
+  }
+
+  function reset() {
+    observer.disconnect();
+    visiblePhotos.clear();
+  }
+
+  function forget(row) {
+    observer.unobserve(row);
+    const image = row.querySelector("img");
+    visiblePhotos.delete(image);
+    loadingPhotos.get(image)?.abort();
+  }
+
+  function observe(row) {
+    if (photos.checked) observer.observe(row);
+  }
+
+  function stopPhotos() {
+    for (const [image, controller] of loadingPhotos) {
+      controller.abort();
+      delete image.dataset.attempted;
+    }
+    reset();
+  }
+
+  photos.addEventListener("change", () => {
+    if (!photos.checked) stopPhotos();
+    else {
+      for (const image of list.querySelectorAll("img.product-thumbnail")) {
+        delete image.dataset.attempted;
+        observe(image.closest(selector));
+      }
+    }
+  });
+
+  function thumbnail(offer) {
+    const image = document.createElement("img");
+    image.className = "product-thumbnail";
+    image.alt = "";
+    image.loading = "lazy";
+    image.addEventListener("error", () => {
+      image.classList.remove("ready");
+      if (image.dataset.cached && offer.photo_token) {
+        delete image.dataset.cached;
+        image.src = photoUrl(offer.photo_token);
+        return;
+      }
+      fillPhotos();
+    });
+    image.addEventListener("load", () => image.classList.add("ready"));
+    if (offer.catalog_photo) image.dataset.cached = "true";
+    image.src = offer.catalog_photo ? enrichmentUrl(offer, true) : photoUrl(offer.photo_token);
+    return image;
+  }
+
+  return { thumbnail, observe, reset, forget, stopPhotos, photoUrl, enrichmentUrl, loadPhoto };
+}
+
 function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   const publicOnly = document.body.classList.contains("public-catalog");
   const byId = (id) => document.getElementById(id);
@@ -890,102 +1006,8 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     return section;
   }
 
-  function photoUrl(token) {
-    return new URL(`products/photo/${encodeURIComponent(token)}`, document.baseURI);
-  }
-
-  function enrichmentUrl(offer, photo = false) {
-    const request = new URL("products/enrichment", document.baseURI);
-    request.search = new URLSearchParams({
-      chain: offer.chain, store_id: offer.store_id, product_key: offer.product_key, card_version: offer.card_version,
-    });
-    if (photo) request.pathname += "/photo";
-    return request;
-  }
-
-  async function loadPhoto(url, signal, cached = false) {
-    const response = await fetch(url, cached ? { signal, cache: "no-store" } : {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-      signal, cache: "no-store",
-    });
-    if (!response.ok || response.headers.get("Content-Type") !== "image/jpeg") throw new Error();
-    return await response.blob();
-  }
-
-  const visiblePhotos = new Set();
-  const loadingPhotos = new Map();
-  const observer = new IntersectionObserver(entries => {
-    for (const entry of entries) {
-      const image = entry.target.querySelector("img");
-      if (!image) continue;
-      if (entry.isIntersecting && entry.target.isConnected) visiblePhotos.add(image);
-      else visiblePhotos.delete(image);
-    }
-    fillPhotos();
-  });
-
-  function fillPhotos() {
-    if (!photos.checked) return;
-    for (const image of visiblePhotos) {
-      if (loadingPhotos.size >= 2) break;
-      if (!image.isConnected || !image.complete || image.naturalWidth || image.dataset.attempted || image.dataset.cached) continue;
-      const controller = new AbortController();
-      loadingPhotos.set(image, controller);
-      image.dataset.attempted = "true";
-      loadPhoto(image.src, controller.signal).then(blob => {
-        if (controller.signal.aborted || !image.isConnected) return;
-        const url = URL.createObjectURL(blob);
-        const release = () => URL.revokeObjectURL(url);
-        image.addEventListener("load", release, { once: true });
-        image.addEventListener("error", release, { once: true });
-        image.src = url;
-      }).catch(() => {
-        if (!controller.signal.aborted) image.classList.remove("ready");
-      }).finally(() => {
-        loadingPhotos.delete(image);
-        fillPhotos();
-      });
-    }
-  }
-
-  function stopPhotos() {
-    for (const [image, controller] of loadingPhotos) {
-      controller.abort();
-      delete image.dataset.attempted;
-    }
-    visiblePhotos.clear();
-    observer.disconnect();
-  }
-
-  photos.addEventListener("change", () => {
-    if (!photos.checked) stopPhotos();
-    else {
-      for (const image of list.querySelectorAll("img")) {
-        delete image.dataset.attempted;
-        observer.observe(image.closest(".product-variant"));
-      }
-    }
-  });
-
-  function thumbnail(offer) {
-    const image = document.createElement("img");
-    image.className = "product-thumbnail";
-    image.alt = "";
-    image.loading = "lazy";
-    image.addEventListener("error", () => {
-      image.classList.remove("ready");
-      if (image.dataset.cached && offer.photo_token) {
-        delete image.dataset.cached;
-        image.src = photoUrl(offer.photo_token);
-        return;
-      }
-      fillPhotos();
-    });
-    image.addEventListener("load", () => image.classList.add("ready"));
-    if (offer.catalog_photo) image.dataset.cached = "true";
-    image.src = offer.catalog_photo ? enrichmentUrl(offer, true) : photoUrl(offer.photo_token);
-    return image;
-  }
+  const thumbnails = createProductThumbnails(photos, list, ".product-variant");
+  const { thumbnail, stopPhotos, photoUrl, enrichmentUrl, loadPhoto } = thumbnails;
 
   function photoControl(offer, row, cachedUrl) {
     const button = document.createElement("button");
@@ -1597,7 +1619,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     const imageRow = offers.find(row => row.offer.catalog_photo) ?? offers.find(row => row.offer.photo_token);
     if (imageRow) {
       imageRow.thumbnail ??= thumbnail(imageRow.offer);
-      if (photos.checked) observer.observe(variant);
+      thumbnails.observe(variant);
     }
     for (const [index, { node, button, offer }] of offers.entries()) {
       node.replaceChildren();
@@ -1653,8 +1675,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     }
     const focused = list.contains(document.activeElement) ? document.activeElement : null;
     const products = new Map();
-    observer.disconnect();
-    visiblePhotos.clear();
+    thumbnails.reset();
     for (const row of rows.values()) {
       if (row.node.hidden) continue;
       const key = row.offer.group_key;
@@ -2227,8 +2248,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
 
   function renderCatalogCards() {
     const focused = list.contains(document.activeElement) ? document.activeElement : null;
-    observer.disconnect();
-    visiblePhotos.clear();
+    thumbnails.reset();
     const cards = document.createDocumentFragment();
     let card;
     let family;

@@ -1,5 +1,16 @@
 "use strict";
 
+function onlineOfferLink(url, text) {
+  const link = document.createElement("a");
+  if (typeof url === "string" && url.startsWith("https://")) {
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = text;
+  } else link.textContent = "Публічне посилання не підтверджено.";
+  return link;
+}
+
 function createOnlineBasket({ scope, item, unit, title: productTitle, onStale }) {
   const modes = { local: "Поруч", online: "Онлайн", mixed: "Разом" };
   const units = { piece: "шт.", kg: "кг", l: "л" };
@@ -112,16 +123,6 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
     status.textContent = message;
   }
 
-  function linkedOffer(url, text) {
-    const link = element("a", text);
-    if (typeof url === "string" && url.startsWith("https://")) {
-      link.href = url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-    } else link.textContent = "Публічне посилання не підтверджено.";
-    return link;
-  }
-
   function resetMatchEvidence() {
     const fields = matchForm.elements;
     fields.verified.checked = false;
@@ -138,7 +139,7 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
       const available = offer.stock_qty == null ? "залишок невідомий" : `залишок: ${offer.stock_qty}`;
       const packing = offer.package_count == null ? "" : `упаковка: ${offer.package_count}`;
       evidence.append([condition, complete, available, packing].filter(Boolean).join(" · "), " ",
-        linkedOffer(offer.url, "Звірити умови продавця (нова вкладка)"));
+        onlineOfferLink(offer.url, "Звірити умови продавця (нова вкладка)"));
     }
     fields.verified.disabled = !offer;
     const evidenceRequired = fields.verified.checked && Boolean(offer);
@@ -401,7 +402,7 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
       row.append(element("h4", `${candidate.title} · ${sources[candidate.source] ?? candidate.source} · Продавець: ${candidate.seller_id}`),
         element("p", `Кількість: ${candidate.quantity} ${units[candidate.unit] ?? candidate.unit}${packing} · Товари: ${money(candidate.item_cents)}.`),
         element("p", `Підтвердження може діяти до ${stamp(candidate.valid_until)} (Київ).`),
-        linkedOffer(candidate.url, "Перевірити умови продавця (нова вкладка)"));
+        onlineOfferLink(candidate.url, "Перевірити умови продавця (нова вкладка)"));
       const quote = element("form");
       quote.className = "cart-fields";
       quote.autocomplete = "off";

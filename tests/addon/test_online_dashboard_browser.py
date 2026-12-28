@@ -10,7 +10,9 @@ from price_radar.app.online.service import OnlineService
 from price_radar.app.server import DATABASE
 
 from test_online_service import MAU, MAU_URL, PROM, PROM_STOREFRONT, ROLE, _response, _target
+from test_media import png
 from test_price_collection import Catalogue
+from test_store_discovery import drive
 from test_product_panel_browser import (
     cart_count, fill_cart_input, local_offer, open_cart, open_panel, open_products, select_search_stores,
 )
@@ -33,6 +35,8 @@ async def screenshot(page, width, name, selector):
 @pytest.mark.parametrize("width", [320, 1280])
 async def test_maudau_category_and_product_are_selected_without_card_requests(open_panel, postgres_dsn, clock, width):
     catalog = Catalogue()
+    image = "https://image.maudau.com.ua/webp/size/md/products/a9/b9/5a/a9b95a4ffc36faa6dbd48f507feb32f5.jpg"
+    catalog.responses['GET', image] = png('green')
     section = "tualetnyi-papir/kilkist_rulonivupakovok=32-sht-9"
     url = f"https://maudau.com.ua/category/{section}"
     transport = ReplayTransport({("GET", url): _response("maudau/category.html")})
@@ -73,7 +77,24 @@ async def test_maudau_category_and_product_are_selected_without_card_requests(op
         await page.click("#online-refresh")
         await page.until("document.querySelector('#online-offers').innerText.includes('Категорія: Туалетний папір')")
         assert transport.requests == [("GET", url)]
+        assert await page.js("""url => {
+            const row = document.querySelector('#online-offers [data-state=fresh]');
+            const link = row.querySelector('h3 a');
+            const img = row.querySelector('img');
+            return link?.href === url && link.target === '_blank' && link.relList.contains('noreferrer') &&
+                new URL(img.src).origin === location.origin && img.src.includes('/products/photo/') &&
+                !document.querySelector('#online-offers [data-state=unavailable] :is(a, img)');
+        }""", MAU_URL)
+        assert ('GET', image) not in catalog.transport.requests
+        await page.click('#online-photos')
+        await page.js("() => document.querySelector('#online-offers').scrollIntoView({block: 'start'})")
+        await drive(clock, page.until("document.querySelector('#online-offers img.ready')?.naturalWidth > 0"))
+        assert catalog.transport.requests.count(('GET', image)) == 1
         await screenshot(page, width, "maudau-result", "#online-offers")
+        await page.click('#online-photos')
+        await page.click('#online-refresh')
+        await page.until("document.querySelector('#online-offers img.ready')?.naturalWidth > 0")
+        assert catalog.transport.requests.count(('GET', image)) == 1
 
 
 @pytest.mark.parametrize("width", [320, 1280])
@@ -187,6 +208,8 @@ async def test_online_portal_persists_selected_targets_and_keeps_stale_prices_se
         assert not await page.js("() => document.querySelector('#online-offers').innerText.includes('Поточна ціна')")
         assert transport.requests == [("GET", MAU_URL)]
         assert [method for method, path in ingress.requests if path == SELECTION and method != "GET"] == ["PUT"]
+        assert await page.js("() => !document.querySelector('#online-offers :is(a, img)') && "
+                             "document.querySelector('#online-photos').parentElement.hidden")
         await screenshot(page, width, "archived", "#online-offers")
         await page.click("#catalog-admin > summary")
         await page.until("document.getElementById('scope-summary').textContent === 'Усі категорії'")

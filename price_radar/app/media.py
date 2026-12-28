@@ -34,6 +34,21 @@ CDN_HOSTS = {
 }
 
 
+# Приймаємо лише адреси файлів із публічних карток конкретного джерела.
+# Архів, скан стежень та кеш збагачення не дістають нових джерел.
+_ONLINE_PHOTOS = {
+    "epicentr_online": re.compile(r"https://cdn\.27\.ua/[0-9]+/(?:[0-9a-f]{2}/){2}[A-Za-z0-9_-]+\.(?:jpe?g|webp|png)"),
+    "maudau": re.compile(r"https://image\.maudau\.com\.ua/(?:webp/)?size/(?:md|origin)/products/"
+                         r"(?:[0-9a-f]{2}/){3}[0-9a-f-]{32,36}(?:\.(?:jpe?g|webp|png))?"),
+    "prom": re.compile(r"https://images\.prom\.ua/[0-9]+_w[0-9]+_h[0-9]+_[a-z0-9_-]+\.(?:jpe?g|webp|png)"),
+}
+
+
+def is_online_photo(provider: str, source: object) -> bool:
+    pattern = _ONLINE_PHOTOS.get(provider)
+    return isinstance(source, str) and pattern is not None and pattern.fullmatch(source) is not None
+
+
 def is_provider_cdn(source: object) -> bool:
     if not isinstance(source, str) or not source:
         return False
@@ -92,9 +107,10 @@ class ImageCache:
     async def get(self, source: str) -> bytes | None:
         return await self._get(source, fetch=True, product=False)
 
-    async def product_photo(self, source: str, *, fetch: bool, enrichment: bool = False) -> bytes | None:
+    async def product_photo(self, source: str, *, fetch: bool, enrichment: bool = False,
+                            online: str | None = None) -> bytes | None:
         try:
-            return await self._get(source, fetch=fetch, product=True, enrichment=enrichment)
+            return await self._get(source, fetch=fetch, product=True, enrichment=enrichment, online=online)
         except OSError:
             return None
 
@@ -104,8 +120,11 @@ class ImageCache:
             return False
         return await asyncio.to_thread(self._valid, location[1])
 
-    def _location(self, source: str, enrichment: bool) -> tuple[int, Path] | None:
-        if not (_OFF_PHOTO.fullmatch(source) if enrichment else is_provider_cdn(source)):
+    def _location(self, source: str, enrichment: bool, online: str | None = None) -> tuple[int, Path] | None:
+        if online is not None:
+            if not is_online_photo(online, source):
+                return None
+        elif not (_OFF_PHOTO.fullmatch(source) if enrichment else is_provider_cdn(source)):
             return None
         digest = sha256(source.encode()).hexdigest()
         return int(digest[0], 16), self._directory / f"{digest}.jpg"
@@ -116,8 +135,9 @@ class ImageCache:
         except OSError:
             return False
 
-    async def _get(self, source: str, *, fetch: bool, product: bool, enrichment: bool = False) -> bytes | None:
-        location = self._location(source, enrichment)
+    async def _get(self, source: str, *, fetch: bool, product: bool, enrichment: bool = False,
+                   online: str | None = None) -> bytes | None:
+        location = self._location(source, enrichment, online)
         if location is None:
             return None
         shard, path = location

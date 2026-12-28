@@ -14,9 +14,11 @@ from price_radar.app.online.basket import OrderKey
 from price_radar.app.online.panel import PUBLIC_ONLINE_PATH, SELECTION_PATH
 from price_radar.app.online.service import OnlineBudgetDenied, OnlineService, as_basket_offer
 from price_radar.app.panel import create_panel
-from price_radar.app.server import ACCOUNTS, DATABASE, DISCOVERY, MATCHING
+from price_radar.app.server import ACCOUNTS, DATABASE, DISCOVERY, IMAGES, MATCHING
 
+from test_media import png
 from test_product_panel import PREFIX, ready
+from test_product_panel_photos import PHOTO, photo
 from test_prom_online import CATEGORY as PROM_STOREFRONT
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/providers"
@@ -25,6 +27,9 @@ MAU = "tualetnyi-papir-smarahd-2-sharovi-bilyi-96-110-mm-32-v-upakovtsi"
 PROM = "https://prom.ua/ua/p1357829570-kontsentrirovannyj-fruktovyj-chaj.html"
 EPICENTR_URL = f"https://epicentrk.ua/ua/shop/{CATEGORY}/"
 MAU_URL = f"https://maudau.com.ua/product/{MAU}"
+MAU_PHOTO = "https://image.maudau.com.ua/size/origin/products/a9/b9/5a/a9b95a4ffc36faa6dbd48f507feb32f5.jpg"
+PROM_PHOTO = "https://images.prom.ua/3004091042_w700_h500_kontsentrirovannyj-fruktovyj-chaj.jpg"
+EPICENTR_PHOTO = "https://cdn.27.ua/799/7c/5b/9141339_5.jpeg"
 ROLE = ("POST", "http://supervisor/core/api/price_radar/catalog/access")
 ADMIN = {**PREFIX, "X-Remote-User-Id": "a" * 32}
 MEMBER = {**PREFIX, "X-Remote-User-Id": "b" * 32, "X-Remote-User-Admin": "true"}
@@ -78,9 +83,9 @@ async def test_selected_sources_preserve_identity_and_daily_price(open_client, p
     assert [(term["minimum"], Decimal(term["price"])) for term in prom["quantity_terms"]] == [
         ("1", Decimal(600)), ("14", Decimal(348))]
     assert prom["zones"] == ["ukraine"] and prom["category"] == "tea"
-    matched, = await reader.basket_offers(gtins={"4820000000000"}, product_keys={prom["product_key"]})
+    matched, = await reader.fresh_offers(gtins={"4820000000000"}, product_keys={prom["product_key"]})
     assert matched["product_key"] == prom["product_key"] and matched["price_kop"] == 60000
-    assert await reader.basket_offers(gtins={"4820000000000"}) == []
+    assert await reader.fresh_offers(gtins={"4820000000000"}) == []
     offer = as_basket_offer(prom, item_id="tea", order=OrderKey("prom", "3325549", "online-order"),
                             confirmed_match=True)
     assert (offer.price[-1].minimum, offer.price[-1].price, offer.stock, offer.shipment_id, offer.fee_cents) == (
@@ -112,7 +117,7 @@ async def test_selected_sources_preserve_identity_and_daily_price(open_client, p
     assert {item["archive_day"] for item in expired} == {(clock.today() - timedelta(days=1)).isoformat()}
     archived_prom, = (item for item in expired if item["source"] == "prom")
     assert archived_prom["archive_quantity_terms"] == prom["quantity_terms"] and not archived_prom["quantity_terms"]
-    assert await reader.basket_offers(gtins=(), product_keys={prom["product_key"]}) == []
+    assert await reader.fresh_offers(gtins=(), product_keys={prom["product_key"]}) == []
 
 
 async def test_online_history_http_projects_same_seller_quantity_excludes_delivery(open_client, postgres_dsn, clock):
@@ -426,6 +431,107 @@ async def test_restricted_online_storefronts_do_not_fetch_unproved_listing_detai
     async with api.app[DATABASE].acquire() as conn:
         assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM prices)")
         assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM online_observations)")
+
+
+@pytest.fixture
+async def selected_photos(open_client, postgres_dsn, clock, tmp_path):
+    waiting = asyncio.get_running_loop().create_future()
+    routes = {('GET', MAU_PHOTO): png('green'), ('GET', PROM_PHOTO): waiting,
+              ('GET', EPICENTR_PHOTO): HttpResponse(403, b'', {})}
+    cdn = ReplayTransport(routes)
+    api = await open_client(postgres_dsn, data_dir=tmp_path, transport=cdn)
+    await ready(api)
+    service, _ = _online(api, clock, {
+        ('GET', EPICENTR_URL): _response('epicentr_online/category.html'),
+        ('GET', MAU_URL): _response('maudau/product.html'),
+        ('GET', PROM): _response('prom/retail-and-wholesale.html'),
+    })
+    await service.save_selection({'revision': 0, 'targets': [
+        _target('epicentr_online', CATEGORY, kind='category'), _target('maudau', MAU),
+        _target('prom', PROM, kind='listing'),
+    ]})
+    for job in await service.jobs(clock.today()):
+        await service.run(job, budget=_budget)
+    accounts = api.app[ACCOUNTS]
+    panel = create_panel(
+        LoginManager(BrowserEngine(tmp_path, api.session), accounts, clock, tmp_path), accounts,
+        api.app[DATABASE], allowed_peer='127.0.0.1', discovery=api.app[DISCOVERY], images=api.app[IMAGES],
+        clock=clock, online_service=service, catalog_access=CatalogAccess(ReplayTransport({}), 'synthetic'),
+    )
+    async with TestClient(TestServer(panel)) as client:
+        yield client, service, api.app[DATABASE], cdn, waiting
+
+
+async def _photo_offers(client):
+    response = await client.get(PUBLIC_ONLINE_PATH, headers=PREFIX)
+    assert response.status == 200 and response.headers['Cache-Control'] == 'no-store'
+    return (await response.json())['offers']
+
+
+async def test_online_photos_require_a_fresh_selected_variant_before_and_after_download(selected_photos, clock):
+    client, service, db, cdn, waiting = selected_photos
+    offers = await _photo_offers(client)
+    assert not any('image' in row for row in offers)
+    grants = {row['source']: PHOTO + row['photo_token'] for row in offers if 'photo_token' in row}
+    assert grants.keys() == {'epicentr_online', 'maudau', 'prom'}
+    path = grants['maudau']
+    await photo(client, path)
+    await photo(client, path, method='POST', status=400, json={'url': PROM_PHOTO})
+    assert not cdn.requests
+    jpeg = await photo(client, path, method='POST', status=200)
+    assert jpeg.startswith(b'\xff\xd8') and await photo(client, path, status=200) == jpeg
+    assert cdn.requests == [('GET', MAU_PHOTO)]
+
+    # Під час запиту фото змінюється область збору. Навіть теплий кеш не дає доступу поза нею.
+    pending = asyncio.create_task(photo(client, grants['prom'], method='POST'))
+    async with asyncio.timeout(3):
+        while ('GET', PROM_PHOTO) not in cdn.requests:
+            await asyncio.sleep(0.01)
+    async with db.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO settings (key, value) VALUES ('policy_revision', '1'),
+                ('policy.catalog_excluded_categories', '["tea", "toilet_paper"]')
+        """)
+    waiting.set_result(png('blue'))
+    await pending
+    await photo(client, path)
+    await photo(client, grants['prom'], method='POST')
+    assert not await _photo_offers(client)
+    async with db.acquire() as conn:
+        await conn.execute("""
+            UPDATE settings SET value = '2' WHERE key = 'policy_revision';
+            UPDATE settings SET value = '[]' WHERE key = 'policy.catalog_excluded_categories'
+        """)
+        await conn.execute("UPDATE online_observations SET closed_at=$1 WHERE source='prom'", clock.now())
+    await photo(client, grants['prom'])
+    assert not any(row.get('photo_token') for row in await _photo_offers(client) if row['source'] == 'prom')
+    clock.advance(timedelta(minutes=16))
+    await photo(client, path)
+    mau, = (row for row in await _photo_offers(client) if row['source'] == 'maudau')
+    current = PHOTO + mau['photo_token']
+    assert await photo(client, current, status=200) == jpeg
+    await service.save_selection({'revision': 1, 'targets': []})
+    await photo(client, current, method='POST')
+    assert cdn.requests == [('GET', MAU_PHOTO), ('GET', PROM_PHOTO)]
+
+
+async def test_refused_online_photo_neither_retries_nor_hides_current_price(selected_photos, clock):
+    client, _, db, cdn, _ = selected_photos
+    row, = (item for item in await _photo_offers(client) if item['listing_id'] == '9141339')
+    path = PHOTO + row['photo_token']
+    await photo(client, path, method='POST')
+    await photo(client, path, method='POST')
+    await photo(client, path)
+    assert cdn.requests == [('GET', EPICENTR_PHOTO)]
+    async with db.acquire() as conn:
+        await conn.execute("""
+            UPDATE online_observations SET facts=jsonb_set(facts,'{image}',to_jsonb($1::text))
+            WHERE product_key=$2
+        """, MAU_PHOTO, row['product_key'])
+    await photo(client, path, method='POST')
+    again, = (item for item in await _photo_offers(client) if item['product_key'] == row['product_key'])
+    assert 'photo_token' not in again and again['price_kop'] == 63000
+    assert cdn.requests == [('GET', EPICENTR_PHOTO)]
 
 
 async def test_admin_selection_is_confirmed_and_targets_are_bounded(open_client, postgres_dsn, clock, tmp_path):

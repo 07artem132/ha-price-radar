@@ -142,7 +142,7 @@
     .product-offer .product-meta, .product-pack, .product-rating { font-size: .85rem; margin: .2rem 0; color: var(--muted); }
     .product-rating { font-weight: 600; }
     .product-photo-option { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; cursor: pointer; }
-    #product-photos { accent-color: var(--green); width: 1.15rem; height: 1.15rem; }
+    .product-photo-option input { accent-color: var(--green); width: 1.15rem; height: 1.15rem; }
     @media (max-width: 40rem) {
       .product-photo-option { float: right; font-size: .9rem; }
       #product-status { clear: both; margin-block: .5rem; }
@@ -403,6 +403,9 @@
     .online-list > li, .online-result { min-width: 0; padding: .65rem; border-radius: .65rem; background: var(--paper); }
     .online-list h3, .online-list h4, .online-result h3 { margin: 0 0 .4rem; font-size: 1rem; }
     .online-list button { margin-top: .4rem; }
+    #online-offers h3 a { color: inherit; text-decoration-color: var(--green); text-underline-offset: .17em; }
+    #online-offers h3 a:hover { color: var(--green); }
+    #online-catalog .product-photo-option { float: none; }
     .online-history { margin-top: .65rem; padding-top: .55rem; border-top: 1px solid var(--line); }
     .online-history > summary { color: var(--green); font-weight: 650; cursor: pointer; }
     .online-history [role="status"] { font-weight: 650; }
@@ -599,6 +602,9 @@
           <button id="online-refresh" type="button">Оновити вибірку</button>
           <p id="online-list-status" role="status"></p>
           <ul id="online-sources" class="online-list" role="list" aria-label="Джерела онлайн-цін"></ul>
+          <label class="product-photo-option" hidden title="Завантажувати лише фото видимих пропозицій">
+            <input id="online-photos" type="checkbox" autocomplete="off"> Завантажувати фото
+          </label>
           <ul id="online-offers" class="online-list" role="list" aria-label="Онлайн-пропозиції"></ul>
           <button id="online-next" type="button" hidden>Показати ще</button>
           <details id="online-selection" class="online-panel" hidden>

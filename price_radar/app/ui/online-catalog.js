@@ -6,6 +6,8 @@
   const editor = byId("online-selection");
   const filter = byId("online-source-filter");
   const offers = byId("online-offers");
+  const photos = byId("online-photos");
+  const thumbnails = createProductThumbnails(photos, offers, "li");
   const sources = byId("online-sources");
   const status = byId("online-list-status");
   const more = byId("online-next");
@@ -199,11 +201,21 @@
   function offerRow(offer) {
     const item = node("li", "");
     item.dataset.state = offer.state;
-    item.append(node("h3", offer.title), node("p", `${title(offer.source)} · Продавець: ${offer.seller_id}`));
+    const heading = node("h3", offer.title);
+    item.append(heading, node("p", `${title(offer.source)} · Продавець: ${offer.seller_id}`));
     const facts = [offer.condition === "new" ? "Новий товар" : offer.condition === "used" ? "Вживаний товар" : "Стан не підтверджено",
       offer.complete === true ? "Комплект підтверджено" : "Повний комплект не підтверджено"];
     if (offer.package_count != null && offer.package_count > 1) facts.push(`В упаковці: ${offer.package_count}`);
     const fresh = offer.state === "fresh" && offer.available && offer.price_kop != null;
+    if (fresh) {
+      const link = onlineOfferLink(offer.url, offer.title);
+      link.title = "Відкрити у продавця (нова вкладка)";
+      heading.replaceChildren(link);
+      if (offer.photo_token) {
+        item.prepend(thumbnails.thumbnail(offer));
+        thumbnails.observe(item);
+      }
+    }
     if (fresh) facts.push(offer.stock_qty == null ? "Кількість у наявності невідома" : `Залишок: ${offer.stock_qty}`);
     item.append(node("p", facts.join(" · ")));
     const minimumLabel = tiers => {
@@ -246,9 +258,11 @@
         continue;
       }
       stopHistory(row);
+      thumbnails.forget(row);
       row.replaceWith(offerRow({ ...offer, available: false, state: "stale", reason: "confirmation_expired" }));
       activePrices.delete(row);
     }
+    photos.parentElement.hidden = !offers.querySelector("img");
     if (Number.isFinite(next)) expiryTimer = setTimeout(expirePrices, Math.ceil(next - now));
   }
 
@@ -263,6 +277,8 @@
       clearTimeout(expiryTimer);
       activePrices.clear();
       clearHistories();
+      thumbnails.stopPhotos();
+      photos.parentElement.hidden = true;
       offers.replaceChildren();
     }
     more.disabled = true;
@@ -446,6 +462,7 @@
       clearTimeout(expiryTimer);
       activePrices.clear();
       clearHistories();
+      thumbnails.stopPhotos();
     }
   }
   portal.addEventListener("toggle", syncPortal);
