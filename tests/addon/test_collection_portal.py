@@ -9,7 +9,9 @@ from test_catalog_access import ADMIN, MEMBER, ROLE, SETTINGS, _panel
 from test_price_collection import Catalogue, METRO, wait_for_scan
 from test_product_panel import ready
 from test_product_panel_browser import open_panel, open_products
+from test_providers import replay_json
 from test_store_discovery import body, drive, health
+from test_varus import STORE as VARUS, catalog_route, document
 
 PREVIEW = '/products/catalog/scope'
 
@@ -63,9 +65,15 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
 ):
     catalog = Catalogue()
     catalog.responses.update(atb_replay(clock)[2])
+    catalog.responses.update({
+        catalog_route('tms_city', size=100, _source_include='id,name,lat,long'): replay_json(200, document('cities')),
+        catalog_route('tms_shop', q='city_id:8', size=100,
+                      _source_include='id,city_id,lat,long,delivery_methods.key,is_darkhub,short_name,address'):
+            replay_json(200, document('shops')),
+    })
     api = await open_client(postgres_dsn, data_dir=tmp_path, transport=catalog.transport)
     await ready(api)
-    stores = {'atb': '1262', 'metro': METRO, 'masterzoo': '482917587'}
+    stores = {'atb': '1262', 'metro': METRO, 'masterzoo': '482917587', 'varus': VARUS.store_id}
     await drive(clock, catalog.settings(api, chains=list(stores), store_overrides=stores))
     await wait_for_scan(api, clock=clock, timeout=15)
     await settings(api, catalog_enabled_overrides={'atb': True})
@@ -91,6 +99,8 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
         assert limited['atb']['reason'] is None
         assert not limited['metro']['showcase'] and limited['metro']['groups'] == ['milk']
         assert limited['metro']['direct_groups'] and not every['metro']['direct_groups']
+        assert limited['varus']['direct_groups'] and not every['varus']['direct_groups']
+        assert limited['varus']['groups'] == ['milk']
         # АТБ не розрізняє вид тварини; розширення до всього корму без згоди неприпустиме.
         only_cats = await impacts(collection_mode='selected', included_categories=['cat_food'], excluded_categories=[])
         assert only_cats['atb']['reason'] == 'selected_roots_unverified' and not only_cats['atb']['groups']

@@ -15,8 +15,10 @@ from test_varus import STORE, catalog_route, document
 SHOP = "sqpp_data_130723"
 
 
-def page_route(size, after=None):
+def page_route(size, after=None, *, group=None):
     query = f"_exists_:{SHOP}"
+    if group is not None:
+        query += f" AND category.category_id:{group}"
     if after is not None:
         query += f" AND id:>{after}"
     return catalog_route(
@@ -213,11 +215,145 @@ async def test_varus_catalog_cursor_cannot_move_to_another_branch():
 
 
 @pytest.mark.parametrize("status", [403, 429])
-async def test_varus_catalog_obeys_host_pause(status):
-    route = page_route(2)
+@pytest.mark.parametrize("group", [None, "53047"])
+async def test_varus_catalog_obeys_host_pause(status, group):
+    route = page_route(2, group=group)
     provider, clock, transport = catalog_for({route: replay_json(status, {})})
-    with pytest.raises(ProviderError, match="paused"):
-        await run_with_clock(provider.catalog_page(STORE, None, 2), clock)
-    with pytest.raises(ProviderError, match="paused"):
-        await run_with_clock(provider.catalog_page(STORE, None, 2), clock)
+    categories = frozenset({group}) if group is not None else None
+    for _ in range(2):
+        with pytest.raises(ProviderError, match="paused"):
+            await run_with_clock(provider.catalog_page(STORE, None, 2, selected_categories=categories), clock)
     assert transport.requests == [route]
+
+
+async def test_varus_selected_union_resumes_from_persisted_boundary():
+    data = document("catalog-selected-pages")
+    categories = frozenset({"53047", "52902"})
+    first_route = page_route(2, group="(52902 OR 53047)")
+    provider, clock, transport = catalog_for({first_route: replay_json(200, data["first"])})
+    first = await run_with_clock(provider.catalog_page(STORE, None, 2, selected_categories=categories), clock)
+
+    assert (first.total, first.row_count) == (467, 2)
+    assert [(o.product_id, o.category, o.scope_id, o.price, o.old_price, o.stock_qty) for o in first.offers] == [
+        ("6", "53047", "130723", Decimal("41.9"), Decimal("53.4"), 55),
+        ("7", "53047", "130723", Decimal("85.4"), None, 3),
+    ]
+    assert first.next_cursor is not None
+    assert transport.requests == [first_route]
+
+    next_route = page_route(2, 7, group="(52902 OR 53047)")
+    restarted, clock, transport = catalog_for({next_route: replay_json(200, data["after_first"])})
+    second = await run_with_clock(
+        restarted.catalog_page(STORE, first.next_cursor, 2, selected_categories=categories), clock,
+    )
+
+    assert (second.total, second.row_count) == (467, 2)
+    assert not second.offers
+    assert [(s.product_id, s.category, s.reason) for s in second.skipped] == [
+        ("266", "52902", "no_price"), ("332", "53047", "no_price"),
+    ]
+    assert second.next_cursor is not None
+    assert transport.requests == [next_route]
+
+
+@pytest.mark.parametrize("include_rice", [False, True])
+async def test_varus_selected_candidates_use_exact_leaf_and_keep_paging(include_rice):
+    rice, flour, unknown = document("catalog-selected-pages")["pantry_hits"]
+    group = "(52876 OR 52902 OR 52913)" if include_rice else "(52876 OR 52913)"
+    responses = {
+        page_route(1, group=group): page_response([rice], 3),
+        page_route(2, 102342, group=group): page_response([flour, unknown], 2),
+    }
+    provider, clock, transport = catalog_for(responses)
+    categories = frozenset({"52876", "52902", "52913"} if include_rice else {"52876", "52913"})
+    first = await run_with_clock(provider.catalog_page(STORE, None, 1, selected_categories=categories), clock)
+
+    if include_rice:
+        assert [(o.product_id, o.category, o.price, o.stock) for o in first.offers] == [
+            ("102342", "52902", Decimal("64.9"), "out_of_stock"),
+        ]
+        assert not first.skipped
+    else:
+        assert not first.offers
+        assert [(s.product_id, s.category) for s in first.skipped] == [("102342", "52902")]
+    assert (first.total, first.row_count) == (3, 1)
+    assert first.next_cursor is not None
+    final = await run_with_clock(
+        provider.catalog_page(STORE, first.next_cursor, 2, selected_categories=categories), clock,
+    )
+    assert [(o.product_id, o.category) for o in final.offers] == [("104679", "52913")]
+    assert [(s.product_id, s.category) for s in final.skipped] == [("104687", None)]
+    assert (final.total, final.row_count, final.next_cursor) == (3, 2, None)
+    assert transport.requests == list(responses)
+
+
+@pytest.mark.parametrize("categories, reason", [
+    (frozenset(), "empty_scope"),
+    (frozenset({"53047", "59856"}), "format_changed"),  # «Ціна тижня» не є товарною групою.
+    (frozenset({"52944"}), "format_changed"),  # Непідтверджений кінцевий код.
+])
+async def test_varus_selected_scope_refuses_empty_or_unverified_categories(categories, reason):
+    provider, _, transport = catalog_for({})
+    with pytest.raises(ProviderError, match=reason):
+        await provider.catalog_page(STORE, None, 2, selected_categories=categories)
+    assert not transport.requests
+
+
+async def test_varus_selected_scope_allows_exact_zero_for_single_group():
+    route = page_route(2, group="53047")
+    provider, clock, transport = catalog_for({route: page_response([], 0)})
+    page = await run_with_clock(provider.catalog_page(STORE, None, 2, selected_categories=frozenset({"53047"})), clock)
+
+    assert (page.total, page.row_count, page.next_cursor) == (0, 0, None)
+    assert transport.requests == [route]
+
+
+async def test_varus_selected_cursor_rejects_branch_scope_or_mode_changes():
+    categories = frozenset({"52902", "53047"})
+    responses = {
+        page_route(2, group="(52902 OR 53047)"): replay_json(200, document("catalog-selected-pages")["first"]),
+        page_route(2): replay_json(200, document("catalog-first")),
+    }
+    provider, clock, transport = catalog_for(responses)
+    first = await run_with_clock(provider.catalog_page(STORE, None, 2, selected_categories=categories), clock)
+    full = await run_with_clock(provider.catalog_page(STORE, None, 2), clock)
+    assert first.next_cursor is not None
+    assert full.next_cursor is not None
+    for store, cursor, changed in (
+        (replace(STORE, store_id="130724"), first.next_cursor, categories),
+        (STORE, first.next_cursor, frozenset({"53047"})),
+        (STORE, first.next_cursor, frozenset({"52902", "53047", "52913"})),
+        (STORE, first.next_cursor, None),
+        (STORE, full.next_cursor, categories),
+    ):
+        with pytest.raises(ProviderError, match="format_changed"):
+            await provider.catalog_page(store, cursor, 2, selected_categories=changed)
+    assert transport.requests == list(responses)
+
+
+@pytest.mark.parametrize("change", ["changed_total", "duplicate", "empty", "wrong_branch"])
+async def test_varus_selected_continuation_rejects_inconsistent_hits(change):
+    data = document("catalog-selected-pages")
+    continuation = data["after_first"]
+    hits = continuation["hits"]
+    if change == "changed_total":
+        hits["total"]["value"] -= 1
+    elif change == "duplicate":
+        hits["hits"][1]["_source"]["id"] = hits["hits"][0]["_source"]["id"]
+    elif change == "empty":
+        hits["hits"].clear()
+        hits["total"]["value"] = 0
+    elif change == "wrong_branch":
+        row = hits["hits"][0]["_source"]
+        row["sqpp_data_130724"] = row.pop(SHOP)
+    responses = {
+        page_route(2, group="(52902 OR 53047)"): replay_json(200, data["first"]),
+        page_route(2, 7, group="(52902 OR 53047)"): replay_json(200, continuation),
+    }
+    provider, clock, transport = catalog_for(responses)
+    categories = frozenset({"52902", "53047"})
+    first = await run_with_clock(provider.catalog_page(STORE, None, 2, selected_categories=categories), clock)
+    assert first.next_cursor is not None
+    with pytest.raises(ProviderError, match="format_changed"):
+        await run_with_clock(provider.catalog_page(STORE, first.next_cursor, 2, selected_categories=categories), clock)
+    assert transport.requests == list(responses)

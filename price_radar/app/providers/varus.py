@@ -211,8 +211,15 @@ def _offer(
     )
 
 
-def _catalog_offer(store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime) -> Offer | CatalogSkip:
+def _catalog_offer(
+    store: Store, product_id: str, row: dict, local: dict, today: date, now: datetime,
+    selected_categories: frozenset[str] | None,
+) -> Offer | CatalogSkip:
     category = _category(row)
+    # Фільтр фіда збігається і з предками. Рядок враховуємо в залишку,
+    # але ціна поза вибраною кінцевою категорією не стає пропозицією.
+    if selected_categories is not None and category not in selected_categories:
+        return CatalogSkip(product_id, category, "invalid_row")
     regular = local.get("price")
     if regular is None:
         return CatalogSkip(product_id, category, "no_price")
@@ -261,23 +268,35 @@ class VarusProvider:
     async def _catalog(self, index: str, *, complete: bool = False, **params) -> list[dict]:
         return _hits(await self._catalog_response(index, **params), complete=complete)
 
-    async def catalog_page(self, store: Store, cursor: str | None, limit: int) -> CatalogPage:
+    async def catalog_page(
+        self, store: Store, cursor: str | None, limit: int, *, selected_categories: frozenset[str] | None = None,
+    ) -> CatalogPage:
+        if selected_categories is not None and not selected_categories:
+            raise ProviderError("empty_scope")
         try:
             store_id = _id(store.store_id)
             if store.chain != "varus" or limit <= 0:
                 raise ValueError
+            field = f"sqpp_data_{store_id}"
+            query = f"_exists_:{field}"
+            cursor_scope = store_id
+            if selected_categories is not None:
+                if not selected_categories.issubset(VARUS_CATEGORIES):
+                    raise ValueError
+                codes = sorted(selected_categories)
+                group = codes[0] if len(codes) == 1 else f"({' OR '.join(codes)})"
+                query += f" AND category.category_id:{group}"
+                cursor_scope = f"selected:{store_id}:{','.join(codes)}"
             last_id = seen = 0
             expected_total = None
             if cursor is not None:
-                branch, boundary, count, total = cursor.split(":")
+                scope, boundary, count, total = cursor.rsplit(":", 3)
                 last_id, seen, expected_total = (int(_id(value)) for value in (boundary, count, total))
-                if branch != store_id or not seen < expected_total:
+                if scope != cursor_scope or not seen < expected_total:
                     raise ValueError
         except _FORMAT_ERRORS as exc:
             raise ProviderError("format_changed") from exc
 
-        field = f"sqpp_data_{store_id}"
-        query = f"_exists_:{field}"
         if last_id:
             query += f" AND id:>{last_id}"
         limit = min(limit, _MAX_CATALOG_PAGE)
@@ -297,7 +316,8 @@ class VarusProvider:
             # `hits.total` стосується поточного фільтра, отже після id-межі це залишок.
             if (data.get("timed_out", False) is not False or data.get("terminated_early", False) is not False
                     or data.get("_shards", {}).get("failed", 0) != 0
-                    or total["relation"] != "eq" or type(remaining) is not int or remaining <= 0
+                    or total["relation"] != "eq" or type(remaining) is not int or remaining < 0
+                    or (selected_categories is None and remaining == 0)
                     or (expected_total is not None and seen + remaining != expected_total)
                     or not isinstance(rows, list) or len(rows) != min(limit, remaining)):
                 raise ValueError
@@ -309,7 +329,7 @@ class VarusProvider:
                 if current_id <= last_id or not isinstance(local, dict):
                     raise ValueError
                 last_id = current_id
-                result = _catalog_offer(store, product_id, row, local, today, now)
+                result = _catalog_offer(store, product_id, row, local, today, now, selected_categories)
                 if isinstance(result, CatalogSkip):
                     skipped.append(result)
                 else:
@@ -318,7 +338,7 @@ class VarusProvider:
             raise ProviderError("format_changed") from exc
 
         total_rows = seen + remaining
-        next_cursor = f"{store_id}:{last_id}:{seen + len(rows)}:{total_rows}" if len(rows) < remaining else None
+        next_cursor = f"{cursor_scope}:{last_id}:{seen + len(rows)}:{total_rows}" if len(rows) < remaining else None
         return CatalogPage(store.chain, store_id, tuple(offers), tuple(skipped), total_rows, next_cursor)
 
     async def _search_config(self, rejected: tuple[str, str] | None = None) -> tuple[str, str]:

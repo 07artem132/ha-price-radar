@@ -236,6 +236,21 @@ async def test_varus_uses_only_the_selected_branch_fields(archive_dsn, clock):
     assert_public_b(point, store['chain'], 107766, store['store_id'], clock, '465')
 
 
+async def test_varus_selected_archive_does_not_request_other_departments(archive_dsn, clock):
+    hits = varus.document('catalog-category-samples')
+    method, url = varus.page_route(500, group='(52902 OR 53047)')
+    body = {'hits': {'total': {'value': 2, 'relation': 'eq'}, 'hits': [hits[0], hits[4]]}}
+    store = asdict(varus.STORE)
+    data = raw(reply(url, body, method=method), stores=[store], catalog_collection_mode='selected',
+               catalog_included_categories=['milk', 'rice', 'pets'], catalog_excluded_categories=['pets'])
+    report = await collect_to(archive_dsn, clock, data, complete)
+    assert (report['coverage'], report['remaining'], report['pages'], report['accepted']) == ('selected', 0, 1, 2)
+    points = {point.key[0]: point for point in await facts(archive_dsn, clock)}
+    assert set(points) == {'varus:6', 'varus:102342'}
+    assert_public_b(points['varus:6'], 'varus', 6, store['store_id'], clock, '53.40')
+    assert_public_b(points['varus:102342'], 'varus', 102342, store['store_id'], clock, '99.90')
+
+
 async def test_atb_uses_selected_showcase_and_charges_guest_session_actions(archive_dsn, clock):
     store = {**asdict(atb.STORE), 'address': 'публічна філія 1262'}
     nav = atb.menu([atb.SUSHI, atb.MILK])
