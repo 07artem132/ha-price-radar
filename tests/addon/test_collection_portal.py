@@ -149,13 +149,25 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
         assert limited['metro']['direct_groups'] and not every['metro']['direct_groups']
         assert limited['varus']['direct_groups'] and not every['varus']['direct_groups']
         assert limited['varus']['groups'] == ['milk']
-        assert not limited['silpo']['direct_groups'] and not every['silpo']['direct_groups']
+        assert limited['silpo']['direct_groups'] and not every['silpo']['direct_groups']
+        assert set(limited['silpo']['groups']) == {'milk', 'hard_cheese'}
+        cans = await impacts(collection_mode='selected', included_categories=['canned_fish'])
+        assert cans['silpo']['direct_groups'] and cans['silpo']['groups'] == ['canned_fish']
+        assert not cans['atb']['groups'] and cans['atb']['reason'] == 'selected_roots_unverified'
+        none = await impacts(collection_mode='selected', included_categories=['canned_fish', 'lightly_salted_fish'],
+                             excluded_categories=['fish'])
+        assert all(row['reason'] == 'empty_scope' and not row['groups'] for row in none.values())
+        families = await impacts(collection_mode='selected', included_categories=['sausage', 'eggs', 'cat_food'])
+        assert families['silpo']['direct_groups'] and set(families['silpo']['groups']) == {'sausage', 'eggs'}
+        wide = await impacts(collection_mode='selected', included_categories=['honey', 'coffee'])
+        assert not wide['silpo']['direct_groups'] and set(wide['silpo']['groups']) == {'honey', 'coffee'}
         narrow = await impacts(collection_mode='selected', included_categories=['milk', 'honey', 'dog_food'])
         assert narrow['silpo']['direct_groups'] and set(narrow['silpo']['groups']) == {'milk', 'honey'}
         # АТБ не розрізняє вид тварини; розширення до всього корму без згоди неприпустиме.
         only_cats = await impacts(collection_mode='selected', included_categories=['cat_food'], excluded_categories=[])
         assert only_cats['atb']['reason'] == 'selected_roots_unverified' and not only_cats['atb']['groups']
         assert only_cats['metro']['groups'] == ['cat_food']
+        assert only_cats['silpo']['direct_groups'] and only_cats['silpo']['groups'] == ['cat_food']
         assert only_cats['masterzoo']['groups'] == ['cat_food']
         empty = await impacts(collection_mode='selected', included_categories=['dog_food'])
         assert all(row['reason'] == 'empty_scope' and not row['groups'] for row in empty.values())

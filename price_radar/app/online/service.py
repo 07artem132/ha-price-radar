@@ -28,14 +28,16 @@ from ..settings import InvalidSettings
 from .basket import BasketOffer, BasketPrice, OrderKey
 from .history import OnlineHistory, decode_tiers, merchandise_price, no_points, quantity_points
 from .prom import PromOnlineSource
+from .rozetka import RozetkaSource
 from .selection import READERS, Selection, known_source, parse_targets, source_status
-from .sources import OnlineObservation, OnlineSelection
+from .sources import MAX_STOREFRONT_DETAILS, OnlineObservation, OnlineSelection
 
 FRESH_FOR = timedelta(hours=24)
 _MAX_PAGE_BYTES = 4 * 1024 * 1024
 _MAX_BASKET_KEYS = 100
 _MAX_BASKET_OFFERS = 300
 _INVALID_PG_TEXT = re.compile(r"[\x00\ud800-\udfff]")
+_STOREFRONT_READERS = {reader.source: reader for reader in (PromOnlineSource, RozetkaSource)}
 OnlineBudget = Callable[[str], Awaitable[None]]
 StorageGate = Callable[[Connection], Awaitable[str | None]]
 _POLICIES = ["policy_revision", "policy.catalog_collection_mode", "policy.catalog_included_categories",
@@ -102,8 +104,55 @@ async def _policy_scope(connection: Connection, tree: tuple[Category, ...]) -> t
     return rules.get("policy_revision", 0), scope
 
 
-def _target_report(target: Selection, scope: CollectionScope, latest: dict | None = None) -> dict:
-    return dict(target.payload(), latest=latest, scope_reason=target.scope_reason(scope))
+async def _target_reports(
+    conn: Connection, targets: tuple[Selection, ...], scope: CollectionScope, tree: tuple[Category, ...],
+    reports: dict, now: datetime, *, labels: bool,
+) -> list[dict]:
+    """Підписи для адміністратора, не частина ключа цілі чи звіту пілоту."""
+    results = []
+    exact = {}
+    titles = {node.key: node.title for node in tree} if labels and targets else {}
+    for target in targets:
+        key = target.id
+        reason = target.scope_reason(scope)
+        latest = reports.get(key)
+        row = dict(target.payload(), latest=latest, scope_reason=reason)
+        results.append(row)
+        if not labels or reason:
+            continue
+        groups = target.section_groups()
+        if len(groups) == 1 and groups[0] in scope.mapped_groups(target.source):
+            row["section_title"] = titles[groups[0]]
+        if target.target.kind != "category":
+            exact[key] = row
+    if not exact:
+        return results
+
+    # Спільний SKU міг оновитися в іншій зоні. Перевіряємо останній результат саме цієї
+    # цілі навіть після зміни порядку. Вікно до опівночі може завершитись наступного дня.
+    cutoff = now - FRESH_FOR
+    matches = {}
+    async for row in conn.cursor("""
+        WITH recent AS (
+            SELECT DISTINCT ON (target_id) target_id, accepted FROM online_runs
+            WHERE target_id = ANY($1::text[]) AND window_day >= $3 AND finished_at > $4 AND finished_at <= $2
+            ORDER BY target_id, finished_at DESC, window_day DESC, selection_revision DESC,
+                     policy_revision DESC, registry_revision DESC, classification_version DESC
+        )
+        SELECT target_id, o.source, o.native_category, o.facts->>'title' AS title
+        FROM recent JOIN online_target_observations t USING (target_id) JOIN online_observations o USING (product_key)
+        WHERE recent.accepted = 1 AND o.observed_at <= $2 AND o.expires_at > $2
+            AND NOT o.quarantined AND o.closed_at IS NULL AND o.facts->>'availability' = 'in_stock'
+    """, list(exact), now, cutoff.astimezone(KYIV).date() - timedelta(days=1), cutoff):
+        category = scope.provider_category(row["source"], row["native_category"])
+        if scope.decide((category,)) != "accepted":
+            continue
+        key = row["target_id"]
+        matches[key] = None if key in matches else row["title"]
+    for key, title in matches.items():
+        if title:
+            exact[key]["display_title"] = title
+    return results
 
 
 async def _snapshot(connection: Connection, *, lock: bool = False) -> _Snapshot:
@@ -171,7 +220,8 @@ async def selection_diagnostics(conn: Connection, *, now: datetime, today: date,
             active = set(ids)
             windows = [dict(row) for row in rows if row["target_id"] in active]
     result = {"revision": state.revision, "enabled": enabled, "sources": source_status(),
-              "targets": [_target_report(target, state.scope, reports.get(target.id)) for target in state.targets],
+              "targets": await _target_reports(conn, state.targets, state.scope, state.tree, reports, now,
+                                               labels=not include_windows),
               "coverage": coverage, "freshness": freshness}
     if include_windows:
         result.update(windows=windows, active_targets=ids if state.targets else [])
@@ -212,42 +262,87 @@ async def _read_page(response: aiohttp.ClientResponse) -> bytes:
 
 
 class _RunHttp:
-    def __init__(self, http: HttpClient, check: Callable[[], Awaitable[_Snapshot]], budget: OnlineBudget) -> None:
+    def __init__(self, http: HttpClient, check: Callable[[], Awaitable[_Snapshot]], budget: OnlineBudget, *,
+                 keep_partial: bool) -> None:
         self._http = http
         self._check = check
         self._budget = budget
-        self.requests = 0
-        self.reason: str | None = None
-        self.gone_url: str | None = None
+        self._keep_partial = keep_partial
+        self._stopped: dict[str, str] = {}
+        self.attempts: list[str] = []
+        self.failures: dict[str, str] = {}
 
     async def request(self, method: str, url: str, *, browser_fallback: bool, single_attempt: bool) -> HttpResponse:
         assert method == "GET" and not browser_fallback and single_attempt
         host = urlsplit(url).netloc
+        if reason := self._stopped.get(host):
+            self.failures[url] = reason
+            raise aiohttp.ClientError(reason)
 
         async def before_send() -> None:
             await self._check()
             await self._budget(host)
             # Ліміт спільного хоста може очікувати. Застарілий вибір після очікування не відправляємо.
             await self._check()
-            self.requests += 1
+            self.attempts.append(url)
 
         try:
             result = await self._http.request(method, url, browser_fallback=False, single_attempt=True,
                                               before_send=before_send, read_body=_read_page)
+        except (HostPaused, OnlineBudgetDenied) as exc:
+            if not self._keep_partial:
+                raise
+            # Зупиняємо хост, але не втрачаємо докази з уже отриманих карток.
+            reason = _pause_reason(exc) if isinstance(exc, HostPaused) else str(exc)
+            self._stopped[host] = self.failures[url] = reason
+            raise aiohttp.ClientError(reason) from exc
         except _PageTooLarge:
-            self.reason = "source_page_too_large"
+            self.failures[url] = "source_page_too_large"
             raise
         except TimeoutError:
-            self.reason = "timeout"
+            self.failures[url] = "timeout"
             raise
         except aiohttp.ClientError:
-            self.reason = "transport_error"
+            self.failures[url] = "transport_error"
             raise
         if result.status != 200:
-            self.reason = f"http_{result.status}"
-        if result.status == 410:
-            self.gone_url = url
+            self.failures[url] = f"http_{result.status}"
         return result
+
+
+def _pause_reason(exc: HostPaused) -> str:
+    return f"http_{exc.status}" if exc.status is not None else "host_paused"
+
+
+def _page_batches(group: list[Selection]) -> list[list[Selection]]:
+    reader = _STOREFRONT_READERS.get(group[0].source)
+    if reader is None or group[0].target.section is None:
+        return [group]
+    listings: dict[str, int] = {}
+    batches: list[list[Selection]] = [[]]
+    for selection in group:
+        listing = reader.listing_id(selection.target)
+        index = listings.setdefault(listing, len(listings) // MAX_STOREFRONT_DETAILS) if listing is not None else 0
+        if index == len(batches):
+            batches.append([])
+        batches[index].append(selection)
+    return batches
+
+
+def _storefront_metrics(results: tuple[OnlineSelection, ...], request: _RunHttp,
+                        section: str) -> list[tuple[str | None, int]]:
+    owners = {section: 0}
+    category_index = 0
+    for index, result in enumerate(results):
+        if result.detail_url is not None:
+            owners.setdefault(result.detail_url, index)
+        elif result.target.kind == "category":
+            category_index = index
+    counts = [0] * len(results)
+    for url in request.attempts:
+        counts[owners.get(url, category_index)] += 1
+    return [(request.failures.get(result.detail_url or section), count)
+            for result, count in zip(results, counts, strict=True)]
 
 
 class OnlineService:
@@ -279,8 +374,9 @@ class OnlineService:
                 raise InvalidSettings("stale_online_selection", status=409)
             tree, _ = await active_catalog_tree(conn)
             _, scope = await _policy_scope(conn, tree)
+            summaries = await _target_reports(conn, targets, scope, tree, {}, self._clock.now(), labels=True)
         return {"revision": changed, "enabled": self._enabled(), "sources": source_status(),
-                "targets": [_target_report(target, scope) for target in targets], "coverage": [], "freshness": []}
+                "targets": summaries, "coverage": [], "freshness": []}
 
     async def jobs(self, day: date) -> tuple[OnlineJob, ...]:
         """Поточний вибір для дня нічного вікна (може початися до півночі)."""
@@ -300,7 +396,8 @@ class OnlineService:
             if target.id not in done_ids and state.allows(target):
                 groups[target.page_key].append(target)
         return tuple(OnlineJob(day, state.revision, state.policy_revision, CLASSIFICATION_VERSION,
-                               state.registry_revision, group[0], tuple(group[1:])) for group in groups.values())
+                               state.registry_revision, batch[0], tuple(batch[1:]))
+                     for group in groups.values() for batch in _page_batches(group))
 
     async def run(self, job: OnlineJob, *, budget: OnlineBudget,
                   permits_commit: Callable[[Connection], Awaitable[bool]] | None = None) -> dict:
@@ -313,26 +410,42 @@ class OnlineService:
                         return {"status": "already_finished"}
                     if self._storage_gate is not None and (reason := await self._storage_gate(conn)) is not None:
                         return {"status": "unavailable", "reason": reason}
-                request = _RunHttp(self._http, lambda: self._check(job), budget)
                 selection = job.selection
                 targets = (selection.target, *(other.target for other in job.related))
-                try:
-                    reader = READERS[selection.source]
-                    source = (PromOnlineSource(request, self._clock, classify_detail=lambda native:
-                                               state.scope.decide((state.scope.provider_category(selection.source, native),)))
-                              if reader is PromOnlineSource and state.scope.restricted else reader(request, self._clock))
-                    if job.related:
-                        results = await source.observe_page(targets)
+                reader = READERS[selection.source]
+                section = selection.target.section if selection.source in _STOREFRONT_READERS else None
+                request = _RunHttp(self._http, lambda: self._check(job), budget, keep_partial=section is not None)
+                source = (PromOnlineSource(request, self._clock, classify_detail=lambda native:
+                                           state.scope.decide((state.scope.provider_category(selection.source, native),)))
+                          if reader is PromOnlineSource and state.scope.restricted else reader(request, self._clock))
+                gone_url = None
+                if section is not None:
+                    if reader is PromOnlineSource and any(t.kind == "category" for t in targets):
+                        # Розділ не витрачає залишок бюджету на точні позиції з іншого пакета.
+                        reserved = frozenset(
+                            listing for other in state.targets
+                            if other.page_key == selection.page_key and other.target not in targets
+                            and (listing := PromOnlineSource.listing_id(other.target)) is not None
+                        )
+                        results = await source.observe_page(targets, reserved=reserved)
                     else:
-                        results = (await source.observe(selection.target),)
-                    reason = request.reason
-                except HostPaused as exc:
-                    results = tuple(OnlineSelection(t, "unavailable") for t in targets)
-                    reason = f"http_{exc.status}" if exc.status is not None else "host_paused"
-                except OnlineBudgetDenied as exc:
-                    results = tuple(OnlineSelection(t, "unavailable") for t in targets)
-                    reason = str(exc)
-                return await self._finish(job, results, reason, request.requests, request.gone_url, permits_commit)
+                        results = await source.observe_page(targets)
+                    metrics = _storefront_metrics(results, request, section)
+                else:
+                    try:
+                        results = (await source.observe_page(targets) if job.related
+                                   else (await source.observe(selection.target),))
+                        reason = next(iter(request.failures.values()), None)
+                        if reason == "http_410" and reader is not RozetkaSource:
+                            gone_url = next(iter(request.failures))
+                    except HostPaused as exc:
+                        results = tuple(OnlineSelection(t, "unavailable") for t in targets)
+                        reason = _pause_reason(exc)
+                    except OnlineBudgetDenied as exc:
+                        results = tuple(OnlineSelection(t, "unavailable") for t in targets)
+                        reason = str(exc)
+                    metrics = [(reason, len(request.attempts)), *((reason, 0) for _ in job.related)]
+                return await self._finish(job, results, metrics, gone_url, permits_commit)
             except _Superseded:
                 return {"status": "superseded", "reason": "policy_or_selection_changed"}
 
@@ -353,8 +466,8 @@ class OnlineService:
               AND target_id = ANY($6::text[]))
         """, *job.window, [job.selection.id, *(target.id for target in job.related)])
 
-    async def _finish(self, job: OnlineJob, results: tuple[OnlineSelection, ...], reason: str | None,
-                      requests: int, gone_url: str | None,
+    async def _finish(self, job: OnlineJob, results: tuple[OnlineSelection, ...],
+                      metrics: list[tuple[str | None, int]], gone_url: str | None,
                       permits_commit: Callable[[Connection], Awaitable[bool]] | None) -> dict:
         async with self._db.acquire() as conn, conn.transaction():
             state = await _snapshot(conn, lock=True)
@@ -370,15 +483,20 @@ class OnlineService:
             )) for result in results)
             ids = [job.selection.id, *(other.id for other in job.related)]
             rejected = await self._save_page(conn, ids, rows)
-            if results[0].status == "closed":
-                result = results[0]
+            for result, (reason, _) in zip(results, metrics, strict=True):
+                if result.status != "closed" or result.target.kind == "category":
+                    continue
+                url = result.detail_url or (gone_url if result.closed_key is None else None)
+                if (job.selection.source == RozetkaSource.source
+                        and (url != result.target.key or reason != "http_410")):
+                    continue
                 previous = await conn.fetch("""
                     SELECT product_key, native_category FROM online_observations
                     WHERE source = $1 AND observed_at <= $2
-                        AND (product_key = $3 OR ($3 IS NULL AND facts->>'url' = $4))
+                        AND ($4::text IS NULL OR facts->>'url' = $4)
+                        AND (product_key = $3 OR ($3 IS NULL AND $4 IS NOT NULL))
                     LIMIT 2
-                """, job.selection.source, now, result.closed_key,
-                    gone_url if job.selection.target.kind != "category" else None)
+                """, job.selection.source, now, result.closed_key, url)
                 # 410 стосується раніше підтвердженої точної картки, не продавців із пошуку.
                 if len(previous) == 1:
                     row, = previous
@@ -386,8 +504,8 @@ class OnlineService:
                     if state.scope.decide((category,)) == "accepted":
                         await conn.execute("UPDATE online_observations SET closed_at = $2 WHERE product_key = $1",
                                            row["product_key"], now)
-            reports = [_run_report(result, selected, rejected, reason, requests if index == 0 else 0)
-                       for index, (result, selected) in enumerate(zip(results, rows, strict=True))]
+            reports = [_run_report(result, selected, rejected, reason, requests)
+                       for result, selected, (reason, requests) in zip(results, rows, metrics, strict=True)]
             await conn.executemany("""
                 INSERT INTO online_runs (window_day, selection_revision, policy_revision, classification_version,
                     registry_revision, target_id, source, finished_at, status, reason, requests, inspected, accepted,
