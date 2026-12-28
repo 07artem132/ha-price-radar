@@ -33,7 +33,7 @@ from price_radar.app.history.contract import (
 )
 from price_radar.app.history.storage import _DAILY_FIELDS, _daily_point, _daily_record, write_page
 from price_radar.app.providers.base import Offer
-from tools.catalog_history_windows import bounds, mixed_summary, summary
+from tools.catalog_history_windows import bounds, d4_evidence, logical_read_blocks, mixed_summary, summary
 
 PORT = 55448
 DAY = timedelta(days=1)
@@ -101,12 +101,14 @@ def weekly_args(requests):
 
 
 WEEKLY_STATE = 'SELECT valid AND today = $1 AND as_of = $2 FROM weekly.state'
- 
- 
+
+
 async def weekly_windows(db, histories, requests, today):
-    if not requests or not await db.fetchval(WEEKLY_STATE, today, utc_at(today)):
-        return exact_windows(histories, requests)
+    if not requests:
+        return []
     args = weekly_args(requests)
+    if args[2] == args[3] or not await db.fetchval(WEEKLY_STATE, today, utc_at(today)):
+        return exact_windows(histories, requests)
     interior = {row[0]: tuple(row[1:]) for row in await db.fetch(WEEKLY_SQL, *args)}
     return [mixed_summary(histories[key], start, end, interior.get(i, (None, None, 0)))
             for i, (key, start, end) in enumerate(requests, 1)]
@@ -581,6 +583,9 @@ async def edge_cases(db, work, native=None):
             point(october, scope=('silpo:edge','dst'), seen_at=fold_b),
             # За 5 днів до today є ще й обідня акційна ціна для цієї дати.
             point(first - DAY, hour=9), point(first, scope=('silpo:edge', 'b'), price=150),
+            point(date(2024, 12, 22), 12, scope=('silpo:edge', 'b')),
+            point(date(2024, 12, 29), 29, scope=('silpo:edge', 'b')),
+            point(date(2024, 12, 30), 30, scope=('silpo:edge', 'b')),
             point(today, price=1), point(today + DAY, price=2),
             point(first, 45, scope=(f'silpo:{seller1}', '*'), quantity_terms=tiers),
             point(first, 60, scope=(f'silpo:{seller2}', '*'))]
@@ -673,6 +678,13 @@ async def edge_cases(db, work, native=None):
     # Використовуємо лише той контекст, для якого агрегат побудовано (< today).
     await refresh_weekly(db, today, utc_at(today))
     histories = await parity()
+    # Змішані вікна в одному пакеті: точні краї з обох боків повного тижня,
+    # а коротке вікно перетинає понеділок, не захоплюючи цілий тиждень.
+    partial = (peer, date(2024, 12, 29), date(2024, 12, 31))
+    mixed = (peer, date(2024, 12, 22), date(2025, 1, 4))
+    async with db.transaction(readonly=True, isolation='repeatable_read'):
+        assert await weekly_windows(db, histories, [partial, mixed], today) == [(29, 30, 2), (12, 150, 4)]
+        assert await weekly_windows(db, histories, [partial], today) == [(29, 30, 2)]
     verdict = evaluate(offer(SAMPLE, today), histories[SAMPLE], today=today, show_promotion_evidence=True)
     assert verdict.verdict == 'fake' and verdict.history_days == 19
     assert verdict.ref_price == median(p['price'] for p in histories[SAMPLE] if today - p['day'] <= 90 * DAY)
@@ -783,13 +795,14 @@ async def load(db, variant, sku, stores, horizon, change, sparse):
         start = stop
 
 
-async def p95(call, repetitions):
+async def p95(call, repetitions, *, digits=3):
     samples = []
     for _ in range(repetitions):
         start = perf_counter()
         await call()
         samples.append(perf_counter() - start)
-    return round(1000 * sorted(samples)[ceil(.95 * len(samples)) - 1], 3)
+    ms = 1000 * sorted(samples)[ceil(.95 * len(samples)) - 1]
+    return ms if digits is None else round(ms, digits)
 
 
 async def compress_native(db, today):
@@ -822,67 +835,118 @@ async def lsn(db):
     return await db.fetchval('SELECT pg_current_wal_insert_lsn()')
 
 
-async def explain(db, sql, args):
-    root = json.loads(await db.fetchval('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql, *args))[0]
-    p = root['Plan']
-    return {'read_blocks': p['Shared Read Blocks'], 'hit_blocks': p['Shared Hit Blocks'],
-            'temp_read_blocks': p['Temp Read Blocks'], 'sql_ms': root['Execution Time']}
+async def weekly_page(db, keys, *, hybrid):
+    histories = await batch(db, keys, ANCHOR)
+    with_public_history = len(histories)
+    for key in keys:
+        histories.setdefault(key, [])
+    offers = {key: offer(key, ANCHOR) for key in histories}
+    requests = list(windows(histories, offers, ANCHOR))
+    summaries = (await weekly_windows(db, histories, requests, ANCHOR) if hybrid
+                 else exact_windows(histories, requests))
+    evaluations = {key: evaluate(offers[key], history, today=ANCHOR) for key, history in histories.items()}
+    return with_public_history, requests, summaries, evaluations
 
 
-async def week_bench(db, sku, stores, full):
+async def weekly_reads(work, sweep, first_page):
+    # Інструментуємо реальне виконання на окремому з'єднанні, не повторюємо
+    # SELECT під EXPLAIN і не включаємо інструментування у вимір часу.
+    db = await connect(work)
+    variants = (('exact', False), ('hybrid', True))
+    try:
+        # Поза виміром: asyncpg вивчає типи (зокрема date[]) при першому
+        # використанні, як і в неінструментованому прогріві.
+        for _, hybrid in variants:
+            await sweep(db, hybrid, (first_page,))
+        try:
+            await db.execute("LOAD 'auto_explain'")
+        except asyncpg.UndefinedFileError:
+            return {name: {'logical_read_blocks': None, 'read_measurement': 'module_unavailable'}
+                    for name, _ in variants}
+        await db.execute("""
+            SET client_min_messages = notice;
+            SET auto_explain.log_level = notice;
+            SET auto_explain.log_analyze = on;
+            SET auto_explain.log_buffers = on;
+            SET auto_explain.log_timing = off;
+            SET auto_explain.log_format = json;
+            SET auto_explain.log_min_duration = 0;
+            """)
+
+        async def measure(hybrid):
+            plans = []
+            statements = 0
+
+            def count(record):
+                nonlocal statements
+                if record.query.lstrip().startswith(('SELECT ', 'WITH ')):
+                    statements += 1
+
+            def notice(_, message):
+                _, separator, payload = message.message.partition('plan:\n')
+                if separator:
+                    plans.append(json.loads(payload)['Plan'])
+
+            db.add_log_listener(notice)
+            try:
+                with db.query_logger(count):
+                    await sweep(db, hybrid)
+            finally:
+                db.remove_log_listener(notice)
+            blocks = logical_read_blocks(plans, statements)
+            return {'logical_read_blocks': blocks, 'statements': statements, 'plans': len(plans),
+                    'read_measurement': 'auto_explain' if blocks is not None else 'incomplete'}
+
+        return {name: await measure(hybrid) for name, hybrid in variants}
+    finally:
+        await db.close()
+
+
+async def week_bench(db, work, pairs, full):
     refresh_lsn = await lsn(db)
     start = perf_counter()
     await refresh_weekly(db, ANCHOR, utc_at(ANCHOR))
     refresh_ms = (perf_counter() - start) * 1000
     refresh_wal = (await lsn(db)) - refresh_lsn
     week_bytes = await db.fetchval("SELECT pg_total_relation_size('weekly.summary') + pg_total_relation_size('weekly.state')")
-    base_bytes = (await size(db,'plain'))['history_bytes']
-    # Включити повне охоплення; обмежити пам'ять як у реальному обході.
-    pairs = [(f'silpo:{i:06}', f's{s}') for i in range(1, sku + 1) for s in range(1, stores + 1)]
-    traces = [{}, {}]
-    for variant in range(2):
-        async def sweep():
-            for i in range(0, len(pairs), PAGE):
-                keys = set(pairs[i:i+PAGE])
-                async with db.transaction(readonly=True, isolation='repeatable_read'):
-                    histories = await batch(db, keys, ANCHOR)
-                    offers = {k: offer(k, ANCHOR) for k in histories}
-                    req = list(windows(histories, offers, ANCHOR))
-                    result = await weekly_windows(db, histories, req, ANCHOR) if variant else exact_windows(histories, req)
-                    for evaluation in (evaluate(offers[k], h, today=ANCHOR) for k,h in histories.items()):
-                        assert evaluation.history_days <= 90
-                    if not traces[variant] and req:
-                        sql, args = reader._scope_query(keys, ANCHOR, 181, retention_day=ANCHOR,
-                            public_as_of=utc_at(ANCHOR), completed_only=True, price_class='catalog',
-                            select='h.product_key, h.scope_id, h.day, h.price, h.old_price')
-                        traces[variant]['batch_plan'] = await explain(db, sql, args)
-                        if variant:
-                            traces[variant]['state_plan'] = await explain(db, WEEKLY_STATE, (ANCHOR, utc_at(ANCHOR)))
-                            traces[variant]['weekly_plan'] = await explain(db, WEEKLY_SQL, weekly_args(req))
-                    if variant and result != exact_windows(histories, req):
-                        raise AssertionError('Непаритетний тижневий результат')
-        # Один прогрів та аудит паритету, окремо час без EXPLAIN/повторного точного підрахунку.
-        await sweep()
+    base_bytes = (await size(db, 'plain'))['history_bytes']
+    # Тут public.prices містить лише посів поточного випадку матриці.
+    with_history = await db.fetchval('SELECT count(*) FROM (SELECT DISTINCT product_key, scope_id FROM public.prices) p')
+    # Малий випадок вправляє кілька пакетів, включно з неповним останнім.
+    page_size = PAGE if full else 7
+    pages = [set(pairs[i:i + page_size]) for i in range(0, len(pairs), page_size)]
+
+    async def sweep(connection, hybrid, batches=pages):
+        for keys in batches:
+            async with connection.transaction(readonly=True, isolation='repeatable_read'):
+                await weekly_page(connection, keys, hybrid=hybrid)
+
+    # Спочатку підтверджуємо підсумки й вердикти для кожної пари в одному знімку.
+    with_public_history = 0
+    for keys in pages:
+        async with db.transaction(readonly=True, isolation='repeatable_read'):
+            exact = await weekly_page(db, keys, hybrid=False)
+            if exact != await weekly_page(db, keys, hybrid=True):
+                raise AssertionError('Непаритетний тижневий результат')
+            with_public_history += exact[0]
+    traces = {}
+    for name, hybrid in (('exact', False), ('hybrid', True)):
         async def timed():
-            for i in range(0, len(pairs), PAGE):
-                async with db.transaction(readonly=True, isolation='repeatable_read'):
-                    histories = await batch(db, set(pairs[i:i+PAGE]), ANCHOR)
-                    offers = {k: offer(k, ANCHOR) for k in histories}
-                    req = list(windows(histories, offers, ANCHOR))
-                    if variant:
-                        await weekly_windows(db, histories, req, ANCHOR)
-                    else:
-                        exact_windows(histories, req)
-                    for k,h in histories.items():
-                        evaluate(offers[k], h, today=ANCHOR)
-        traces[variant]['sweep_p95_ms'] = await p95(timed, 7 if full else 3)
-    extra_pct = week_bytes*100/base_bytes
-    time_gain_pct = 100*(1 - traces[1]['sweep_p95_ms']/traces[0]['sweep_p95_ms'])
-    print(json.dumps({'weekly': {'pairs': len(pairs), 'bytes': week_bytes, 'extra_storage_pct': extra_pct,
-                               'refresh_ms': round(refresh_ms, 3), 'refresh_wal_bytes': refresh_wal,
-                               'time_gain_pct': time_gain_pct,
-                               'synthetic_time_gate': len(pairs) >= 60_000 and extra_pct <= 15 and time_gain_pct >= 20,
-                               'exact': traces[0], 'hybrid': traces[1]}}), flush=True)
+            await sweep(db, hybrid)
+
+        traces[name] = {'sweep_p95_ms': await p95(timed, 7 if full else 3, digits=None)}
+    reads = await weekly_reads(work, sweep, pages[0])
+    for name in traces:
+        traces[name].update(reads[name])
+    exact, hybrid = traces['exact'], traces['hybrid']
+    evidence = d4_evidence(with_history, base_bytes, week_bytes, exact['sweep_p95_ms'], hybrid['sweep_p95_ms'],
+                           exact['logical_read_blocks'], hybrid['logical_read_blocks'], parity=True)
+    for trace in traces.values():
+        trace['sweep_p95_ms'] = round(trace['sweep_p95_ms'], 3)
+    print(json.dumps({'weekly': {'pairs': len(pairs), 'pairs_with_history': with_history,
+                               'pairs_with_public_history': with_public_history, 'batches': len(pages),
+                               'base_bytes': base_bytes, 'bytes': week_bytes, 'refresh_ms': round(refresh_ms, 3),
+                               'refresh_wal_bytes': refresh_wal, 'synthetic_d4': evidence, **traces}}), flush=True)
     await db.execute('TRUNCATE weekly.summary')
 
 
@@ -938,7 +1002,7 @@ async def matrix(plain, work, mode, native=None):
                 if v == 'plain' and (horizon,change,sparse,stores) == ((180,5,False,2) if full else (91,5,True,2)):
                     sampler.cancel()
                     await asyncio.gather(sampler, return_exceptions=True)
-                    await week_bench(db, sku, stores, full)
+                    await week_bench(db, work, all_pairs, full)
                     sampler = asyncio.create_task(sample())
                 sizes = await size(db, v)
                 dest = work / f'{v}.gz'
