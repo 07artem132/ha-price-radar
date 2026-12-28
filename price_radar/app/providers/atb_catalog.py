@@ -8,7 +8,6 @@ from ..catalog.atb_categories import ATB_SECTIONS
 from .base import ProviderError
 
 PAGE_WIDTH = 36
-PROVEN_ROOTS = frozenset(ATB_SECTIONS)
 
 _COLLECTIONS = {"economy", "novetly", "388-aktsiya-7-dniv"}
 _ROOT = re.compile(r"/catalog/([a-z0-9]+(?:-[a-z0-9]+)*)")
@@ -58,6 +57,7 @@ class CatalogNavigation:
     roots: list[str] = field(default_factory=list)
     _filters: dict[str, tuple[str | None, str | None, str | None]] = field(default_factory=dict)
     _menu_depth: int = 0
+    _parent: str | None = None
     _menus: int = 0
     _inside_nav: bool = False
     _navs: int = 0
@@ -75,11 +75,25 @@ class CatalogNavigation:
             if not self._menu_depth:
                 self._menus += 1
             self._menu_depth += 1
+        elif self._menu_depth == 1 and tag == "li":
+            self._parent = "" if "category-menu__item" in classes else None
         elif self._menu_depth and tag == "a" and "category-menu__link-wrap" in classes:
             match = _ROOT.fullmatch(href)
-            if not match:
+            if not match or self._menu_depth != 1 or self._parent:
                 raise ProviderError("format_changed")
-            if match[1] not in _COLLECTIONS:
+            root = match[1]
+            if root in ATB_SECTIONS and ATB_SECTIONS[root].parent:
+                raise ProviderError("format_changed")
+            if self._parent is not None:
+                self._parent = root
+            if root not in _COLLECTIONS:
+                self.roots.append(root)
+        elif self._menu_depth and tag == "a" and "submenu__link" in classes:
+            match = _ROOT.fullmatch(href)
+            section = ATB_SECTIONS.get(match[1]) if match else None
+            if section and section.parent:
+                if self._menu_depth != 3 or self._parent != section.parent:
+                    raise ProviderError("format_changed")
                 self.roots.append(match[1])
         elif tag == "form" and "catalog-filter" in classes:
             # АТБ віддає форми для двох макетів в одному HTML. Обидві мають доводити ту саму гілку.
@@ -123,6 +137,8 @@ class CatalogNavigation:
         elif tag == "nav":
             self._inside_nav = False
         elif tag == "li":
+            if self._menu_depth == 1:
+                self._parent = None
             self._item = None
 
     def selected(self, selected: frozenset[str]) -> list[str]:

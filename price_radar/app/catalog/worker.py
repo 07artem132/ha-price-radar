@@ -113,7 +113,7 @@ class CatalogWorker:
 
     def _route(self, chain, selection):
         provider = self.discovery.registry[chain]
-        if unsupported_reason(provider, selection.policy, selection.scope):
+        if unsupported_reason(provider, selection.scope):
             return None
         return PAGE_ROUTES[provider.catalog]
 
@@ -258,7 +258,7 @@ class CatalogWorker:
                                           scan_blocks=blocks)
                 roots = [Root(None, c.limit)]
                 roots_complete = False
-                zakaz = self.discovery.registry[chain].catalog == 'zakaz'
+                source = self.discovery.registry[chain]
                 if row and row['pages']:
                     if row['total'] is not None:
                         roots = [Root(row['total'], c.limit, row['pages'])]
@@ -274,10 +274,12 @@ class CatalogWorker:
                             roots = [Root(current['root_total'], c.limit, pages)]
                 revision = self.calendar.version(c.key)
                 first = not row or not row['pages']
+                overhead = (source.provider.catalog_overhead(c.store, first=first) if source.catalog == 'atb'
+                            else int(source.catalog == 'zakaz' and first))
                 targets.append(Target(c.key, c.host, b.starts_at, b.ends_at, revision, roots,
                                       last_complete=c.publication['published_at'] if c.publication else None,
                                       mode='sample' if selection.scope.restricted else 'full',
-                                      overhead_attempts=(3 if first else 2) if chain == 'atb' else int(zakaz and first),
+                                      overhead_attempts=overhead,
                                       attempt_limit=b.chain_remaining, roots_complete=roots_complete))
             plan = await plan_window(conn, window_start=start, window_end=end, now=now,
                                      schedule_revision=self.calendar.revision, targets=targets,
@@ -343,7 +345,7 @@ class CatalogWorker:
             if chain.catalog == 'zakaz':
                 params['excluded_roots'] = scope.excluded_roots(store.chain)
         elif chain.catalog == 'atb':
-            plan = select_atb_catalog(work.selection.policy, scope=scope)
+            plan = select_atb_catalog(scope)
             if not plan.roots:
                 raise StaleWork
             params['selected_roots'] = plan.roots
@@ -367,7 +369,7 @@ class CatalogWorker:
             chain = store.chain
             if not selection.value('catalog_enabled', chain):
                 result[chain] = {'state': 'disabled', 'last_complete': None}
-            elif reason := unsupported_reason(self.discovery.registry[chain], selection.policy, selection.scope):
+            elif reason := unsupported_reason(self.discovery.registry[chain], selection.scope):
                 result[chain] = {'state': 'unsupported', 'last_complete': None, 'reason': reason}
             elif selection.scope.empty:
                 result[chain] = {'state': 'paused', 'reason': 'empty_scope', 'last_complete': None}

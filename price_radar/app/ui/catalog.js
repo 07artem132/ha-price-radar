@@ -217,7 +217,9 @@ if (!document.body.classList.contains("public-catalog")) {
       } else if (!view.restricted) {
         info.textContent = "Усі категорії магазину.";
       } else {
-        const label = source.showcase ? "Вибіркова вітрина" : source.direct_groups ? "Сторінки груп" : "Розпізнаємо";
+        const label = source.showcase
+          ? (source.direct_groups ? "Вітрина · окремі групи" : "Вітрина · спільний розділ")
+          : (source.direct_groups ? "Сторінки груп" : "Розпізнаємо");
         if (source.groups.length > 4) {
           const more = document.createElement("details");
           addLine(more, "summary", label + " · груп: " + source.groups.length);
