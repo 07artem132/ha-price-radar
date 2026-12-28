@@ -23,7 +23,7 @@ BASKET = "/products/catalog/online/basket"
 
 
 async def permit_public_host(host):
-    assert host in {"maudau.com.ua", "prom.ua", "welvart.prom.ua"}
+    assert host in {"maudau.com.ua", "prom.ua", "welvart.prom.ua", "rozetka.com.ua"}
 
 
 async def screenshot(page, width, name, selector):
@@ -223,6 +223,119 @@ async def test_prom_listing_category_and_scope_draft_survive_each_other(open_pan
 
 
 @pytest.mark.parametrize("width", [320, 1280])
+async def test_rozetka_pasted_cards_keep_sellers_separate_and_pause_without_section(
+    open_panel, postgres_dsn, clock, width,
+):
+    first = "https://rozetka.com.ua/ua/611213699/p611213699/"
+    second = "https://rozetka.com.ua/ua/644332730/p644332730/"
+    section = "https://rozetka.com.ua/ua/rybnye-konservy-i-moreprodukty/c4628075/producer=banga/"
+    catalog = Catalogue()
+    image = "https://content1.rozetka.com.ua/goods/images/base_action/676492201.jpg"
+    catalog.responses["GET", image] = png("green")
+    transport = ReplayTransport({
+        ("GET", section): _response("rozetka/category.html"),
+        ("GET", first): _response("rozetka/banga.html"),
+        ("GET", second): _response("rozetka/other.html"),
+    })
+    roles = ReplayTransport({ROLE: HttpResponse(204, b"", {})})
+    service = None
+
+    def options(app):
+        nonlocal service
+        service = OnlineService(app[DATABASE], HttpClient(transport, clock, MemoryPauseStore()), clock)
+        return {"catalog_access": CatalogAccess(roles, "synthetic-token"), "online_service": service}
+
+    async with open_panel(postgres_dsn, catalog, width=width, panel_options=options) as (_, ingress, page):
+        await open_products(page, ingress, 0)
+        await page.click("#online-catalog > summary")
+        await page.click("#online-selection > summary")
+        await page.until("!document.querySelector('#online-target-fields').disabled")
+        await page.choose("#online-target-form select[name=source]", "rozetka", "Джерело")
+        assert await page.js("""() => {
+            const [item] = document.querySelector('#online-target-form select[name=kind]').options;
+            const hint = document.querySelector('#online-target-hint').innerText;
+            return item.value === 'product' && item.index === 0 && item.parentElement.options.length === 1 &&
+                ['першій видимій сторінці', 'картку', 'продавця', 'обмеження'].every(text => hint.includes(text));
+        }""")
+
+        key_input = "#online-target-form input[name=key]"
+        section_input = "#online-target-form input[name=category]"
+        submit = "#online-target-form button[type=submit]"
+        await fill_cart_input(page, key_input, first.replace("rozetka.com.ua/", "rozetka.com.ua.invalid/"))
+        await page.click(submit)
+        await page.until("document.querySelector('#online-selection-status').innerText.includes('Перевірте адресу')")
+        await fill_cart_input(page, key_input, first.rstrip("/") + "?utm_source=sample#reviews")
+        await fill_cart_input(page, section_input, section.replace("https://", "https://user@"))
+        await page.click(submit)
+        assert await page.js("""() => !document.querySelector('.online-target-row') &&
+            document.querySelector('#online-selection-status').innerText.includes('Перевірте адресу')""")
+
+        await fill_cart_input(page, section_input, section.rstrip("/") + "?sort=sample#products")
+        await screenshot(page, width, "rozetka-item", "#online-target-form")
+        await page.click(submit)
+        await page.until("document.querySelector('.online-target-row')?.innerText.includes('Ціль ще не збережена')")
+        assert await page.js("""() => {
+            const row = document.querySelector('.online-target-row');
+            return row.querySelector('h3').innerText === 'Товар №611213699' &&
+                row.innerText.includes('Rozetka · Товар') && row.innerText.includes('Розділ додано') &&
+                !row.innerText.includes('https://');
+        }""")
+        await fill_cart_input(page, key_input, second)
+        await page.click(submit)
+        await page.until("document.querySelectorAll('.online-target-row').length === 2")
+        assert ("PUT", SELECTION) not in ingress.requests
+        await page.click("#online-selection-save")
+        await page.until("document.querySelector('#online-selection-status').innerText.includes('збережено в Home Assistant')")
+        saved = (await service.selection())["targets"]
+        assert [(target["key"], target.get("category")) for target in saved] == [(first, section), (second, None)]
+        assert not transport.requests
+
+        jobs = {job.selection.target.key: job for job in await service.jobs(clock.today())}
+        for key in (first, second):
+            assert (await drive(clock, service.run(jobs[key], budget=permit_public_host)))["accepted"] == 1
+        await page.click("#online-refresh")
+        await page.until("document.querySelectorAll('#online-offers [data-state=fresh]').length === 2")
+        await page.until("""[...document.querySelectorAll('.online-target-row h3')].every(
+            heading => heading.innerText.includes('Шпроти Banga в олії 160 г'))""")
+        assert await page.js("""(first, second) => {
+            const offers = [...document.querySelectorAll('#online-offers [data-state=fresh]')];
+            const [firstTarget, secondTarget] = document.querySelectorAll('.online-target-row');
+            return firstTarget.innerText.includes('№611213699') && secondTarget.innerText.includes('№644332730') &&
+                [[first, 'fantazyagurmana', '165,00'], [second, 'apettarum', '141,00']]
+                .every(([url, seller, price]) => {
+                    const row = offers.find(item => item.querySelector('h3 a')?.href === url);
+                    return row?.innerText.includes(`Продавець: ${seller}`) && row.innerText.includes(price) &&
+                        !row.innerText.includes('shop:');
+                });
+        }""", first, second)
+        assert transport.requests == [("GET", section), ("GET", first), ("GET", second)]
+        await screenshot(page, width, "rozetka-sellers", "#online-offers")
+        assert ("GET", image) not in catalog.transport.requests
+        await page.click("#online-photos")
+        for position in (1, 2):
+            selector = f"#online-offers > li:nth-child({position})"
+            await page.js("s => document.querySelector(s).scrollIntoView({block: 'start'})", selector)
+            await drive(clock, page.until(f"document.querySelector('{selector} img.ready')?.naturalWidth > 0"))
+        assert catalog.transport.requests.count(("GET", image)) == 1
+
+        await page.click("#catalog-admin > summary")
+        await page.until("document.getElementById('scope-summary').textContent === 'Усі категорії'")
+        await page.click('#catalog-scope input[value=selected]')
+        await fill_cart_input(page, "#scope-search", "Рибні консерви")
+        await page.choose("#scope-canned_fish", "include", "Рибні консерви")
+        await page.until("!document.getElementById('scope-save').disabled")
+        assert await page.js("""() => [...document.querySelectorAll('#scope-online dl > div')].some(row =>
+            ['Rozetka', 'До перевірки: 1 з 2', 'Без підтвердженої категорії: 1'].every(text => row.innerText.includes(text)))""")
+        await page.click("#scope-save")
+        await page.until("document.getElementById('scope-save-status').textContent.includes('збережено')")
+        await page.until("""document.querySelector('.online-target-row:nth-child(2)')?.innerText.includes(
+            'На паузі. Додайте товар із посиланням на розділ Rozetka')""")
+        assert not await page.js("() => document.querySelector('.online-target-row:nth-child(2)').innerText.includes('missing_category')")
+        assert transport.requests == [("GET", section), ("GET", first), ("GET", second)]
+        await screenshot(page, width, "rozetka-scope", "#online-targets")
+
+
+@pytest.mark.parametrize("width", [320, 1280])
 async def test_online_target_zones_distinguish_equal_names_and_removal_restores_focus(
     open_panel, postgres_dsn, clock, width,
 ):
@@ -287,7 +400,7 @@ async def test_online_portal_persists_selected_targets_and_keeps_stale_prices_se
     async with open_panel(postgres_dsn, catalog, width=width, panel_options=options) as (_, ingress, page):
         await open_products(page, ingress, 0)
         await page.click("#online-catalog > summary")
-        await page.until("document.querySelector('#online-sources [data-source=rozetka]')?.textContent.includes('HTTP 403')")
+        await page.until("document.querySelector('#online-sources [data-source=rozetka]')?.textContent.includes('Вибірковий збір')")
         await screenshot(page, width, "first-screen", "#online-catalog")
         assert await page.js("""() => {
             const editor = document.querySelector('#online-selection > summary');
@@ -295,7 +408,7 @@ async def test_online_portal_persists_selected_targets_and_keeps_stale_prices_se
             return editor.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
         }""")
         await page.click("#online-source-details > summary")
-        await page.until("document.querySelector('#online-sources [data-source=rozetka]')?.innerText.includes('HTTP 403')")
+        assert not await page.js("() => document.querySelector('#online-sources [data-source=rozetka]').innerText.includes('HTTP 403')")
         await page.until("document.querySelector('#online-sources [data-source=olx]')?.innerText.includes('лише для власних оголошень')")
         await page.click("#online-source-details > summary")
         await page.click("#online-selection > summary")

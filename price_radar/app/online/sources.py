@@ -15,6 +15,7 @@ from ..catalog.scope import Decision
 from ..history.contract import QuantityTier, online_product_id
 from ..http import HttpResponse
 
+MAX_STOREFRONT_DETAILS = 3
 Availability = Literal["in_stock", "out_of_stock", "unknown"]
 SelectionStatus = Literal[
     "observed", "partial", "unknown_availability", "not_seen", "closed", "unsupported", "format_changed", "unavailable"
@@ -194,7 +195,7 @@ def _image(value: object, host: str) -> str | None:
 
 
 class _Page(HTMLParser):
-    def __init__(self, body: bytes, state_prefix: str) -> None:
+    def __init__(self, body: bytes, state_prefix: str | None = None) -> None:
         super().__init__()
         self.canonicals: set[str] = set()
         self.documents: list[dict] = []
@@ -224,7 +225,7 @@ class _Page(HTMLParser):
                 return
             if isinstance(document, dict):
                 self.documents.append(document)
-        elif self._script_type == "" and (data := data.lstrip()).startswith(self._state_prefix):
+        elif self._script_type == "" and self._state_prefix and (data := data.lstrip()).startswith(self._state_prefix):
             self.states.append(data)
 
 

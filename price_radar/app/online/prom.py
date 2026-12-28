@@ -9,8 +9,8 @@ from ..catalog.scope import Decision
 from ..clock import Clock
 from ..history.contract import QuantityTier, online_product_id
 from .sources import (
-    Availability, OnlineHttp, OnlineObservation, OnlineSelection, OnlineTarget, SelectionStatus, _fetch, _image, _object,
-    _piece_tiers, _price_kop,
+    MAX_STOREFRONT_DETAILS, Availability, OnlineHttp, OnlineObservation, OnlineSelection, OnlineTarget, SelectionStatus,
+    _fetch, _image, _object, _piece_tiers, _price_kop,
 )
 
 _HOST = "https://prom.ua"
@@ -20,7 +20,6 @@ _PATH = re.compile(rf"/ua/p(?P<id>{_ID})-[a-z0-9-]+\.html")
 _LISTING = re.compile(rf"https://(?P<host>prom\.ua|{_STORE})(?P<path>{_PATH.pattern})")
 _CATEGORY = re.compile(rf"https://(?P<host>{_STORE})/ua/g(?P<group>{_ID})-[a-z0-9-]+")
 _STATE = re.compile(r"(?m)^\s*window\.ApolloCacheState = ")
-MAX_STOREFRONT_DETAILS = 3
 _SCHEMA: dict[str, Availability] = {"InStock": "in_stock", "OutOfStock": "out_of_stock"}
 _UNITS = ("C62", "NMP")  # Штука або ціла упаковка, не кількість вмісту упаковки.
 
