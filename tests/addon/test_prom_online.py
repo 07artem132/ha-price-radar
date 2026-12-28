@@ -92,7 +92,7 @@ async def test_prom_mixed_storefront_is_scoped_and_caps_details_under_shared_bud
 
     assert (result.status, result.inspected, result.unresolved) == ("partial", 5, 2)
     assert [(item.seller_id, item.listing_id, item.category) for item in result.observations] == [
-        ("3325549", id, "94856908") for id in valid
+        ("3325549", id, "3325549:94856908") for id in valid
     ]
     first_variant, second_variant = result.observations[1:]
     assert first_variant.title == second_variant.title
@@ -100,6 +100,20 @@ async def test_prom_mixed_storefront_is_scoped_and_caps_details_under_shared_bud
     assert transport.requests == [("GET", url) for url in [CATEGORY, *map(_url, valid)]]
     assert len(starts) == 4
     assert starts[2] - starts[1] == starts[3] - starts[2] == timedelta(seconds=1)
+
+
+async def test_unrelated_prom_seller_cannot_reuse_a_verified_group_number(clock):
+    body = _fixture("category.html").replace(b'3325549', b'7654321')
+    transport = ReplayTransport({("GET", CATEGORY): HttpResponse(200, body, {})})
+    scope = CollectionScope(CATEGORIES, mode="selected", included=["tea"], excluded=[])
+    source = PromOnlineSource(
+        HttpClient(transport, clock, MemoryPauseStore()), clock,
+        classify_detail=lambda native: scope.decide((category_for("prom", native),)),
+    )
+    result = await source.observe(OnlineTarget("listing", "1357829570", category=CATEGORY))
+    assert result.skipped == ("unclassified",)
+    assert not result.observations
+    assert transport.requests == [("GET", CATEGORY)]
 
 
 async def test_prom_background_listing_requires_proof_before_requesting_its_card(clock):
@@ -116,7 +130,7 @@ async def test_prom_background_listing_requires_proof_before_requesting_its_card
     assert result.skipped == ("unclassified",)
     assert not result.observations and not transport.requests
     result = await source.observe(mixed)
-    assert result.skipped.count("unclassified") > 1
+    assert result.skipped.count("unselected") > 1
     assert result.inspected == len(result.skipped) + result.unresolved
     assert not result.observations
     assert transport.requests == [("GET", CATEGORY)]

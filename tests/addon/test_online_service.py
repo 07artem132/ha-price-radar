@@ -77,7 +77,7 @@ async def test_selected_sources_preserve_identity_and_daily_price(open_client, p
     assert prom["price_kop"] == 60000
     assert [(term["minimum"], Decimal(term["price"])) for term in prom["quantity_terms"]] == [
         ("1", Decimal(600)), ("14", Decimal(348))]
-    assert prom["zones"] == ["ukraine"] and prom["category"] is None
+    assert prom["zones"] == ["ukraine"] and prom["category"] == "tea"
     matched, = await reader.basket_offers(gtins={"4820000000000"}, product_keys={prom["product_key"]})
     assert matched["product_key"] == prom["product_key"] and matched["price_kop"] == 60000
     assert await reader.basket_offers(gtins={"4820000000000"}) == []
@@ -262,16 +262,60 @@ async def test_budget_and_policy_revision_are_checked_before_io_and_commit(open_
         assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM prices)")
 
 
-async def test_restricted_online_storefronts_do_not_fetch_unproved_listing_details(open_client, postgres_dsn, clock):
+async def test_selected_online_groups_skip_known_shelves_and_qualify_one_prom_listing(open_client, postgres_dsn, clock):
     api = await open_client(postgres_dsn)
     await ready(api)
     service, replay = _online(api, clock, {
-        ("GET", EPICENTR_URL): _response("epicentr_online/category.html"),
         ("GET", PROM_STOREFRONT): _response("prom/category.html"),
+        ("GET", PROM): _response("prom/retail-and-wholesale.html"),
     })
     await service.save_selection({"revision": 0, "targets": [
         _target("epicentr_online", CATEGORY, kind="category"),
-        _target("prom", PROM_STOREFRONT, kind="category", zone="ukraine"),
+        _target("epicentr_online", "9141339", kind="listing", category=CATEGORY),
+        _target("prom", "1357829570", kind="listing", category=PROM_STOREFRONT),
+        _target("prom", PROM, kind="listing"),
+        _target("maudau", MAU),
+    ]})
+    async with api.app[DATABASE].acquire() as conn:
+        await conn.execute("""
+            INSERT INTO settings (key,value) VALUES ('policy_revision','1'),
+                ('policy.catalog_collection_mode','"selected"'),
+                ('policy.catalog_included_categories','["hot_drinks"]'),
+                ('policy.catalog_excluded_categories','["tea"]')
+        """)
+    assert await service.jobs(clock.today()) == ()
+    async with api.app[DATABASE].acquire() as conn:
+        await conn.execute("""
+            UPDATE settings SET value = '2' WHERE key = 'policy_revision';
+            UPDATE settings SET value = '["toilet_paper"]' WHERE key = 'policy.catalog_excluded_categories'
+        """)
+    job, = await service.jobs(clock.today())
+    result = await service.run(job, budget=_budget)
+    assert (result["status"], result["accepted"], result["requests"]) == ("observed", 1, 2)
+    assert replay.requests == [("GET", PROM_STOREFRONT), ("GET", PROM)]
+    offer, = (await service.read())["offers"]
+    assert (offer["category"], offer["listing_id"], offer["seller_id"], offer["price_kop"]) == (
+        "tea", "1357829570", "3325549", 60000)
+    async with api.app[DATABASE].acquire() as conn:
+        assert await conn.fetchval("SELECT price FROM prices WHERE product_key = $1", offer["product_key"]) == 600
+
+
+async def test_restricted_online_storefronts_do_not_fetch_unproved_listing_details(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    # Інші, непідтверджені списки: потрібна перевірка кожного рядка, не припущення за адресою.
+    mixed_epic = "aktsii"
+    mixed_epic_url = EPICENTR_URL.replace(CATEGORY, mixed_epic)
+    mixed_prom_url = PROM_STOREFRONT.replace("94856908", "99887766")
+    epic = _response("epicentr_online/category.html").body.replace(EPICENTR_URL.encode(), mixed_epic_url.encode())
+    prom = _response("prom/category.html").body.replace(PROM_STOREFRONT.encode(), mixed_prom_url.encode())
+    service, replay = _online(api, clock, {
+        ("GET", mixed_epic_url): HttpResponse(200, epic, {}),
+        ("GET", mixed_prom_url): HttpResponse(200, prom, {}),
+    })
+    await service.save_selection({"revision": 0, "targets": [
+        _target("epicentr_online", mixed_epic, kind="category"),
+        _target("prom", mixed_prom_url, kind="category", zone="ukraine"),
         _target("prom", PROM, kind="listing", zone="ukraine"),
         _target("maudau", MAU),
     ]})
@@ -283,7 +327,7 @@ async def test_restricted_online_storefronts_do_not_fetch_unproved_listing_detai
                 ('policy.catalog_excluded_categories','["pets"]')
             """)
     jobs = await service.jobs(clock.today())
-    assert {job.selection.target.key for job in jobs} == {CATEGORY, PROM_STOREFRONT}
+    assert {job.selection.target.key for job in jobs} == {mixed_epic, mixed_prom_url}
     for job in jobs:
         result = await service.run(job, budget=_budget)
         assert (result["status"], result["accepted"], result["requests"]) == ("partial", 0, 1)
@@ -292,7 +336,7 @@ async def test_restricted_online_storefronts_do_not_fetch_unproved_listing_detai
             assert (result["unselected"], result["reason"]) == (3, "collection_scope")
         else:
             assert result["unclassified"] > 0 and result["reason"] == "unclassified_category"
-    assert set(replay.requests) == {("GET", EPICENTR_URL), ("GET", PROM_STOREFRONT)}
+    assert set(replay.requests) == {("GET", mixed_epic_url), ("GET", mixed_prom_url)}
     assert (await service.read())["offers"] == []
     async with api.app[DATABASE].acquire() as conn:
         assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM prices)")
