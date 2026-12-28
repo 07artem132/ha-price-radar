@@ -55,6 +55,7 @@ from .target_evaluation import References, TargetResult, advance, candidate_payl
 _collection_connection = ContextVar("collection_connection", default=None)
 
 LOGGER = logging.getLogger(__name__)
+MIN_POSTGRES_MAJOR = 17
 MIGRATIONS = Path(__file__).with_name("migrations")
 CONNECT_TIMEOUT = 5
 COMMAND_TIMEOUT = 15
@@ -130,6 +131,13 @@ async def _same_account(connection: asyncpg.Connection, chain: str, connected_at
         WHERE chain = $1 AND connected_at = $2 AND secret IS NOT NULL AND state IN ('connected', 'error')
         FOR UPDATE
         """, chain, datetime.fromisoformat(connected_at)))
+
+
+def postgres_version_error(connection: asyncpg.Connection) -> str | None:
+    major = connection.get_server_version().major
+    if major < MIN_POSTGRES_MAJOR:
+        return f"Потрібен PostgreSQL {MIN_POSTGRES_MAJOR} або новіший. Версія сервера: {major}."
+    return None
 
 
 async def _configure_connection(connection: asyncpg.Connection) -> None:
@@ -276,9 +284,9 @@ class Database:
 
     async def _migrate(self, pool: asyncpg.Pool) -> bool:
         async with pool.acquire(timeout=ACQUIRE_TIMEOUT) as connection:
-            if connection.get_server_version().major < 14:
+            if error := postgres_version_error(connection):
                 self.state = "version_unsupported"
-                LOGGER.warning("Ціновий радар потребує PostgreSQL 14 або новішого.")
+                LOGGER.warning("%s", error)
                 return False
 
             for version, path in enumerate(self._migrations, 1):

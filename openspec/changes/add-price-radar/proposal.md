@@ -34,7 +34,7 @@
 | План | режими `cheapest` / `deals_first` (премія ≤ 15%), штраф 30 ₴ за магазин, перекуп ≤ 1.5×, бюджет оновлення 20 с |
 | Зміна магазину | після 3 невдалих сканів поспіль або вручну |
 | Аврора, EVA | увімкнені за замовчуванням |
-| БД | PostgreSQL ≥ 14 через `database_url`; рекомендовано add-on PostgreSQL у тому самому HA. Підтримується окремий сервер; `asyncpg`, міграції лише вперед |
+| БД | PostgreSQL ≥ 17 через `database_url`, основна версія — 18 (Q132); рекомендовано add-on PostgreSQL у тому самому HA. Підтримується окремий сервер; `asyncpg`, міграції лише вперед |
 | API add-on'а | без автентифікації, доступ лише з LAN або мережі Supervisor, без публікації в інтернет (ADR 0008) |
 | Тестування | S1 — HTTP API зі справжнім PostgreSQL, один наскрізний сценарій на домен; S2 — інтеграція HA; S3 — контракт провайдера; S4 — табличні сценарії специфікацій для чистих функцій (`evaluate`, `plan`, `normalize`, парсер чеків, `messages`, `next_run`) |
 | Захист сайтів | автоматизуємо лише те, що користувач робить у браузері: на браузерну перевірку (Cloudflare/WAF) — браузерний рушій ABKit з тими самими лімітами; капчі, що вимагають людини, не розв'язуються (ADR 0003) |
@@ -113,7 +113,7 @@
 ## Impact
 
 - Новий код: `price_radar/` (add-on: `app/`, `config.yaml`, `Dockerfile`, `run.sh`), `price_radar/integration/price_radar/` (інтеграція), `tests/`, `.github/workflows/ci.yml`, `repository.yaml`, `README.md`, `GLOSSARY.md` і `docs/adr/` (глосарій і ADR перенесені з цієї зміни).
-- Зовнішні залежності (неофіційні публічні API, можуть змінитися без попередження): `stores-api.zakaz.ua`, `sf-ecom-api.silpo.ua`, HTML `www.atbmarket.com`, HTML/XHR `avrora.ua`, каталог `varus.ua/api/catalog` і пошук `api.multisearch.io`, JSON API `api.eva.ua` і пошук `search.eva.ua`, `api.checkbox.ua` (тексти е-чеків). Python-залежності add-on'а — `aiohttp`, `asyncpg` і `pillow` з apk (+ шрифт з кирилицею, `tzdata`). Браузерний рушій ABKit (`stencil-hq/abkit`, LGPL/BSD) — завантажується з `build.stencil.so` у `/data` лише при першій браузерній перевірці (≈160 МБ). Потрібен сервер PostgreSQL ≥ 14 (напр. add-on PostgreSQL у тому ж HA). Фото товарів — з CDN мереж.
+- Зовнішні залежності (неофіційні публічні API, можуть змінитися без попередження): `stores-api.zakaz.ua`, `sf-ecom-api.silpo.ua`, HTML `www.atbmarket.com`, HTML/XHR `avrora.ua`, каталог `varus.ua/api/catalog` і пошук `api.multisearch.io`, JSON API `api.eva.ua` і пошук `search.eva.ua`, `api.checkbox.ua` (тексти е-чеків). Python-залежності add-on'а — `aiohttp`, `asyncpg` і `pillow` з apk (+ шрифт з кирилицею, `tzdata`). Браузерний рушій ABKit (`stencil-hq/abkit`, LGPL/BSD) — завантажується з `build.stencil.so` у `/data` лише при першій браузерній перевірці (≈160 МБ). Потрібен сервер PostgreSQL ≥ 17 (напр. add-on PostgreSQL у тому ж HA). Фото товарів — з CDN мереж.
 - Суміжні репозиторії користувача (окремі зміни, Price Radar працює й без них): `07artem132/ha-signal-wsrpc` і `SignalCliNet.WsRpcServer` + його add-on.
 - Home Assistant: доступ add-on'а до `/homeassistant` (встановлення інтеграції), Supervisor discovery; інтеграція читає `hass.config` координати і `todo.get_items`, викликає `persistent_notification`, `notify.*` і `todo.add_item`, реєструє LLM API (`homeassistant.helpers.llm`); для MCP-клієнтів потрібна увімкнена інтеграція «Model Context Protocol» і доступ до HA ззовні (Nabu Casa або reverse proxy).
 - Графік ціни в HA та інструментах асистента показує вибране вікно від 14 днів або всю збережену історію.

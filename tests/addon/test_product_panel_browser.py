@@ -26,7 +26,8 @@ from price_radar.app.providers.base import Offer, ReviewAggregate
 from price_radar.app.quantity_offers import PublicQuantityOffer, QuantityTerm
 from price_radar.app.recipe_search import SHUBA, RecipeSearchSettings
 from price_radar.app.server import (
-    ACCOUNTS, DATABASE, DISCOVERY, HTTP, IMAGES, LOGIN_MANAGER, MATCHING, RECIPE_POLICIES, RECIPE_SEARCH, SCHEDULER,
+    ACCOUNT_SYNC, ACCOUNTS, DATABASE, DISCOVERY, HTTP, IMAGES, LOGIN_MANAGER, MATCHING, RECIPE_POLICIES, RECIPE_SEARCH,
+    SCHEDULER,
 )
 
 import test_silpo as silpo
@@ -298,7 +299,8 @@ async def open_panel(open_client, clock, abkit_host, tmp_path):
         panel = create_panel(app[LOGIN_MANAGER], app[ACCOUNTS], app[DATABASE], allowed_peer="127.0.0.1",
                              recipe_search=app[RECIPE_SEARCH], recipe_policies=app[RECIPE_POLICIES],
                              matching=app[MATCHING], discovery=app[DISCOVERY], clock=clock, images=app[IMAGES],
-                             listex=Listex(app[HTTP], clock), bootstrap=bootstrap, **options)
+                             listex=Listex(app[HTTP], clock), bootstrap=bootstrap, account_sync=app[ACCOUNT_SYNC],
+                             receipt_http=app[HTTP], **options)
         ingress = Ingress()
         if hold_products:
             ingress.hold_products = asyncio.Event()
@@ -1555,6 +1557,8 @@ async def test_product_priorities_rank_known_variants_and_restore_ha_choices(ope
 
         async def record(variant, experience, composition, note):
             await page.click(".product-variant h3 button", titles[variant])
+            await page.focused("#product-detail-heading")
+            assert await page.js("() => document.activeElement.textContent.trim()") == titles[variant]
             await page.click("#product-personal summary")
             await page.choose("#product-experience", experience, "Власний досвід")
             await page.choose("#product-composition", composition, "Оцінка складу з етикетки")
@@ -1562,7 +1566,24 @@ async def test_product_priorities_rank_known_variants_and_restore_ha_choices(ope
             await page.call("input", events=[{"type": "text", "text": note}])
             await page.click("#product-save-personal")
             await page.until("document.getElementById('product-personal-status').textContent.includes('Збережено')")
-            await page.click("#product-back")
+            ingress.hold_products = asyncio.Event()
+            try:
+                await page.click("#product-back")
+                await page.until("document.getElementById('product-details').hidden && "
+                                 "document.getElementById('product-list').hasAttribute('aria-busy')")
+                # Не можна відкрити сусідній товар за старими координатами, поки порядок змінюється.
+                assert await page.js("""() => {
+                    const old = document.querySelector('.product-variant h3 button');
+                    old.scrollIntoView({block: 'center'});
+                    old.focus({preventScroll: true});
+                    const {left, top, width, height} = old.getBoundingClientRect();
+                    const hit = document.elementFromPoint(left + width / 2, top + height / 2);
+                    return document.activeElement !== old && !old.contains(hit);
+                }""")
+            finally:
+                ingress.hold_products.set()
+            await page.until("document.activeElement.closest('#product-list') && "
+                             f"document.activeElement.textContent.trim() === {titles[variant]!r}")
 
         await record("Долина", "5", "1", "молоко, закваска")
         await record("Левада", "1", "5", "молоко")

@@ -4,7 +4,7 @@ configuration:
     description: Автоматично встановлювати й оновлювати інтеграцію Цінового радара.
   database_url:
     name: Адреса PostgreSQL
-    description: Адреса підключення, що містить роль, пароль і назву бази даних.
+    description: Адреса підключення з роллю, паролем і назвою бази. Потрібен PostgreSQL 17 або новіший, рекомендовано PostgreSQL 18.
   scan_times:
     name: Години сканування
     description: Час за Europe/Kyiv у форматі ГГ:ХХ.

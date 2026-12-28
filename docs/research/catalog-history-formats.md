@@ -4,24 +4,25 @@
 
 ## Відтворення у WSL
 
-З кореня дерева зі стендом, під звичайним користувачем із підготовленим середовищем add-on (залежності `requirements-dev.txt`, Python 3.14) та вже кешованим `pgserver` для Python 3.12, так само як у `tools/test-pg.sh`:
+З кореня дерева зі стендом, під звичайним користувачем із підготовленим середовищем add-on (залежності `requirements-dev.txt`, Python 3.14) та `uv`. Перша команда кешує PostgreSQL 18, не запускаючи сервер:
 
 ```bash
+bash tools/test-pg.sh bin
 bash tools/measure-catalog-history.sh mini
 # Усі 32 поєднання горизонтів, щільності, змін і магазинів на 12 товарах:
 bash tools/measure-catalog-history.sh matrix
 ```
 
-Аргумент 4 задає дерево застосунку, звідки стенд завантажує модулі та міграції. Порожній аргумент 2 обирає локальний `pgserver`; аргумент 3 задає Python середовища add-on.
+Аргумент 4 задає дерево застосунку, звідки стенд завантажує модулі та міграції. Порожній аргумент 2 обирає кешований PostgreSQL 18 із `embedded-postgres`; аргумент 3 задає Python середовища add-on.
 
 ```bash
 bash tools/measure-catalog-history.sh mini '' "$HOME/.venvs/price-radar-py314/bin/python" "$APP_TREE" plain
 ```
 
-Окремий запуск для обох штатних режимів в одному кластері потребує локальних бінарників PostgreSQL із сумісною TimescaleDB Community (релізний тестовий профіль — PostgreSQL 17 / TimescaleDB 2.31.0); `pgserver` сам не постачає розширення:
+Окремий запуск для обох штатних режимів в одному кластері потребує локальних бінарників PostgreSQL із сумісною TimescaleDB Community (основний тестовий профіль — PostgreSQL 18 / TimescaleDB 2.31.0); `embedded-postgres` сам не постачає розширення:
 
 ```bash
-bash tools/measure-catalog-history.sh mini "$PG17_BIN" "$HOME/.venvs/price-radar-py314/bin/python" "$APP_TREE" timescale
+bash tools/measure-catalog-history.sh mini "$PG18_BIN" "$HOME/.venvs/price-radar-py314/bin/python" "$APP_TREE" timescale
 ```
 
 `plain` друкує `timescale=unavailable` або `timescale=not_requested`, а не імітує TimescaleDB. Режим `timescale` вимагає успішної конверсії штатною міграцією й друкує фактичну версію. Стиснення чанків виконується API розширення з фіксованим календарем стенду, а не фоновим завданням за поточною датою системи. `s1` запускає лише граничні сценарії; `mini` додає один випадок матриці на 24 парах; `full` явно вмикає повну синтетичну матрицю і не потрібний для перевірки відтворюваності. Результати — в stdout; відсутність потрібного локального розширення не зараховується як порівняння.

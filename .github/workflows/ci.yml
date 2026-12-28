@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: [14, 17]
+        postgres: [18, 17]
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}
@@ -22,24 +22,24 @@ jobs:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports: [5432/tcp]
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
           --health-interval 2s
           --health-timeout 3s
           --health-retries 15
       postgres-old:
-        image: postgres:13
+        image: postgres:16
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports: [5432/tcp]
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
           --health-interval 2s
           --health-timeout 3s
           --health-retries 15
     steps:
       - uses: actions/checkout@v6
       - name: Збірка й імпорт сервера в образі доповнення
-        if: matrix.postgres == 14
+        if: matrix.postgres == 18
         run: |
           docker build --tag price-radar:ci price_radar
           docker run --rm --network none --workdir / --entrypoint python3 price-radar:ci -c "import app.server"
@@ -75,11 +75,11 @@ jobs:
       - run: python -m compileall -q price_radar
 
   timescale:
-    name: TimescaleDB Community 2.31.0 / PostgreSQL 17
+    name: TimescaleDB Community 2.31.0 / PostgreSQL 18
     runs-on: ubuntu-latest
     services:
       timescaledb:
-        image: timescale/timescaledb:2.31.0-pg17
+        image: timescale/timescaledb:2.31.0-pg18
         env:
           POSTGRES_PASSWORD: radar-admin-test
           TIMESCALEDB_TELEMETRY: "off"
