@@ -799,6 +799,52 @@ async def test_prom_grouped_rechecks_revision_after_budget_and_before_commit(ope
             assert not await conn.fetchval(f"SELECT EXISTS(SELECT FROM {table})")
 
 
+async def test_only_canned_fish_uses_confirmed_shelves_and_ignores_redirects(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    maudau = "miasni-ta-rybni-konservy/typ_272=shproty-2"
+    epicentr = "rybnye-konservy/fs/vyd-ryby-shprota"
+    pages = {
+        ("GET", f"https://maudau.com.ua/category/{maudau}"): _response("maudau/sprats.html"),
+        ("GET", f"https://epicentrk.ua/ua/shop/{epicentr}/"): _response("epicentr_online/sprats.html"),
+    }
+    service, replay = _online(api, clock, pages)
+    await service.save_selection({"revision": 0, "targets": [
+        _target("maudau", maudau, kind="category"),
+        _target("epicentr_online", epicentr, kind="category"),
+        _target("epicentr_online", CATEGORY, kind="category"),
+        _target("maudau", "sukhyi-korm-dlia-kotiv", kind="category"),
+    ]})
+    async with api.app[DATABASE].acquire() as conn:
+        await conn.execute("""
+            INSERT INTO settings (key,value) VALUES ('policy_revision','1'),
+                ('policy.catalog_collection_mode','"selected"'),
+                ('policy.catalog_included_categories','["canned_fish","rice"]'),
+                ('policy.catalog_excluded_categories','["fish"]')
+        """)
+    assert await service.jobs(clock.today()) == ()
+    async with api.app[DATABASE].acquire() as conn:
+        await conn.execute("""
+            UPDATE settings SET value = '2' WHERE key = 'policy_revision';
+            UPDATE settings SET value = '["pets"]' WHERE key = 'policy.catalog_excluded_categories'
+        """)
+    jobs = await service.jobs(clock.today())
+    assert {job.selection.target.key for job in jobs} == {maudau, epicentr}
+    for job in jobs:
+        result = await service.run(job, budget=_budget)
+        assert result["requests"] == 1
+    assert sorted(replay.requests) == sorted(pages)
+    offers = (await service.read())["offers"]
+    assert {(o["category"], o["listing_id"], o["seller_id"], o["price_kop"]) for o in offers} == {
+        ("canned_fish", "5627211", "746", 12300),
+        ("canned_fish", "1723141", "epicentrk", 17520),
+        ("canned_fish", "37694048", "4d5f803a-128e-4419-9737-cc710657e967", 14800),
+    }
+    async with api.app[DATABASE].acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM online_observations") == 3
+        assert await conn.fetchval("SELECT count(*) FROM prices WHERE product_key LIKE 'maudau:%'") == 1
+
+
 async def test_selected_online_groups_skip_known_shelves_and_qualify_one_prom_listing(open_client, postgres_dsn, clock):
     api = await open_client(postgres_dsn)
     await ready(api)
