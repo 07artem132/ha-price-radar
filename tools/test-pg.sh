@@ -2,13 +2,15 @@
 set -euo pipefail
 
 case "${1:-}" in
-  start|stop) ;;
-  *) echo "Використання: $0 start|stop" >&2; exit 2 ;;
+  start|stop|bin) ;;
+  *) echo "Використання: $0 start|stop|bin" >&2; exit 2 ;;
 esac
 
-bin=$(uv run --no-project -q -p 3.12 --with pgserver python -c 'import pgserver, pathlib; print(pathlib.Path(pgserver.__file__).parent / "pginstall" / "bin")')
-data="$HOME/.cache/price-radar-pg"
+bin=$(uv run --no-project -q -p 3.14 --with embedded-postgres==18.6.3 python -c \
+  'from importlib.metadata import distribution; print(distribution("embedded-postgres").locate_file("embedded_postgres/pginstall/bin"))')
+data="$HOME/.cache/price-radar-pg-18"
 case "$1" in
+  bin) printf '%s\n' "$bin" ;;
   start)
     if [[ ! -f "$data/PG_VERSION" ]]; then
       "$bin/initdb" -D "$data" -U postgres --auth=trust -E UTF8
