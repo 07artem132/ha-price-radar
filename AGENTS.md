@@ -23,12 +23,10 @@
 - `openspec validate add-price-radar --strict`
 - `python -m compileall -q price_radar` (також перевіряє вкладену інтеграцію).
 - `pytest -q` — лише у WSL (`wsl -d Ubuntu -- bash -lc '…'`), ніколи на Windows: `pytest-homeassistant-custom-component` не підтримує Windows. Репозиторій у WSL — `/mnt/e/Аналітика цен`; віртуальне середовище — у домашній теці WSL, не на `/mnt/e`: `UV_PROJECT_ENVIRONMENT=$HOME/.venvs/price-radar-py314`, `uv venv -p 3.14 "$UV_PROJECT_ENVIRONMENT" && uv pip install -p "$UV_PROJECT_ENVIRONMENT" -r requirements-dev.txt`. `uv` — у `~/.local/bin`, тому лише `bash -lc`.
-- PostgreSQL для тестів — у WSL без Docker і sudo: бінарники PostgreSQL 16 з pip-пакета `pgserver` (колеса лише до Python 3.12, тому окремим інструментом). Зріз 0 кладе це в `tools/test-pg.sh start|stop`:
+- PostgreSQL для тестів — у WSL без Docker і sudo. Мінімальна версія — 17, основна — 18; TimescaleDB 2.31.0 перевіряється на 18. Для перевірки відмови `PRICE_RADAR_TEST_OLD_DSN` вказує на **окремий тестовий** PostgreSQL 16. Стенд `tools/test-pg.sh` бере PostgreSQL 18 з `embedded-postgres` через `uv` і створює окремий кластер у `$HOME/.cache/price-radar-pg-18`. Не переписувати старий каталог `price-radar-pg`; якщо старий тестовий кластер займає порт, спершу зупинити його засобами його версії.
   ```bash
-  BIN=$(uv run -q -p 3.12 --with pgserver python -c 'import pgserver, pathlib; print(pathlib.Path(pgserver.__file__).parent / "pginstall" / "bin")')
-  D="$HOME/.cache/price-radar-pg"
-  [ -d "$D" ] || "$BIN/initdb" -D "$D" -U postgres --auth=trust -E UTF8
-  "$BIN/pg_ctl" -D "$D" -o "-p 55432 -k /tmp -c listen_addresses=localhost" -l "$D/log" -w start
+  export PATH="$(bash tools/test-pg.sh bin):$PATH"
+  bash tools/test-pg.sh start    # після перевірок: bash tools/test-pg.sh stop
   ```
   `PRICE_RADAR_TEST_DSN=postgresql://postgres@localhost:55432/postgres`. Docker Desktop не потрібен. Якщо локальний PG не стартує — запиши в `QUESTIONS.md` і покладайся на CI; PR без зеленого CI не мерджиться.
 - Червоний CI не мерджиться ніколи; не вимикай і не пропускай тести, щоб стало зелено.
