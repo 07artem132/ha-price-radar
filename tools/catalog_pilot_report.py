@@ -296,6 +296,24 @@ def full_window(w, stage, expansion):
                                  for t in relevant)
 
 
+def last_due_day(windows, now):
+    """Ніч належить даті початку, навіть коли її дедлайн — вже наступного дня."""
+    today = now.astimezone(KYIV).date()
+    day = today if today in windows else today - _DAY
+    entries = windows.get(day, ())
+    if len(entries) != 1:
+        return None
+    current, = entries
+    if moment(current['window_end']) <= now:
+        return day
+    previous = windows.get(day - _DAY, ())
+    if (len(previous) != 1 or moment(previous[0]['window_end']) > moment(current['window_start'])
+            or current.get('targets_known') is not True or scope(current) != scope(previous[0])
+            or len(current['targets']) != len(previous[0]['targets'])):
+        return None
+    return day - _DAY
+
+
 def catalog_streak(windows, stage, expansion, now):
     closed = {}
     for day, entries in sorted(windows.items()):
@@ -333,10 +351,7 @@ def catalog_streak(windows, stage, expansion, now):
         else:
             streak.clear()
         previous = current
-    today = now.astimezone(KYIV).date()
-    # Відкрита поточна ніч не скасовує вчорашній результат, неоднозначна закрита — скасовує.
-    latest_due = today if any(moment(w['window_end']) <= now for w in windows.get(today, ())) else today - _DAY
-    if latest_due not in streak:
+    if last_due_day(windows, now) not in streak:
         return {}, 0
     return streak, len(streak)
 
@@ -636,8 +651,7 @@ def online_windows(online, catalog, now):
                                        for run in actual.values())):
             continue
         result[day] = dict(w, online_attempts=sum(run['requests'] for run in actual.values()))
-    today = now.astimezone(KYIV).date()
-    day = today if any(moment(w['window_end']) <= now for w in catalog.get(today, ())) else today - _DAY
+    day = last_due_day(catalog, now)
     streak = {}
     while day in result and (not streak or scope(result[day]) == scope(next(iter(streak.values())))):
         streak[day] = result[day]
