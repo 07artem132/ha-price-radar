@@ -106,6 +106,30 @@ async def eligibility(connection: Connection) -> tuple[str | None, str | None]:
     return api, None
 
 
+async def price_chunk_oids(connection: Connection, schema: str) -> list[int]:
+    """Фізичні таблиці цін поза власною схемою, зокрема стиснені тижні TimescaleDB 2.31."""
+    if not await connection.fetchval("""
+        SELECT count(*) = 2 FROM pg_extension e
+        JOIN pg_depend d ON d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid AND d.deptype = 'e'
+        JOIN pg_class c ON d.classid = 'pg_class'::regclass AND c.oid = d.objid
+        JOIN pg_attribute a ON a.attrelid = c.oid
+        WHERE e.extname = 'timescaledb' AND c.relnamespace = to_regnamespace('_timescaledb_catalog')
+            AND (c.relname, a.attname) IN (('chunk', 'relid'), ('compression_settings', 'compress_relid'))
+            AND has_schema_privilege(c.relnamespace, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')
+        """):
+        return []
+    # Стиснена таблиця не успадковує prices. Її підтверджує лише зв’язок із власним тижнем.
+    return await connection.fetchval("""
+        SELECT ARRAY(
+            SELECT rel FROM pg_inherits i
+            JOIN _timescaledb_catalog.chunk c ON c.relid = i.inhrelid
+            LEFT JOIN _timescaledb_catalog.compression_settings s ON s.relid = i.inhrelid
+            CROSS JOIN LATERAL (VALUES (i.inhrelid), (s.compress_relid::oid)) AS physical(rel)
+            WHERE i.inhparent = to_regclass(format('%I.prices', $1::text)) AND rel IS NOT NULL
+        )
+        """, schema)
+
+
 async def reserve_chunks(connection: Connection, days: Collection[date] | None) -> None:
     # Під час створення chunk TimescaleDB копіює FK до products. Два скани з
     # RowExclusive на products не можуть одночасно підвищити цей замок після

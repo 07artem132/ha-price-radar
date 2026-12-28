@@ -8,6 +8,7 @@ import sys
 import asyncpg
 
 from price_radar.app import history_timescale
+from price_radar.app.db import postgres_version_error
 
 
 class ConversionUnavailable(Exception):
@@ -18,6 +19,8 @@ async def convert_plain(dsn: str, schema: str) -> None:
     quoted_schema = '"' + schema.replace('"', '""') + '"'
     connection = await asyncpg.connect(dsn, server_settings={"search_path": quoted_schema})
     try:
+        if error := postgres_version_error(connection):
+            raise ConversionUnavailable(error)
         async with connection.transaction():
             await history_timescale.lock(connection, schema)
             if not await connection.fetchval("SELECT to_regclass('history_storage') IS NOT NULL"):

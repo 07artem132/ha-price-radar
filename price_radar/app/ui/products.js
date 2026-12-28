@@ -359,7 +359,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     }
     savingProfile = false;
     importButton.disabled = false;
-    if (saved && viewActive && !searched && !searchRequest) void load();
+    if (saved && viewActive && !searched && !searchRequest) void load({ reorder: true });
   }
 
   importButton.addEventListener("click", async () => {
@@ -445,7 +445,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       else delete priorities.entries[key];
       message.textContent = "Збережено.";
       if (searched && enabledCriteria.length) renderCards();
-      else if (!searched && viewActive && !searchRequest) void load();
+      else if (!searched && viewActive && !searchRequest) void load({ reorder: true });
     });
     section.append(label, paragraph(
       "Оцініть саме цей варіант. Власний досвід — після використання; склад — за вашими уподобаннями, не висновок про безпечність. Запишіть лише дані з етикетки, без особистих даних.",
@@ -1893,6 +1893,14 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
   }
 
   function describeFilters() {
+    for (const button of stores.querySelectorAll("button")) {
+      const selected = button.value === chain.value;
+      if (button.getAttribute("aria-pressed") === String(selected)) continue;
+      button.setAttribute("aria-pressed", String(selected));
+      if (selected && stores.scrollWidth > stores.clientWidth) {
+        stores.scrollLeft = button.offsetLeft - (stores.clientWidth - button.offsetWidth) / 2;
+      }
+    }
     filterToggle.textContent = hasFilters() ? "Фільтри (увімкнено)" : "Фільтри";
   }
 
@@ -1926,7 +1934,41 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     );
   }
 
+  function showStoreFilters(entries, state) {
+    if (stores.dataset.state === state) return;
+    stores.dataset.state = state;
+    const items = document.createDocumentFragment();
+    function add(value, label) {
+      const item = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.value = value;
+      button.textContent = label;
+      button.setAttribute("aria-controls", "product-list");
+      if (!value) {
+        const suffix = document.createElement("span");
+        suffix.textContent = " магазини";
+        button.append(suffix);
+        button.setAttribute("aria-label", "Усі магазини");
+      }
+      button.addEventListener("click", chooseStore);
+      item.append(button);
+      items.append(item);
+    }
+    if (entries.length) add("", "Усі");
+    for (const store of entries) add(store.chain, describeStore(store));
+    stores.replaceChildren(items);
+  }
+  function chooseStore(event) {
+    const { value } = event.currentTarget;
+    if (!value && !chain.value) return;
+    // HA вибирає по одному магазину мережі. Один фільтр і для кнопок, і для поля «Мережа».
+    chain.value = chain.value === value ? "" : value;
+    changeFilters();
+  }
+
   function describeStore(store) {
+    if (searched == null) return store.error ? `${store.name} — дані недоступні` : store.name;
     if (store.status === "incomplete") return `${store.name} — пошук не завершено`;
     if (store.status === "error" || store.error) return `${store.name} — пошук недоступний або на паузі`;
     if (store.status === "empty") return `${store.name} — немає збігів`;
@@ -1977,13 +2019,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       incoming.set(id, row);
     }
     rows = incoming;
-    const storeState = JSON.stringify(data.stores);
-    if (stores.dataset.state !== storeState) {
-      stores.dataset.state = storeState;
-      stores.replaceChildren(...data.stores.map(store => Object.assign(document.createElement("li"), {
-        textContent: describeStore(store),
-      })));
-    }
+    showStoreFilters(data.stores, JSON.stringify(data.stores));
     showFacets(data);
     settings.hidden = data.stores.length !== 0;
     searched.partial = data.stores.some(store => store.error || ["error", "incomplete"].includes(store.status));
@@ -2287,9 +2323,10 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     filters.hidden = false;
     stockField.hidden = false;
     priorityPanel.hidden = !priorities && publicOnly;
+    const storeState = JSON.stringify(page.stores);
+    showStoreFilters(page.stores, storeState);
     describeFilters();
     renderIgnored();
-    const storeState = JSON.stringify(page.stores);
     const preservePages = paged && firstPage?.context === page.filter_context && firstPage.storeState === storeState &&
       (!firstPage.validUntil || Date.parse(page.observed_at) < Date.parse(firstPage.validUntil));
     const previousRows = rows;
@@ -2325,10 +2362,6 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     if (!append) firstPage = { context: page.filter_context, storeState, validUntil: page.valid_until, query };
     else paged = true;
     if (append || !preservePages) cursor = page.next_cursor;
-    if (stores.dataset.state !== storeState) {
-      stores.dataset.state = storeState;
-      stores.replaceChildren(...page.stores.map(store => Object.assign(document.createElement("li"), { textContent: store.name })));
-    }
     settings.hidden = page.stores.length > 0;
     retry.hidden = page.total !== 0;
     retry.textContent = "Оновити список";
@@ -2378,6 +2411,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     if (activeDetail != null) closeDetail();
     request?.abort();
     request = undefined;
+    list.inert = false;
     const controller = new AbortController();
     searchRequest = { controller, status: status.textContent };
     list.setAttribute("aria-busy", "true");
@@ -2440,7 +2474,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     setEnabled(false);
   }
 
-  async function load({ append = false, resetPage = false } = {}) {
+  async function load({ append = false, resetPage = false, reorder = false } = {}) {
     if (!viewActive) {
       viewActive = true;
       void loadBootstrap();
@@ -2457,6 +2491,11 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       retry.hidden = true;
       more.disabled = true;
       if (!firstPage) status.textContent = "Завантажуємо локальні пропозиції…";
+      else if (reorder) {
+        // Після оцінювання сусідній варіант може зайняти місце вибраного до відновлення фокуса.
+        list.inert = true;
+        status.textContent = "Оновлюємо список товарів…";
+      }
     }
     const options = {
       method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal, cache: "no-store",
@@ -2557,6 +2596,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     } finally {
       if (request === controller) {
         request = undefined;
+        list.inert = false;
         list.removeAttribute("aria-busy");
         more.disabled = false;
       }
@@ -2652,6 +2692,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       cancelSearch();
       request?.abort();
       request = undefined;
+      list.inert = false;
       list.removeAttribute("aria-busy");
       more.disabled = false;
       clearTimeout(expirationTimer);

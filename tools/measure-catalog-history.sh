@@ -7,10 +7,9 @@ if [[ $# -gt 5 || ! $mode =~ ^(s1|mini|matrix|full)$ || ! $backend =~ ^(plain|ti
   echo "Використання: bash $0 s1|mini|matrix|full [bin PostgreSQL] [Python add-on] [дерево застосунку] [plain|timescale]" >&2
   exit 2
 fi
-bin=${2:-$(uv run --offline --no-project -q -p 3.12 --with pgserver python -c \
-  'from pathlib import Path; import pgserver; print(Path(pgserver.__file__).parent / "pginstall" / "bin")')}
-python=${3:-${HOME}/.venvs/price-radar-py314/bin/python}
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+bin=${2:-$(UV_OFFLINE=1 bash "$root/tools/test-pg.sh" bin)}
+python=${3:-${HOME}/.venvs/price-radar-py314/bin/python}
 contracts=$(cd -- "${4:-$root}" && pwd)
 [[ $(id -u) != 0 ]] || { echo 'Запускайте від непривілейованого користувача' >&2; exit 2; }
 work=$(mktemp -d /tmp/radar-history.XXXXXXXX)
