@@ -8,11 +8,15 @@ Add-on SHALL за опцією `install_integration` (за замовчуван�
 - **THEN** файли замінено, створено повідомлення `price_radar_restart`, а після перезапуску HA повідомлення зникає
 
 ### Requirement: Контракт HTTP API add-on'а
-Add-on SHALL віддавати в `GET /health` поле `api_version` (ціле число). Інтеграція SHALL працювати з add-on'ом лише через один клієнт API і перевіряти `api_version`: якщо він більший за підтримуваний інтеграцією, SHALL показувати Repairs-проблему `api_version_unsupported` з порадою оновити інтеграцію, а якщо менший або `/health` повертає `database: "schema_newer"` — `addon_outdated`; якщо `/health` повертає `database: "unavailable"` довше за 30 хв — `database_unavailable`. Відповіді API SHALL відповідати типам Offer, Evaluation, `Deal`, `Watch`, Store, History, Plan, описаним у дизайні; приклади відповідей SHALL зберігатися як спільні фікстури, на яких перевіряються і add-on, і інтеграція.
+Add-on SHALL віддавати в `GET /health` поле `api_version` (ціле число). Інтеграція SHALL працювати з add-on'ом лише через один клієнт API і перевіряти `api_version`: якщо він більший за підтримуваний інтеграцією, SHALL показувати Repairs-проблему `api_version_unsupported` з порадою оновити інтеграцію, а якщо менший або `/health` повертає `database: "schema_newer"` — `addon_outdated`; якщо `/health` повертає `database: "unavailable"` довше за 30 хв — `database_unavailable`. Для `database: "version_unsupported"` інтеграція SHALL негайно показати окрему Repairs-проблему `database_version_unsupported` і зняти її після відновлення. Відповіді API SHALL відповідати типам Offer, Evaluation, `Deal`, `Watch`, Store, History, Plan, описаним у дизайні; приклади відповідей SHALL зберігатися як спільні фікстури, на яких перевіряються і add-on, і інтеграція.
 
 #### Scenario: БД add-on'а недоступна
 - **WHEN** `/health` повертає `database: "unavailable"` довше за 30 хв
 - **THEN** створено Repairs-проблему `database_unavailable` з порадою перевірити add-on PostgreSQL і `database_url`; після відновлення проблема зникає сама
+
+#### Scenario: Сервер PostgreSQL старіший за мінімальну версію
+- **WHEN** під час опитування повернуто `database: "version_unsupported"`
+- **THEN** одразу показано вимогу PostgreSQL 17 і рекомендацію PostgreSQL 18, без попередження про недоступність; остання ціна збережена. Після `database: "ok"` проблема зникає
 
 #### Scenario: Новіший API
 - **WHEN** `/health` повертає `api_version: 3`, а інтеграція підтримує 2

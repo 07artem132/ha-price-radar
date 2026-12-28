@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from datetime import timedelta
 from decimal import Decimal
@@ -31,6 +32,12 @@ SILPO_URL = SAMPLE['responses'][0]['url']
 
 @pytest_asyncio.fixture
 async def archive_dsn(postgres_dsn, socket_enabled):
+    async with archive_database(postgres_dsn) as dsn:
+        yield dsn
+
+
+@asynccontextmanager
+async def archive_database(postgres_dsn):
     name = f'price_radar_archive_test_{uuid4().hex}'
     connection = await asyncpg.connect(postgres_dsn)
     try:
@@ -218,6 +225,17 @@ async def test_cli_rejects_wrong_store_response_without_echoing_it(archive_dsn, 
     assert report['scope']['id'] == BRANCH
     assert all(value not in output.out + output.err for value in ('other-branch', 'private-value', archive_dsn))
     assert await facts(archive_dsn, clock) == []
+
+
+async def test_archive_refuses_old_postgresql_before_setup(old_postgres_dsn, clock, socket_enabled):
+    async with archive_database(old_postgres_dsn) as dsn:
+        with pytest.raises(ArchiveReplayError, match='^version_unsupported$'):
+            await collect_to(dsn, clock, EXAMPLE.read_bytes(), complete)
+        connection = await asyncpg.connect(dsn)
+        try:
+            assert await connection.fetchval('SELECT to_regnamespace($1)', ARCHIVE_REPLAY_SCHEMA) is None
+        finally:
+            await connection.close()
 
 
 async def test_refuses_non_archive_database_before_writing(archive_dsn, clock):
