@@ -273,3 +273,29 @@ async def test_text_filter_keeps_other_titles_as_gtin_family_and_hidden_evidence
         assert hidden['total'] == 0
         shown = await body(panel, 'POST', PANEL, headers=ADMIN, json={**request, 'show_hidden': True})
         assert set(offers(shown)) == {'silpo:92'}
+
+
+async def test_assistant_recommendations_keep_only_current_sprat_offers_and_verified_votes(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    def tin(sku, stock, count):
+        return product(sku, title=f'Шпроти тестові {sku} в олії 190 г', displayRatio='190г', weighted=False,
+                       ratio='шт', price=149, oldPrice=189, stock=stock, guestProductRating=4.6,
+                       guestProductRatingCount=count)
+
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): page(tin(41, 3, 40), tin(42, 0, 20), tin(43, None, 50), tin(44, 5, 0),
+                      product(45, title='Мед липовий 100 г', stock=5)),
+    })
+    await enable(api)
+    await until(api, clock, lambda state: state['state'] == 'complete')
+    request = {'version': 1, 'mode': 'recommendations', 'text': 'шпроти', 'page_size': 6}
+    before = list(transport.requests)
+    result = await body(api, 'POST', API, json=request)
+    rows = offers(result)
+    assert result['offer_total'] == 2 and set(rows) == {'silpo:41', 'silpo:44'}
+    rated = rows['silpo:41']
+    assert (rated['status'], rated['card']['size_value'], rated['unit_price_unit']) == ('live', 190, 'kg')
+    assert rated['review']['mean'] == 4.6 and rated['review']['count'] == 40
+    assert rows['silpo:44']['review'] is None
+    assert transport.requests == before
