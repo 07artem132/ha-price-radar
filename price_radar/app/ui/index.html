@@ -348,6 +348,13 @@
     .scope-node[data-outcome="accepted"] select { background: var(--selection); }
     #scope-impact { padding: .85rem; align-self: start; border-radius: .75rem; background: var(--paper); overflow-wrap: anywhere; }
     #scope-impact strong { color: var(--green); }
+    #scope-chains { margin-block: .65rem; }
+    #scope-chains > div { padding-block: .45rem; border-top: 1px solid var(--line); }
+    #scope-chains dt { font-weight: 650; }
+    #scope-chains dd { margin: .2rem 0 0; }
+    #scope-chains details { border-top: 0; }
+    #scope-chains details > summary { padding: .45rem 0; color: var(--green); }
+    #scope-impact .scope-off { color: var(--muted); font-weight: 400; }
     #scope-impact ul { padding-left: 1.2rem; }
     #scope-impact a { display: inline-block; padding-block: .5rem; }
     .scope-actions { margin-top: 1rem; }
@@ -508,16 +515,20 @@
               </div>
               <div id="scope-impact" aria-live="polite">
                 <strong id="scope-summary"></strong>
-                <p id="scope-includes"></p>
-                <p id="scope-excludes"></p>
-                <p id="scope-chains"></p>
-                <p class="product-meta" id="scope-limit"></p>
-                <p class="product-meta">Історія цін збережеться. Ручні стеження працюють окремо.</p>
-                <div id="scope-watches" hidden>
-                  <p>Ці стеження можуть і далі запитувати ціни поза вибором:</p>
-                  <ul></ul>
-                  <a href="#watches">Керувати стеженнями</a>
+                <div id="scope-projection" hidden>
+                  <p id="scope-includes"></p>
+                  <p id="scope-excludes"></p>
+                  <p id="scope-no-stores" hidden>Магазини ще не вибрано.</p>
+                  <dl id="scope-chains" aria-label="Охоплення вибраних мереж"></dl>
+                  <p class="product-meta" id="scope-off" hidden>Увімкнути збір можна в налаштуваннях інтеграції HA → Каталог.</p>
+                  <p class="product-meta" id="scope-limit" hidden>Нерозпізнані товари пропускатимуться. Змішані списки доведеться прочитати повністю.</p>
+                  <div id="scope-watches" hidden>
+                    <p>Ці стеження можуть і далі запитувати ціни поза вибором:</p>
+                    <ul></ul>
+                    <a href="#watches">Керувати стеженнями</a>
+                  </div>
                 </div>
+                <p class="product-meta">Історія цін збережеться. Ручні стеження працюють окремо.</p>
               </div>
             </div>
             <div class="scope-actions">

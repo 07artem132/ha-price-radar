@@ -3,11 +3,13 @@ import pytest
 from price_radar.app.http import HttpResponse, ReplayTransport
 from price_radar.app.server import DISCOVERY
 
+from test_atb import replay as atb_replay
+from test_catalog_worker import settings
 from test_catalog_access import ADMIN, MEMBER, ROLE, SETTINGS, _panel
 from test_price_collection import Catalogue, METRO, wait_for_scan
 from test_product_panel import ready
 from test_product_panel_browser import open_panel, open_products
-from test_store_discovery import drive
+from test_store_discovery import body, drive, health
 
 PREVIEW = '/products/catalog/scope'
 
@@ -28,7 +30,9 @@ async def test_scope_preview_never_writes_or_exposes_watch_names_to_members(open
         snapshot = await panel.post(PREVIEW, headers=ADMIN, json=chosen)
         assert snapshot.status == 200 and snapshot.headers['Cache-Control'] == 'no-store'
         preview = await snapshot.json()
-        assert preview['watches'] and preview['chains'] == [api.app[DISCOVERY].registry['metro'].name]
+        chain, = preview['chains']
+        assert preview['watches'] and chain['name'] == api.app[DISCOVERY].registry['metro'].name
+        assert 'milk' in chain['groups'] and 'cream_cheese' not in chain['groups']
         assert preview['restricted'] and not preview['empty']
         nodes = {item['key']: item for item in preview['categories']}
         assert nodes['milk']['outcome'] == 'accepted'
@@ -54,14 +58,59 @@ async def test_scope_preview_never_writes_or_exposes_watch_names_to_members(open
     assert catalog.transport.requests == calls
 
 
+async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requests(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    catalog = Catalogue()
+    catalog.responses.update(atb_replay(clock)[2])
+    api = await open_client(postgres_dsn, data_dir=tmp_path, transport=catalog.transport)
+    await ready(api)
+    await drive(clock, catalog.settings(api, chains=['atb', 'metro'], store_overrides={'atb': '1262', 'metro': METRO}))
+    await wait_for_scan(api, clock=clock, timeout=15)
+    await settings(api, catalog_enabled_overrides={'atb': True})
+    calls = catalog.transport.requests.copy()
+    roles = ReplayTransport({ROLE: HttpResponse(204, b'', {})})
+    async with _panel(api, clock, tmp_path, roles) as panel:
+        initial = await body(panel, 'GET', SETTINGS, headers=ADMIN)
+        current = await body(panel, 'POST', SETTINGS, headers=ADMIN, json={**initial, 'excluded_categories': ['pets']})
+
+        async def impacts(**draft):
+            data = await body(panel, 'POST', PREVIEW, headers=ADMIN, json={**current, **draft})
+            return {source['chain']: source for source in data['chains']}
+
+        every = await impacts()
+        assert every['atb']['enabled'] and not every['metro']['enabled']
+        assert every['atb']['reason'] == 'full_store_inventory_unverified'
+        assert (await health(api))['catalog']['chains']['atb']['reason'] == every['atb']['reason']
+        assert 'pet_food' not in every['metro']['groups'] and 'milk' in every['metro']['groups']
+        limited = await impacts(collection_mode='selected', included_categories=['milk', 'hard_cheese', 'dog_food'])
+        assert limited['atb']['showcase'] and limited['atb']['groups'] == ['milk', 'hard_cheese']
+        assert limited['atb']['reason'] is None
+        assert not limited['metro']['showcase'] and limited['metro']['groups'] == ['milk']
+        # АТБ не розрізняє вид тварини; розширення до всього корму без згоди неприпустиме.
+        only_cats = await impacts(collection_mode='selected', included_categories=['cat_food'], excluded_categories=[])
+        assert only_cats['atb']['reason'] == 'selected_roots_unverified' and not only_cats['atb']['groups']
+        assert only_cats['metro']['groups'] == ['cat_food']
+        empty = await impacts(collection_mode='selected', included_categories=['dog_food'])
+        assert all(row['reason'] == 'empty_scope' and not row['groups'] for row in empty.values())
+        assert await body(panel, 'GET', SETTINGS, headers=ADMIN) == current
+    assert catalog.transport.requests == calls
+
+
 @pytest.mark.browser
 @pytest.mark.parametrize('width', [320, 1280])
-async def test_choose_only_milk_and_hard_cheese_then_restore_in_portal(open_panel, postgres_dsn, width):
-    async with open_panel(postgres_dsn, Catalogue(), width=width) as (_, ingress, page):
+async def test_choose_only_milk_and_hard_cheese_then_restore_in_portal(open_panel, postgres_dsn, clock, width):
+    catalog = Catalogue()
+    catalog.responses.update(atb_replay(clock)[2])
+    async with open_panel(postgres_dsn, catalog, width=width) as (api, ingress, page):
+        await drive(clock, catalog.settings(api, chains=['atb'], store_overrides={'atb': '1262'}))
+        await wait_for_scan(api, clock=clock, timeout=15)
+        calls = catalog.transport.requests.copy()
         await open_products(page, ingress, 0)
         await page.shown('#catalog-admin > summary')
         await page.click('#catalog-admin > summary')
         await page.until("document.getElementById('scope-summary').textContent === 'Усі категорії'")
+        assert await page.js("() => document.querySelector('#scope-chains').innerText.includes('Весь магазин не підтверджено')")
         await page.click('#catalog-scope input[value=selected]')
         await page.until("document.getElementById('scope-summary').textContent.includes('немає дозволених')")
 
@@ -83,8 +132,11 @@ async def test_choose_only_milk_and_hard_cheese_then_restore_in_portal(open_pane
         await page.until("document.getElementById('scope-includes').textContent.includes('Тверді сири')")
         await choose_cheese_group('exclude')
         await page.until("document.getElementById('scope-state-hard_cheese').textContent.includes('Виключено')")
+        assert await page.js("() => document.querySelector('#scope-chains dd').innerText === 'Вибіркова вітрина: Молоко.'")
         await choose_cheese_group('inherit')
-        await page.until("document.getElementById('scope-state-hard_cheese').textContent === 'Збиратиметься'")
+        await page.until("document.getElementById('scope-state-hard_cheese').textContent === 'Дозволено'")
+        assert await page.js("() => document.querySelector('#scope-chains dd').innerText === 'Вибіркова вітрина: Молоко, Тверді сири.'")
+        assert await page.js("() => document.querySelector('#scope-chains dt').innerText.includes('збір вимкнено')")
         assert await page.js('() => document.documentElement.scrollWidth === innerWidth')
         await page.capture('selected', width, 720, slice_='scope')
         if width == 320:
@@ -104,4 +156,5 @@ async def test_choose_only_milk_and_hard_cheese_then_restore_in_portal(open_pane
         await page.until("document.getElementById('scope-summary').textContent === 'Усі категорії'")
         await page.click('#scope-revert')
         await page.until("document.getElementById('scope-summary').textContent === 'Лише вибрані категорії'")
+        assert catalog.transport.requests == calls
         assert sum(path == SETTINGS and method == 'POST' for method, path in ingress.requests) == 1

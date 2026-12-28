@@ -12,6 +12,7 @@ if (!document.body.classList.contains("public-catalog")) {
   const search = document.getElementById("scope-search");
   const tree = document.getElementById("scope-tree");
   const summary = document.getElementById("scope-summary");
+  const projection = document.getElementById("scope-projection");
   const save = document.getElementById("scope-save");
   const revert = document.getElementById("scope-revert");
   const saveStatus = document.getElementById("scope-save-status");
@@ -190,8 +191,51 @@ if (!document.body.classList.contains("public-catalog")) {
     }
   }
 
+  function showChains(view, names) {
+    const messages = {
+      full_store_inventory_unverified: "Весь магазин не підтверджено. Скористайтеся режимом «Збирати лише вибране».",
+      selected_roots_unverified: "Для вибраних груп немає підтверджених розділів. Запитів не буде.",
+      empty_scope: "Немає дозволених категорій.",
+    };
+    const chains = document.getElementById("scope-chains");
+    document.getElementById("scope-no-stores").hidden = !!view.chains.length;
+    document.getElementById("scope-off").hidden = !view.chains.some(source => !source.enabled && !source.reason);
+    document.getElementById("scope-limit").hidden = !view.restricted || !view.chains.some(source => !source.reason);
+    chains.replaceChildren(...view.chains.map(source => {
+      const row = document.createElement("div");
+      const heading = document.createElement("dt");
+      heading.textContent = source.name;
+      if (!source.enabled) {
+        const off = document.createElement("span");
+        off.className = "scope-off";
+        off.textContent = " · збір вимкнено";
+        heading.append(off);
+      }
+      const info = document.createElement("dd");
+      if (source.reason) {
+        info.textContent = messages[source.reason] ?? "Тільки пошук і стеження. Фоновий обхід не підтримується.";
+      } else if (!view.restricted) {
+        info.textContent = "Усі категорії магазину.";
+      } else if (!source.groups.length) {
+        info.textContent = "У змішаному списку ще не розпізнаємо жодної вибраної групи.";
+      } else {
+        const label = source.showcase ? "Вибіркова вітрина" : "Розпізнаємо";
+        if (source.groups.length > 4) {
+          const more = document.createElement("details");
+          addLine(more, "summary", label + " · груп: " + source.groups.length);
+          addLine(more, "p", names(source.groups));
+          info.append(more);
+        } else {
+          info.textContent = label + ": " + names(source.groups) + ".";
+        }
+      }
+      row.append(heading, info);
+      return row;
+    }));
+  }
+
   function showImpact(view) {
-    const labels = { accepted: "Збиратиметься", excluded: "Виключено", unselected: "Поза вибором", unclassified: "Частково" };
+    const labels = { accepted: "Дозволено", excluded: "Виключено", unselected: "Поза вибором", unclassified: "Частково" };
     for (const item of view.categories) {
       const row = rows.get(item.key);
       row.node.dataset.outcome = item.outcome;
@@ -204,10 +248,7 @@ if (!document.body.classList.contains("public-catalog")) {
     document.getElementById("scope-includes").textContent = mode.value === "selected" && included.size
       ? `Вибрано: ${names(included)}.` : "";
     document.getElementById("scope-excludes").textContent = excluded.size ? `Не збирати: ${names(excluded)}.` : "";
-    document.getElementById("scope-chains").textContent = view.chains.length
-      ? `Вибрані мережі: ${view.chains.join(", ")}.` : "Магазини ще не вибрано.";
-    document.getElementById("scope-limit").textContent = view.restricted && !view.empty
-      ? "Нерозпізнані товари пропускатимуться. Деякі магазини повертають змішані списки — їх потрібно прочитати повністю." : "";
+    showChains(view, names);
     const watches = document.getElementById("scope-watches");
     watches.hidden = !view.watches.length;
     watches.querySelector("ul").replaceChildren(...view.watches.map(title => {
@@ -233,6 +274,7 @@ if (!document.body.classList.contains("public-catalog")) {
     revert.disabled = !dirty;
     saveStatus.textContent = "";
     status.textContent = "";
+    projection.hidden = true;
     summary.textContent = "Перевіряємо вибір…";
     updateControls();
     try {
@@ -243,6 +285,7 @@ if (!document.body.classList.contains("public-catalog")) {
         updateControls();
       }
       showImpact(view);
+      projection.hidden = false;
       save.disabled = !dirty;
     } catch (error) {
       if (controller !== previewRequest) return;
@@ -283,6 +326,8 @@ if (!document.body.classList.contains("public-catalog")) {
   async function load() {
     previewRequest?.abort();
     settings = registry = reset = storage = undefined;
+    projection.hidden = true;
+    summary.textContent = "";
     save.disabled = revert.disabled = true;
     document.getElementById("scope-watches").hidden = true;
     document.querySelector("#scope-watches ul").replaceChildren();
