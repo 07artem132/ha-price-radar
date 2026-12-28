@@ -81,7 +81,7 @@ def provider_category_keys(parents: Mapping[str, str | None]) -> set[str]:
 
 
 # Версію змінюємо разом із деревом або відповідностями: старі курсори несумісні.
-CLASSIFICATION_VERSION = 4
+CLASSIFICATION_VERSION = 5
 
 _PROVIDER_CATEGORIES = {
     **ZAKAZ_CATEGORIES,
@@ -235,6 +235,11 @@ def category_for(chain: str, native: str | None) -> str | None:
     if native and (mapping := _PROVIDER_CATEGORIES.get(chain)):
         return mapping.get(native)
     return None
+
+
+def native_codes_for(chain: str, keys: frozenset[str]) -> frozenset[str]:
+    mapping = _PROVIDER_CATEGORIES.get(chain, {})
+    return frozenset(code for code, key in mapping.items() if key in keys)
 
 
 def native_categories_for(keys: set[str]) -> dict[str, list[str]]:

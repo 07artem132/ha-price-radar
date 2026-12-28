@@ -163,29 +163,36 @@ def _catalog_category(row: dict) -> str | None:
     return category if _category_id(category) else None
 
 
-def _catalog_roots(tree: object, excluded: frozenset[str]) -> list[str]:
+def _catalog_routes(tree: object, excluded: frozenset[str],
+                    selected: frozenset[str] | None) -> list[list[str]]:
     if not isinstance(tree, list) or not tree:
         raise ProviderError("format_changed")
-    roots = [_tree_id(node, None) for node in tree]
-    root_ids = set(roots)
-    # В одній філії може не бути частини розділів мережі. Вкладений замість кореневого — зміна схеми.
-    if len(roots) != len(root_ids):
-        raise ProviderError("format_changed")
-
-    # Дерево доводить, що корінь не є дочірнім вузлом іншої гілки.
-    pending = [(node, frozenset({root})) for node, root in zip(tree, roots)]
+    # Обхід батьків перед дітьми: порядок джерела й доказ єдиного шляху до кожного коду.
+    branches: dict[str, tuple[str | None, str]] = {}
+    pending = [(node, None, None) for node in reversed(tree)]
     while pending:
-        node, ancestors = pending.pop()
-        for child in node["children"]:
-            child_id = _tree_id(child, node["id"])
-            if child_id in root_ids or child_id in ancestors or child_id in excluded:
-                raise ProviderError("format_changed")
-            pending.append((child, ancestors | {child_id}))
+        node, parent, root = pending.pop()
+        key = _tree_id(node, parent)
+        if key in branches or (parent is not None and key in excluded):
+            raise ProviderError("format_changed")
+        root = root or key
+        branches[key] = parent, root
+        pending.extend((child, key, root) for child in reversed(node["children"]))
 
-    allowed = [root for root in roots if root not in excluded]
-    if not allowed:
+    if selected is None:
+        routes = [[key, key] for key, (parent, _) in branches.items() if parent is None and key not in excluded]
+    else:
+        # Видача позначає товар кодом запиту. Невідомий або заборонений нащадок
+        # не дає права запитати предка: беремо тільки максимальні чисті піддерева.
+        pure = branches.keys() & selected
+        for key, (parent, _) in reversed(branches.items()):
+            if parent is not None and key not in pure:
+                pure.discard(parent)
+        routes = [[key, root] for key, (parent, root) in branches.items()
+                  if key in pure and parent not in pure and root not in excluded]
+    if not routes:
         raise ProviderError("empty_scope")
-    return allowed
+    return routes
 
 
 def _tree_id(node: object, parent: str | None) -> str:
@@ -195,22 +202,31 @@ def _tree_id(node: object, parent: str | None) -> str:
     return node["id"]
 
 
-def _read_catalog_cursor(cursor: str, scope: list) -> tuple[list[str], int, int | None, list[str]]:
+def _read_catalog_cursor(
+    cursor: str, scope: list, selected: frozenset[str] | None,
+) -> tuple[list[list[str]], int, int | None, list[str]]:
     try:
-        saved_scope, roots, page, count, fingerprints = json.loads(cursor)
+        saved_scope, routes, page, count, fingerprints = json.loads(cursor)
     except (TypeError, ValueError) as exc:
         raise ProviderError("format_changed") from exc
-    _, _, _, size, excluded = scope
-    if (saved_scope != scope or not isinstance(roots, list) or not roots
-            or not all(_category_id(root) for root in roots) or len(set(roots)) != len(roots)
-            or not set(roots).isdisjoint(excluded)
+    _, _, _, size, excluded, _ = scope
+    if (saved_scope != scope or not isinstance(routes, list) or not routes
             or type(page) is not int or page < 1 or not isinstance(fingerprints, list)
             or len(fingerprints) != page - 1
             or not all(isinstance(value, str) and _FINGERPRINT.fullmatch(value) for value in fingerprints)
             or (page == 1 and count is not None)
             or (page > 1 and (type(count) is not int or count <= (page - 1) * size))):
         raise ProviderError("format_changed")
-    return roots, page, count, fingerprints
+    seen = set()
+    for route in routes:
+        if not isinstance(route, list) or len(route) != 2 or not all(map(_category_id, route)):
+            raise ProviderError("format_changed")
+        key, root = route
+        if (key in seen or root in excluded or key in excluded
+                or (key != root if selected is None else key not in selected)):
+            raise ProviderError("format_changed")
+        seen.add(key)
+    return routes, page, count, fingerprints
 
 
 def _catalog_scope(data: dict, store: Store) -> bool:
@@ -282,20 +298,29 @@ class ZakazProvider:
 
     async def catalog_page(
         self, store: Store, cursor: str | None, limit: int, *, excluded_roots: frozenset[str] = frozenset(),
+        selected_categories: frozenset[str] | None = None,
     ) -> CatalogPage:
         if (store.chain not in ZAKAZ_CHAINS or not _category_id(store.store_id)
                 or type(limit) is not int or limit < 1
                 or not all(_category_id(root) for root in excluded_roots)):
             raise ProviderError("format_changed")
+        if selected_categories is not None:
+            if not selected_categories:
+                raise ProviderError("empty_scope")
+            if not all(map(_category_id, selected_categories)):
+                raise ProviderError("format_changed")
         size = min(limit, 100)
-        scope = [1, store.chain, store.store_id, size, sorted(excluded_roots)]
+        selection = None if selected_categories is None else blake2b(
+            "\0".join(sorted(selected_categories)).encode(), digest_size=16,
+        ).hexdigest()
+        scope = [2, store.chain, store.store_id, size, sorted(excluded_roots), selection]
         url = f"{STORES_URL}{quote(store.store_id, safe='')}/categories/"
         if cursor is None:
-            roots = _catalog_roots(await self._get(url, catalog=True), excluded_roots)
+            routes = _catalog_routes(await self._get(url, catalog=True), excluded_roots, selected_categories)
             page, expected, fingerprints = 1, None, []
         else:
-            roots, page, expected, fingerprints = _read_catalog_cursor(cursor, scope)
-        root = roots[0]
+            routes, page, expected, fingerprints = _read_catalog_cursor(cursor, scope, selected_categories)
+        root, parent_root = routes[0]
         data = await self._get(f"{url}{root}/products/", params={"page": page, "per_page": size}, catalog=True)
         count, rows = _catalog_rows(data, store, root, page, size, expected)
 
@@ -305,6 +330,10 @@ class ZakazProvider:
         for row in rows:
             sku = row.get("ean") if isinstance(row, dict) else None
             if not isinstance(sku, str) or not sku.strip() or sku in skus or not _catalog_scope(row, store):
+                raise ProviderError("format_changed")
+            if selected_categories is not None and (
+                row.get("category_id") != root or row.get("parent_category_id", parent_root) != parent_root
+            ):
                 raise ProviderError("format_changed")
             skus.add(sku)
             item = _catalog_offer(store, row, sku, seen_at)
@@ -322,9 +351,9 @@ class ZakazProvider:
                 raise ProviderError("format_changed")
             if not done:
                 fingerprints.append(stamp)
-                next_cursor = json.dumps([scope, roots, page + 1, count, fingerprints], separators=(",", ":"))
-        if done and len(roots) > 1:
-            next_cursor = json.dumps([scope, roots[1:], 1, None, []], separators=(",", ":"))
+                next_cursor = json.dumps([scope, routes, page + 1, count, fingerprints], separators=(",", ":"))
+        if done and len(routes) > 1:
+            next_cursor = json.dumps([scope, routes[1:], 1, None, []], separators=(",", ":"))
         # Джерело рахує входження в кожному корені, а не унікальні SKU всього маршруту.
         # Повтор між коренями повертаємо для членства; денна точка об'єднується за сирим EAN.
         return CatalogPage(store.chain, store.store_id, tuple(offers), tuple(skipped), None, next_cursor,

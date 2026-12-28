@@ -336,8 +336,12 @@ class CatalogWorker:
             async with self.runs.guarded(store, work):
                 pass
 
-        params = {'excluded_roots': work.selection.scope.excluded_roots(store.chain)} if chain.catalog == 'zakaz' else {}
-        if chain.catalog == 'atb':
+        params = {}
+        if chain.catalog == 'zakaz':
+            scope = work.selection.scope
+            params['excluded_roots'] = scope.excluded_roots(store.chain)
+            params['selected_categories'] = scope.selected_codes(store.chain)
+        elif chain.catalog == 'atb':
             plan = select_atb_catalog(work.selection.policy, scope=work.selection.scope)
             if not plan.roots:
                 raise StaleWork

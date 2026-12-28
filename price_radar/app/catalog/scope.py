@@ -8,7 +8,7 @@ from typing import Generic, Literal, TypeVar
 
 from .taxonomy import (
     CATEGORIES, CLASSIFICATION_VERSION, PROVIDER_GROUPS, ROOT_COVERAGE, Category, category_for,
-    native_categories_for, provider_category_keys,
+    native_categories_for, native_codes_for, provider_category_keys,
 )
 
 Decision = Literal['accepted', 'excluded', 'unselected', 'unclassified']
@@ -39,7 +39,8 @@ class CollectionScope:
     def __init__(self, categories: Iterable[Category], *, mode: Literal['all', 'selected'],
                  included: Iterable[str], excluded: Iterable[str]):
         excluded = frozenset(excluded)
-        self.restricted = mode == 'selected' or bool(excluded)
+        self.selected_only = mode == 'selected'
+        self.restricted = self.selected_only or bool(excluded)
         included = frozenset(included)
         parents = {category.key: category.parent for category in categories}
         self.taxonomy_version = taxonomy_version(parents)
@@ -103,6 +104,10 @@ class CollectionScope:
             groups = PROVIDER_GROUPS.get(chain, frozenset())
             self._mapped[chain] = groups.intersection(self._allowed, self._provider_keys)
         return self._mapped[chain]
+
+    def selected_codes(self, chain: str) -> frozenset[str] | None:
+        """None — обхід усіх невиключених коренів; порожня множина — жодного запиту."""
+        return native_codes_for(chain, self.mapped_groups(chain)) if self.selected_only else None
 
     def native_categories(self) -> dict[str, list[str]] | None:
         return native_categories_for(self._allowed & self._provider_keys) if self.restricted else None

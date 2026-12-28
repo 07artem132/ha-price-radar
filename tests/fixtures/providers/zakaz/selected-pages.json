@@ -1,0 +1,125 @@
+{
+  "milk": {
+    "source": "https://stores-api.zakaz.ua/stores/48246415/categories/pasteurized-milk-auchan/products/?page=1&per_page=100",
+    "count": 33,
+    "count_available": 17,
+    "categories": [
+      {
+        "id": "pasteurized-milk-auchan",
+        "count": 33
+      }
+    ],
+    "results": [
+      {
+        "ean": "04823005209379",
+        "title": "Yagotynske Pasteurized Milk 2.6% 870g",
+        "price": 5990,
+        "unit": "pcs",
+        "currency": "uah",
+        "category_id": "pasteurized-milk-auchan",
+        "parent_category_id": "dairy-and-eggs-auchan",
+        "in_stock": true,
+        "web_url": "https://auchan.zakaz.ua/en/products/moloko-iagotin-870g-ukrayina--04823005209379/",
+        "verbose_stock": "low_stock",
+        "available_for_cart": true,
+        "weight": 870
+      },
+      {
+        "ean": "04820184660618",
+        "title": "Zarog Pasteurized Milk 2.5% 870g",
+        "price": 6550,
+        "unit": "pcs",
+        "currency": "uah",
+        "category_id": "pasteurized-milk-auchan",
+        "parent_category_id": "dairy-and-eggs-auchan",
+        "in_stock": false,
+        "web_url": "https://auchan.zakaz.ua/en/products/moloko-zarog-870g--04820184660618/",
+        "verbose_stock": "not_in_stock",
+        "available_for_cart": false,
+        "weight": 870
+      }
+    ]
+  },
+  "feed_first": {
+    "source": "https://stores-api.zakaz.ua/stores/482917587/categories/dry-cat-food-masterzoo/products/?page=1&per_page=100",
+    "count": 923,
+    "count_available": 588,
+    "categories": [
+      {
+        "id": "dry-cat-food-masterzoo",
+        "count": 923
+      }
+    ],
+    "results": [
+      {
+        "ean": "08595602581528",
+        "title": "Carnilove Active Dry Food with Salmon and Turkey for Sterilized Cats 400g",
+        "price": 47900,
+        "unit": "pcs",
+        "currency": "uah",
+        "category_id": "dry-cat-food-masterzoo",
+        "parent_category_id": "cats-masterzoo",
+        "in_stock": true,
+        "web_url": "https://masterzoo.zakaz.ua/en/products/korm-karnilav-400g-chekhiia--08595602581528/",
+        "verbose_stock": "in_stock",
+        "available_for_cart": true,
+        "weight": 400
+      },
+      {
+        "ean": "08595602553150",
+        "title": "Brit Premium Dry Food with Chicken for Sterilized Cats 1.5kg",
+        "price": 53900,
+        "unit": "pcs",
+        "currency": "uah",
+        "category_id": "dry-cat-food-masterzoo",
+        "parent_category_id": "cats-masterzoo",
+        "in_stock": true,
+        "web_url": "https://masterzoo.zakaz.ua/en/products/korm-bono-1500g-chekhiia--08595602553150/",
+        "verbose_stock": "in_stock",
+        "available_for_cart": true,
+        "weight": 1500
+      }
+    ]
+  },
+  "feed_last": {
+    "source": "https://stores-api.zakaz.ua/stores/482917587/categories/dry-cat-food-masterzoo/products/?page=10&per_page=100",
+    "count": 923,
+    "count_available": 588,
+    "categories": [
+      {
+        "id": "dry-cat-food-masterzoo",
+        "count": 923
+      }
+    ],
+    "results": [
+      {
+        "ean": "01272553805626",
+        "title": "Royal Canin Sterilised 7+ Dry Food for Sterilized Cats 8+2kg",
+        "price": 368000,
+        "unit": "pcs",
+        "currency": "uah",
+        "category_id": "dry-cat-food-masterzoo",
+        "parent_category_id": "cats-masterzoo",
+        "in_stock": false,
+        "web_url": "https://masterzoo.zakaz.ua/en/products/korm-dlia-kotiv-roial-kanin--01272553805626/",
+        "verbose_stock": "not_in_stock",
+        "available_for_cart": false,
+        "weight": 10000
+      },
+      {
+        "ean": "masterzoo02700000072400",
+        "title": "Food 400g",
+        "price": 24500,
+        "unit": "pcs",
+        "currency": "uah",
+        "category_id": "dry-cat-food-masterzoo",
+        "parent_category_id": "cats-masterzoo",
+        "in_stock": false,
+        "web_url": null,
+        "verbose_stock": "not_in_stock",
+        "available_for_cart": false,
+        "weight": 400
+      }
+    ]
+  }
+}
