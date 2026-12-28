@@ -308,14 +308,17 @@ class Database:
                     if version == 1:
                         await connection.execute(f"CREATE SCHEMA IF NOT EXISTS {self._quoted_schema}")
                     applied_at = self._clock.now()
-                    if path.name == "0056_catalog_canned_fish.sql":
+                    sql = path.read_text(encoding="utf-8")
+                    # Міграція даних може містити лише пояснення до кроку Python.
+                    # asyncpg не обробляє порожню відповідь на такий запит.
+                    if any(line and not line.startswith("--") for line in map(str.strip, sql.splitlines())):
+                        await connection.execute(sql)
+                    if path.name == "0038_catalog_registry.sql":
+                        await seed_catalog_registry(connection, applied_at)
+                    elif path.name == "0054_catalog_taxonomy.sql":
+                        await upgrade_catalog_taxonomy(connection, applied_at, TAXONOMY_V2_ADDITIONS)
+                    elif path.name == "0056_catalog_canned_fish.sql":
                         await upgrade_catalog_taxonomy(connection, applied_at, TAXONOMY_V3_ADDITIONS)
-                    else:
-                        await connection.execute(path.read_text(encoding="utf-8"))
-                        if path.name == "0038_catalog_registry.sql":
-                            await seed_catalog_registry(connection, applied_at)
-                        if path.name == "0054_catalog_taxonomy.sql":
-                            await upgrade_catalog_taxonomy(connection, applied_at, TAXONOMY_V2_ADDITIONS)
                     if version == history_timescale.MIGRATION:
                         try:
                             api, reason = await history_timescale.eligibility(connection)
