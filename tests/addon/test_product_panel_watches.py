@@ -5,7 +5,7 @@ from decimal import Decimal
 from price_radar.app.http import ReplayTransport
 from price_radar.app.providers.base import Offer
 from price_radar.app.server import DATABASE
-from test_need_matching import NEED, WATCHLIST, need_catalog, todo_need
+from test_need_matching import NEED, WATCHLIST, need_catalog, search_route, todo_need
 from test_price_collection import METRO, OTHER, request, scan, wait_for_scan
 from test_product_panel import PREFIX, ingress, ready
 from test_receipt_import import receipt
@@ -47,9 +47,13 @@ async def test_watch_prices_and_mutations_share_ha_state(open_client, postgres_d
             "watches": [{**product, "offer": None, "alternatives": []}],
         }
         assert await panel_request(panel, "POST", json=product_action) == {"id": product["id"]}
+        # Спільний ключ один, але планувальник шукає за написанням першого запису.
+        alternate = NEED["query"].upper()
+        for store in (METRO, OTHER):
+            catalog.responses[search_route(store, alternate)] = catalog.responses[catalog.search_route(store)]
         need, duplicate = await asyncio.gather(
             panel_request(panel, "POST", json=NEED),
-            panel_request(panel, "POST", json={**NEED, "query": "  ГРЕЧКА  "}),
+            panel_request(panel, "POST", json={**NEED, "query": f"  {alternate}  "}),
         )
         assert duplicate == need
         assert {row["id"] for row in await request(api, "GET", WATCHLIST)} == {product["id"], need["id"]}
