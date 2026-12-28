@@ -15,7 +15,7 @@ import asyncpg
 from .catalog.capacity import configure_storage
 from .catalog.worker import CatalogWorker
 from .clock import Clock
-from .db import Database, DatabaseUnavailable, PostgresPauseStore, StoreSelection
+from .db import Database, DatabaseUnavailable, PostgresPauseStore, StoreSelection, postgres_version_error
 from .discovery import Discovery
 from .history_timescale import price_chunk_oids
 from .http import HttpClient, HttpResponse, ReplayTransport
@@ -134,6 +134,8 @@ async def _dedicated_database(dsn: str):
     try:
         connection = await asyncpg.connect(dsn, timeout=5, command_timeout=5)
         try:
+            if postgres_version_error(connection):
+                raise ArchiveReplayError('version_unsupported')
             # Тримаємо блокування сеансу до закриття пулу worker; ключ міграцій окремий.
             if not await connection.fetchval(
                 "SELECT pg_try_advisory_lock(hashtext($1), hashtext('collector'))", ARCHIVE_REPLAY_SCHEMA,

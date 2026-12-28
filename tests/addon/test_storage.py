@@ -8,6 +8,8 @@ from uuid import uuid4
 import asyncpg
 import pytest
 
+from tools.timescale_convert import ConversionUnavailable, convert_plain
+
 MIGRATIONS = Path(__file__).resolve().parents[2] / "price_radar/app/migrations"
 
 
@@ -164,10 +166,22 @@ async def test_connection_failure_does_not_disclose_password(open_client, postgr
         assert "synthetic-secret" not in caplog.text
 
 
-async def test_postgresql_13_is_unsupported(open_client, old_postgres_dsn):
+async def test_old_postgresql_stops_before_migrations(open_client, old_postgres_dsn, schema, caplog):
     client = await open_client(old_postgres_dsn)
     await expect_database(client, "version_unsupported", version=0)
     await expect_unavailable(client, "/api/watchlist")
+    await expect_unavailable(client, "/api/scan", method="POST")
+    assert "PostgreSQL 17" in caplog.text
+    connection = await asyncpg.connect(old_postgres_dsn)
+    try:
+        assert await connection.fetchval("SELECT to_regnamespace($1)", schema) is None
+    finally:
+        await connection.close()
+
+
+async def test_conversion_refuses_old_postgresql_before_accessing_history(old_postgres_dsn, schema):
+    with pytest.raises(ConversionUnavailable, match="PostgreSQL 17"):
+        await convert_plain(old_postgres_dsn, schema)
 
 
 async def test_missing_create_privilege(open_client, postgres_dsn, caplog):

@@ -3329,6 +3329,22 @@ async def test_incompatible_addon_preserves_last_price(hass, addon, health, issu
     assert hass.states.get(watch_id).state == "90.0"
 
 
+async def test_database_version_repair_is_immediate_and_clears_after_upgrade(hass, addon, frozen):
+    _, watch_id = await install(hass, poll_interval=5)
+    addon.health["database"] = "version_unsupported"
+    issues = issue_registry.async_get(hass)
+    await tick(hass, frozen, 5)
+    issue = issues.async_get_issue(DOMAIN, "database_version_unsupported")
+    assert issue and not issues.async_get_issue(DOMAIN, "database_unavailable")
+    strings = await translation.async_get_translations(hass, "uk", "issues", [DOMAIN])
+    description = strings[f"component.{DOMAIN}.issues.{issue.translation_key}.description"]
+    assert "PostgreSQL 17" in description and "PostgreSQL 18" in description
+    assert hass.states.get(watch_id).state == "90.0"
+    addon.health["database"] = "ok"
+    await tick(hass, frozen, 2)
+    assert not issues.async_get_issue(DOMAIN, "database_version_unsupported")
+
+
 async def test_database_repair_survives_reload_and_clears_after_recovery(hass, addon, frozen):
     await install(hass)
     entry, = hass.config_entries.async_entries(DOMAIN)
