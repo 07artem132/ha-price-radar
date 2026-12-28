@@ -2,6 +2,8 @@ from decimal import Decimal
 
 import pytest
 
+from price_radar.app.catalog.scope import CollectionScope
+from price_radar.app.catalog.taxonomy import CATEGORIES
 from price_radar.app.http import HttpClient, HttpResponse, MemoryPauseStore, ReplayTransport
 from price_radar.app.providers.base import ProviderError, Store
 from price_radar.app.providers.silpo import SilpoProvider
@@ -19,9 +21,10 @@ def route(offset, limit):
     return "GET", f"{BRANCHES}/{LOCAL}/products?mustHavePromotion=false&limit={limit}&offset={offset}"
 
 
-def selected_route(code, offset, limit):
+def selected_route(code, offset, limit, *, children=False):
     method, url = route(offset, limit)
-    return method, f"{url}&category={code}&includeChildCategories=false&sortBy=popularity&sortDirection=desc"
+    descendants = "true" if children else "false"
+    return method, f"{url}&category={code}&includeChildCategories={descendants}&sortBy=popularity&sortDirection=desc"
 
 
 def compact(offset, limit, total, *rows):
@@ -178,6 +181,60 @@ async def test_catalog_refuses_to_continue_with_a_cursor_from_another_branch(clo
     with pytest.raises(ProviderError, match="format_changed"):
         await provider.catalog_page(STORE, f"{OTHER}:15710:15711", 2)
     assert transport.requests == []
+
+
+@pytest.mark.parametrize(("group", "code", "children"), [
+    ("sausage", "kovbasy-4735", True), ("frankfurters", "sosysky-i-sardelky-4732", True),
+    ("eggs", "yaitsia-528", True), ("cat_food", "korm-dlia-kotiv-4711", False),
+    ("dog_food", "korm-dlia-sobak-4715", False), ("cream_cheese", "krem-syry-5005", False),
+    ("hard_cheese", "vytrymani-parmezan-gauda-chedder-inshi-5011", False),
+    ("processed_cheese", "syry-plavleni-5007", False), ("cottage_cheese", "syr-kyslomolochnyi-4988", False),
+    ("butter", "maslo-4980", False), ("cream", "vershky-257", False),
+    ("sour_cream", "smetana-4376", False), ("yogurt", "yogurty-245", False),
+    ("fermented_dairy", "kefir-riazhanka-airan-4984", False),
+    ("buckwheat", "grechka-4872", False), ("rice", "rys-4873", False),
+    ("toilet_paper", "tualetnyi-papir-4612", False),
+])
+async def test_selected_staples_use_verified_store_route_and_original_group(clock, group, code, children):
+    rows = fixture("catalog-staples")[code]
+    request = selected_route(code, 0, 100, children=children)
+    provider, transport = replay(clock, {request: compact(0, 100, len(rows), *rows)})
+    scope = CollectionScope(CATEGORIES, mode="selected", included=[group], excluded=[])
+    page = await provider.catalog_page(STORE, None, 100, selected_categories=scope.selected_codes("silpo"))
+    assert (page.root, page.root_total, page.root_done, page.next_cursor) == (code, len(rows), True, None)
+    assert transport.requests == [request]
+    assert [(offer.product_id, offer.category, offer.stock) for offer in page.offers] == [
+        (str(row["externalProductId"]), row["sectionSlug"], "in_stock" if row["stock"] else "out_of_stock")
+        for row in rows
+    ]
+    accepted = scope.select(page.offers, lambda offer: (scope.provider_category("silpo", offer.category),))
+    assert {offer.product_id for offer in accepted.items} == {
+        str(row["externalProductId"]) for row in rows
+        if row["sectionSlug"] not in {"bezlaktozna-molochna-produktsiia-5000", "proteinova-molochna-produktsiia-5656"}
+    }
+
+
+async def test_parent_requires_all_children_and_refuses_new_categories_mid_page(clock):
+    root = "kovbasy-4735"
+    rows = fixture("catalog-staples")[root]
+    codes = CollectionScope(CATEGORIES, mode="selected", included=["sausage"], excluded=[]).selected_codes("silpo")
+    request = selected_route(root, 0, 2, children=True)
+    provider, _ = replay(clock, {request: compact(0, 2, 3, *rows[:2])})
+    first = await provider.catalog_page(STORE, None, 2, selected_categories=codes)
+    assert not first.root_done and first.root_total == 3
+    last = selected_route(root, 2, 2, children=True)
+    changed = {**rows[2], "sectionSlug": "m-iasni-delikatesy-4742", "price": None}
+    resumed, transport = replay(clock, {last: compact(2, 2, 3, changed)})
+    with pytest.raises(ProviderError, match="format_changed"):
+        await resumed.catalog_page(STORE, first.next_cursor, 2, selected_categories=codes - {"varena-kovbasa-4736"})
+    assert not transport.requests
+    with pytest.raises(ProviderError, match="format_changed"):
+        await resumed.catalog_page(STORE, first.next_cursor, 2, selected_categories=codes)
+    assert transport.requests == [last]
+    mixed = route(0, 2)
+    partial, transport = replay(clock, {mixed: compact(0, 2, 1, rows[0])})
+    await partial.catalog_page(STORE, None, 2, selected_categories=codes - {"varena-kovbasa-4736"})
+    assert transport.requests == [mixed]
 
 
 async def test_selected_sections_resume_and_preserve_source_categories_and_prices(clock):

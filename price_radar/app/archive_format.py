@@ -27,7 +27,11 @@ class ArchiveInputError(ValueError):
 
 
 class ArchiveRowError(ValueError):
-    """Невалідний рядок: повертаємо причину без вмісту файлу."""
+    """Помилка в рядку: повертаємо причину без вмісту файлу."""
+
+
+class ArchivePackageError(ArchiveRowError):
+    """Непридатне лише необов’язкове фасування; перевіряємо ціну без нього."""
 
 
 def _object(pairs: list[tuple[str, object]]) -> dict:
@@ -258,7 +262,7 @@ def _read_package(value: object) -> dict | None:
             _boolean(package["available"])
         return package
     except (TypeError, AttributeError, ValueError, RecursionError) as exc:
-        raise ArchiveRowError("invalid_package") from exc
+        raise ArchivePackageError("invalid_package") from exc
 
 
 def _read_quantity(value: object, seen: datetime) -> DailyQuantityOffer | None:

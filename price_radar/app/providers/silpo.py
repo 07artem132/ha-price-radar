@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from aiohttp import ClientError
 
+from ..catalog.silpo_categories import SILPO_SECTIONS, direct_selection
 from ..clock import KYIV, Clock
 from ..http import HostBlocked, HostPaused, HttpClient
 from ..normalize import gtin13, normalize
@@ -25,14 +26,6 @@ _DEFAULT_BRANCH = "00000000-0000-0000-0000-000000000000"
 _CONTROL = "молоко"
 _NOT_FOUND = object()
 _IMAGE_FILE = re.compile(r"[A-Za-z0-9_-]+\.(?:png|jpe?g|webp|gif)", re.IGNORECASE)
-# Власний список розділу може містити картки з іншим нативним sectionSlug.
-# Не підміняємо його slug-ом запиту. Для інших розділів межі видачі не доведені.
-_DIRECT_SECTIONS = {
-    "med-4922": frozenset({"med-4922"}),
-    "moloko-253": frozenset({
-        "moloko-253", "bezlaktozna-molochna-produktsiia-5000", "proteinova-molochna-produktsiia-5656",
-    }),
-}
 
 
 def _items(data: object) -> list:
@@ -224,7 +217,7 @@ class SilpoProvider:
 
     @staticmethod
     def catalog_selects(categories: frozenset[str]) -> bool:
-        return bool(categories) and categories.issubset(_DIRECT_SECTIONS)
+        return direct_selection(categories)
 
     async def catalog_page(
         self, store: Store, cursor: str | None, limit: int, *,
@@ -242,7 +235,7 @@ class SilpoProvider:
             selection = blake2b("\0".join(codes).encode(), digest_size=16).hexdigest()
             scope = f"{scope}:selection:{selection}"
             if self.catalog_selects(selected_categories):
-                groups = codes
+                groups = [code for code in codes if code in SILPO_SECTIONS]
 
         index = offset = 0
         expected_total = None
@@ -262,8 +255,10 @@ class SilpoProvider:
         limit = min(limit, 100)
         params = {"mustHavePromotion": "false", "limit": limit, "offset": offset}
         root = groups[index] if groups else None
-        if root is not None:
-            params.update(category=root, includeChildCategories="false", sortBy="popularity", sortDirection="desc")
+        section = SILPO_SECTIONS[root] if root is not None else None
+        if section is not None:
+            params.update(category=root, includeChildCategories="true" if section.children else "false",
+                          sortBy="popularity", sortDirection="desc")
         data = await self._get(_products(store), params=params, catalog=True)
         rows = _items(data)
         received_limit, received_offset, total = data.get("limit"), data.get("offset"), data.get("total")
@@ -289,7 +284,8 @@ class SilpoProvider:
                 raise ProviderError("format_changed")
             ids.add(sku)
             category = row.get("sectionSlug")
-            if root is not None and (not isinstance(category, str) or category not in _DIRECT_SECTIONS[root]):
+            if (section is not None and category != root
+                    and category not in section.children and category not in section.neighbours):
                 raise ProviderError("format_changed")
             price = row.get("price")
             if price is None:
