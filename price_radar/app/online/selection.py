@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from hashlib import sha256
 
+from ..catalog.scope import CollectionScope
+from ..catalog.taxonomy import ROOT_COVERAGE
 from ..settings import InvalidSettings
 from .epicentr import EpicentrOnlineSource
 from .maudau import MaudauSource
@@ -49,11 +51,35 @@ class Selection:
                                ensure_ascii=True, separators=(",", ":"))
         return sha256(canonical.encode("ascii")).hexdigest()
 
+    def scope_reason(self, scope: CollectionScope) -> str | None:
+        """Причина не запитувати ціль. Допущений список ще не є дозволом на всі його товари."""
+        if scope.empty:
+            return "empty_scope"
+        if not scope.restricted:
+            return None
+        native = self.target.key if self.target.kind == "category" else self.target.category
+        if native is None:
+            # Окрема картка без списку не доводить належність до категорії до запиту.
+            return "missing_category"
+        coverage = ROOT_COVERAGE.get(self.source, {}).get(native, ())
+        return None if scope.request_part(coverage) else "outside_scope"
+
     def payload(self) -> dict:
         data = {"source": self.source, "zone": self.zone, "kind": self.target.kind, "key": self.target.key}
         if self.target.category is not None:
             data["category"] = self.target.category
         return data
+
+
+def selection_impact(targets: tuple[Selection, ...], scope: CollectionScope) -> list[dict]:
+    """Лише лічильники: у перегляд обсягу не потрапляють URL, коди оголошень і зони."""
+    sources = {}
+    for target in targets:
+        if target.source not in sources:
+            sources[target.source] = {"source": target.source, "title": _SOURCES[target.source][0],
+                                      "eligible": 0, "outside_scope": 0, "missing_category": 0, "empty_scope": 0}
+        sources[target.source][target.scope_reason(scope) or "eligible"] += 1
+    return sorted(sources.values(), key=lambda item: item["title"])
 
 
 def _bounded_key(value: object) -> bool:
