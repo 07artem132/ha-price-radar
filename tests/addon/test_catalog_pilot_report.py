@@ -91,6 +91,51 @@ def test_consecutive_nights_need_bound_measurements_and_never_authorize(tmp_path
     assert 'затримка скану/інтервал 4 / 3 с' in out
 
 
+def _overnight(day, **changes):
+    return dict(catalog_window(day, **changes), window_start=f'2025-01-{day}T23:00:00+02:00',
+                window_end=f'2025-01-{day + 1}T02:00:00+02:00')
+
+
+def _recent_nights(directory):
+    complete = [_overnight(day) for day in (19, 20, 21)]
+    measurements = save(directory, 'nights.json', dict(version=1, checks=dict(pilot_authorized=True),
+                        nights={w['window_start'][:10]: night(w) for w in complete}))
+    return complete, measurements
+
+
+def test_previous_three_nights_hold_through_midnight_until_the_open_window_is_due(tmp_path, capsys):
+    complete, measurements = _recent_nights(tmp_path)
+    active = _overnight(22, status='running')
+    args = ['--stage', '3.9', '--measurements', measurements, '--coverage',
+            save(tmp_path, 'coverage.json', coverage_snapshot([*complete, active])), '--at']
+    for instant in ('2025-01-22T23:15:00+02:00', '2025-01-22T22:01:00Z', '2025-01-23T01:59:59+02:00'):
+        assert main([*args, instant]) == 0
+        assert '3 з потрібних 3' in capsys.readouterr().out
+    assert main([*args, '2025-01-23T02:00:00+02:00']) == 1
+    assert '0 з потрібних 3' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('missing', [True, False], ids=['missing', 'ambiguous'])
+def test_unproven_night_does_not_extend_a_complete_series(tmp_path, capsys, missing):
+    complete, measurements = _recent_nights(tmp_path)
+    later = [] if missing else [_overnight(22), _overnight(22, revision=18)]
+    coverage = save(tmp_path, 'coverage.json', coverage_snapshot([*complete, *later]))
+    assert main(['--stage', '3.9', '--coverage', coverage, '--measurements', measurements,
+                 '--at', '2025-01-23T00:01:00+02:00']) == 1
+    assert '0 з потрібних 3' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('changed', [dict(revision=18), dict(target_revision=32), dict(target_id='silpo:other')])
+def test_open_window_cannot_inherit_three_nights_for_a_different_selection(tmp_path, capsys, changed):
+    complete, measurements = _recent_nights(tmp_path)
+    now = '2025-01-22T23:15:00+02:00'
+    active = _overnight(22, status='running', **changed)
+    coverage = save(tmp_path, 'coverage.json', coverage_snapshot([*complete, active]))
+    assert main(['--stage', '3.9', '--coverage', coverage, '--measurements', measurements, '--at', now]) == 1
+    out = capsys.readouterr().out
+    assert '0 з потрібних 3' in out and PRIVATE not in out and 'silpo:other' not in out
+
+
 def test_forecast_separates_time_attempts_and_disk_and_binds_all_selected_targets(tmp_path, capsys):
     base = '2025-01-23T01:00:00+02:00'
     end = '2025-01-23T01:01:00+02:00'
@@ -185,11 +230,31 @@ def online_pilot():
     return catalog, diagnostics, measurements
 
 
-def run_online_pilot(tmp_path, catalog, diagnostics, measurements):
-    return main(['--stage', 'O.4', '--at', NOW,
+def run_online_pilot(tmp_path, catalog, diagnostics, measurements, *, at=NOW):
+    return main(['--stage', 'O.4', '--at', at,
                  '--coverage', save(tmp_path, 'coverage.json', coverage_snapshot(catalog, days=30)),
                  '--diagnostics', save(tmp_path, 'diagnostic.json', diagnostics),
                  '--measurements', save(tmp_path, 'measurements.json', measurements)])
+
+
+def test_online_pilot_keeps_seven_closed_nights_but_counts_coverage_by_calendar(tmp_path, capsys):
+    _, diagnostics, measurements = online_pilot()
+    catalog = [_overnight(day) for day in range(17, 24)]
+    for window in catalog:
+        for records in ('nights', 'online_nights'):
+            measurements[records][window['window_start'][:10]]['window_start'] = window['window_start']
+    for row in diagnostics['windows']:
+        row['finished_at'] = f"{row['window_day']}T23:30:00+02:00"
+    catalog.append(_overnight(24, status='running'))
+    # О 00:01 25-го останні 7 календарних діб включають лише 5 закритих ночей (19–23).
+    diagnostics['coverage'][0].update(completed_runs=10, requests=5, inspected=20, accepted=20)
+    diagnostics['coverage'][1].update(completed_runs=5, requests=5)
+    assert run_online_pilot(tmp_path, catalog, diagnostics, measurements, at='2025-01-25T00:01:00+02:00') == 0
+    out = capsys.readouterr().out
+    assert '7 з потрібних 7' in out and 'Повні вікна магазинів окремо від онлайн-вибірки: 7' in out
+    assert '7 діб, вибірка: записів 10' in out and '30 діб, вибірка: записів 14' in out
+    assert run_online_pilot(tmp_path, catalog, diagnostics, measurements, at='2025-01-25T02:00:00+02:00') == 1
+    assert '0 з потрібних 7' in capsys.readouterr().out
 
 
 def test_online_cli_accepts_shared_page_and_measured_empty_selection_without_permission(tmp_path, capsys):

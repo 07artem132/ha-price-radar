@@ -308,6 +308,24 @@ def full_window(w, stage, expansion):
                                  for t in relevant)
 
 
+def last_due_day(windows, now):
+    """Ніч належить даті початку, навіть коли її дедлайн — вже наступного дня."""
+    today = now.astimezone(KYIV).date()
+    day = today if today in windows else today - _DAY
+    entries = windows.get(day, ())
+    if len(entries) != 1:
+        return None
+    current, = entries
+    if moment(current['window_end']) <= now:
+        return day
+    previous = windows.get(day - _DAY, ())
+    if (len(previous) != 1 or moment(previous[0]['window_end']) > moment(current['window_start'])
+            or current.get('targets_known') is not True or scope(current) != scope(previous[0])
+            or len(current['targets']) != len(previous[0]['targets'])):
+        return None
+    return day - _DAY
+
+
 def catalog_streak(windows, stage, expansion, now):
     closed = {}
     for day, entries in sorted(windows.items()):
@@ -345,10 +363,7 @@ def catalog_streak(windows, stage, expansion, now):
         else:
             streak.clear()
         previous = current
-    today = now.astimezone(KYIV).date()
-    # Відкрита поточна ніч не скасовує вчорашній результат, неоднозначна закрита — скасовує.
-    latest_due = today if any(moment(w['window_end']) <= now for w in windows.get(today, ())) else today - _DAY
-    if latest_due not in streak:
+    if last_due_day(windows, now) not in streak:
         return {}, 0
     return streak, len(streak)
 
@@ -740,8 +755,8 @@ def online_window_attempts(actual, active, start, end):
     return total if shared <= paid else None
 
 
-def online_windows(runs, active, catalog, now, today):
-    day = today if any(moment(w['window_end']) <= now for w in catalog.get(today, ())) else today - _DAY
+def online_windows(runs, active, catalog, now):
+    day = last_due_day(catalog, now)
     streak = {}
     revision = None
     while len(entries := catalog.get(day, ())) == 1 and (actual := runs.get(day)) and actual.keys() == active.keys():
@@ -768,7 +783,7 @@ def online_evidence(online, coverage, freshness, catalog, now):
         return {}, None, False
     today = now.astimezone(KYIV).date()
     sources = {target.source for target in active.values()}
-    return (online_windows(runs, active, catalog, now, today), revision,
+    return (online_windows(runs, active, catalog, now), revision,
             online_summaries(runs, coverage, freshness, sources, today))
 
 
