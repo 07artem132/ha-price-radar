@@ -93,6 +93,11 @@ async def test_maudau_category_and_product_are_selected_without_card_requests(op
                 group.getBoundingClientRect().bottom - product.getBoundingClientRect().top < 440;
         }""", MAU, section, job.window_day.isoformat())
 
+        # Зміна фокуса може запустити відкладений GET мініатюри з локального кешу.
+        # Завершуємо його до перевірки, що розкриття подробиць не робить жодних запитів.
+        await page.js("() => document.querySelector('#online-offers').scrollIntoView({block: 'start'})")
+        await page.until("""document.querySelector('#online-offers img') &&
+            [...document.querySelectorAll('#online-offers img')].every(img => img.complete)""")
         before_details = list(ingress.requests)
         summary = ".online-target-row:nth-child(2) details > summary"
         await page.js("selector => document.querySelector(selector).focus()", summary)

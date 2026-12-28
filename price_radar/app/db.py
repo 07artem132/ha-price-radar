@@ -55,6 +55,7 @@ from .target_evaluation import References, TargetResult, advance, candidate_payl
 _collection_connection = ContextVar("collection_connection", default=None)
 
 LOGGER = logging.getLogger(__name__)
+MIN_POSTGRES_MAJOR = 17
 MIGRATIONS = Path(__file__).with_name("migrations")
 CONNECT_TIMEOUT = 5
 COMMAND_TIMEOUT = 15
@@ -130,6 +131,13 @@ async def _same_account(connection: asyncpg.Connection, chain: str, connected_at
         WHERE chain = $1 AND connected_at = $2 AND secret IS NOT NULL AND state IN ('connected', 'error')
         FOR UPDATE
         """, chain, datetime.fromisoformat(connected_at)))
+
+
+def postgres_version_error(connection: asyncpg.Connection) -> str | None:
+    major = connection.get_server_version().major
+    if major < MIN_POSTGRES_MAJOR:
+        return f"Потрібен PostgreSQL {MIN_POSTGRES_MAJOR} або новіший. Версія сервера: {major}."
+    return None
 
 
 async def _configure_connection(connection: asyncpg.Connection) -> None:
@@ -276,9 +284,9 @@ class Database:
 
     async def _migrate(self, pool: asyncpg.Pool) -> bool:
         async with pool.acquire(timeout=ACQUIRE_TIMEOUT) as connection:
-            if connection.get_server_version().major < 14:
+            if error := postgres_version_error(connection):
                 self.state = "version_unsupported"
-                LOGGER.warning("Ціновий радар потребує PostgreSQL 14 або новішого.")
+                LOGGER.warning("%s", error)
                 return False
 
             for version, path in enumerate(self._migrations, 1):
@@ -300,14 +308,17 @@ class Database:
                     if version == 1:
                         await connection.execute(f"CREATE SCHEMA IF NOT EXISTS {self._quoted_schema}")
                     applied_at = self._clock.now()
-                    if path.name == "0056_catalog_canned_fish.sql":
+                    sql = path.read_text(encoding="utf-8")
+                    # Міграція даних може містити лише пояснення до кроку Python.
+                    # asyncpg не обробляє порожню відповідь на такий запит.
+                    if any(line and not line.startswith("--") for line in map(str.strip, sql.splitlines())):
+                        await connection.execute(sql)
+                    if path.name == "0038_catalog_registry.sql":
+                        await seed_catalog_registry(connection, applied_at)
+                    elif path.name == "0054_catalog_taxonomy.sql":
+                        await upgrade_catalog_taxonomy(connection, applied_at, TAXONOMY_V2_ADDITIONS)
+                    elif path.name == "0056_catalog_canned_fish.sql":
                         await upgrade_catalog_taxonomy(connection, applied_at, TAXONOMY_V3_ADDITIONS)
-                    else:
-                        await connection.execute(path.read_text(encoding="utf-8"))
-                        if path.name == "0038_catalog_registry.sql":
-                            await seed_catalog_registry(connection, applied_at)
-                        if path.name == "0054_catalog_taxonomy.sql":
-                            await upgrade_catalog_taxonomy(connection, applied_at, TAXONOMY_V2_ADDITIONS)
                     if version == history_timescale.MIGRATION:
                         try:
                             api, reason = await history_timescale.eligibility(connection)

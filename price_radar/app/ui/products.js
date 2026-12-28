@@ -359,7 +359,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     }
     savingProfile = false;
     importButton.disabled = false;
-    if (saved && viewActive && !searched && !searchRequest) void load();
+    if (saved && viewActive && !searched && !searchRequest) void load({ reorder: true });
   }
 
   importButton.addEventListener("click", async () => {
@@ -445,7 +445,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       else delete priorities.entries[key];
       message.textContent = "Збережено.";
       if (searched && enabledCriteria.length) renderCards();
-      else if (!searched && viewActive && !searchRequest) void load();
+      else if (!searched && viewActive && !searchRequest) void load({ reorder: true });
     });
     section.append(label, paragraph(
       "Оцініть саме цей варіант. Власний досвід — після використання; склад — за вашими уподобаннями, не висновок про безпечність. Запишіть лише дані з етикетки, без особистих даних.",
@@ -2411,6 +2411,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     if (activeDetail != null) closeDetail();
     request?.abort();
     request = undefined;
+    list.inert = false;
     const controller = new AbortController();
     searchRequest = { controller, status: status.textContent };
     list.setAttribute("aria-busy", "true");
@@ -2473,7 +2474,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     setEnabled(false);
   }
 
-  async function load({ append = false, resetPage = false } = {}) {
+  async function load({ append = false, resetPage = false, reorder = false } = {}) {
     if (!viewActive) {
       viewActive = true;
       void loadBootstrap();
@@ -2490,6 +2491,11 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       retry.hidden = true;
       more.disabled = true;
       if (!firstPage) status.textContent = "Завантажуємо локальні пропозиції…";
+      else if (reorder) {
+        // Після оцінювання сусідній варіант може зайняти місце вибраного до відновлення фокуса.
+        list.inert = true;
+        status.textContent = "Оновлюємо список товарів…";
+      }
     }
     const options = {
       method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal, cache: "no-store",
@@ -2590,6 +2596,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
     } finally {
       if (request === controller) {
         request = undefined;
+        list.inert = false;
         list.removeAttribute("aria-busy");
         more.disabled = false;
       }
@@ -2685,6 +2692,7 @@ function createProductView({ openDetail, closeDetail, setEnabled, cart }) {
       cancelSearch();
       request?.abort();
       request = undefined;
+      list.inert = false;
       list.removeAttribute("aria-busy");
       more.disabled = false;
       clearTimeout(expirationTimer);

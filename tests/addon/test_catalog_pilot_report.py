@@ -5,7 +5,7 @@ from urllib.parse import urlsplit, urlunsplit
 import asyncpg
 import pytest
 
-from tools.catalog_pilot_report import main, measured_capacity, read_database
+from tools.catalog_pilot_report import InputError, main, measured_capacity, read_database
 from test_storage import expect_database
 
 
@@ -145,6 +145,14 @@ def test_cli_rejects_external_database_and_does_not_print_secret(capsys, monkeyp
     assert main(['--stage', '3.8', '--database']) == 2
     out = capsys.readouterr().out
     assert 'перевірте формат' in out and 'secret' not in out and 'example.invalid' not in out
+
+
+@pytest.mark.asyncio
+async def test_pilot_rejects_unsupported_postgresql_before_reading_evidence(old_postgres_dsn, schema):
+    parts = urlsplit(old_postgres_dsn)
+    dsn = urlunsplit(parts._replace(netloc=parts.netloc.replace('localhost', '127.0.0.1')))
+    with pytest.raises(InputError, match='PostgreSQL 17'):
+        await read_database(dsn, schema, datetime.now(UTC))
 
 
 @pytest.mark.asyncio
