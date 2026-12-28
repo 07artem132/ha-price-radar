@@ -509,6 +509,39 @@ async def test_night_budget_charges_one_page_for_multiple_online_targets(open_cl
     assert transport.requests.count(request) == 1
 
 
+async def test_prom_batch_yields_to_a_manual_scan_during_the_second_card(open_client, postgres_dsn, clock, tmp_path):
+    from test_online_service import PROM, PROM_IDS, PROM_STOREFRONT, _prom_listing, _prom_url, _response
+
+    storefront = ('GET', PROM_STOREFRONT)
+    first, second = ('GET', PROM), ('GET', _prom_url(PROM_IDS[1]))
+    blocked = asyncio.get_running_loop().create_future()
+    api, transport, replies = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): page(product(71)), storefront: _response('prom/category.html'),
+        first: _response('prom/retail-and-wholesale.html'), second: blocked,
+    })
+    service = api.app[SCHEDULER].catalog.online
+    await service.save_selection({'revision': 0, 'targets': list(map(_prom_listing, PROM_IDS[:2]))})
+    prior = (await health(api))['last_scan']
+    await enable(api, catalog_host_budget=4)
+    await until(api, clock, lambda _: second in transport.requests)
+    assert await rows(api, "SELECT product_key FROM online_observations WHERE source = 'prom'") == []
+
+    replies[second] = _response(f'prom/{PROM_IDS[1]}.html')
+    assert (await body(api, 'POST', '/api/scan'))['started']
+    await wait_for_scan(api, since=prior, clock=clock, timeout=10)
+    await until(api, clock, lambda state: state['state'] == 'complete')
+    assert blocked.cancelled()
+    assert [request for request in transport.requests if request in (storefront, first, second)] == [
+        storefront, first, second, storefront, first, second,
+    ]
+    assert await rows(api, "SELECT status, requests FROM online_runs WHERE source = 'prom' ORDER BY requests") == [
+        ('observed', 1), ('observed', 2),
+    ]
+    assert await rows(api, "SELECT host, attempts FROM catalog_host_attempts WHERE host LIKE '%prom.ua' ORDER BY host") == [
+        ('prom.ua', 4), ('welvart.prom.ua', 2),
+    ]
+
+
 @pytest.mark.parametrize('collect_food', [False, True])
 async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
     open_client, postgres_dsn, clock, tmp_path, collect_food,

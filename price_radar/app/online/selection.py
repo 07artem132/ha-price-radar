@@ -55,9 +55,9 @@ class Selection:
     @property
     def page_key(self) -> tuple[str, str, str] | Self:
         section = self.target.section
-        if section is not None and self.source in (MaudauSource.source, EpicentrOnlineSource.source):
+        if section is not None:
             return self.source, self.zone, section
-        # Окрема картка або вибір Prom з перевіркою деталей продавця.
+        # Окрема картка без списку.
         return self
 
     def scope_reason(self, scope: CollectionScope) -> str | None:

@@ -20,11 +20,14 @@ from test_media import png
 from test_product_panel import PREFIX, ready
 from test_product_panel_photos import PHOTO, photo
 from test_prom_online import CATEGORY as PROM_STOREFRONT
+from test_prom_online import _url as _prom_url
+from test_store_discovery import drive
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/providers"
 CATEGORY = "tualetnaya-bumaga/fs/kilkist-v-upakovtsi-32"
 MAU = "tualetnyi-papir-smarahd-2-sharovi-bilyi-96-110-mm-32-v-upakovtsi"
 PROM = "https://prom.ua/ua/p1357829570-kontsentrirovannyj-fruktovyj-chaj.html"
+PROM_IDS = ("1357829570", "1360539710", "1360555424")
 EPICENTR_URL = f"https://epicentrk.ua/ua/shop/{CATEGORY}/"
 MAU_URL = f"https://maudau.com.ua/product/{MAU}"
 MAU_SECTION = "tualetnyi-papir/kilkist_rulonivupakovok=32-sht-9"
@@ -592,6 +595,197 @@ async def test_maudau_category_and_card_keep_known_pack_and_isolate_real_change(
     assert (await service.run(job, budget=_budget))["reason"] == "identity_conflict"
     offer, = (await service.read())["offers"]
     assert offer["price_kop"] is None and offer["reason"] == "identity_conflict"
+
+
+def _prom_listing(listing, *, category=PROM_STOREFRONT, kind="listing", zone="kyiv"):
+    return _target("prom", listing, category=category, kind=kind, zone=zone)
+
+
+def _prom_replies():
+    return {("GET", PROM_STOREFRONT): _response("prom/category.html"),
+            ("GET", PROM): _response("prom/retail-and-wholesale.html"),
+            **{("GET", _prom_url(listing)): _response(f"prom/{listing}.html") for listing in PROM_IDS[1:]},
+            ("GET", _prom_url("1360517599")): HttpResponse(404, b"", {}),
+            ("GET", _prom_url("1356275309")): HttpResponse(404, b"", {})}
+
+
+async def test_prom_storefront_prioritizes_exact_cards_and_shares_only_matching_aliases(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    first, second, third = PROM_IDS
+    replies = _prom_replies()
+    route = ("GET", PROM_STOREFRONT)
+    page = replies[route].body.replace(b'data-product-id="1360517599" data-company-id="3325549"',
+                                       b'data-product-id="1360517599" data-company-id="88221"')
+    replies[route] = HttpResponse(200, page, {})
+    service, replay = _online(api, clock, replies)
+    alias = _prom_url(second).replace("https://prom.ua", "https://welvart.prom.ua")
+    wrong_path = alias.replace("kontsentrirovannyj", "other")
+    day = clock.today()
+    await service.save_selection({"revision": 0, "targets": [
+        _target("prom", PROM_STOREFRONT, kind="category"),
+        _prom_listing(second), _prom_listing(first), _prom_listing(alias, kind="product"),
+        _prom_listing(wrong_path), _prom_listing("999999"),
+        _prom_listing(second, zone="ukraine"),
+        _prom_listing(second, category=PROM_STOREFRONT + "-other"),
+    ]})
+    job, *_ = await service.jobs(day)
+    await drive(clock, service.run(job, budget=_budget))
+    assert replay.requests == [route, ("GET", _prom_url(second)), ("GET", PROM), ("GET", _prom_url(third))]
+    report = await service.selection()
+    latest = [t["latest"] for t in report["targets"]]
+    assert [(r["status"], r["requests"], r["accepted"], r["unresolved"]) for r in latest[:6]] == [
+        ("partial", 2, 3, 2), ("observed", 1, 1, 0), ("observed", 1, 1, 0),
+        ("observed", 0, 1, 0), ("partial", 0, 0, 1), ("not_seen", 0, 0, 0),
+    ]
+    assert latest[6:] == [None, None]
+    assert sum(r["requests"] for r in report["coverage"] if r["days"] == 7) == len(replay.requests)
+    async with api.app[DATABASE].acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM online_target_observations") == 6
+        assert await conn.fetchval("SELECT count(*) FROM prices") == 3
+
+
+@pytest.mark.parametrize("failure", ["detail", "list", "other_seller"])
+async def test_prom_grouped_gone_is_local_to_the_confirmed_card_and_seller(open_client, postgres_dsn, clock, failure):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    first, second, third = PROM_IDS
+    replies = _prom_replies()
+    service, replay = _online(api, clock, replies)
+    day = clock.today()
+    targets = [_target("prom", PROM_STOREFRONT, kind="category"), *map(_prom_listing, PROM_IDS)]
+    await service.save_selection({"revision": 0, "targets": targets})
+    job, *_ = await service.jobs(day - timedelta(days=1))
+    await drive(clock, service.run(job, budget=_budget))
+
+    route = ("GET", PROM_STOREFRONT)
+    replies[("GET", _prom_url(second))] = HttpResponse(410, b"", {})
+    replies[("GET", _prom_url(third))] = HttpResponse(404, b"", {})
+    if failure == "list":
+        replies[route] = HttpResponse(410, b"", {})
+    elif failure == "other_seller":
+        replies[route] = HttpResponse(200, replies[route].body.replace(b"3325549", b"88221"), {})
+    job, = await service.jobs(day)
+    await drive(clock, service.run(job, budget=_budget))
+    latest = [t["latest"] for t in (await service.selection())["targets"]]
+    if failure == "list":
+        assert [(r["status"], r["reason"], r["requests"]) for r in latest] == [
+            ("unavailable", "http_410", 1), *[("unavailable", "http_410", 0)] * 3,
+        ]
+        assert replay.requests[4:] == [route]
+    else:
+        first_status = ("observed", None, 1) if failure == "detail" else ("partial", "incomplete_source_evidence", 1)
+        assert [(r["status"], r["reason"], r["requests"]) for r in latest] == [
+            ("partial", "incomplete_source_evidence", 1), first_status,
+            ("closed", "http_410", 1), ("not_seen", "http_404", 1),
+        ]
+        assert replay.requests[4:] == [route, *(("GET", _prom_url(listing)) for listing in PROM_IDS)]
+    assert {o["listing_id"]: (o["state"], o["price_kop"]) for o in (await service.read(source="prom"))["offers"]} == {
+        first: ("fresh", 60000), second: ("closed", None) if failure == "detail" else ("fresh", 60000),
+        third: ("fresh", 60000),
+    }
+
+
+async def test_prom_over_three_exact_ids_split_without_repeating_cards_or_starving_later_targets(
+    open_client, postgres_dsn, clock,
+):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    replies = _prom_replies()
+    fourth = "1360517599"
+    body = replies[("GET", _prom_url(PROM_IDS[-1]))].body.replace(PROM_IDS[-1].encode(), fourth.encode())
+    replies[("GET", _prom_url(fourth))] = HttpResponse(200, body, {})
+    route = ("GET", PROM_STOREFRONT)
+    page = replies[route].body.replace(b'data-product-id="1356275309" data-company-id="3325549"',
+                                       b'data-product-id="1356275309" data-company-id="88221"')
+    replies[route] = HttpResponse(200, page, {})
+    service, replay = _online(api, clock, replies)
+    first, second, third = PROM_IDS
+    day = clock.today()
+    await service.save_selection({"revision": 0, "targets": [
+        _prom_listing("1356275309"), _prom_listing(first), _prom_listing(second),
+        _prom_listing(third), _prom_listing(fourth), _prom_listing(PROM, kind="product"),
+        _target("prom", PROM_STOREFRONT, kind="category"),
+    ]})
+    job, *_ = await service.jobs(day)
+    await drive(clock, service.run(job, budget=_budget))
+    assert replay.requests == [route, ("GET", PROM), ("GET", _prom_url(second))]
+    job, = await service.jobs(day)
+    await drive(clock, service.run(job, budget=_budget))
+    assert replay.requests[3:] == [route, ("GET", _prom_url(third)), ("GET", _prom_url(fourth))]
+    assert not await service.jobs(day)
+    latest = [t["latest"] for t in (await service.selection())["targets"]]
+    assert [(r["status"], r["accepted"], r["requests"]) for r in latest] == [
+        ("partial", 0, 1), ("observed", 1, 1), ("observed", 1, 1),
+        ("observed", 1, 2), ("observed", 1, 1), ("observed", 1, 0), ("partial", 2, 0),
+    ]
+
+
+@pytest.mark.parametrize("stop", [403, 429, "budget"])
+async def test_prom_later_card_pause_or_budget_denial_preserves_confirmed_matches(open_client, postgres_dsn, clock, stop):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    replies = _prom_replies()
+    first, second, _ = PROM_IDS
+    if stop != "budget":
+        replies[("GET", _prom_url(second))] = HttpResponse(stop, b"", {})
+    service, replay = _online(api, clock, replies)
+    await service.save_selection({"revision": 0, "targets": list(map(_prom_listing, PROM_IDS))})
+
+    async def budget(host):
+        if stop == "budget" and host == "prom.ua" and ("GET", PROM) in replay.requests:
+            raise OnlineBudgetDenied("host_budget_exhausted")
+
+    job, *_ = await service.jobs(clock.today())
+    await drive(clock, service.run(job, budget=budget))
+    reason = "host_budget_exhausted" if stop == "budget" else f"http_{stop}"
+    latest = [t["latest"] for t in (await service.selection())["targets"]]
+    assert [(r["status"], r["reason"], r["requests"]) for r in latest] == [
+        ("observed", None, 2), ("unavailable", reason, int(stop != "budget")), ("unavailable", reason, 0),
+    ]
+    assert replay.requests == [("GET", PROM_STOREFRONT), ("GET", PROM)] + (
+        [] if stop == "budget" else [("GET", _prom_url(second))]
+    )
+    assert [(o["listing_id"], o["price_kop"]) for o in (await service.read(source="prom"))["offers"]] == [(first, 60000)]
+
+
+@pytest.mark.parametrize("phase", ["before_second_send", "during_second_response"])
+async def test_prom_grouped_rechecks_revision_after_budget_and_before_commit(open_client, postgres_dsn, clock, phase):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    replies = _prom_replies()
+    service, replay = _online(api, clock, replies)
+    second = ("GET", _prom_url(PROM_IDS[1]))
+    await service.save_selection({"revision": 0, "targets": list(map(_prom_listing, PROM_IDS[:2]))})
+    job, *_ = await service.jobs(clock.today())
+
+    async def change_selection():
+        # Старий пакет має відкинути й першу, уже прочитану картку.
+        await service.save_selection({"revision": 1, "targets": []})
+
+    async def budget(host):
+        if phase == "before_second_send" and host == "prom.ua" and ("GET", PROM) in replay.requests:
+            await change_selection()
+
+    async def final_response():
+        await change_selection()
+        return _response(f"prom/{PROM_IDS[1]}.html")
+
+    response = final_response() if phase == "during_second_response" else None
+    if response is not None:
+        replies[second] = response
+    try:
+        result = await drive(clock, service.run(job, budget=budget))
+    finally:
+        if response is not None:
+            response.close()
+    assert result == {"status": "superseded", "reason": "policy_or_selection_changed"}
+    assert replay.requests == [("GET", PROM_STOREFRONT), ("GET", PROM)] + (
+        [second] if phase == "during_second_response" else []
+    )
+    async with api.app[DATABASE].acquire() as conn:
+        for table in ("online_runs", "online_target_observations", "online_observations", "prices"):
+            assert not await conn.fetchval(f"SELECT EXISTS(SELECT FROM {table})")
 
 
 async def test_selected_online_groups_skip_known_shelves_and_qualify_one_prom_listing(open_client, postgres_dsn, clock):
