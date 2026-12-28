@@ -99,7 +99,11 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
         assert not every['masterzoo']['groups']
         limited = await impacts(collection_mode='selected', included_categories=['milk', 'hard_cheese', 'dog_food'])
         assert limited['atb']['showcase'] and limited['atb']['groups'] == ['milk', 'hard_cheese']
-        assert limited['atb']['reason'] is None
+        assert limited['atb']['reason'] is None and limited['atb']['direct_groups']
+        mixed = await impacts(collection_mode='selected', included_categories=['milk', 'yogurt', 'eggs'])
+        assert not mixed['atb']['direct_groups'] and set(mixed['atb']['groups']) == {'milk', 'yogurt', 'eggs'}
+        pantry = await impacts(collection_mode='selected', included_categories=['toilet_paper', 'pasta'])
+        assert pantry['atb']['direct_groups'] and set(pantry['atb']['groups']) == {'toilet_paper', 'pasta'}
         assert not limited['metro']['showcase'] and limited['metro']['groups'] == ['milk']
         assert limited['metro']['direct_groups'] and not every['metro']['direct_groups']
         assert limited['varus']['direct_groups'] and not every['varus']['direct_groups']
@@ -153,10 +157,10 @@ async def test_choose_only_milk_and_hard_cheese_then_restore_in_portal(open_pane
         await page.until("document.getElementById('scope-includes').textContent.includes('Тверді сири')")
         await choose_cheese_group('exclude')
         await page.until("document.getElementById('scope-state-hard_cheese').textContent.includes('Виключено')")
-        assert await page.js("() => document.querySelector('#scope-chains dd').innerText === 'Вибіркова вітрина: Молоко.'")
+        assert await page.js("() => document.querySelector('#scope-chains dd').innerText === 'Вітрина · окремі групи: Молоко.'")
         await choose_cheese_group('inherit')
         await page.until("document.getElementById('scope-state-hard_cheese').textContent === 'Дозволено'")
-        assert await page.js("() => document.querySelector('#scope-chains dd').innerText === 'Вибіркова вітрина: Молоко, Тверді сири.'")
+        assert await page.js("() => document.querySelector('#scope-chains dd').innerText === 'Вітрина · окремі групи: Молоко, Тверді сири.'")
         assert await page.js("() => document.querySelector('#scope-chains dt').innerText.includes('збір вимкнено')")
         assert await page.js("() => document.querySelector('#scope-chains').innerText.includes('Сторінки груп: Молоко.')")
         assert await page.js('() => document.documentElement.scrollWidth === innerWidth')

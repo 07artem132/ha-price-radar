@@ -81,7 +81,7 @@ def provider_category_keys(parents: Mapping[str, str | None]) -> set[str]:
 
 
 # Версію змінюємо разом із деревом або відповідностями: старі курсори несумісні.
-CLASSIFICATION_VERSION = 7
+CLASSIFICATION_VERSION = 9
 
 _PROVIDER_CATEGORIES = {
     **ZAKAZ_CATEGORIES,
@@ -186,7 +186,8 @@ _PROVIDER_CATEGORIES = {
         'packets-cereals': 'pantry', 'pulses-and-grain': 'pantry', 'buckwheat': 'buckwheat',
         'pasta': 'pasta', 'flour': 'flour',
     },
-    # Публічні відповіді в tests/fixtures/providers/{epicentr_online,maudau}/.
+    # Номер групи Prom належить конкретному продавцю, не всьому маркетплейсу.
+    'prom': {'3325549:94856908': 'tea'},
     'epicentr_online': {'3125': 'toilet_paper'},
     'maudau': {'tualetnyi-papir': 'toilet_paper'},
 }
@@ -196,6 +197,8 @@ PROVIDER_GROUPS = {chain: frozenset(codes.values()) for chain, codes in _PROVIDE
 # Тут лише гілки з відомим охопленням. «Акції» й змішані корені не доводять категорії товару.
 ROOT_COVERAGE = {
     **ZAKAZ_ROOT_COVERAGE,
+    'prom': {'https://welvart.prom.ua/ua/g94856908-chaj': ('tea',)},
+    'epicentr_online': {'tualetnaya-bumaga/fs/kilkist-v-upakovtsi-32': ('toilet_paper',)},
     'atb': {
         '436-tovari-dlya-tvarin': ('pets',),
         '415-yapons-ka-kukhnya': ('japanese_food',),

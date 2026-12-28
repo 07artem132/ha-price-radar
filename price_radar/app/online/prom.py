@@ -31,6 +31,10 @@ def _number(value: object) -> str | None:
     return str(value) if type(value) in (int, str) and re.fullmatch(_ID, str(value)) else None
 
 
+def _seller_group(seller: str, group: str | None) -> str | None:
+    return f"{seller}:{group}" if group is not None else None
+
+
 def _availability(offer: dict) -> Availability:
     value = offer.get("availability")
     for prefix in ("http://schema.org/", "https://schema.org/"):
@@ -158,13 +162,14 @@ def _detail(
 
     company = _object(product.get("company"))
     company_id = _number(product.get("company_id"))
+    group_id = _number(product.get("groupId"))
     title = product.get("nameForCatalog")
     base = _price_kop({"@type": "Offer", "priceCurrency": product.get("priceCurrency"),
                        "price": product.get("discountedPrice")})
     if (_number(product.get("id")) != listing or product.get("urlForCanonical") != url
             or company.get("__typename") != "Company" or company_id is None or _number(company.get("id")) != company_id
             or (seller is not None and company_id != seller)
-            or (group is not None and _number(product.get("groupId")) != group)
+            or (group is not None and group_id != group)
             or (match["host"] != "prom.ua" and company.get("webSiteUrl") != f'https://{match["host"]}/ua/')
             or product.get("isService") is not False or product.get("isStatusOnDisplay") is not True
             or product.get("canShowPrice") is not True or product.get("priceFrom") is not False
@@ -200,7 +205,7 @@ def _detail(
     return ("unknown_availability" if stock == "unknown" else "observed"), OnlineObservation(
         source=PromOnlineSource.source, seller_id=company_id, listing_id=listing, variant_id=None,
         title=title, url=url, price_kop=base, availability=stock, observed_at=clock.now(), quantity_terms=tiers,
-        category=_number(product.get("groupId")),
+        category=_seller_group(company_id, group_id),
     )
 
 
@@ -281,7 +286,7 @@ class PromOnlineSource:
             if match is None or match["id"] != row_id:
                 continue
             if self._classify_detail is not None:
-                decision = self._classify_detail(scope["group"])
+                decision = self._classify_detail(_seller_group(seller, scope["group"]))
                 if decision != "accepted":
                     skipped.append(decision)
                     continue

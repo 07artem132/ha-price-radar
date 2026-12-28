@@ -288,20 +288,28 @@ async def test_varus_selected_archive_does_not_request_other_departments(archive
     assert_public_b(points['varus:102342'], 'varus', 102342, store['store_id'], clock, '99.90')
 
 
-async def test_atb_uses_selected_showcase_and_charges_guest_session_actions(archive_dsn, clock):
+@pytest.mark.parametrize('with_milk', [False, True])
+async def test_atb_uses_selected_showcase_and_charges_guest_session_actions(archive_dsn, clock, with_milk):
     store = {**asdict(atb.STORE), 'address': 'публічна філія 1262'}
-    nav = atb.menu([atb.SUSHI, atb.MILK])
+    nav = atb.menu([atb.SUSHI, (atb.MILK, [atb.MILK_ONLY, atb.EGGS])])
     home = atb.HOME.decode() + '<form class="header-search" data-search="1262"></form><input id="self-delivery" checked>'
     _, sushi_url = atb.route(atb.SUSHI)
+    requested = ['japanese_food']
+    pages = [reply(sushi_url, nav + atb.fixture('single'))]
+    if with_milk:
+        requested.append('milk')
+        pages.append(reply(atb.route(atb.MILK_ONLY)[1], nav + atb.fixture('milk-only-first')))
     data = raw(reply(atb.ROOT + '/', home + nav), reply(atb.ROOT + '/site/setdelivery', {'res': 'ok'}, method='POST'),
-               reply(sushi_url, nav + atb.fixture('single')), stores=[store], catalog_host_budget=4,
-               catalog_collection_mode='selected', catalog_included_categories=['japanese_food'])
+               *pages, stores=[store], catalog_host_budget=3 + len(pages),
+               catalog_collection_mode='selected', catalog_included_categories=requested)
     report = await collect_to(archive_dsn, clock, data, complete)
     assert (report['coverage'], report['remaining'], report['pages'], report['accepted']) == (
-        'selected_showcase', 0, 1, 3,
+        'selected_showcase', 0, len(pages), 27 if with_milk else 3,
     )
-    product = next(point for point in await facts(archive_dsn, clock) if point.product_key == 'atb:128128')
-    assert_public_b(product, 'atb', 128128, store['store_id'], clock, '70.90')
+    products = {point.product_key: point for point in await facts(archive_dsn, clock)}
+    assert_public_b(products['atb:128128'], 'atb', 128128, store['store_id'], clock, '70.90')
+    if with_milk:
+        assert_public_b(products['atb:190450'], 'atb', 190450, store['store_id'], clock, '43.50')
 
 
 async def test_zakaz_selected_archive_reads_only_exact_group_and_charges_tree_once(archive_dsn, clock):
