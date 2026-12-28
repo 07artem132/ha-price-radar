@@ -10,6 +10,7 @@ VARUS_CATEGORIES: dict[str, str] = {
     "59285": "cottage_cheese",
     "53030": "sausage",
     "53034": "frankfurters",
+    "59442": "canned_fish",
     "53244": "pets",
     "53246": "cat_food",
     "59505": "dog_food",
