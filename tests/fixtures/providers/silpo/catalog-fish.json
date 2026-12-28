@@ -1,0 +1,108 @@
+{
+  "canned": [
+    {
+      "title": "Шпроти «Премія»® в олії, ключ",
+      "price": 269,
+      "oldPrice": null,
+      "sectionSlug": "rybna-4912",
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+      "externalProductId": 329571,
+      "slug": "shproty-premiia-v-olii-kliuch-329571",
+      "stock": 172,
+      "displayRatio": "240г",
+      "guestProductRating": 3.7,
+      "guestProductRatingCount": 78,
+      "brandTitle": "Премія",
+      "promos": [
+        309800
+      ]
+    },
+    {
+      "title": "Шпроти Fish Line великі в олії стерилізована, ключ",
+      "price": 199,
+      "oldPrice": null,
+      "sectionSlug": "rybna-4912",
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+      "externalProductId": 635344,
+      "slug": "shproty-fish-line-velyki-v-olii-sterylizovana-kliuch-635344",
+      "stock": 23,
+      "displayRatio": "190г",
+      "guestProductRating": 4.8,
+      "guestProductRatingCount": 12,
+      "brandTitle": "Fish Line",
+      "promos": [
+        309800
+      ]
+    },
+    {
+      "title": "Шпроти великі Brivais Vilnis в олії, з ключем",
+      "price": 299,
+      "oldPrice": null,
+      "sectionSlug": "rybna-4912",
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+      "externalProductId": 221171,
+      "slug": "shproty-velyki-brivais-vilnis-v-olii-z-kliuchem-221171",
+      "stock": 55,
+      "displayRatio": "190г",
+      "guestProductRating": 4.6,
+      "guestProductRatingCount": 22,
+      "brandTitle": "Brivais Vilnis",
+      "promos": [
+        309800
+      ]
+    },
+    {
+      "title": "Шпроти «Премія»® в олії, прозора кришка",
+      "price": 159,
+      "oldPrice": null,
+      "sectionSlug": "rybna-4912",
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+      "externalProductId": 888767,
+      "slug": "shproty-premiia-v-olii-prozora-kryshka-888767",
+      "stock": 30,
+      "displayRatio": "160г",
+      "guestProductRating": 4.6,
+      "guestProductRatingCount": 21,
+      "brandTitle": "Премія",
+      "promos": [
+        309800
+      ]
+    }
+  ],
+  "salted": [
+    {
+      "title": "Оселедець Norsk Delikatesse норвезький молодий слабосолений",
+      "price": 219,
+      "oldPrice": 349,
+      "sectionSlug": "slabosolena-ryba-4441",
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+      "externalProductId": 549775,
+      "slug": "oseledets-norsk-delikatesse-norvezkyi-molodyi-slabosolenyi-549775",
+      "stock": 167.25,
+      "displayRatio": "100г",
+      "guestProductRating": 3.9,
+      "guestProductRatingCount": 1817,
+      "brandTitle": "Norsk Delikatesse",
+      "promos": [
+        309800
+      ]
+    },
+    {
+      "title": "Оселедець Norven філе в олії",
+      "price": 169,
+      "oldPrice": null,
+      "sectionSlug": "preservy-rybni-4444",
+      "branchId": "1edb6b38-214b-66d6-a8e0-7f2fdd178564",
+      "externalProductId": 834525,
+      "slug": "oseledets-norven-file-v-olii-834525",
+      "stock": 47,
+      "displayRatio": "240г",
+      "guestProductRating": 3.5,
+      "guestProductRatingCount": 85,
+      "brandTitle": "Norven",
+      "promos": [
+        309800
+      ]
+    }
+  ]
+}

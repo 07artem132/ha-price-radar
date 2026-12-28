@@ -5,7 +5,7 @@ from datetime import datetime
 from itertools import batched
 from typing import TYPE_CHECKING
 
-from .catalog.taxonomy import INITIAL_CATEGORIES, TAXONOMY_V2_ADDITIONS, Category, provider_category_keys
+from .catalog.taxonomy import INITIAL_CATEGORIES, Category, provider_category_keys
 from .catalog_contracts import categories, example_results, fields, json_number, label
 from .settings import CATALOG_EXCLUSIONS, CATALOG_INCLUSIONS, InvalidSettings
 
@@ -172,8 +172,8 @@ async def _state(conn: 'Connection', *, edit: bool = False):
     return await conn.fetchrow(query + " FOR UPDATE" if edit else query)
 
 
-async def upgrade_catalog_taxonomy(conn: 'Connection', now: datetime) -> None:
-    """0054: доповнює реєстр один раз, не переписуючи опубліковані описи чи правила."""
+async def upgrade_catalog_taxonomy(conn: 'Connection', now: datetime, nodes: tuple[Category, ...]) -> None:
+    """Кожне доповнення створює версію без зміни опублікованих описів і правил."""
     state = await _state(conn, edit=True)
     active, draft, revision = state["active_version"], state["draft_version"], state["revision"]
     tree = await _tree(conn, active)
@@ -184,11 +184,11 @@ async def upgrade_catalog_taxonomy(conn: 'Connection', now: datetime) -> None:
         SELECT DISTINCT c.key FROM catalog_registry_categories c WHERE c.key = ANY($1::text[])
           AND EXISTS (SELECT FROM catalog_registry_audit a
                       WHERE a.version = c.version AND a.action IN ('seed', 'activate', 'taxonomy'))
-        """, [node.key for node in TAXONOMY_V2_ADDITIONS])}
+        """, [node.key for node in nodes])}
 
     compatible = provider_category_keys(parents)
     additions = []
-    for node in TAXONOMY_V2_ADDITIONS:
+    for node in nodes:
         # Не відновлюємо відкочений вузол і не привласнюємо ключ із власною семантикою.
         if (node.key in parents or node.key in published
                 or draft_parents.get(node.key, node.parent) != node.parent

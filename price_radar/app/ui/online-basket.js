@@ -11,10 +11,14 @@ function onlineOfferLink(url, text) {
   return link;
 }
 
+function onlineSellerLabel(source, sellerId) {
+  return source === "rozetka" ? sellerId.replace(/^shop:([a-z0-9]+(?:[-_][a-z0-9]+)*)$/, "$1") : sellerId;
+}
+
 function createOnlineBasket({ scope, item, unit, title: productTitle, onStale }) {
   const modes = { local: "Поруч", online: "Онлайн", mixed: "Разом" };
   const units = { piece: "шт.", kg: "кг", l: "л" };
-  const sources = { maudau: "MAUDAU", prom: "Prom", epicentr_online: "Епіцентр онлайн" };
+  const sources = { maudau: "MAUDAU", prom: "Prom", epicentr_online: "Епіцентр онлайн", rozetka: "Rozetka" };
   const currency = new Intl.NumberFormat("uk-UA", { style: "currency", currency: "UAH" });
   // Старі WebView знають лише сумісний IANA-псевдонім київського часу.
   const time = new Intl.DateTimeFormat("uk-UA", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Kiev" });
@@ -193,7 +197,7 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
       }
       const previous = fields.listing.value;
       fields.listing.replaceChildren(new Option("Виберіть пропозицію", ""), ...Array.from(catalogue.values(), offer =>
-        new Option(`${offer.title} · ${sources[offer.source]} · ${offer.seller_id}`, offer.product_key)));
+        new Option(`${offer.title} · ${sources[offer.source]} · ${onlineSellerLabel(offer.source, offer.seller_id)}`, offer.product_key)));
       if (catalogue.has(previous)) fields.listing.value = previous;
       catalogueCursor = next;
       matchStatus.textContent = catalogue.size ? "" : "У цій частині вибірки немає актуальних пропозицій для зіставлення.";
@@ -241,7 +245,7 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
       Object.assign(data, { stock_qty: quantity, new: true, complete: true, valid_until: validUntil.toISOString() });
     }
     const id = JSON.stringify([data.item_id, data.product_key]);
-    const name = `${fields.line.selectedOptions[0].textContent} — ${offer.title} · ${offer.seller_id}`;
+    const name = `${fields.line.selectedOptions[0].textContent} — ${offer.title} · ${onlineSellerLabel(offer.source, offer.seller_id)}`;
     onlineMatches.set(id, { data, name });
     resetMatchEvidence();
     matchStatus.textContent = "Зіставлення діє тільки для цього розрахунку.";
@@ -324,7 +328,7 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
     for (const order of option.orders) {
       const row = element("li");
       const { source, seller_id, order_id } = order.key;
-      row.append(element("strong", `${sources[source] ?? source} · Продавець: ${seller_id}`));
+      row.append(element("strong", `${sources[source] ?? source} · Продавець: ${onlineSellerLabel(source, seller_id)}`));
       if (order.receives_at) row.append(element("p", `Строк: ${stamp(order.receives_at)} (Київ)`));
       const lines = element("ul");
       for (const line of option.lines) {
@@ -399,7 +403,7 @@ function createOnlineBasket({ scope, item, unit, title: productTitle, onStale })
     for (const [index, candidate] of candidates.entries()) {
       const row = element("li");
       const packing = candidate.sale_quantity === candidate.quantity ? "" : ` · продажних одиниць: ${candidate.sale_quantity}`;
-      row.append(element("h4", `${candidate.title} · ${sources[candidate.source] ?? candidate.source} · Продавець: ${candidate.seller_id}`),
+      row.append(element("h4", `${candidate.title} · ${sources[candidate.source] ?? candidate.source} · Продавець: ${onlineSellerLabel(candidate.source, candidate.seller_id)}`),
         element("p", `Кількість: ${candidate.quantity} ${units[candidate.unit] ?? candidate.unit}${packing} · Товари: ${money(candidate.item_cents)}.`),
         element("p", `Підтвердження може діяти до ${stamp(candidate.valid_until)} (Київ).`),
         onlineOfferLink(candidate.url, "Перевірити умови продавця (нова вкладка)"));

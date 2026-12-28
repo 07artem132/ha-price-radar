@@ -41,6 +41,7 @@ _ONLINE_PHOTOS = {
     "maudau": re.compile(r"https://image\.maudau\.com\.ua/(?:webp/)?size/(?:md|origin)/products/"
                          r"(?:[0-9a-f]{2}/){3}[0-9a-f-]{32,36}(?:\.(?:jpe?g|webp|png))?"),
     "prom": re.compile(r"https://images\.prom\.ua/[0-9]+_w[0-9]+_h[0-9]+_[a-z0-9_-]+\.(?:jpe?g|webp|png)"),
+    "rozetka": re.compile(r"https://content[12]?\.rozetka\.com\.ua/goods/images/base_action/[1-9][0-9]*\.jpg"),
 }
 
 
