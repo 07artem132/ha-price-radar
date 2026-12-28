@@ -4,7 +4,7 @@ from price_radar.app.catalog.scope import CollectionScope
 from price_radar.app.catalog.taxonomy import category_for
 from price_radar.app.providers.atb_selection import select_atb_catalog
 
-from test_atb_catalog import MILK, PETS, STORE, SUSHI, fixture, replay, route
+from test_atb_catalog import CHEESE, MEAT, MILK, PETS, STORE, SUSHI, fixture, replay, route
 from test_providers import run_with_clock
 
 
@@ -20,16 +20,26 @@ def policy(mode, include, exclude):
     ('all', ('milk', 'pantry'), (), ()),
     ('all', (), ('pets',), ()),
     ('selected', (), (), ()),
-    ('selected', ('butter', 'eggs', 'pets', 'hard_cheese'), (), ()),
+    ('selected', ('butter', 'eggs', 'brined_cheese', 'cream_cheese', 'fresh_meat'), (), ()),
+    ('selected', ('pets', 'hard_cheese'), (), (PETS, CHEESE)),
+    ('selected', ('hard_cheese',), ('cheese',), ()),
+    ('selected', ('cottage_cheese',), (), (MILK,)),
+    ('selected', ('sausage',), (), (MEAT,)),
+    ('selected', ('frankfurters',), ('sausage',), (MEAT,)),
+    ('selected', ('meat',), ('sausage', 'frankfurters'), ()),
+    ('selected', ('pet_food',), ('pets',), ()),
+    ('selected', ('pet_food',), ('dog_food',), ()),
+    ('selected', ('cat_food', 'dog_food'), (), ()),
+    ('selected', ('pets',), ('pet_food',), (PETS,)),
     ('selected', ('milk',), (), (MILK,)),
-    ('selected', ('dairy',), ('yogurt',), (MILK,)),
-    ('selected', ('cheese',), (), (MILK,)),
-    ('selected', ('cheese',), ('cottage_cheese',), ()),
+    ('selected', ('dairy',), ('yogurt',), (MILK, CHEESE)),
+    ('selected', ('cheese',), (), (MILK, CHEESE)),
+    ('selected', ('cheese',), ('cottage_cheese',), (CHEESE,)),
     ('selected', ('dairy', 'milk'), ('dairy',), ()),
     ('selected', ('pantry',), (), (SUSHI,)),
     ('selected', ('japanese_food',), ('pantry',), ()),
     ('selected', ('pantry', 'japanese_food'), ('japanese_food',), ()),
-    ('selected', ('dairy', 'pantry'), (), (MILK, SUSHI)),
+    ('selected', ('dairy', 'pantry'), (), (MILK, SUSHI, CHEESE)),
 ])
 def test_atb_only_enables_proven_selected_d13_branches(mode, include, exclude, roots):
     plan = select_atb_catalog(policy(mode, include, exclude))
