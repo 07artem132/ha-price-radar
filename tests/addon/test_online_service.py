@@ -27,6 +27,8 @@ MAU = "tualetnyi-papir-smarahd-2-sharovi-bilyi-96-110-mm-32-v-upakovtsi"
 PROM = "https://prom.ua/ua/p1357829570-kontsentrirovannyj-fruktovyj-chaj.html"
 EPICENTR_URL = f"https://epicentrk.ua/ua/shop/{CATEGORY}/"
 MAU_URL = f"https://maudau.com.ua/product/{MAU}"
+MAU_SECTION = "tualetnyi-papir/kilkist_rulonivupakovok=32-sht-9"
+MAU_LIST = f"https://maudau.com.ua/category/{MAU_SECTION}"
 MAU_PHOTO = "https://image.maudau.com.ua/size/origin/products/a9/b9/5a/a9b95a4ffc36faa6dbd48f507feb32f5.jpg"
 PROM_PHOTO = "https://images.prom.ua/3004091042_w700_h500_kontsentrirovannyj-fruktovyj-chaj.jpg"
 EPICENTR_PHOTO = "https://cdn.27.ua/799/7c/5b/9141339_5.jpeg"
@@ -300,6 +302,140 @@ async def test_maudau_mixed_feed_preserves_only_the_allowed_species(open_client,
         assert await conn.fetchval("SELECT count(*) FROM online_observations") == 1
         assert await conn.fetchval("SELECT count(*) FROM prices WHERE product_key LIKE 'maudau:%'") == 1
     assert replay.requests == [request]
+
+
+async def test_same_page_links_and_results_survive_restart_and_target_removal(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    route = ("GET", MAU_LIST)
+    service, replay = _online(api, clock, {route: _response("maudau/category.html")})
+    selected = _target("maudau", MAU, category=MAU_SECTION)
+    await service.save_selection({"revision": 0, "targets": [
+        selected, _target("maudau", MAU_SECTION, kind="category"),
+        _target("maudau", "other", category=MAU_SECTION),
+        _target("maudau", MAU, kind="listing", category=MAU_SECTION),
+    ]})
+    for job in await service.jobs(clock.today()):
+        await service.run(job, budget=_budget)
+        clock.advance(timedelta(seconds=3))
+    assert replay.requests == [route]
+    reader, after = _online(api, clock, {})
+    assert await reader.jobs(clock.today()) == ()
+    assert await reader.run(job, budget=_budget) == {"status": "already_finished"}
+    report = await reader.selection()
+    assert [(r["status"], r["requests"], r["inspected"], r["accepted"], r["unresolved"])
+            for r in (t["latest"] for t in report["targets"])] == [
+        ("observed", 1, 1, 1, 0), ("partial", 0, 3, 2, 1), ("not_seen", 0, 0, 0, 0), ("observed", 0, 1, 1, 0)]
+    assert sum(r["requests"] for r in report["coverage"] if r["days"] == 7) == 1
+    assert report["freshness"][0]["fresh"] == 1
+    async with api.app[DATABASE].acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM online_target_observations") == 4
+        assert await conn.fetchval("SELECT count(*) FROM online_observations") == 2
+        assert await conn.fetchval("SELECT price FROM prices WHERE product_key LIKE 'maudau:%'") == 790
+        assert await conn.fetchval("SELECT count(*) FROM prices WHERE product_key LIKE 'maudau:%'") == 1
+    await reader.save_selection({"revision": 1, "targets": [selected]})
+    item, = (await reader.read())["offers"]
+    assert (item["listing_id"], item["price_kop"]) == ("3526272", 79000)
+    assert after.requests == []
+
+
+async def test_contradictory_seller_listing_is_not_accepted_under_a_second_slug(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    page = _response("maudau/category.html").body.replace(b"4960472", b"3526272").replace(b"824}", b"600}")
+    service, replay = _online(api, clock, {("GET", MAU_LIST): HttpResponse(200, page, {})})
+    await service.save_selection({"revision": 0, "targets": [
+        _target("maudau", MAU, category=MAU_SECTION), _target("maudau", MAU_SECTION, kind="category")]})
+    job, *_ = await service.jobs(clock.today())
+    result = await service.run(job, budget=_budget)
+    assert (result["status"], result["unresolved"], result["accepted"]) == ("partial", 1, 0)
+    assert replay.requests == [("GET", MAU_LIST)]
+    assert (await service.read())["offers"] == []
+    async with api.app[DATABASE].acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM prices WHERE product_key LIKE 'maudau:%'") == 0
+
+
+async def test_only_requested_online_listings_share_a_page_and_never_other_zones(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    route = ("GET", EPICENTR_URL)
+    service, replay = _online(api, clock, {route: _response("epicentr_online/category.html")})
+    await service.save_selection({"revision": 0, "targets": [
+        _target("epicentr_online", "39340748", kind="listing", category=CATEGORY),
+        _target("epicentr_online", "9300069", category=CATEGORY, zone="another"),
+        _target("epicentr_online", "9141339", category=CATEGORY),
+        _target("epicentr_online", "999999", category=CATEGORY),
+        _target("epicentr_online", "9300069", category=CATEGORY.partition("/")[0]),
+    ]})
+    first, *_ = await service.jobs(clock.today())
+    await service.run(first, budget=_budget)
+    assert {o["listing_id"] for o in (await service.read())["offers"]} == {"39340748", "9141339"}
+    assert [target["latest"] and target["latest"]["status"] for target in (await service.selection())["targets"]] == [
+        "observed", None, "observed", "not_seen", None]
+    assert replay.requests == [route]
+    assert len(await service.jobs(clock.today())) == 2
+
+
+@pytest.mark.parametrize("code, status, reason", [
+    (403, "unavailable", "http_403"), (410, "unavailable", "http_410"),
+    (200, "format_changed", "source_format_changed"),
+])
+async def test_shared_page_failure_records_each_target_without_another_attempt(
+    open_client, postgres_dsn, clock, code, status, reason,
+):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    route = ("GET", MAU_LIST)
+    service, replay = _online(api, clock, {route: HttpResponse(code, b"<html></html>", {})})
+    await service.save_selection({"revision": 0, "targets": [
+        _target("maudau", MAU_SECTION, kind="category"), _target("maudau", MAU, category=MAU_SECTION)]})
+    job, *_ = await service.jobs(clock.today())
+    await service.run(job, budget=_budget)
+    assert await service.jobs(clock.today()) == ()
+    assert [(r["status"], r["reason"], r["requests"]) for r in (t["latest"] for t in (await service.selection())["targets"])] == [
+        (status, reason, 1), (status, reason, 0)]
+    assert not (await service.read())["offers"] and replay.requests == [route]
+
+
+@pytest.mark.parametrize("policy_changed", [True, False])
+async def test_shared_page_is_atomic_on_policy_change_and_window_end(
+    open_client, postgres_dsn, clock, policy_changed,
+):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    route = ("GET", MAU_LIST)
+
+    async def page():
+        if policy_changed:
+            async with api.app[DATABASE].acquire() as conn:
+                await conn.execute("""
+                    INSERT INTO settings (key,value) VALUES ('policy_revision','1'),
+                        ('policy.catalog_excluded_categories','["toilet_paper"]')
+                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                """)
+        return _response("maudau/category.html")
+
+    async def end_window(conn):
+        assert await conn.fetchval("SELECT count(*) FROM online_runs") == 2
+        assert await conn.fetchval("SELECT count(*) FROM online_target_observations") == 3
+        return False
+
+    service, replay = _online(api, clock, {route: page()})
+    await service.save_selection({"revision": 0, "targets": [
+        _target("maudau", MAU, category=MAU_SECTION), _target("maudau", MAU_SECTION, kind="category")]})
+    job, *_ = await service.jobs(clock.today())
+    result = await service.run(job, budget=_budget, permits_commit=end_window)
+    assert result["status"] == "superseded" and replay.requests == [route]
+    async with api.app[DATABASE].acquire() as conn:
+        for table in ("online_runs", "online_target_observations", "online_observations", "prices"):
+            assert not await conn.fetchval(f"SELECT EXISTS(SELECT FROM {table})")
+    if policy_changed:
+        assert not await service.jobs(clock.today())
+    else:
+        reader, second = _online(api, clock, {route: _response("maudau/category.html")})
+        retry, = await reader.jobs(clock.today())
+        assert (await reader.run(retry, budget=_budget))["accepted"] == 1
+        assert second.requests == [route] and not await reader.jobs(clock.today())
 
 
 async def test_maudau_grid_and_card_share_historical_bulk_terms(open_client, postgres_dsn, clock):

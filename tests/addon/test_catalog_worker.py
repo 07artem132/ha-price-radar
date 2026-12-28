@@ -488,6 +488,27 @@ async def test_selected_online_target_uses_night_budget_and_does_not_replace_sto
     assert await rows(api, 'SELECT status, requests FROM online_runs') == [('observed', 1)]
 
 
+async def test_night_budget_charges_one_page_for_multiple_online_targets(open_client, postgres_dsn, clock, tmp_path):
+    from test_online_service import MAU, MAU_LIST, MAU_SECTION, _response, _target
+
+    request = ('GET', MAU_LIST)
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): page(product(71)), request: _response('maudau/category.html'),
+    })
+    service = api.app[SCHEDULER].catalog.online
+    await service.save_selection({'revision': 0, 'targets': [
+        _target('maudau', MAU_SECTION, kind='category'), _target('maudau', MAU, category=MAU_SECTION),
+        _target('maudau', 'missing', category=MAU_SECTION),
+    ]})
+    await enable(api, catalog_host_budget=1)
+    await until(api, clock, lambda state: state['state'] == 'complete')
+    assert await rows(api, "SELECT attempts FROM catalog_host_attempts WHERE host = 'maudau.com.ua'") == [(1,)]
+    assert await rows(api, 'SELECT status, requests, accepted FROM online_runs ORDER BY status') == [
+        ('not_seen', 0, 0), ('observed', 0, 1), ('partial', 1, 2),
+    ]
+    assert transport.requests.count(request) == 1
+
+
 @pytest.mark.parametrize('collect_food', [False, True])
 async def test_atb_does_not_request_unproven_roots_and_never_reports_full_store(
     open_client, postgres_dsn, clock, tmp_path, collect_food,

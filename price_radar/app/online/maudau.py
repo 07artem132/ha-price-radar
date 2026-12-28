@@ -3,7 +3,6 @@
 import json
 import re
 from collections.abc import Iterator
-from datetime import datetime
 
 from ..clock import Clock
 from ..history.contract import QuantityTier, online_product_id
@@ -16,7 +15,7 @@ from .sources import (
     _fetch,
     _id,
     _image,
-    _list_selection,
+    _ListRows,
     _object,
     _Page,
     _piece_tiers,
@@ -200,16 +199,27 @@ class MaudauSource:
         self._http = http
         self._clock = clock
 
-    def _section_offers(self, target: OnlineTarget, page: _SectionPage, entries: list,
-                        seen_at: datetime) -> Iterator[OnlineObservation | None]:
+    async def observe_page(self, targets: tuple[OnlineTarget, ...]) -> tuple[OnlineSelection, ...]:
+        batch = _ListRows(targets)
+        section = targets[0].section
+        if section is None or not all(self.supports(t) and t.section == section for t in targets):
+            return batch.failure("unsupported")
+        response = await _fetch(self._http, _CATEGORY_ROOT + section)
+        if response is None or response.status != 200:
+            return batch.failure("unavailable")
+        seen_at = self._clock.now()
+        page = _SectionPage(response.body)
+        if (entries := _section_records(page, section)) is None:
+            return batch.failure("format_changed")
         for node, links in zip(entries, page.links, strict=True):
             props = _props(_props(node).get("children"))
             product = _object(props.get("product"))
             slug = product.get("slug")
             if not isinstance(slug, str) or not _PRODUCT_SLUG.fullmatch(slug):
-                yield None
+                batch.add(None, None)
                 continue
-            if target.kind != "category" and slug != target.key:
+            keys = {slug}
+            if not batch.wants(keys):
                 continue
             title = product.get("title")
             merchant = _object(product.get("merchant")).get("id")
@@ -225,7 +235,7 @@ class MaudauSource:
                     or product.get("variations", False) is not None or product.get("redirect_url", False) is not None
                     or product.get("max_quantity_per_order") is not None or type(price) is not int or price <= 0
                     or (terms := _tiers(offer, price)) is None):
-                yield None
+                batch.add(keys, None)
                 continue
             availability = "unknown"
             if offer.get("available") is True and offer.get("availability_status") == "available":
@@ -233,25 +243,19 @@ class MaudauSource:
             elif offer.get("available") is False and offer.get("availability_status") == "temporarily_unavailable":
                 availability = "out_of_stock"
             photo = _object(product.get("main_photo_sized_urls")).get("md")
-            yield OnlineObservation(
+            batch.add(keys, OnlineObservation(
                 source=self.source, seller_id=str(merchant), listing_id=str(listing), variant_id=None,
                 title=title, url=url, price_kop=price, availability=availability, observed_at=seen_at,
                 category=category, quantity_terms=terms, image=_image(photo, "image.maudau.com.ua"),
-            )
+            ))
+        return batch.results()
 
     async def observe(self, target: OnlineTarget) -> OnlineSelection:
+        if target.section is not None:
+            result, = await self.observe_page((target,))
+            return result
         if not self.supports(target):
             return OnlineSelection(target, "unsupported")
-        section = target.key if target.kind == "category" else target.category
-        if section is not None:
-            response = await _fetch(self._http, _CATEGORY_ROOT + section)
-            if response is None or response.status != 200:
-                return OnlineSelection(target, "unavailable")
-            seen_at = self._clock.now()
-            page = _SectionPage(response.body)
-            if (entries := _section_records(page, section)) is None:
-                return OnlineSelection(target, "format_changed")
-            return _list_selection(target, self._section_offers(target, page, entries, seen_at))
 
         url = _ROOT + target.key
         response = await _fetch(self._http, url)

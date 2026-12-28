@@ -69,13 +69,13 @@ async def test_maudau_category_and_product_are_selected_without_card_requests(op
         await page.until("document.querySelectorAll('.online-target-row').length === 2")
         await page.click("#online-selection-save")
         await page.until("document.querySelector('#online-selection-status').innerText.includes('збережено в Home Assistant')")
-        first, second = await service.jobs(clock.today())
-        assert first.selection.target.category == section and first.selection.target.key == MAU
-        assert second.selection.target.key == section and second.selection.target.category is None
+        job, = await service.jobs(clock.today())
         assert not transport.requests
-        assert (await service.run(second, budget=permit_public_host))["accepted"] == 2
+        assert (await service.run(job, budget=permit_public_host))["accepted"] == 1
         await page.click("#online-refresh")
         await page.until("document.querySelector('#online-offers').innerText.includes('Категорія: Туалетний папір')")
+        await page.until("document.querySelectorAll('.online-target-row')[1]?.innerText.includes('Спільна сторінка')")
+        await screenshot(page, width, "shared-page", "#online-targets")
         assert transport.requests == [("GET", url)]
         assert await page.js("""url => {
             const row = document.querySelector('#online-offers [data-state=fresh]');

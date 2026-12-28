@@ -1,7 +1,8 @@
-"""Планувальник виконує один обмежений вибір; HTTP і PostgreSQL мають спільні межі застосунку."""
+"""Планувальник виконує один обмежений зріз; HTTP і PostgreSQL мають спільні межі застосунку."""
 
 import asyncio
 import re
+from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -13,7 +14,7 @@ import aiohttp
 from asyncpg import Connection
 
 from ..analysis import DEFAULT_MIN_REAL_DISCOUNT, SUMMARY_HISTORY_DAYS, evaluate
-from ..catalog.scope import CollectionScope
+from ..catalog.scope import CollectionScope, SelectedRows
 from ..catalog.taxonomy import CLASSIFICATION_VERSION, Category
 from ..catalog_registry import active_catalog_tree
 from ..clock import KYIV, Clock
@@ -61,11 +62,12 @@ class OnlineJob:
     classification_version: int
     registry_revision: int
     selection: Selection
+    related: tuple[Selection, ...]
 
     @property
-    def key(self) -> tuple:
+    def window(self) -> tuple:
         return (self.window_day, self.selection_revision, self.policy_revision, self.classification_version,
-                self.registry_revision, self.selection.id)
+                self.registry_revision)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +82,8 @@ class _Snapshot:
     def matches(self, job: OnlineJob) -> bool:
         return (job.selection_revision == self.revision and job.policy_revision == self.policy_revision
                 and job.classification_version == CLASSIFICATION_VERSION
-                and job.registry_revision == self.registry_revision and job.selection in self.targets)
+                and job.registry_revision == self.registry_revision and job.selection in self.targets
+                and self.allows(job.selection) and all(self.allows(target) for target in job.related))
 
     def selected_zones(self, source: str | None = None) -> dict[str, str]:
         return {target.id: target.zone for target in self.targets
@@ -292,13 +295,16 @@ class OnlineService:
                     AND policy_revision = $3 AND classification_version = $4 AND registry_revision = $5
             """, day, state.revision, state.policy_revision, CLASSIFICATION_VERSION, state.registry_revision)
         done_ids = {row["target_id"] for row in done}
+        groups = defaultdict(list)
+        for target in state.targets:
+            if target.id not in done_ids and state.allows(target):
+                groups[target.page_key].append(target)
         return tuple(OnlineJob(day, state.revision, state.policy_revision, CLASSIFICATION_VERSION,
-                               state.registry_revision, target)
-                     for target in state.targets if target.id not in done_ids and state.allows(target))
+                               state.registry_revision, group[0], tuple(group[1:])) for group in groups.values())
 
     async def run(self, job: OnlineJob, *, budget: OnlineBudget,
                   permits_commit: Callable[[Connection], Awaitable[bool]] | None = None) -> dict:
-        """Один цільовий зріз. `budget(host)` — резерв кожної спроби спільного нічного бюджету."""
+        """Одна сторінка для сумісних цілей. `budget(host)` — резерв кожної спроби спільного нічного бюджету."""
         async with self._run_lock:
             try:
                 state = await self._check(job)
@@ -309,20 +315,24 @@ class OnlineService:
                         return {"status": "unavailable", "reason": reason}
                 request = _RunHttp(self._http, lambda: self._check(job), budget)
                 selection = job.selection
+                targets = (selection.target, *(other.target for other in job.related))
                 try:
                     reader = READERS[selection.source]
                     source = (PromOnlineSource(request, self._clock, classify_detail=lambda native:
                                                state.scope.decide((state.scope.provider_category(selection.source, native),)))
                               if reader is PromOnlineSource and state.scope.restricted else reader(request, self._clock))
-                    result = await source.observe(selection.target)
-                    reason = request.reason or (None if result.skipped else _REASONS.get(result.status))
+                    if job.related:
+                        results = await source.observe_page(targets)
+                    else:
+                        results = (await source.observe(selection.target),)
+                    reason = request.reason
                 except HostPaused as exc:
-                    result = OnlineSelection(selection.target, "unavailable")
+                    results = tuple(OnlineSelection(t, "unavailable") for t in targets)
                     reason = f"http_{exc.status}" if exc.status is not None else "host_paused"
                 except OnlineBudgetDenied as exc:
-                    result = OnlineSelection(selection.target, "unavailable")
+                    results = tuple(OnlineSelection(t, "unavailable") for t in targets)
                     reason = str(exc)
-                return await self._finish(job, result, reason, request.requests, request.gone_url, permits_commit)
+                return await self._finish(job, results, reason, request.requests, request.gone_url, permits_commit)
             except _Superseded:
                 return {"status": "superseded", "reason": "policy_or_selection_changed"}
 
@@ -331,7 +341,7 @@ class OnlineService:
             raise _Superseded
         async with self._db.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             state = await _snapshot(conn)
-        if not state.matches(job) or not state.allows(job.selection):
+        if not state.matches(job):
             raise _Superseded
         return state
 
@@ -339,47 +349,29 @@ class OnlineService:
     async def _done(conn: Connection, job: OnlineJob) -> bool:
         return await conn.fetchval("""
             SELECT EXISTS(SELECT 1 FROM online_runs WHERE window_day = $1 AND selection_revision = $2
-              AND policy_revision = $3 AND classification_version = $4 AND registry_revision = $5 AND target_id = $6)
-        """, *job.key)
+              AND policy_revision = $3 AND classification_version = $4 AND registry_revision = $5
+              AND target_id = ANY($6::text[]))
+        """, *job.window, [job.selection.id, *(target.id for target in job.related)])
 
-    async def _finish(self, job: OnlineJob, result: OnlineSelection, reason: str | None,
+    async def _finish(self, job: OnlineJob, results: tuple[OnlineSelection, ...], reason: str | None,
                       requests: int, gone_url: str | None,
                       permits_commit: Callable[[Connection], Awaitable[bool]] | None) -> dict:
         async with self._db.acquire() as conn, conn.transaction():
             state = await _snapshot(conn, lock=True)
-            if not self._enabled() or not state.matches(job) or not state.allows(job.selection):
+            if not self._enabled() or not state.matches(job):
                 raise _Superseded
             if await self._done(conn, job):
                 return {"status": "already_finished"}
             if self._storage_gate is not None and (blocked := await self._storage_gate(conn)) is not None:
                 return {"status": "unavailable", "reason": blocked}
-            rows = state.scope.select(result.observations,
-                                      lambda item: (state.scope.provider_category(item.source, item.category),))
             now = self._clock.now()
-            points = []
-            if self._db.history_storage == 'timescaledb' and rows.items:
-                await self._db.prepare_price_write(conn, {item.observed_at.astimezone(KYIV).date() for item in rows.items})
-            accepted = failed = 0
-            for item in rows.items:
-                point, rejected = await _save_offer(conn, job.selection.id, item)
-                if rejected is not None:
-                    failed += 1
-                    reason = reason or rejected
-                else:
-                    accepted += 1
-                    if point is not None:
-                        points.append(point)
-            if points:
-                saved = await storage.write_page(conn, points, retention_day=self._clock.today())
-                rejected_keys = saved.conflicts + saved.expired
-                if rejected_keys:
-                    await conn.execute("""
-                        UPDATE online_observations SET quarantined = true WHERE product_key = ANY($1::text[])
-                    """, list({key for key, _, _ in rejected_keys}))
-                    failed += len(rejected_keys)
-                    accepted -= len(rejected_keys)
-                    reason = reason or ("daily_facts_conflict" if saved.conflicts else "expired_observation")
-            if result.status == "closed":
+            rows = tuple(state.scope.select(result.observations, lambda item: (
+                state.scope.provider_category(item.source, item.category),
+            )) for result in results)
+            ids = [job.selection.id, *(other.id for other in job.related)]
+            rejected = await self._save_page(conn, ids, rows)
+            if results[0].status == "closed":
+                result = results[0]
                 previous = await conn.fetch("""
                     SELECT product_key, native_category FROM online_observations
                     WHERE source = $1 AND observed_at <= $2
@@ -394,25 +386,49 @@ class OnlineService:
                     if state.scope.decide((category,)) == "accepted":
                         await conn.execute("UPDATE online_observations SET closed_at = $2 WHERE product_key = $1",
                                            row["product_key"], now)
-            status = result.status
-            excluded = rows.excluded + result.skipped.count("excluded")
-            unselected = rows.unselected + result.skipped.count("unselected")
-            unclassified = rows.unclassified + result.skipped.count("unclassified")
-            if unclassified or excluded or unselected or failed:
-                status = "partial"
-                reason = reason or ("unclassified_category" if unclassified else "collection_scope")
-            data = {"status": status, "reason": reason, "requests": requests, "inspected": result.inspected,
-                    "accepted": accepted, "excluded": excluded, "unselected": unselected,
-                    "unclassified": unclassified, "unresolved": result.unresolved + failed}
-            await conn.execute("""
+            reports = [_run_report(result, selected, rejected, reason, requests if index == 0 else 0)
+                       for index, (result, selected) in enumerate(zip(results, rows, strict=True))]
+            await conn.executemany("""
                 INSERT INTO online_runs (window_day, selection_revision, policy_revision, classification_version,
                     registry_revision, target_id, source, finished_at, status, reason, requests, inspected, accepted,
                     excluded, unselected, unclassified, unresolved)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-            """, *job.key, job.selection.source, now, *data.values())
+            """, ((*job.window, target_id, job.selection.source, now, *report.values())
+                  for target_id, report in zip(ids, reports, strict=True)))
             if permits_commit is not None and not await permits_commit(conn):
                 raise _Superseded
-            return data
+            return reports[0]
+
+    async def _save_page(self, conn: Connection, ids: list[str],
+                         rows: tuple[SelectedRows[OnlineObservation], ...]) -> dict[str, str]:
+        # Одна позиція може належати і розділу, і точній цілі. Дані та денну ціну пишемо один раз.
+        offers = {}
+        links = defaultdict(list)
+        for target_id, selected in zip(ids, rows, strict=True):
+            for item in selected.items:
+                key = item.product_key
+                offers[key] = item
+                links[key].append(target_id)
+        if self._db.history_storage == 'timescaledb' and offers:
+            days = {item.observed_at.astimezone(KYIV).date() for item in offers.values()}
+            await self._db.prepare_price_write(conn, days)
+        points = []
+        rejected = {}
+        for key, item in offers.items():
+            point, reason = await _save_offer(conn, links[key], item)
+            if reason is not None:
+                rejected[key] = reason
+            elif point is not None:
+                points.append(point)
+        if points:
+            saved = await storage.write_page(conn, points, retention_day=self._clock.today())
+            if saved.conflicts or saved.expired:
+                rejected.update((key, "daily_facts_conflict") for key, _, _ in saved.conflicts)
+                rejected.update((key, "expired_observation") for key, _, _ in saved.expired)
+                await conn.execute("""
+                    UPDATE online_observations SET quarantined = true WHERE product_key = ANY($1::text[])
+                """, [key for key, _, _ in (*saved.conflicts, *saved.expired)])
+        return rejected
 
     async def image_source(self, product_key: str) -> str | None:
         rows = await self.fresh_offers(gtins=(), product_keys=(product_key,))
@@ -615,7 +631,29 @@ def _read_offer(row, now: datetime) -> dict:
                 observed_at=row["observed_at"].isoformat(), expires_at=row["expires_at"].isoformat())
 
 
-async def _save_offer(conn: Connection, target_id: str, item: OnlineObservation) -> tuple[DailyPoint | None, str | None]:
+def _run_report(result: OnlineSelection, rows: SelectedRows[OnlineObservation], rejected: dict[str, str],
+                reason: str | None, requests: int) -> dict:
+    reason = reason or (None if result.skipped else _REASONS.get(result.status))
+    failed = 0
+    if rejected:
+        for item in rows.items:
+            if issue := rejected.get(item.product_key):
+                failed += 1
+                reason = reason or issue
+    status = result.status
+    excluded = rows.excluded + result.skipped.count("excluded")
+    unselected = rows.unselected + result.skipped.count("unselected")
+    unclassified = rows.unclassified + result.skipped.count("unclassified")
+    if unclassified or excluded or unselected or failed:
+        status = "partial"
+        reason = reason or ("unclassified_category" if unclassified else "collection_scope")
+    return {"status": status, "reason": reason, "requests": requests, "inspected": result.inspected,
+            "accepted": len(rows.items) - failed, "excluded": excluded, "unselected": unselected,
+            "unclassified": unclassified, "unresolved": result.unresolved + failed}
+
+
+async def _save_offer(conn: Connection, target_ids: list[str],
+                      item: OnlineObservation) -> tuple[DailyPoint | None, str | None]:
     key = item.product_key
     facts = _offer_payload(item)
     if (any(_INVALID_PG_TEXT.search(field) for field in (item.category, *facts.values()) if isinstance(field, str))
@@ -657,7 +695,10 @@ async def _save_offer(conn: Connection, target_id: str, item: OnlineObservation)
                 AND EXCLUDED.identity->>'package_count' IS NOT NULL))
             AND (online_observations.closed_at IS NULL OR online_observations.closed_at < EXCLUDED.observed_at)
     """, key, item.source, item.category, identity, facts, item.observed_at, expires)
-    await conn.execute("INSERT INTO online_target_observations VALUES ($1,$2) ON CONFLICT DO NOTHING", target_id, key)
+    await conn.execute("""
+        INSERT INTO online_target_observations SELECT target_id, $2 FROM unnest($1::text[]) AS target_id
+        ON CONFLICT DO NOTHING
+    """, target_ids, key)
     if (item.availability != "in_stock" or expires <= item.observed_at
             or previous is not None and previous["closed_at"] is not None and item.observed_at <= previous["closed_at"]):
         return None, None
