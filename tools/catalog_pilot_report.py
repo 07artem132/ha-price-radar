@@ -17,7 +17,7 @@ import asyncpg
 from price_radar.app.catalog.calendar import coverage, measured_volumes
 from price_radar.app.catalog.capacity import HostLimit, Root, ScheduleWindow, Target, forecast_window
 from price_radar.app.clock import KYIV
-from price_radar.app.db import read_active_host_pauses
+from price_radar.app.db import postgres_version_error, read_active_host_pauses
 from price_radar.app.online.selection import source_status
 from price_radar.app.online.service import selection_diagnostics
 from price_radar.app.providers.zakaz import ZAKAZ_CHAINS
@@ -54,7 +54,7 @@ _HELP = '''
     tools.collect_archive. Replay показано окремо, він не доводить живу ніч.
   --storage-peak: JSON або потік JSON від tools/catalog-storage-peak.sh.
     Синтетичні контрольні заміри не доводять квоту зовнішнього диска.
-  --database: тільки локальна вже мігрована БД через PRICE_RADAR_PILOT_DSN.
+  --database: тільки локальна вже мігрована БД PostgreSQL 17+ через PRICE_RADAR_PILOT_DSN.
     Використовуйте роль читання й копію БД. Працює лише на поточний момент.
     На етапах 4.5, 5.2, 5.4 використовує фактичні сторінки останнього
     вікна до відсіву й об’єднання. Поля roots, overhead_attempts і retry_attempts
@@ -199,6 +199,8 @@ class ReadConnection:
 async def read_database(dsn, schema, now, *, include_volumes=False):
     conn = await asyncpg.connect(**local_connection(dsn, schema))
     try:
+        if error := postgres_version_error(conn):
+            raise InputError(error)
         await conn.set_type_codec('jsonb', schema='pg_catalog', encoder=json.dumps, decoder=json.loads)
         async with conn.transaction(isolation='repeatable_read', readonly=True):
             database = ReadConnection(conn)

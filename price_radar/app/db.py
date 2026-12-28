@@ -55,6 +55,7 @@ from .target_evaluation import References, TargetResult, advance, candidate_payl
 _collection_connection = ContextVar("collection_connection", default=None)
 
 LOGGER = logging.getLogger(__name__)
+MIN_POSTGRES_MAJOR = 17
 MIGRATIONS = Path(__file__).with_name("migrations")
 CONNECT_TIMEOUT = 5
 COMMAND_TIMEOUT = 15
@@ -130,6 +131,13 @@ async def _same_account(connection: asyncpg.Connection, chain: str, connected_at
         WHERE chain = $1 AND connected_at = $2 AND secret IS NOT NULL AND state IN ('connected', 'error')
         FOR UPDATE
         """, chain, datetime.fromisoformat(connected_at)))
+
+
+def postgres_version_error(connection: asyncpg.Connection) -> str | None:
+    major = connection.get_server_version().major
+    if major < MIN_POSTGRES_MAJOR:
+        return f"Потрібен PostgreSQL {MIN_POSTGRES_MAJOR} або новіший. Версія сервера: {major}."
+    return None
 
 
 async def _configure_connection(connection: asyncpg.Connection) -> None:
@@ -276,9 +284,9 @@ class Database:
 
     async def _migrate(self, pool: asyncpg.Pool) -> bool:
         async with pool.acquire(timeout=ACQUIRE_TIMEOUT) as connection:
-            if connection.get_server_version().major < 14:
+            if error := postgres_version_error(connection):
                 self.state = "version_unsupported"
-                LOGGER.warning("Ціновий радар потребує PostgreSQL 14 або новішого.")
+                LOGGER.warning("%s", error)
                 return False
 
             for version, path in enumerate(self._migrations, 1):
@@ -331,6 +339,11 @@ class Database:
                         self.history_storage_reason = "timescaledb_missing_for_migrated_schema"
                         raise
         return True
+
+    async def prepare_price_write(self, connection: asyncpg.Connection, days: Collection[date] | None = None) -> None:
+        """Викликати у транзакції перед записом чи блокуванням products; None — відновлення архіву."""
+        if self.history_storage == "timescaledb":
+            await history_timescale.reserve_chunks(connection, days)
 
     async def maintain_history_storage(self) -> None:
         """Обслуговування Timescale незалежно від скану і без обходу товарів."""
@@ -1189,6 +1202,7 @@ class Database:
             # Однаковий із нічним записом порядок: реєстр → продукти → ціни → проєкція.
             registry = await pin_food_registry(connection) if classified else None
             package = await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
+            await self.prepare_price_write(connection, (now.astimezone(KYIV).date(),))
             await connection.executemany(_PRODUCT_UPSERT, (_product_values(offer, now, complete=True)
                                                            for offer in ordered))
             offer_values = (_offer_values(offer, now, origin="public") for offer in ordered)
@@ -1216,6 +1230,7 @@ class Database:
             package = await connection.fetchval(f"SELECT {_PACKAGE_HISTORY_SQL}")
             point = history_storage.watch_observation(offer, now, from_mcp=True, package=package)
             offer = replace(offer, public_quantity=None, review=None, promo_from=None, promo_until=None)
+            await self.prepare_price_write(connection, (point.day,))
             # Серіалізуємо резерв із публічною сторінкою, яка спочатку пише products.
             await connection.fetchval("SELECT 1 FROM products WHERE product_key = $1 FOR UPDATE", offer.product_key)
             public = await connection.fetchrow(f"""
