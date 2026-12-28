@@ -230,11 +230,31 @@ def online_pilot():
     return catalog, diagnostics, measurements
 
 
-def run_online_pilot(tmp_path, catalog, diagnostics, measurements):
-    return main(['--stage', 'O.4', '--at', NOW,
+def run_online_pilot(tmp_path, catalog, diagnostics, measurements, *, at=NOW):
+    return main(['--stage', 'O.4', '--at', at,
                  '--coverage', save(tmp_path, 'coverage.json', coverage_snapshot(catalog, days=30)),
                  '--diagnostics', save(tmp_path, 'diagnostic.json', diagnostics),
                  '--measurements', save(tmp_path, 'measurements.json', measurements)])
+
+
+def test_online_pilot_keeps_seven_closed_nights_but_counts_coverage_by_calendar(tmp_path, capsys):
+    _, diagnostics, measurements = online_pilot()
+    catalog = [_overnight(day) for day in range(17, 24)]
+    for window in catalog:
+        for records in ('nights', 'online_nights'):
+            measurements[records][window['window_start'][:10]]['window_start'] = window['window_start']
+    for row in diagnostics['windows']:
+        row['finished_at'] = f"{row['window_day']}T23:30:00+02:00"
+    catalog.append(_overnight(24, status='running'))
+    # О 00:01 25-го останні 7 календарних діб включають лише 5 закритих ночей (19–23).
+    diagnostics['coverage'][0].update(completed_runs=10, requests=5, inspected=20, accepted=20)
+    diagnostics['coverage'][1].update(completed_runs=5, requests=5)
+    assert run_online_pilot(tmp_path, catalog, diagnostics, measurements, at='2025-01-25T00:01:00+02:00') == 0
+    out = capsys.readouterr().out
+    assert '7 з потрібних 7' in out and 'Повні вікна магазинів окремо від онлайн-вибірки: 7' in out
+    assert '7 діб, вибірка: записів 10' in out and '30 діб, вибірка: записів 14' in out
+    assert run_online_pilot(tmp_path, catalog, diagnostics, measurements, at='2025-01-25T02:00:00+02:00') == 1
+    assert '0 з потрібних 7' in capsys.readouterr().out
 
 
 def test_online_cli_accepts_shared_page_and_measured_empty_selection_without_permission(tmp_path, capsys):
