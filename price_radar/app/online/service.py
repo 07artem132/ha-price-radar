@@ -27,15 +27,17 @@ from ..quantity_offers import Unit
 from ..settings import InvalidSettings
 from .basket import BasketOffer, BasketPrice, OrderKey
 from .history import OnlineHistory, decode_tiers, merchandise_price, no_points, quantity_points
-from .prom import MAX_STOREFRONT_DETAILS, PromOnlineSource
+from .prom import PromOnlineSource
+from .rozetka import RozetkaSource
 from .selection import READERS, Selection, known_source, parse_targets, source_status
-from .sources import OnlineObservation, OnlineSelection
+from .sources import MAX_STOREFRONT_DETAILS, OnlineObservation, OnlineSelection
 
 FRESH_FOR = timedelta(hours=24)
 _MAX_PAGE_BYTES = 4 * 1024 * 1024
 _MAX_BASKET_KEYS = 100
 _MAX_BASKET_OFFERS = 300
 _INVALID_PG_TEXT = re.compile(r"[\x00\ud800-\udfff]")
+_STOREFRONT_READERS = {reader.source: reader for reader in (PromOnlineSource, RozetkaSource)}
 OnlineBudget = Callable[[str], Awaitable[None]]
 StorageGate = Callable[[Connection], Awaitable[str | None]]
 _POLICIES = ["policy_revision", "policy.catalog_collection_mode", "policy.catalog_included_categories",
@@ -312,11 +314,14 @@ def _pause_reason(exc: HostPaused) -> str:
     return f"http_{exc.status}" if exc.status is not None else "host_paused"
 
 
-def _prom_batches(group: list[Selection]) -> list[list[Selection]]:
+def _page_batches(group: list[Selection]) -> list[list[Selection]]:
+    reader = _STOREFRONT_READERS.get(group[0].source)
+    if reader is None or group[0].target.section is None:
+        return [group]
     listings: dict[str, int] = {}
     batches: list[list[Selection]] = [[]]
     for selection in group:
-        listing = PromOnlineSource.listing_id(selection.target)
+        listing = reader.listing_id(selection.target)
         index = listings.setdefault(listing, len(listings) // MAX_STOREFRONT_DETAILS) if listing is not None else 0
         if index == len(batches):
             batches.append([])
@@ -324,7 +329,8 @@ def _prom_batches(group: list[Selection]) -> list[list[Selection]]:
     return batches
 
 
-def _prom_metrics(results: tuple[OnlineSelection, ...], request: _RunHttp, section: str) -> list[tuple[str | None, int]]:
+def _storefront_metrics(results: tuple[OnlineSelection, ...], request: _RunHttp,
+                        section: str) -> list[tuple[str | None, int]]:
     owners = {section: 0}
     category_index = 0
     for index, result in enumerate(results):
@@ -391,9 +397,7 @@ class OnlineService:
                 groups[target.page_key].append(target)
         return tuple(OnlineJob(day, state.revision, state.policy_revision, CLASSIFICATION_VERSION,
                                state.registry_revision, batch[0], tuple(batch[1:]))
-                     for key, group in groups.items()
-                     for batch in (_prom_batches(group) if isinstance(key, tuple) and key[0] == PromOnlineSource.source
-                                   else (group,)))
+                     for group in groups.values() for batch in _page_batches(group))
 
     async def run(self, job: OnlineJob, *, budget: OnlineBudget,
                   permits_commit: Callable[[Connection], Awaitable[bool]] | None = None) -> dict:
@@ -409,27 +413,30 @@ class OnlineService:
                 selection = job.selection
                 targets = (selection.target, *(other.target for other in job.related))
                 reader = READERS[selection.source]
-                section = selection.target.section if reader is PromOnlineSource else None
+                section = selection.target.section if selection.source in _STOREFRONT_READERS else None
                 request = _RunHttp(self._http, lambda: self._check(job), budget, keep_partial=section is not None)
                 source = (PromOnlineSource(request, self._clock, classify_detail=lambda native:
                                            state.scope.decide((state.scope.provider_category(selection.source, native),)))
                           if reader is PromOnlineSource and state.scope.restricted else reader(request, self._clock))
                 gone_url = None
                 if section is not None:
-                    # Розділ не витрачає залишок бюджету на точні позиції з іншого пакета.
-                    reserved = frozenset(
-                        listing for other in state.targets
-                        if other.page_key == selection.page_key and other.target not in targets
-                        and (listing := PromOnlineSource.listing_id(other.target)) is not None
-                    ) if any(t.kind == "category" for t in targets) else frozenset()
-                    results = await source.observe_page(targets, reserved=reserved)
-                    metrics = _prom_metrics(results, request, section)
+                    if reader is PromOnlineSource and any(t.kind == "category" for t in targets):
+                        # Розділ не витрачає залишок бюджету на точні позиції з іншого пакета.
+                        reserved = frozenset(
+                            listing for other in state.targets
+                            if other.page_key == selection.page_key and other.target not in targets
+                            and (listing := PromOnlineSource.listing_id(other.target)) is not None
+                        )
+                        results = await source.observe_page(targets, reserved=reserved)
+                    else:
+                        results = await source.observe_page(targets)
+                    metrics = _storefront_metrics(results, request, section)
                 else:
                     try:
                         results = (await source.observe_page(targets) if job.related
                                    else (await source.observe(selection.target),))
                         reason = next(iter(request.failures.values()), None)
-                        if reason == "http_410":
+                        if reason == "http_410" and reader is not RozetkaSource:
                             gone_url = next(iter(request.failures))
                     except HostPaused as exc:
                         results = tuple(OnlineSelection(t, "unavailable") for t in targets)
@@ -476,10 +483,13 @@ class OnlineService:
             )) for result in results)
             ids = [job.selection.id, *(other.id for other in job.related)]
             rejected = await self._save_page(conn, ids, rows)
-            for result in results:
+            for result, (reason, _) in zip(results, metrics, strict=True):
                 if result.status != "closed" or result.target.kind == "category":
                     continue
                 url = result.detail_url or (gone_url if result.closed_key is None else None)
+                if (job.selection.source == RozetkaSource.source
+                        and (url != result.target.key or reason != "http_410")):
+                    continue
                 previous = await conn.fetch("""
                     SELECT product_key, native_category FROM online_observations
                     WHERE source = $1 AND observed_at <= $2

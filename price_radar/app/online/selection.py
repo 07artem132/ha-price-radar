@@ -12,16 +12,17 @@ from ..settings import InvalidSettings
 from .epicentr import EpicentrOnlineSource
 from .maudau import MaudauSource
 from .prom import PromOnlineSource
+from .rozetka import RozetkaSource
 from .sources import OnlineTarget
 
-READERS = {cls.source: cls for cls in (EpicentrOnlineSource, MaudauSource, PromOnlineSource)}
+READERS = {cls.source: cls for cls in (EpicentrOnlineSource, MaudauSource, PromOnlineSource, RozetkaSource)}
 _MAX_TARGETS = 100
 _ZONE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _SOURCES = {
     "epicentr_online": ("Епіцентр онлайн", ("product", "listing", "category"), 1, None),
     "maudau": ("MAUDAU", ("product", "listing", "category"), 1, None),
     "prom": ("Prom", ("product", "listing", "category"), 4, None),
-    "rozetka": ("Rozetka", (), 0, "public_card_http_403_and_no_confirmed_public_feed"),
+    "rozetka": ("Rozetka", ("product",), 2, None),
     "olx": ("OLX", (), 0, "partner_api_only_own_ads_and_public_collection_permission_unconfirmed"),
 }
 
@@ -69,6 +70,10 @@ class Selection:
         if self.target.section is None:
             # Окрема картка без списку не доводить належність до категорії до запиту.
             return "missing_category"
+        if self.source == RozetkaSource.source:
+            # На плитках немає категорії позиції. Лише відомий дозволений розділ дає право читати картки.
+            native = RozetkaSource.section_key(self.target.section)
+            return None if scope.includes_native(self.source, native) else "outside_scope"
         return None if scope.request_part(self.section_groups()) else "outside_scope"
 
     def section_groups(self) -> tuple[str, ...]:
@@ -78,6 +83,8 @@ class Selection:
         if self.source == MaudauSource.source:
             # Фільтр добирає підмножину того самого розділу.
             native = native.partition("/")[0]
+        elif self.source == RozetkaSource.source:
+            native = RozetkaSource.section_key(native)
         return ROOT_COVERAGE.get(self.source, {}).get(native, ())
 
     def payload(self) -> dict:
