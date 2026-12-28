@@ -133,8 +133,9 @@ _CATEGORY_ROWS = (
     ('frankfurters', ('auchan',), 'wieners'),
 
     ('fish', _GROCERS | {'alcohub', 'okwine'}, 'caviar'),
-    ('fish', _GROCERS | {'okwine'}, 'canned-fish'),
-    ('fish', _GROCERS, 'low-salted-fish marinated-fish seafood'),
+    ('canned_fish', _GROCERS | {'okwine'}, 'canned-fish'),
+    ('lightly_salted_fish', _GROCERS, 'low-salted-fish'),
+    ('fish', _GROCERS, 'marinated-fish seafood'),
     ('fish', _PET_GROCERS, 'fish-paste'),
     ('fish', _GROCERS - {'auchan'}, 'marinaded-seafoods'),
     ('fish', _GROCERS - {'grono', 'winetime'}, 'dried-fish'),

@@ -21,12 +21,15 @@
   const reset = byId("online-selection-reset");
   const url = "products/catalog/online";
   const kinds = { product: "Товар", listing: "Оголошення", category: "Категорія" };
+  const rozetkaSlug = "[a-z0-9]+(?:[-_][a-z0-9]+)*";
+  const rozetkaPath = `^https://rozetka\\.com\\.ua/ua/${rozetkaSlug}/`;
+  const rozetkaCard = new RegExp(`${rozetkaPath}p([1-9][0-9]{0,19})/$`);
+  const rozetkaSection = new RegExp(`${rozetkaPath}c[1-9][0-9]{0,19}/(?:producer=${rozetkaSlug}/)?$`);
   const units = { piece: "шт.", pack: "уп.", kg: "кг", l: "л" };
   const states = { fresh: "Актуальна", stale: "Застаріла", unavailable: "Недоступна", closed: "Оголошення закрито",
     observed: "Позиції зі зрізу підтверджено", partial: "Часткова вибірка", not_seen: "Не знайдено у вибірці",
     unknown_availability: "Наявність не підтверджена", format_changed: "Формат джерела змінився", unsupported: "Не підтримується" };
   const reasons = {
-    public_card_http_403_and_no_confirmed_public_feed: "Публічна картка відповіла HTTP 403; підтвердженого публічного фіду немає.",
     partner_api_only_own_ads_and_public_collection_permission_unconfirmed: "Партнерський API доступний лише для власних оголошень; дозвіл на публічний збір не підтверджено.",
     confirmation_expired: "Строк підтвердження минув.", listing_gone: "Джерело підтвердило закриття оголошення.",
     out_of_stock: "Немає в наявності.", availability_not_confirmed: "Джерело не підтвердило наявність.",
@@ -59,7 +62,9 @@
     if (code.includes("budget")) return "Вичерпано бюджет запитів.";
     return "Джерело не підтвердило результат збору.";
   }
-  function title(sourceId) { return metadata.get(sourceId)?.title ?? sourceId; }
+  function title(sourceId) {
+    return metadata.get(sourceId)?.title ?? settings?.sources.find(row => row.source === sourceId)?.title ?? sourceId;
+  }
   async function json(path, { signal, body } = {}) {
     const response = await fetch(new URL(path, document.baseURI), {
       signal, cache: "no-store",
@@ -202,7 +207,7 @@
     const item = node("li", "");
     item.dataset.state = offer.state;
     const heading = node("h3", offer.title);
-    item.append(heading, node("p", `${title(offer.source)} · Продавець: ${offer.seller_id}`));
+    item.append(heading, node("p", `${title(offer.source)} · Продавець: ${onlineSellerLabel(offer.source, offer.seller_id)}`));
     const facts = [offer.condition === "new" ? "Новий товар" : offer.condition === "used" ? "Вживаний товар" : "Стан не підтверджено",
       offer.complete === true ? "Комплект підтверджено" : "Повний комплект не підтверджено"];
     if (offer.package_count != null && offer.package_count > 1) facts.push(`В упаковці: ${offer.package_count}`);
@@ -319,6 +324,10 @@
   }
 
   function publicKey(value, categoryKey = false) {
+    if (source.value === "rozetka") {
+      const canonical = value.split(/[?#]/, 1)[0].replace(/\/?$/, "/");
+      return (categoryKey ? rozetkaSection : rozetkaCard).test(canonical) ? canonical : "";
+    }
     if (source.value === "prom" || !value.includes(":")) return value;
     const section = categoryKey || kind.value === "category";
     const match = source.value === "maudau"
@@ -348,7 +357,12 @@
     const field = byId("online-target-category");
     const needsCategory = source.value === "epicentr_online" && kind.value !== "category";
     field.hidden = category.disabled = kind.value === "category";
-    field.querySelector("span").textContent = source.value === "prom" ? "Категорія продавця на Prom" : "Категорія магазину";
+    const isRozetka = source.value === "rozetka";
+    key.labels[0].firstChild.textContent = isRozetka ? "Посилання на товар " : "Посилання або код ";
+    key.setAttribute("aria-describedby", "online-target-hint");
+    key.inputMode = category.inputMode = isRozetka ? "url" : "";
+    field.querySelector("span").textContent = source.value === "prom" ? "Категорія продавця на Prom"
+      : isRozetka ? "Розділ Rozetka (необов’язково)" : "Категорія магазину";
     category.required = needsCategory;
     if (category.disabled) category.value = "";
     byId("online-target-hint").textContent = ({
@@ -358,16 +372,20 @@
         : "Вставте посилання на товар MAUDAU. За обмеження категорій додайте посилання на розділ: перевіримо товар лише на першій сторінці списку.",
       prom: kind.value === "category" ? "Вкажіть канонічне HTTPS-посилання на категорію магазину на Prom."
         : "Вставте посилання на товар або номер оголошення. Для номера або за обмеження категорій потрібне також посилання на категорію цього продавця.",
+      rozetka: "Вставте посилання на товар Rozetka. Якщо додасте розділ (можна з одним виробником), шукаємо товар лише на першій видимій сторінці списку. Перевіряємо окрему картку й ціну її продавця. За обмеження категорій посилання на розділ обов’язкове.",
     })[source.value] ?? "";
   }
+  const sharedPage = row => row.requests === 0 && row.status !== "unavailable";
   function counters(row) {
-    const attempts = row.requests === 0 && row.status !== "unavailable"
-      ? "Спільна сторінка · додаткових запитів: 0" : `Запитів: ${row.requests}`;
+    const attempts = sharedPage(row) ? "Спільна сторінка · додаткових запитів: 0" : `Запитів: ${row.requests}`;
     return [attempts, `Оглянуто: ${row.inspected}`, `Прийнято: ${row.accepted}`, `Виключено: ${row.excluded}`,
       `Поза вибором: ${row.unselected}`, `Без категорії: ${row.unclassified}`, `Не з’ясовано: ${row.unresolved}`].join(" · ");
   }
   function scopeNote(target) {
     if (target.scope_reason === "missing_category") {
+      if (target.source === "rozetka") {
+        return "На паузі. Додайте товар із посиланням на розділ Rozetka, щоб перевірити його в списку перед запитом картки.";
+      }
       return target.source === "prom"
         ? "На паузі. Додайте оголошення з посиланням на категорію продавця, щоб перевірити його до запиту картки."
         : "На паузі. Додайте товар із посиланням на розділ MAUDAU, щоб перевіряти його в списку без запиту картки.";
@@ -376,29 +394,112 @@
     if (target.scope_reason === "outside_scope") return "На паузі. Розділ поза вибором категорій цієї інсталяції.";
     return "";
   }
+  function compactIdentifier(value) {
+    return value.length <= 36 ? value : `${value.slice(0, 23)}…${value.slice(-10)}`;
+  }
+  function targetTitle(target, cardLabel) {
+    const confirmed = target.kind === "category" ? target.section_title : target.display_title;
+    if (confirmed) return confirmed;
+    if (cardLabel) return cardLabel;
+    // Ідентифікатор — не назва товару: не перетворюємо частини адреси на слова.
+    if (target.source === "prom" && target.key.startsWith("https://")) {
+      try {
+        const address = new URL(target.key);
+        const id = /\/([pg]\d+)(?=[-/]|$)/.exec(address.pathname)?.[1];
+        return id ? `${address.hostname} · ${id}` : compactIdentifier(address.hostname + address.pathname);
+      } catch {
+        // До збереження в чернетці може бути некоректна адреса.
+      }
+    }
+    return compactIdentifier(target.key);
+  }
+  const explainedByState = reason => reason === "incomplete_source_evidence" || reason === "not_in_selected_slice";
+  function targetDetails(target, name) {
+    const details = node("details", "");
+    details.className = "online-target-details";
+    const summary = node("summary", "Технічні дані");
+    summary.setAttribute("aria-label", `Технічні дані: ${name}`);
+    details.append(summary, node("p", `Повний ключ: ${target.key}`), node("p", `Зона збору: ${target.zone}`));
+    if (target.section_title) details.append(node("p", `Розділ: ${target.section_title}`));
+    if (target.category) details.append(node("p", target.source === "prom"
+      ? `Категорія продавця на Prom: ${target.category}` : `Розділ джерела: ${target.category}`));
+    if (target.source !== "prom" && target.source !== "rozetka") {
+      const section = target.kind === "category" ? target.key : target.category;
+      const separator = section?.indexOf("/") ?? -1;
+      if (separator !== -1) details.append(node("p", `Фільтр: ${section.slice(separator + 1)}`));
+    }
+    if (target.latest) {
+      details.append(node("p", counters(target.latest)));
+      if (target.latest.finished_at) {
+        details.append(node("p", `Збір завершено: ${date.format(new Date(target.latest.finished_at))}`));
+      }
+      if (explainedByState(target.latest.reason)) details.append(node("p", explain(target.latest.reason)));
+    }
+    const diagnostics = [target.scope_reason, target.latest?.reason].filter(Boolean);
+    if (diagnostics.length) details.append(node("p", `Діагностика: ${diagnostics.join(" · ")}`));
+    return details;
+  }
   function renderTargets() {
+    const labels = draft.map(target => {
+      const cardId = target.source === "rozetka" ? rozetkaCard.exec(target.key)?.[1] : null;
+      const cardLabel = cardId ? `Товар №${cardId}` : "";
+      const heading = targetTitle(target, cardLabel);
+      const context = `${title(target.source)} · ${kinds[target.kind]}`;
+      const subtitle = cardLabel && cardLabel !== heading ? cardLabel : "";
+      const name = `${context} · ${heading}${subtitle ? ` · ${subtitle}` : ""}`;
+      return { heading, context, name, subtitle };
+    });
+    const zones = new Map();
+    for (const [index, { name }] of labels.entries()) {
+      const zone = draft[index].zone;
+      if (!zones.has(name)) zones.set(name, zone);
+      else if (zones.get(name) !== zone) zones.set(name, null);
+    }
     targets.replaceChildren(...draft.map((target, index) => {
       const row = node("li", "");
       row.className = "online-target-row";
-      const name = `${title(target.source)} · ${kinds[target.kind]} · ${target.key}`;
-      row.append(node("h3", name), node("p", `Зона збору: ${target.zone}${target.category ? ` · Категорія джерела: ${target.category}` : ""}`));
+      const { heading, context, name, subtitle } = labels[index];
+      const fullName = `${name} · зона ${target.zone}`;
+      const overline = node("p", zones.get(name) === null ? `${context} · Зона: ${target.zone}` : context);
+      overline.className = "online-target-context";
+      row.append(overline, node("h3", heading));
+      if (subtitle) row.append(node("p", subtitle));
+      if (target.source === "rozetka" && target.category) {
+        row.append(node("p", target.section_title ? `Розділ: ${target.section_title}` : "Розділ додано"));
+      }
       const latest = target.latest;
       const note = scopeNote(target);
+      if (latest) {
+        const state = node("p", states[latest.status] ?? "Спостереження записано");
+        if (latest.window_day) {
+          const day = node("time", latest.window_day.split("-").reverse().join("."));
+          day.dateTime = latest.window_day;
+          state.append(" · ", day);
+        }
+        row.append(state);
+        if (latest.reason && !explainedByState(latest.reason)) {
+          row.append(node("p", explain(latest.reason)));
+        }
+        row.append(node("p", `Прийнято: ${latest.accepted}${sharedPage(latest) ? " · Спільна сторінка" : ""}`));
+      } else if (!note) {
+        row.append(node("p", settings.targets.includes(target)
+          ? "Ще немає результатів для цього вибору." : "Ціль ще не збережена."));
+      }
       if (note) row.append(node("p", note));
-      if (!note || latest) row.append(node("p", latest
-        ? [states[latest.status] ?? "Спостереження записано", latest.window_day, explain(latest.reason)].filter(Boolean).join(" · ")
-        : settings.targets.some(item => sameTarget(item, target)) ? "Ще немає результатів для цього вибору." : "Ціль ще не збережена."));
-      if (latest) row.append(node("p", counters(latest)));
-      const remove = node("button", "Вилучити ціль");
+      const actions = node("div", "");
+      actions.className = "online-target-actions";
+      const remove = node("button", "Вилучити");
       remove.type = "button";
-      remove.setAttribute("aria-label", `Вилучити ціль: ${name}, ${target.zone}`);
+      remove.setAttribute("aria-label", `Вилучити ціль: ${fullName}`);
       remove.addEventListener("click", () => {
         draft.splice(index, 1);
         renderTargets();
-        (targets.querySelectorAll("button")[index] ?? source).focus();
+        const buttons = targets.querySelectorAll(".online-target-actions > button");
+        (buttons[Math.min(index, buttons.length - 1)] ?? source).focus();
         selectionStatus.textContent = "Ціль вилучено з чернетки. Збережіть зміни.";
       });
-      row.append(remove);
+      actions.append(targetDetails(target, fullName), remove);
+      row.append(actions);
       return row;
     }));
     if (settings.freshness?.length) {
@@ -412,11 +513,24 @@
     const coverage = settings.coverage ?? [];
     for (const days of [7, 30]) {
       const report = node("li", "");
-      report.append(node("h3", `Покриття за ${days} днів`));
       const rows = coverage.filter(row => row.days === days);
-      for (const row of rows) report.append(node("p", `${title(row.source)} · Вибірковий режим · ${states[row.status] ?? "Спостереження записано"} · цілей з результатом: ${row.completed_runs}. ${counters(row)} ${explain(row.reason)}`));
-      if (!rows.length) report.append(node("p", "Немає результатів вибіркового збору."));
-      report.append(node("p", "Повних онлайн-обходів не підтверджено."));
+      const heading = `Покриття за ${days} днів`;
+      if (rows.length) {
+        const details = node("details", "");
+        details.className = "online-coverage";
+        const summary = node("summary", "");
+        const attempts = rows.reduce((count, row) => count + row.requests, 0);
+        const incomplete = rows.reduce((count, row) => row.status === "observed" ? count : count + row.completed_runs, 0);
+        summary.append(node("strong", heading), node("span", `Запитів: ${attempts} · Без повного підтвердження: ${incomplete}`));
+        details.append(summary);
+        for (const row of rows) {
+          details.append(node("p", `${title(row.source)} · Вибірковий режим · ${states[row.status] ?? "Спостереження записано"} · цілей з результатом: ${row.completed_runs}. ${counters(row)} ${explain(row.reason)}`));
+        }
+        details.append(node("p", "Повних онлайн-обходів не підтверджено."));
+        report.append(details);
+      } else {
+        report.append(node("strong", heading), node("p", "Немає результатів вибіркового збору."));
+      }
       targets.append(report);
     }
     updateControls();
@@ -496,7 +610,9 @@
       category: category.disabled || !category.value.trim() ? undefined : publicKey(category.value.trim(), true) });
     const needsGroup = source.value === "prom" && /^\d+$/.test(target.key);
     if (!target.key || target.category === "" || ((category.required || needsGroup) && !target.category)) {
-      selectionStatus.textContent = "Перевірте адресу або код і потрібну категорію вибраного магазину.";
+      selectionStatus.textContent = source.value === "rozetka"
+        ? "Перевірте адресу товару та, якщо додали, адресу його розділу на rozetka.com.ua."
+        : "Перевірте адресу або код і потрібну категорію вибраного магазину.";
       return;
     }
     if (draft.some(item => sameTarget(item, target))) {
@@ -507,7 +623,7 @@
       selectionStatus.textContent = reasons.online_target_limit;
       return;
     }
-    draft.push(target);
+    draft.push(settings.targets.find(item => sameTarget(item, target)) ?? target);
     renderTargets();
     key.value = "";
     category.value = "";

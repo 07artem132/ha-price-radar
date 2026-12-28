@@ -263,6 +263,44 @@ async def test_registry_rollback_never_loses_selected_or_excluded_categories(ope
             assert settings['included_categories'] == [key]
 
 
+async def test_fish_upgrade_preserves_selection_and_custom_key_in_draft(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    previous = tmp_path / 'before-fish'
+    previous.mkdir()
+    for migration in MIGRATIONS.glob('*.sql'):
+        if int(migration.name[:4]) < 56:
+            copyfile(migration, previous / migration.name)
+    api = await open_client(postgres_dsn, data_dir=tmp_path, migrations=previous)
+    await ready(api)
+    roles = ReplayTransport({ROLE: HttpResponse(204, b'', {})})
+    async with _panel(api, clock, tmp_path, roles) as panel:
+        base = await _get(panel, REGISTRY)
+        custom = {'key': 'lightly_salted_fish', 'title': 'Власні закуски', 'parent': 'pantry'}
+        await _post(panel, REGISTRY, _draft(base, tree=[*base['categories'], custom], fields=base['fields']))
+        configured = await _post(panel, SETTINGS, {'revision': 0, 'collection_mode': 'selected',
+                                                  'included_categories': ['milk'], 'excluded_categories': ['pets']})
+        before = await _get(panel, REGISTRY + '/active')
+    await api.close()
+
+    upgraded = await open_client(postgres_dsn, data_dir=tmp_path)
+    await ready(upgraded)
+    async with _panel(upgraded, clock, tmp_path, roles) as panel:
+        active = await _get(panel, REGISTRY + '/active')
+        categories = {node['key']: node for node in active['categories']}
+        assert categories['canned_fish']['parent'] == 'fish' and 'lightly_salted_fish' not in categories
+        draft = (await _get(panel, REGISTRY))['categories']
+        assert custom in draft and categories['canned_fish'] in draft
+        assert await _get(panel, SETTINGS) == configured
+        previous = await _get(panel, REGISTRY + '/version', params={'version': before['version']})
+        assert previous['categories'] == before['categories']
+        await _post(panel, SETTINGS, {**configured, 'included_categories': ['canned_fish']})
+        response = await _post(panel, REGISTRY + '/rollback', {
+            'revision': active['revision'], 'reason': 'Не втрачати збережений вибір',
+        }, status=409)
+        assert response['error'] == 'catalog_rollback_policy_conflict'
+
+
 async def test_taxonomy_upgrade_preserves_published_tree_checked_draft_policy_and_food_state(
     open_client, postgres_dsn, clock, tmp_path,
 ):
@@ -318,7 +356,8 @@ async def test_taxonomy_upgrade_preserves_published_tree_checked_draft_policy_an
     async with _panel(upgraded, clock, tmp_path, roles) as panel:
         active = await _get(panel, REGISTRY + '/active')
         nodes = {node['key']: node for node in active['categories']}
-        assert active['revision'] == old['revision'] + 1 and active['version'] != old['version']
+        assert active['revision'] == old['revision'] + 2 and active['version'] != old['version']
+        assert nodes['canned_fish']['parent'] == nodes['lightly_salted_fish']['parent'] == 'fish'
         assert nodes['soft_cheese'] == custom
         assert not {'bakery', 'bread'} & nodes.keys()
         assert 'frankfurters' in nodes and 'processed_cheese' in nodes
@@ -328,7 +367,7 @@ async def test_taxonomy_upgrade_preserves_published_tree_checked_draft_policy_an
         assert archived == {key: value for key, value in old.items() if key != 'revision'}
         assert await _get(panel, REGISTRY + '/version', params={'version': draft['version']}) == old_draft
         rebased = await _get(panel, REGISTRY)
-        assert (rebased['base_revision'], rebased['revision']) == (active['revision'], draft['revision'] + 1)
+        assert (rebased['base_revision'], rebased['revision']) == (active['revision'], draft['revision'] + 2)
         assert rebased['version'] != draft['version'] and rebased['report'] is None
         assert draft_only in rebased['categories'] and rebased['fields'] == draft['fields']
         assert nodes['frankfurters'] in rebased['categories']
@@ -338,7 +377,8 @@ async def test_taxonomy_upgrade_preserves_published_tree_checked_draft_policy_an
         assert [(row['action'], row['version']) for row in events[:2]] == [
             ('draft', rebased['version']), ('taxonomy', active['version']),
         ]
-        assert events[2:] == old_events
+        assert [row['action'] for row in events[2:4]] == ['draft', 'taxonomy']
+        assert events[4:] == old_events
         assert await _get(panel, SETTINGS) == settings
 
         preview = await _post(panel, preview_url, settings)
@@ -354,9 +394,14 @@ async def test_taxonomy_upgrade_preserves_published_tree_checked_draft_policy_an
             assert await read_food_state(connection, offer.product_key, card, registry_version=old['version'],
                                          include_evidence=True) == confirmed
 
+        first = await _post(panel, REGISTRY + '/rollback',
+                            {'revision': active['revision'], 'reason': 'До додавання рибних консервів'})
+        assert first == {'revision': active['revision'] + 1, 'version': events[3]['version']}
+        intermediate = await _get(panel, REGISTRY + '/active')
+        assert nodes['frankfurters'] in intermediate['categories'] and nodes['canned_fish'] not in intermediate['categories']
         rollback = await _post(panel, REGISTRY + '/rollback',
-                               {'revision': active['revision'], 'reason': 'Повернути попередню класифікацію'})
-        assert rollback == {'revision': active['revision'] + 1, 'version': old['version']}
+                               {'revision': first['revision'], 'reason': 'Повернути попередню класифікацію'})
+        assert rollback == {'revision': first['revision'] + 1, 'version': old['version']}
     await upgraded.close()
 
     restarted = await open_client(postgres_dsn, data_dir=tmp_path)
@@ -365,4 +410,4 @@ async def test_taxonomy_upgrade_preserves_published_tree_checked_draft_policy_an
         assert await _get(panel, REGISTRY + '/active') == {**old, 'revision': rollback['revision']}
         assert await _get(panel, SETTINGS) == settings
         events = (await _get(panel, REGISTRY + '/history'))['events']
-        assert sum(event['action'] == 'taxonomy' for event in events) == 1
+        assert sum(event['action'] == 'taxonomy' for event in events) == 2

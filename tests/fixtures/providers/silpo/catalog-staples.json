@@ -1,0 +1,73 @@
+{
+  "korm-dlia-kotiv-4711": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"korm-dlia-kotiv-4711","externalProductId":680524,"title":"Сухий корм для дорослих котів ROYAL CANIN STERILISED","price":512,"oldPrice":null,"slug":"sukhyi-korm-dlia-doroslykh-kotiv-royal-canin-sterilised-680524","ratio":"кг","stock":0,"weighted":true}
+  ],
+  "korm-dlia-sobak-4715": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"korm-dlia-sobak-4715","externalProductId":1013575,"title":"Вологий корм для собак ROYAL CANIN YORKSHIRE ADULT","price":70,"oldPrice":null,"slug":"vologyi-korm-dlia-sobak-royal-canin-yorkshire-adult-1013575","ratio":"шт","stock":0,"weighted":false}
+  ],
+  "vytrymani-parmezan-gauda-chedder-inshi-5011": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"vytrymani-parmezan-gauda-chedder-inshi-5011","externalProductId":1024582,"title":"Сир Veldhuyzen Kaas Гауда Блек Лейбл 24 місяців 51% голова","price":1199,"oldPrice":null,"slug":"syr-veldhuyzen-kaas-gauda-blek-leibl-24-misiatsiv-51-golova-1024582","ratio":"кг","stock":0,"weighted":true}
+  ],
+  "krem-syry-5005": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"krem-syry-5005","externalProductId":1070766,"title":"Сир Лавка Традицій  De Gusto десертний з полуницею та ваніллю","price":1299,"oldPrice":null,"slug":"syr-lt-de-gusto-desertnyi-z-polunytseiu-ta-vanilliu-1070766","ratio":"кг","stock":0,"weighted":true}
+  ],
+  "syry-plavleni-5007": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"syry-plavleni-5007","externalProductId":979710,"title":"Сир плавлений Комо з зеленню та часником 35%","price":37.99,"oldPrice":null,"slug":"syr-plavlenyi-komo-z-zelenniu-ta-chasnykom-35-979710","ratio":"шт","stock":0,"weighted":false}
+  ],
+  "syr-kyslomolochnyi-4988": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"bezlaktozna-molochna-produktsiia-5000","externalProductId":941430,"title":"Сир кисломолочний ПростоНаше безлактозний 5% в/у,","price":121,"oldPrice":null,"slug":"syr-kyslomolochnyi-prostonashe-bezlaktoznyi-5-v-u-941430","ratio":"шт","stock":0,"weighted":false},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"syr-kyslomolochnyi-4988","externalProductId":784583,"title":"Сир кисломолочний «Своє», 0,5%","price":154,"oldPrice":null,"slug":"syr-kyslomolochnyi-svoie-0-5-784583","ratio":"шт","stock":0,"weighted":false}
+  ],
+  "maslo-4980": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"maslo-4980","externalProductId":834402,"title":"Масло солодковершкове «Лавка традицій» «Доообра ферма» 85%","price":179,"oldPrice":null,"slug":"maslo-solodkovershkove-lavka-tradytsii-dooobra-ferma-85-834402","ratio":"шт","stock":0,"weighted":false}
+  ],
+  "grechka-4872": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"grechka-4872","externalProductId":729878,"title":"Крупа «Сквирянка» гречана Organik","price":199,"oldPrice":null,"slug":"krupa-skvyrianka-grechana-organik-729878","ratio":"шт","stock":0,"weighted":false}
+  ],
+  "rys-4873": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"rys-4873","externalProductId":994252,"title":"Рис Sacramento Жасмин шліфований","price":214,"oldPrice":null,"slug":"rys-sacramento-zhasmyn-shlifovanyi-994252","ratio":"шт","stock":0,"weighted":false}
+  ],
+  "tualetnyi-papir-4612": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"tualetnyi-papir-4612","externalProductId":71507,"title":"Папір туалетний Selpak Super Soft 3-шаровий","price":254,"oldPrice":null,"slug":"papir-tualetnyi-selpak-super-soft-3-sharovyi-71507","ratio":"шт","stock":0,"weighted":false}
+  ],
+  "vershky-257": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"vershky-257","externalProductId":846424,"title":"Вершки «Галичина» 33%","price":244,"oldPrice":null,"slug":"vershky-galychyna-33-846424","ratio":"шт","stock":0,"weighted":false}
+  ],
+  "smetana-4376": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"bezlaktozna-molochna-produktsiia-5000","externalProductId":892730,"title":"Сметана «Лавка Традицій» «Доообра ферма» безлактозна 20%","price":144,"oldPrice":null,"slug":"smetana-lavka-tradytsii-dooobra-ferma-bezlaktozna-20-892730","ratio":"шт","stock":0,"weighted":false},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"smetana-4376","externalProductId":969939,"title":"Сметана Молочне диво 15% с/б","price":115,"oldPrice":null,"slug":"smetana-molochne-dyvo-15-s-b-969939","ratio":"шт","stock":0,"weighted":false}
+  ],
+  "yogurty-245": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"bezlaktozna-molochna-produktsiia-5000","externalProductId":925145,"title":"Йогурт Лавка традицій Lago Полуниця безлактозний термостатний 3,2%","price":65.99,"oldPrice":null,"slug":"yogurt-lavka-tradytsii-lago-polunytsia-bezlaktoznyi-termostatnyi-3-2-925145","ratio":"шт","stock":0,"weighted":false},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"proteinova-molochna-produktsiia-5656","externalProductId":961301,"title":"Йогурт Bakoma MEN SKYR протеїновий зі смаком манго-маракуя 2%","price":109,"oldPrice":null,"slug":"yogurt-bakoma-men-skyr-proteinovyi-zi-smakom-mango-marakuia-2-961301","ratio":"шт","stock":99,"weighted":false},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"yogurty-245","externalProductId":972125,"title":"Продукт кисломолочний Actimel Strawberry Banana 1,4%","price":169,"oldPrice":null,"slug":"produkt-kyslomolochnyi-actimel-strawberry-banana-1-4-972125","ratio":"шт","stock":0,"weighted":false}
+  ],
+  "kefir-riazhanka-airan-4984": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"bezlaktozna-molochna-produktsiia-5000","externalProductId":774672,"title":"Кефір «На здоров'я» безлактозний 2,5%","price":109,"oldPrice":null,"slug":"kefir-na-zdorov-ia-bezlaktoznyi-2-5-774672","ratio":"шт","stock":9,"weighted":false},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","sectionSlug":"kefir-riazhanka-airan-4984","externalProductId":933111,"title":"Ряжанка Лавка традицій TASbio з молока буйволиць 4.4%","price":115,"oldPrice":null,"slug":"riazhanka-lavka-tradytsii-tasbio-z-moloka-buivolyts-4-4-933111","ratio":"шт","stock":0,"weighted":false}
+  ],
+  "kovbasy-4735": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":1019178,"title":"Ковбаса Спец Цех Карпатська н/к в/ґ","slug":"kovbasa-spets-tsekh-karpatska-n-k-v-g-1019178","price":1799,"oldPrice":null,"stock":0,"weighted":true,"ratio":"кг","displayRatio":"100г","sectionSlug":"kopchena-kovbasa-4737"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":931825,"title":"Кабаноси Дмитрук OneBite Chesse курячі з сиром в/к","slug":"kabanosy-dmytruk-onebite-chesse-kuriachi-z-syrom-v-k-931825","price":42.99,"oldPrice":67.49,"stock":0,"weighted":false,"ratio":"шт","displayRatio":"40г","sectionSlug":"kovbasky-4741"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":850440,"title":"Ковбаса «Лавка традицій» «ЛеФіле» кров'яна домашня запечена 1 ґ","slug":"kovbasa-lavka-tradytsii-lefile-krov-iana-domashnia-zapechena-1-g-850440","price":629,"oldPrice":null,"stock":0,"weighted":true,"ratio":"кг","displayRatio":"100г","sectionSlug":"krov-ianka-i-liverna-kovbasa-4740"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":1023158,"title":"Ковбаса Beretta Салямі Мілано нарізка","slug":"kovbasa-beretta-saliami-milano-narizka-1023158","price":264,"oldPrice":null,"stock":0,"weighted":false,"ratio":"шт","displayRatio":"100г","sectionSlug":"syrov-ialena-syrokopchena-kovbasa-4738"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":1017976,"title":"Ковбаса Citterio Мортаделла Кастелло","slug":"kovbasa-citterio-mortadella-kastello-1017976","price":1069,"oldPrice":null,"stock":0,"weighted":true,"ratio":"кг","displayRatio":"100г","sectionSlug":"varena-kovbasa-4736"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":994823,"title":"Ковбаса Лавка Традицій Прилуцький птахокомбінат смажена в/ґ","slug":"kovbasa-lavka-tradytsii-prylutskyi-ptakhokombinat-smazhena-v-g-994823","price":849,"oldPrice":null,"stock":0,"weighted":true,"ratio":"кг","displayRatio":"100г","sectionSlug":"zapechena-kovbasa-4739"}
+  ],
+  "yaitsia-528": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":1017680,"title":"Яйця курячі Шаничі C2","slug":"yaitsia-kuriachi-shanychi-c2-1017680","price":128.4,"oldPrice":null,"stock":0,"weighted":false,"ratio":"шт","displayRatio":"10шт","sectionSlug":"kuriachi-iaitsia-4977"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":72568,"title":"Яйця перепелині «Агрокомплекс Фенікс»","slug":"yaitsia-perepelyni-agrokompleks-feniks-72568","price":95.75,"oldPrice":null,"stock":56,"weighted":false,"ratio":"шт","displayRatio":"20шт","sectionSlug":"perepelyni-iaitsia-4978"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":953296,"title":"Яйця цесарки Шаничі французької","slug":"yaitsia-tsesarky-shanychi-frantsuzkoi-953296","price":335.98,"oldPrice":null,"stock":37,"weighted":false,"ratio":"шт","displayRatio":"6шт","sectionSlug":"yaitsia-inshykh-ptakhiv-4979"}
+  ],
+  "sosysky-i-sardelky-4732": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":925248,"title":"Сардельки Спец Цех з яловичини н/о в/ґ м/в","slug":"sardelky-spets-tsekh-z-ialovychyny-n-o-v-g-m-v-925248","price":999,"oldPrice":null,"stock":8.75,"weighted":true,"ratio":"кг","displayRatio":"100г","sectionSlug":"sardelky-4734"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":1018157,"title":"Сосиски Лавка Традицій Смачні Справи Преміум варені в/ґ","slug":"sosysky-lavka-tradytsii-smachni-spravy-premium-vareni-v-g-1018157","price":375,"oldPrice":null,"stock":0,"weighted":true,"ratio":"кг","displayRatio":"100г","sectionSlug":"sosysky-4733"}
+  ],
+  "syry-1468": [
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":571255,"title":"Сир «Премія»® Маасдам 45%","slug":"syr-premiia-maasdam-45-571255","price":769,"oldPrice":null,"stock":39.5,"weighted":true,"ratio":"кг","displayRatio":"100г","sectionSlug":"krupnoporysti-maasdam-radamer-inshi-5012"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":571805,"title":"Сир «Комо» «Тенеро» 50%","slug":"syr-komo-tenero-50-571805","price":779,"oldPrice":null,"stock":24.6,"weighted":true,"ratio":"кг","displayRatio":"100г","sectionSlug":"napivtverdi-tenero-vershkovyi-inshi-5013"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":1024458,"title":"Сир Beemster Гауда вершкова 1 місяць 51% безлактозний, голова","slug":"syr-beemster-gauda-vershkova-1-misiats-51-bezlaktoznyi-golova-1024458","price":999,"oldPrice":null,"stock":8.7,"weighted":true,"ratio":"кг","displayRatio":"100г","sectionSlug":"syry-spetsialitety-5014"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":928848,"title":"Соус Furore з зеленим інжиром","slug":"sous-furore-z-zelenym-inzhyrom-928848","price":179,"oldPrice":null,"stock":1,"weighted":false,"ratio":"шт","displayRatio":"60г","sectionSlug":"sousy-4949"},
+    {"branchId":"1edb6b38-214b-66d6-a8e0-7f2fdd178564","externalProductId":1011259,"title":"Асорті 7 Coronas іспанських сирів з коров'ячого, козячого та овечого молока 45%","slug":"asorti-7-coronas-ispanskykh-syriv-z-korov-iachogo-koziachogo-ta-ovechogo-moloka-45-1011259","price":789,"oldPrice":null,"stock":7,"weighted":false,"ratio":"шт","displayRatio":"300г","sectionSlug":"nabory-syriv-1470"}
+  ]
+}

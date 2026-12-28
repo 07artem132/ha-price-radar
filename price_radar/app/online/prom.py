@@ -7,10 +7,10 @@ from html.parser import HTMLParser
 
 from ..catalog.scope import Decision
 from ..clock import Clock
-from ..history.contract import QuantityTier
+from ..history.contract import QuantityTier, online_product_id
 from .sources import (
-    Availability, OnlineHttp, OnlineObservation, OnlineSelection, OnlineTarget, SelectionStatus, _fetch, _image, _object,
-    _piece_tiers, _price_kop,
+    MAX_STOREFRONT_DETAILS, Availability, OnlineHttp, OnlineObservation, OnlineSelection, OnlineTarget, SelectionStatus,
+    _fetch, _image, _object, _piece_tiers, _price_kop,
 )
 
 _HOST = "https://prom.ua"
@@ -20,7 +20,6 @@ _PATH = re.compile(rf"/ua/p(?P<id>{_ID})-[a-z0-9-]+\.html")
 _LISTING = re.compile(rf"https://(?P<host>prom\.ua|{_STORE})(?P<path>{_PATH.pattern})")
 _CATEGORY = re.compile(rf"https://(?P<host>{_STORE})/ua/g(?P<group>{_ID})-[a-z0-9-]+")
 _STATE = re.compile(r"(?m)^\s*window\.ApolloCacheState = ")
-_MAX_DETAILS = 3
 _SCHEMA: dict[str, Availability] = {"InStock": "in_stock", "OutOfStock": "out_of_stock"}
 _UNITS = ("C62", "NMP")  # Штука або ціла упаковка, не кількість вмісту упаковки.
 
@@ -245,67 +244,100 @@ class PromOnlineSource:
             exact["host"] in ("prom.ua", scope["host"]) if exact else _number(target.key) is not None
         )
 
+    @staticmethod
+    def listing_id(target: OnlineTarget) -> str | None:
+        if target.kind == "category":
+            return None
+        exact = _LISTING.fullmatch(target.key)
+        return exact["id"] if exact else _number(target.key)
+
     async def observe(self, target: OnlineTarget) -> OnlineSelection:
         if not self.supports(target):
             return OnlineSelection(target, "unsupported")
-        all_rows = target.kind == "category"
-        exact = None if all_rows else _LISTING.fullmatch(target.key)
-        category = target.key if all_rows else target.category
-        if category is None:
-            if self._classify_detail is not None and (decision := self._classify_detail(None)) != "accepted":
-                return OnlineSelection(target, "partial", skipped=(decision,))
-            status, offer = await self._card(exact)
-            inspected = int(status in ("observed", "unknown_availability", "partial", "format_changed"))
-            return OnlineSelection(target, status, (offer,) if offer else (), inspected, inspected - bool(offer))
+        if target.section is not None:
+            result, = await self.observe_page((target,))
+            return result
+        if self._classify_detail is not None and (decision := self._classify_detail(None)) != "accepted":
+            return OnlineSelection(target, "partial", skipped=(decision,))
+        status, offer = await self._card(_LISTING.fullmatch(target.key))
+        inspected = int(status in ("observed", "unknown_availability", "partial", "format_changed"))
+        return OnlineSelection(target, status, (offer,) if offer else (), inspected, inspected - bool(offer))
 
+    async def observe_page(self, targets: tuple[OnlineTarget, ...], *,
+                           reserved: frozenset[str] = frozenset()) -> tuple[OnlineSelection, ...]:
+        category = targets[0].section
+        if category is None or any(t.section != category or not self.supports(t) for t in targets):
+            return tuple(OnlineSelection(t, "unsupported") for t in targets)
         scope = _CATEGORY.fullmatch(category)
-        listing = None if all_rows else (exact["id"] if exact else _number(target.key))
         response = await _fetch(self._http, category)
         if response is None or response.status != 200:
-            return OnlineSelection(target, "unavailable")
+            return tuple(OnlineSelection(t, "unavailable") for t in targets)
         page = _Page(response.body, storefront=True)
         if page.canonicals != {category} or not page.rows or not page.products or len(page.store_sellers) != 1:
-            return OnlineSelection(target, "format_changed")
-        store_seller, = page.store_sellers
+            return tuple(OnlineSelection(t, "format_changed") for t in targets)
+
+        seller, = page.store_sellers
+        group = scope["group"]
         storefront = f'https://{scope["host"]}'
-        visible = set()
-        for doc in page.products:
-            url = _object(doc.get("offers")).get("url")
-            if isinstance(url, str):
-                visible.add(url.removeprefix(storefront))
-        rows = page.rows.items() if all_rows else ((listing, page.rows[listing]),) if listing in page.rows else ()
-        observations = []
-        skipped = []
-        inspected = attempts = 0
-        exact_status: SelectionStatus = "not_seen"
-        for row_id, choices in rows:
-            inspected += 1
-            if len(choices) != 1 or attempts == _MAX_DETAILS:
+        visible = {url.removeprefix(storefront) for doc in page.products
+                   if isinstance(url := _object(doc.get("offers")).get("url"), str)}
+        decision = (self._classify_detail(_seller_group(seller, group))
+                    if self._classify_detail is not None else "accepted")
+        cards: dict[str, tuple[SelectionStatus, OnlineObservation | None]] = {}
+
+        def verified(row_id: str) -> re.Match[str] | None:
+            choices = page.rows[row_id]
+            if len(choices) == 1:
+                (owner, path), = choices
+                if owner == seller and path in visible:
+                    return _LISTING.fullmatch(storefront + path)
+            return None
+
+        async def inspect(row_id: str, match: re.Match[str]) -> None:
+            if row_id not in cards and len(cards) < MAX_STOREFRONT_DETAILS and decision == "accepted":
+                cards[row_id] = await self._card(match, seller, group)
+
+        results = {}
+        for target in targets:
+            row_id = self.listing_id(target)
+            if row_id is None:
                 continue
-            (seller, path), = choices
-            if seller != store_seller or path not in visible or (exact and exact["path"] != path):
+            if row_id not in page.rows:
+                results[target] = OnlineSelection(target, "not_seen")
                 continue
-            match = _LISTING.fullmatch(storefront + path)
-            if match is None or match["id"] != row_id:
+            match = verified(row_id)
+            exact = _LISTING.fullmatch(target.key)
+            if match is None or (exact is not None and exact["path"] != match["path"]):
+                results[target] = OnlineSelection(target, "partial", inspected=1, unresolved=1)
                 continue
-            if self._classify_detail is not None:
-                decision = self._classify_detail(_seller_group(seller, scope["group"]))
-                if decision != "accepted":
-                    skipped.append(decision)
-                    continue
-            attempts += 1
-            exact_status, offer = await self._card(match, seller, scope["group"])
-            if offer is not None:
-                observations.append(offer)
-        unresolved = inspected - len(observations) - len(skipped)
-        if not all_rows and attempts:
-            status = exact_status
-        elif unresolved:
-            status = "partial"
-        elif not observations:
-            status = "not_seen"
-        elif any(offer.availability == "unknown" for offer in observations):
-            status = "unknown_availability"
-        else:
-            status = "observed"
-        return OnlineSelection(target, status, tuple(observations), inspected, unresolved, skipped=tuple(skipped))
+            await inspect(row_id, match)
+            if row_id not in cards:
+                results[target] = OnlineSelection(target, "partial", inspected=1,
+                                                  unresolved=int(decision == "accepted"),
+                                                  skipped=() if decision == "accepted" else (decision,))
+                continue
+            status, offer = cards[row_id]
+            closed_key = f"{self.source}:{online_product_id(seller, row_id, None)}" if status == "closed" else None
+            results[target] = OnlineSelection(target, status, (offer,) if offer else (), 1, int(offer is None),
+                                              closed_key=closed_key, detail_url=_HOST + match["path"])
+
+        for target in targets:
+            if target.kind != "category":
+                continue
+            observations = []
+            skipped = []
+            for row_id in page.rows:
+                if row_id not in cards and row_id not in reserved and (match := verified(row_id)) is not None:
+                    if decision != "accepted":
+                        skipped.append(decision)
+                    else:
+                        await inspect(row_id, match)
+                if row_id in cards and (offer := cards[row_id][1]) is not None:
+                    observations.append(offer)
+            inspected = len(page.rows)
+            unresolved = inspected - len(observations) - len(skipped)
+            status = ("partial" if unresolved else "not_seen" if not observations else
+                      "unknown_availability" if any(o.availability == "unknown" for o in observations) else "observed")
+            results[target] = OnlineSelection(target, status, tuple(observations), inspected, unresolved,
+                                              skipped=tuple(skipped))
+        return tuple(results[t] for t in targets)

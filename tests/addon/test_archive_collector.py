@@ -178,6 +178,28 @@ async def test_silpo_collector_never_relabels_neighbours_as_milk(archive_dsn, cl
     assert_public_b(points['silpo:837449'], 'silpo', 837449, BRANCH, clock, '56.90')
 
 
+async def test_silpo_replay_resumes_from_one_pet_food_section_into_another(archive_dsn, clock):
+    recorded = sections.fixture('catalog-staples')
+    options = {'catalog_collection_mode': 'selected', 'catalog_included_categories': ['cat_food', 'dog_food'],
+               'catalog_request_interval_seconds': 10, 'catalog_host_budget': 2}
+
+    def response(code):
+        _, url = sections.selected_route(code, 0, 100)
+        return reply(url, sections.compact(0, 100, 1, *recorded[code]))
+
+    cats = raw(response('korm-dlia-kotiv-4711'), **options)
+    before = await collect_to(archive_dsn, clock, cats, lambda row: row.get('pages') == 1, interrupt=True)
+    assert (before['remaining'], before['accepted']) == (1, 1)
+    clock.advance(timedelta(seconds=10))
+    dogs = raw(response('korm-dlia-sobak-4715'), **options)
+    resumed = await collect_to(archive_dsn, clock, dogs, complete)
+    assert (resumed['pages'], resumed['remaining'], resumed['accepted']) == (2, 0, 2)
+    observed = {point.key[0]: point for point in await facts(archive_dsn, clock)}
+    assert set(observed) == {'silpo:680524', 'silpo:1013575'}
+    assert_public_b(observed['silpo:680524'], 'silpo', 680524, BRANCH, clock, '512')
+    assert_public_b(observed['silpo:1013575'], 'silpo', 1013575, BRANCH, clock, '70')
+
+
 async def test_host_pause_persists_and_does_not_spend_budget_again(archive_dsn, clock):
     def paused(report):
         return report['state'] == 'paused' and bool(report['host_pauses'])

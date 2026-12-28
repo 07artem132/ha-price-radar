@@ -67,6 +67,11 @@ def test_mixed_meat_and_fish_roots_do_not_turn_into_narrow_product_categories():
     assert decide(selection('sausage'), 'auchan', auchan['Sausages']) == 'unclassified'
     assert decide(selection('fish'), 'auchan', auchan['Fish and seafood']) == 'unclassified'
     assert decide(selection('fish'), 'auchan', auchan['Canned fish']) == 'accepted'
+    cans = selection('canned_fish')
+    assert cans.selected_codes('auchan') == {auchan['Canned fish']}
+    assert decide(cans, 'auchan', auchan['Fish and seafood']) == 'unclassified'
+    assert decide(exclusion('canned_fish'), 'auchan', auchan['Canned fish']) == 'excluded'
+    assert not selection('canned_fish', excluded=('fish',)).selected_codes('auchan')
 
     mega = dict(native_ids(GROCERY['megamarket']['categories']))
     assert decide(selection('meat'), 'megamarket', mega['Vegan sausage']) == 'unclassified'

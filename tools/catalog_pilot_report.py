@@ -18,7 +18,7 @@ from price_radar.app.catalog.calendar import coverage, measured_volumes
 from price_radar.app.catalog.capacity import HostLimit, Root, ScheduleWindow, Target, forecast_window
 from price_radar.app.clock import KYIV
 from price_radar.app.db import postgres_version_error, read_active_host_pauses
-from price_radar.app.online.selection import source_status
+from price_radar.app.online.selection import parse_targets, source_status
 from price_radar.app.online.service import selection_diagnostics
 from price_radar.app.providers.zakaz import ZAKAZ_CHAINS
 
@@ -29,6 +29,11 @@ _CHAINS = {**ZAKAZ_CHAINS, 'silpo': 'Сільпо', 'varus': 'VARUS', 'atb': 'А
 _PAUSES = {'host_paused', 'pause', 'paused', 'http_403', 'http_429', 'http_503'}
 _ATTEMPT_DENIALS = {'host_budget_exhausted', 'chain_budget_exhausted', 'attempt_budget'}
 _TIME_DENIALS = {'outside_window', 'night_changed', 'deadline', 'time_budget'}
+_ONLINE_REVISIONS = ('selection_revision', 'policy_revision', 'classification_version', 'registry_revision')
+_ONLINE_COUNTS = ('requests', 'inspected', 'accepted', 'excluded', 'unselected', 'unclassified', 'unresolved')
+_ONLINE_FRESHNESS = {'fresh': 'свіжі', 'stale': 'застарілі', 'unavailable': 'недоступні', 'closed': 'закриті'}
+_ONLINE_FINISHED = {'observed': {None}, 'not_seen': {'not_in_selected_slice', 'http_404'},
+                    'closed': {'listing_gone', 'http_410'}}
 _CHECKS = {
     'p0': 'закриті передумови 0.1–0.3, 1.1–1.9, 2.1–2.12, 3.1–3.7 та 3.12–3.14',
     'recovery': 'перевірено відновлення з резервної копії',
@@ -50,8 +55,10 @@ _CHECKS_BY_STAGE = {
 _HELP = '''
 Локальні джерела (можна поєднувати):
   --coverage: JSON відповіді /products/catalog/coverage за 7 і/або 30 днів.
-  --diagnostics: JSON /health або /products/catalog/online; також JSONL
-    tools.collect_archive. Replay показано окремо, він не доводить живу ніч.
+  --diagnostics: JSON /health чи /products/catalog/online/selection, або JSONL
+    tools.collect_archive. Звичайна відповідь API показує лише зведення.
+    Для O.4 використовуйте --database або його локальний знімок діагностики
+    з proof_scope, active_targets і windows. Replay не доводить живу ніч.
   --storage-peak: JSON або потік JSON від tools/catalog-storage-peak.sh.
     Синтетичні контрольні заміри не доводять квоту зовнішнього диска.
   --database: тільки локальна вже мігрована БД PostgreSQL 17+ через PRICE_RADAR_PILOT_DSN.
@@ -69,13 +76,16 @@ _HELP = '''
       unavailable_prices, storage_restore. Невідоме поле пропустіть.
     arch: "amd64". benchmark: {pairs, extra_rss_bytes, warm_search_p95_ms}
       для теплого локального пошуку при 60000 парах.
-    nights: об'єкт за датою початку вікна (Київ, YYYY-MM-DD); для 3.9, 4.5,
-      5.4 та O.4 кожна ніч: {window_start, scope_revision, duration_seconds,
+    nights: повні обходи за датою початку вікна (Київ, YYYY-MM-DD);
+    для 3.9, 4.5, 5.4 та O.4 кожна ніч: {window_start, scope_revision, duration_seconds,
       attempts, attempt_limit, pause_count, wal_bytes, disk_peak_bytes,
       disk_quota_bytes, scan_delay_seconds, host_interval_seconds}; для 3.9
       додайте {extra_rss_bytes, warm_search_p95_ms, settings_applied, removals:
       {received, accepted, excluded, unselected, unclassified, invalid, missing,
       duplicate_count}} — зафіксований відсів, нулі лише для виміряних нулів.
+    online_nights: для O.4 такі самі поля, але виміри окремо для онлайн-вибірки,
+      з online_scope (поля selection_revision, policy_revision,
+      classification_version, registry_revision із proof_scope цього знімка).
     capacity: {window_start, window_end, attempt_limit, disk: {database_bytes,
       quota_bytes, reserve_bytes, doubled_reserve_bytes}, hosts: {псевдонім:
       {seconds_per_attempt, attempt_limit, scan_seconds, scan_blocks,
@@ -209,8 +219,10 @@ async def read_database(dsn, schema, now, *, include_volumes=False):
             if include_volumes:
                 windows = reports[-1]['windows']
                 volumes = await measured_volumes(conn, windows[-1], now) if windows else {}
-            online = await selection_diagnostics(conn, now=now, today=now.astimezone(KYIV).date(), enabled=True,
-                                                 include_windows=True)
+            # Явне глобальне вимкнення в БД забороняє новий збір, навіть якщо старі записи лишилися.
+            enabled = await conn.fetchval("SELECT value FROM settings WHERE key = 'policy.catalog_enabled'")
+            online = await selection_diagnostics(conn, now=now, today=now.astimezone(KYIV).date(),
+                                                 enabled=enabled is not False, include_windows=True)
             pauses = await read_active_host_pauses(conn, now)
         return reports, online, len(pauses), volumes
     finally:
@@ -410,12 +422,12 @@ def diagnostic_report(inputs):
     online = None
     seen = False
     for data in inputs:
-        if 'sources' in data and 'freshness' in data and 'coverage' in data:
+        replay = data.get('mode') == 'replay'
+        if not replay and 'sources' in data and 'freshness' in data and 'coverage' in data:
             if online is not None:
                 raise InputError
             online = data
             continue
-        replay = data.get('mode') == 'replay'
         if not replay and 'catalog' not in data:
             raise InputError
         seen = True
@@ -442,6 +454,11 @@ def sum_counts(values):
 def online_report(data):
     coverage_rows = rows(data.get('coverage', [])) if data is not None else ()
     freshness = rows(data.get('freshness', [])) if data is not None else ()
+    revision = online_revision(data.get('proof_scope')) if data is not None else None
+    if revision is not None:
+        coverage_rows = [row for row in coverage_rows
+                         if row.get('mode') != 'selection' or online_revision(row) == revision]
+        freshness = [row for row in freshness if row.get('mode') != 'selection' or online_revision(row) == revision]
     reports = defaultdict(list)
     for row in coverage_rows:
         reports[row.get('source'), row.get('days')].append(row)
@@ -457,7 +474,7 @@ def online_report(data):
                 continue
             values = [reading(row.get('completed_runs'), integer=True) for row in matched]
             pairs = tuple(zip(matched, values, strict=True))
-            good = sum_counts(n for row, n in pairs if row.get('status') == 'observed')
+            good = sum_counts(n for row, n in pairs if online_finished(row))
             denied = [sum_counts(n for row, n in pairs if isinstance(row.get('reason'), str) and row['reason'] in codes)
                       for codes in (_ATTEMPT_DENIALS, _TIME_DENIALS, _PAUSES)]
             print(f'    {days} діб, вибірка: записів {print_value(sum_counts(values))}, '
@@ -466,8 +483,7 @@ def online_report(data):
         for row in freshness:
             if row.get('source') == source and row.get('mode') == 'selection':
                 print('    вибірка: ' + ', '.join(f'{label} {print_value(reading(row.get(k), integer=True))}'
-                      for k, label in [('fresh', 'свіжі'), ('stale', 'застарілі'),
-                                       ('unavailable', 'недоступні'), ('closed', 'закриті')]))
+                      for k, label in _ONLINE_FRESHNESS.items()))
     return reports, freshness
 
 
@@ -585,14 +601,17 @@ def measured_capacity(data, stage, catalog, *, volumes=None):
     return valid
 
 
-def night_proof(windows, measurements, stage):
-    measured = mapping(measurements.get('nights', {}))
+def night_proof(windows, measurements, stage, *, online_scope=None):
+    online = online_scope is not None
+    measured = mapping(measurements.get('online_nights' if online else 'nights', {}))
+    label = ('Онлайн-вибірка, ' if online else 'Повний обхід, ') if stage == 'O.4' else ''
     all_ok = True
     for day, w in windows.items():
         night = mapping(measured.get(str(day), {}))
         if (night.get('window_start') is None or moment(night['window_start']) != moment(w['window_start'])
-                or type(night.get('scope_revision')) is not int or night['scope_revision'] != w.get('schedule_revision')):
-            print(f'  {day}: немає прив’язаних вимірів цієї редакції вікна.')
+                or type(night.get('scope_revision')) is not int or night['scope_revision'] != w.get('schedule_revision')
+                or online and online_revision(night.get('online_scope')) != online_scope):
+            print(f'  {label}{day}: немає прив’язаних вимірів цієї редакції вікна.')
             all_ok = False
             continue
         attempts, a_ok = ratio(night, 'attempts', 'attempt_limit')
@@ -601,13 +620,18 @@ def night_proof(windows, measurements, stage):
         duration = reading(night.get('duration_seconds'))
         pauses, wal = (reading(night.get(k), integer=True) for k in ('pause_count', 'wal_bytes'))
         limit = (moment(w['window_end']) - moment(w['window_start'])).total_seconds()
-        print(f'  {day}: час {print_value(duration)} / {limit:g} с, спроби {attempts}, паузи {print_value(pauses)}, '
+        print(f'  {label}{day}: час {print_value(duration)} / {limit:g} с, спроби {attempts}, паузи {print_value(pauses)}, '
               f'WAL {print_value(wal)} Б, пік/квота {space} Б, затримка скану/інтервал {delay} с.')
         all_ok &= (a_ok and s_ok and d_ok and wal is not None and pauses is not None
                    and duration is not None and 0 < duration <= limit)
-        recorded = ([w['online_attempts']] if stage == 'O.4' else
+        recorded = ([w['online_attempts']] if online else
                     [reading(t.get('attempts'), integer=True) for t in rows(w['targets']) if t.get('supported') is True])
         attempts_number = reading(night.get('attempts'), integer=True)
+        if online:
+            budget = reading(night.get('attempt_limit'), integer=True)
+            deficit = max(0, attempts_number - budget) if None not in (budget, attempts_number) else None
+            print(f'    Онлайн-вибірка: у звіті спроб {w["online_attempts"]}, дефіцит спроб {print_value(deficit)}.')
+            all_ok &= budget is not None
         all_ok &= (None not in recorded and bool(recorded) and attempts_number is not None
                    and attempts_number >= sum(recorded))
         if stage == '3.9':
@@ -625,38 +649,142 @@ def confirmation(value):
     return 'підтверджено' if value is True else 'не пройдено' if value is False else 'немає виміру'
 
 
-def online_windows(online, catalog, now):
-    active = online.get('active_targets') if online is not None else None
-    if not isinstance(active, list) or not active or not all(isinstance(x, str) for x in active):
+def online_revision(row):
+    if not isinstance(row, dict):
+        return None
+    values = tuple(reading(row.get(key), integer=True) for key in _ONLINE_REVISIONS)
+    return values if None not in values else None
+
+
+def online_finished(run):
+    status, reason = run.get('status'), run.get('reason')
+    return (isinstance(status, str) and (reason is None or isinstance(reason, str))
+            and reason in _ONLINE_FINISHED.get(status, ()))
+
+
+def active_online_targets(online):
+    if online.get('enabled') is not True:
         return {}
-    active = set(active)
-    runs = defaultdict(dict)
+    active = online.get('active_targets')
+    if not isinstance(active, list) or not all(isinstance(key, str) for key in active):
+        return {}
+    targets = rows(online.get('targets', []))
+    fields = ('source', 'zone', 'kind', 'key', 'category')
+    selected = parse_targets([{key: target[key] for key in fields if key in target} for target in targets])
+    result = {}
+    for target, raw in zip(selected, targets, strict=True):
+        if 'scope_reason' not in raw:
+            return {}
+        if raw['scope_reason'] is None:
+            result[target.id] = target
+        elif raw['scope_reason'] not in ('empty_scope', 'outside_scope', 'missing_category'):
+            return {}
+    return result if len(active) == len(result) and set(active) == result.keys() else {}
+
+
+def online_runs(online, active, revision, now):
+    today = now.astimezone(KYIV).date()
+    by_day = defaultdict(dict)
     for run in rows(online.get('windows', [])):
+        target_id = run.get('target_id')
+        if target_id not in active:
+            continue
+        run_scope, mode = online_revision(run), run.get('mode')
+        if mode == 'full' or run_scope is not None and run_scope != revision:
+            continue
         day = run.get('window_day')
         day = date.fromisoformat(day) if isinstance(day, str) else day
-        if type(day) is not date or run.get('target_id') not in active:
-            raise InputError
-        runs[day][run['target_id']] = run
-    result = {}
-    for day, entries in sorted(catalog.items()):
-        if len(entries) != 1:
+        if (mode != 'selection' or run_scope is None or run.get('source') != active[target_id].source
+                or type(day) is not date or not today - 29 * _DAY <= day <= today
+                or run.get('finished_at') is None or moment(run['finished_at']) > now
+                or not isinstance(run.get('status'), str) or 'reason' not in run
+                or run['reason'] is not None and not isinstance(run['reason'], str)
+                or any(reading(run.get(key), integer=True) is None for key in _ONLINE_COUNTS)
+                or target_id in by_day[day]):
+            return None
+        by_day[day][target_id] = run
+    return by_day
+
+
+def online_summaries(runs, coverage, freshness, sources, today):
+    fresh_sources = set()
+    for row in freshness:
+        source = row.get('source')
+        if row.get('mode') != 'selection' or source not in sources:
             continue
-        w, = entries
-        start, end = moment(w['window_start']), moment(w['window_end'])
-        if end > now or w.get('scheduler_missed') is not False or w.get('targets_known') is not True:
-            continue
-        actual = runs[day]
-        if (set(actual) != active or any(run.get('status') != 'observed' or not start <= moment(run.get('finished_at')) <= end
-                                       or reading(run.get('requests'), integer=True) is None
-                                       for run in actual.values())):
-            continue
-        result[day] = dict(w, online_attempts=sum(run['requests'] for run in actual.values()))
+        if source in fresh_sources or any(reading(row.get(key), integer=True) is None for key in _ONLINE_FRESHNESS):
+            return False
+        fresh_sources.add(source)
+    if fresh_sources != sources:
+        return False
+    for days in (7, 30):
+        expected = defaultdict(Counter)
+        for day, window in runs.items():
+            if day >= today - (days - 1) * _DAY:
+                for run in window.values():
+                    total = expected[run['source'], run['status'], run['reason']]
+                    total['completed_runs'] += 1
+                    for key in _ONLINE_COUNTS:
+                        total[key] += run[key]
+        for source in sources:
+            for row in coverage[source, days]:
+                if row.get('mode') != 'selection':
+                    continue
+                key = (source, row.get('status'), row.get('reason'))
+                amounts = expected.pop(key, None)
+                if amounts is None or any(reading(row.get(k), integer=True) != n for k, n in amounts.items()):
+                    return False
+        if expected:
+            return False
+    return True
+
+
+def online_window_attempts(actual, active, start, end):
+    # Спільна сторінка нараховує запит одній цілі; супутні записи мають той самий час завершення.
+    paid, shared = set(), set()
+    total = 0
+    for target_id, run in actual.items():
+        finished = moment(run['finished_at'])
+        if (not start <= finished <= end or not online_finished(run)
+                or any(run[key] for key in ('excluded', 'unselected', 'unclassified', 'unresolved'))):
+            return None
+        requests = run['requests']
+        group = (active[target_id].page_key, finished)
+        (paid if requests else shared).add(group)
+        total += requests
+    return total if shared <= paid else None
+
+
+def online_windows(runs, active, catalog, now):
     day = last_due_day(catalog, now)
     streak = {}
-    while day in result and (not streak or scope(result[day]) == scope(next(iter(streak.values())))):
-        streak[day] = result[day]
+    revision = None
+    while len(entries := catalog.get(day, ())) == 1 and (actual := runs.get(day)) and actual.keys() == active.keys():
+        w, = entries
+        start, end = moment(w['window_start']), moment(w['window_end'])
+        current = reading(w.get('schedule_revision'), integer=True)
+        if (end > now or w.get('scheduler_missed') is not False or current is None
+                or revision is not None and current != revision):
+            break
+        if (attempts := online_window_attempts(actual, active, start, end)) is None:
+            break
+        streak[day] = dict(w, online_attempts=attempts)
+        revision = current
         day -= _DAY
     return dict(sorted(streak.items()))
+
+
+def online_evidence(online, coverage, freshness, catalog, now):
+    if online is None or (revision := online_revision(online.get('proof_scope'))) is None:
+        return {}, None, False
+    if reading(online.get('revision'), integer=True) != revision[0] or not (active := active_online_targets(online)):
+        return {}, None, False
+    if (runs := online_runs(online, active, revision, now)) is None:
+        return {}, None, False
+    today = now.astimezone(KYIV).date()
+    sources = {target.source for target in active.values()}
+    return (online_windows(runs, active, catalog, now), revision,
+            online_summaries(runs, coverage, freshness, sources, today))
 
 
 def main(argv=None):
@@ -724,20 +852,16 @@ def run(args):
         required = 3 if stage == '3.9' else 7
         catalog_run, size = catalog_streak(catalog, stage, args.expansion, now)
         if stage == 'O.4':
-            streak = online_windows(online, catalog, now)
+            streak, online_scope, summaries_ok = online_evidence(online, online_coverage, freshness, catalog, now)
             size = len(streak)
             print(f'Повні вікна магазинів окремо від онлайн-вибірки: {len(catalog_run)}.')
-            if len(catalog_run) < required:
-                failures.append('немає окремого підтвердження повних обходів каталогів')
-            features = {info['source'] for info in source_status() if info['supported']}
-            actual_sources = {t.get('source') for t in rows(online.get('targets', []))} & features if online else set()
-            observed_freshness = {f.get('source') for f in freshness if reading(f.get('stale'), integer=True) is not None
-                                  and reading(f.get('fresh'), integer=True) is not None}
-            if (not actual_sources or any(not online_coverage[source, days] for source in actual_sources for days in (7, 30))
-                    or not actual_sources <= observed_freshness):
-                failures.append('немає 7/30-денних звітів вибірки та вимірів свіжості активних онлайн-джерел')
+            if len(catalog_run) < required or not night_proof(dict(list(catalog_run.items())[-required:]),
+                                                               measurements, stage):
+                failures.append('немає окремого підтвердження повних обходів каталогів і їхніх нічних вимірів')
+            if not summaries_ok:
+                failures.append('звіти 7/30 діб або свіжість онлайн-вибірки не підтверджені для чинних джерел')
         else:
-            streak = catalog_run
+            streak, online_scope = catalog_run, None
         if stage == '5.4' and catalog:
             latest = catalog[max(catalog)]
             unsupported = Counter(_CHAINS.get(chain_key(t), 'Інша мережа') for w in latest for t in rows(w['targets'])
@@ -748,8 +872,10 @@ def run(args):
                     print(f'  {name}: {total}.')
         print(f'Послідовні підтверджені вікна: {size} з потрібних {required}.')
         if size < required:
-            failures.append(f'недостатньо послідовних повних вікон ({size}/{required})')
-        if not streak or not night_proof(dict(list(streak.items())[-required:]), measurements, stage):
+            kind = 'вікон онлайн-вибірки' if stage == 'O.4' else 'повних вікон'
+            failures.append(f'недостатньо послідовних {kind} ({size}/{required})')
+        if not streak or not night_proof(dict(list(streak.items())[-required:]), measurements, stage,
+                                         online_scope=online_scope):
             failures.append('нічні виміри відсутні, не відповідають вікнам або перевищують ліміти')
     if failures:
         print('Технічні умови не підтверджено:')
