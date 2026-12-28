@@ -68,7 +68,11 @@ TAXONOMY_V2_ADDITIONS = (
     Category('household', 'Господарські товари'),
     Category('toilet_paper', 'Туалетний папір', 'household'),
 )
-CATEGORIES = (*INITIAL_CATEGORIES, *TAXONOMY_V2_ADDITIONS)
+TAXONOMY_V3_ADDITIONS = (
+    Category('canned_fish', 'Рибні консерви', 'fish'),
+    Category('lightly_salted_fish', 'Слабосолена риба', 'fish'),
+)
+CATEGORIES = (*INITIAL_CATEGORIES, *TAXONOMY_V2_ADDITIONS, *TAXONOMY_V3_ADDITIONS)
 
 
 def provider_category_keys(parents: Mapping[str, str | None]) -> set[str]:
@@ -82,7 +86,7 @@ def provider_category_keys(parents: Mapping[str, str | None]) -> set[str]:
 
 
 # Версію змінюємо разом із деревом або відповідностями: старі курсори несумісні.
-CLASSIFICATION_VERSION = 11
+CLASSIFICATION_VERSION = 12
 
 _PROVIDER_CATEGORIES = {
     **ZAKAZ_CATEGORIES,
@@ -91,7 +95,7 @@ _PROVIDER_CATEGORIES = {
     # sectionSlug із товарних відповідей та slug із v1/uk/branches/{id}/categories на sf-ecom-api.silpo.ua.
     'silpo': {
         **SILPO_DIRECT_GROUPS,
-        'slabosolena-ryba-4441': 'fish', 'tsytrusovi-4804': 'citrus',
+        'tsytrusovi-4804': 'citrus',
         'moloko-vershky-237': 'dairy', 'syrky-glazurovani-5498': 'glazed_curds',
         'molochni-produkty-dlia-ditei-4994': 'baby_dairy', 'moloko-dlia-ditei-4995': 'baby_dairy',
         'yogurty-dytiachi-4997': 'baby_dairy', 'syrky-dytiachi-4998': 'baby_dairy',
@@ -101,7 +105,7 @@ _PROVIDER_CATEGORIES = {
         'syry-rozsilni-feta-motsarela-inshi-5006': 'brined_cheese', 'syry-tverdi-i-napivtverdi-5478': 'cheese',
         'krupnoporysti-maasdam-radamer-inshi-5012': 'cheese', 'napivtverdi-tenero-vershkovyi-inshi-5013': 'cheese',
         'syry-spetsialitety-5014': 'cheese', 'nabory-syriv-1470': 'cheese',
-        'kovbasni-vyroby-i-m-iasni-delikatesy-4731': 'meat', 'rybna-4912': 'fish', 'ovochi-4808': 'vegetables',
+        'kovbasni-vyroby-i-m-iasni-delikatesy-4731': 'meat', 'ovochi-4808': 'vegetables',
         'khlib-ta-vypichka-5121': 'bakery', 'khlibobulochni-vyroby-5122': 'bakery', 'khlib-5139': 'bread',
         'krupy-4871': 'pantry', 'makaronni-vyroby-4883': 'pasta', 'makarony-4884': 'pasta',
         'boroshno-4888': 'flour', 'pshenychne-boroshno-4889': 'flour',
@@ -147,7 +151,8 @@ _PROVIDER_CATEGORIES = {
         'sausages-and-frankfurters-metro': 'frankfurters', 'vienna-sausage-metro': 'frankfurters',
         'wieners-metro': 'frankfurters',
         'fish-and-seafood-metro': 'fish', 'fresh-fish-metro': 'fish', 'fish-metro': 'fish', 'seafood-metro': 'fish',
-        'chilled-seafood-metro': 'fish', 'prepared-fish-metro': 'fish', 'low-salted-fish-metro': 'fish',
+        'chilled-seafood-metro': 'fish', 'prepared-fish-metro': 'fish',
+        'low-salted-fish-metro': 'lightly_salted_fish',
         'vegetables-metro': 'vegetables', 'fruits-metro': 'produce', 'citrus-metro': 'citrus',
         'bakery-metro': 'bakery', 'bakery-products-metro': 'bakery', 'bread-metro': 'bread', 'toast-bread-metro': 'bread',
         'packets-cereals-metro': 'pantry', 'pulses-and-grain-metro': 'pantry', 'buckwheat-metro': 'buckwheat',
