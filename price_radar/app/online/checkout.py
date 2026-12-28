@@ -70,7 +70,7 @@ async def _compare(request: BasketRequest, database: Database, discovery: Discov
             raise InvalidSettings("selection_changed", status=409)
         refs.add(request.product)
     now = clock.now().astimezone(UTC)
-    identities, local = await local_evidence(database, discovery, search, stores, refs, now)
+    identities, local = await local_evidence(database, discovery, search, stores, refs, now, clock)
     selected, aliases = positions(request, lines, identities)
     needs = [position.need for position in selected]
     items = ({line.id: line.title if isinstance(line, CartSku) else line.query.title for line in lines}

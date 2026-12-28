@@ -7,6 +7,8 @@ from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from unicodedata import normalize
 
+from ..catalog.exact_offers import exact_offers
+from ..clock import Clock
 from ..db import Database
 from ..discovery import Discovery
 from ..local_cart import CartNeed, CartSku, CartSkuRequest
@@ -110,27 +112,24 @@ def positions(request: BasketRequest, lines: tuple[CartNeed | CartSku, ...], loc
 
 
 async def local_evidence(database: Database, discovery: Discovery, search: ProductSearch | None, stores: list[Store],
-                         refs: Collection[ProductRef], now: datetime
-                         ) -> tuple[dict[ProductRef, Offer], dict[ProductRef, Offer]]:
+                         refs: Collection[ProductRef], now: datetime, clock: Clock
+                         ) -> tuple[dict[ProductRef, Offer], dict[ProductRef, tuple[Offer, datetime]]]:
     if not refs or not stores:
         return {}, {}
     locations = store_locations(discovery, stores)
-    store_keys = {(chain, store) for chain, store, _ in locations}
-    scopes = {chain: scope for chain, _, scope in locations}
-    keys = {ref.key for ref in refs if (ref.chain, ref.store_id) in store_keys}
-    if not keys:
-        return {}, {}
-    # Panel watch evidence also excludes expired promotions, branch refusals, and private/MCP prices.
-    confirmed = {(r["chain"], r["store_id"], r["product_key"]): (r["seen_at"], r["price"])
-                 for r in await database.panel_watch_offers(locations, now, keys)}
-    cached = await database.plan_offers(tuple(keys), stores, scopes)
+    scopes = {(chain, store): scope for chain, store, scope in locations}
+    requested = {(*ref.location, scopes[ref.chain, ref.store_id]) for ref in refs
+                 if (ref.chain, ref.store_id) in scopes}
+    cached = await exact_offers(database, discovery.policy, clock, now, requested)
     identities = {}
     prices = {}
     for ref in refs:
-        if (ref.chain, ref.store_id) not in store_keys:
+        if (ref.chain, ref.store_id) not in scopes:
             continue
-        known = cached.get(ref.location)
-        offer = known if known is not None and confirmed.get(ref.location) == (known.seen_at, known.price) else None
+        fact = cached.get(ref.location)
+        known = fact.offer if fact else None
+        until = fact.valid_until if fact else None
+        offer = known if until is not None else None
         if ref.token is not None:
             live = None if search is None else search.basket_offer(
                 CartSkuRequest(ref.chain, ref.store_id, ref.key, Decimal(1), "piece", ref.token), locations, now)
@@ -145,11 +144,12 @@ async def local_evidence(database: Database, discovery: Discovery, search: Produ
                         != package_size("", live.size_value, live.size_unit)):
                     continue
                 offer = live
+                until = price_valid_until(live)
         identity = offer or known
         if identity is not None and identity.sale_kind in _SALE_UNITS:
             identities[ref] = identity
-        if offer is not None and offer.sale_kind in _SALE_UNITS and price_valid_until(offer) > now:
-            prices[ref] = offer
+        if offer is not None and offer.sale_kind in _SALE_UNITS and until is not None and until > now:
+            prices[ref] = offer, until
     return identities, prices
 
 
@@ -183,17 +183,18 @@ def _cents(value: Decimal) -> int:
     return int(value.scaleb(2).to_integral_value(rounding=ROUND_HALF_UP))
 
 
-def local_basket(positions: list[Position], facts: dict[ProductRef, Offer], stores: list[Store], discovery: Discovery,
-                 revision: str) -> tuple[list[BasketOffer], dict[OrderKey, BasketOrder]]:
+def local_basket(positions: list[Position], facts: dict[ProductRef, tuple[Offer, datetime]], stores: list[Store],
+                 discovery: Discovery, revision: str) -> tuple[list[BasketOffer], dict[OrderKey, BasketOrder]]:
     by_store = {(store.chain, store.store_id): store for store in stores}
     offers = []
     terms = defaultdict(set)
     orders = {}
     used = set()
     for position in positions:
-        offer = facts.get(position.ref)
-        if offer is None or not (terms_for_line := _local_price(position, offer)):
+        fact = facts.get(position.ref)
+        if fact is None or not (terms_for_line := _local_price(position, fact[0])):
             continue
+        offer, valid_until = fact
         price, stock, weighted = terms_for_line
         if (offer.price <= 0 or stock is None or stock <= 0 or (price.unit == "piece" and stock != stock.to_integral_value())):
             continue
@@ -211,7 +212,7 @@ def local_basket(positions: list[Position], facts: dict[ProductRef, Offer], stor
                                   pickup_cents=0 if shelf else None)
         offers.append(BasketOffer(item_id=position.need.item_id, order=key, offer_id=offer.product_key, price=price,
                                   stock=stock, weighted=weighted, fee_cents=0, checked_at=offer.seen_at,
-                                  valid_until=price_valid_until(offer), revision=f"{revision}:{offer.seen_at.isoformat()}"))
+                                  valid_until=valid_until, revision=f"{revision}:{offer.seen_at.isoformat()}"))
     for key, choices in terms.items():
         if len(choices) == 1 and (pickup := next(iter(choices))) is not None:
             orders[key] = replace(orders[key], pickup_cents=_cents(pickup.fee), free_pickup_from_cents=(

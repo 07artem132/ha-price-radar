@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -34,6 +34,88 @@ async def _basket(panel, *, status=200, **request):
 
 def _mode(data, mode):
     return next(row for row in data["comparison"]["modes"] if row["mode"] == mode)
+
+
+async def _published_tin(open_client, postgres_dsn, clock, tmp_path, **policy):
+    from test_catalog_worker import enable, page, product, route, setup, until
+    from test_silpo import LOCAL
+
+    tin = product(41, title="Шпроти в олії 190 г", displayRatio="190г", weighted=False,
+                  ratio="шт", price=149, oldPrice=None, stock=3)
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): page(tin)}, panel_port=0)
+    await enable(api, **policy)
+    await until(api, clock, lambda state: state["state"] == "complete")
+    service, online = _online(api, clock, {})
+    return api, transport, service, online, {"chain": "silpo", "store_id": LOCAL, "product_key": "silpo:41"}
+
+
+async def test_published_article_and_matched_cart_use_exact_live_branch_without_another_search(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    from test_catalog_worker import settings
+
+    api, transport, service, replay, ref = await _published_tin(open_client, postgres_dsn, clock, tmp_path,
+                                                               catalog_publication_hours=2)
+    before = list(transport.requests)
+    async with _panel(api, clock, tmp_path, service) as panel:
+        result = await _basket(panel, product=ref, quantity="2")
+        assert _mode(result, "local")["best"]["total_cents"] == 29800
+        assert clock.now() < datetime.fromisoformat(result["valid_until"]) <= clock.now() + timedelta(hours=2)
+        assert not _mode(await _basket(panel, product=ref, quantity="4"), "local")["best"]
+        other = {**ref, "store_id": "another-branch"}
+        assert await _basket(panel, status=409, product=other, quantity="1") == {"error": "selection_changed"}
+        unknown = {**ref, "product_key": "silpo:42"}
+        assert await _basket(panel, status=404, product=unknown, quantity="1") == {"error": "invalid_basket_product"}
+        draft = await cart(panel, mutation(0, "add", kind="need", query="шпроти", quantity="380", unit="g"))
+        request = {"cart_revision": 1, "matches": [{"item_id": draft["lines"][0]["id"], "product": ref}]}
+        actual = await _basket(panel, **request)
+        assert _mode(actual, "local")["best"]["total_cents"] == 29800
+        assert await cart(panel) == draft
+        assert transport.requests == before and not replay.requests
+        await settings(api, catalog_show_enabled=False)
+        assert await _basket(panel, status=404, product=ref, quantity="1") == {"error": "invalid_basket_product"}
+        await settings(api, catalog_show_enabled=True)
+        clock.advance(datetime.fromisoformat(result["valid_until"]) - clock.now())
+        assert await _basket(panel, status=404, product=ref, quantity="1") == {"error": "invalid_basket_product"}
+
+
+async def test_published_quote_observes_later_stock_and_never_revives_an_older_price(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    api, transport, service, replay, ref = await _published_tin(open_client, postgres_dsn, clock, tmp_path)
+    db = api.app[DATABASE]
+    branch = ref["store_id"]
+    before = list(transport.requests)
+    async with _panel(api, clock, tmp_path, service) as panel:
+        async def total(quantity="1"):
+            best = _mode(await _basket(panel, product=ref, quantity=quantity), "local")["best"]
+            return best["total_cents"] if best else None
+
+        earlier = clock.now() - timedelta(minutes=10)
+        watch = Offer("silpo", branch, "store", "41", "Шпроти в олії 190 г", Decimal(143),
+                      "https://silpo.ua/product/shproty-41", "in_stock", earlier, stock_qty=Decimal(9),
+                      size_value=Decimal(190), size_unit="g", sale_kind="packaged")
+        await db.record_observation(watch, earlier)
+        assert await total() == 14900
+        clock.advance(timedelta(seconds=1))
+        await db.record_availability(branch, {ref["product_key"]: ("in_stock", None)}, clock.now())
+        assert await total() == 14900 and await total("2") is None
+        clock.advance(timedelta(seconds=1))
+        await db.record_availability(branch, {ref["product_key"]: ("out_of_stock", Decimal(0))}, clock.now())
+        assert await total() is None
+        clock.advance(timedelta(seconds=1))
+        expiry = clock.now() + timedelta(minutes=15)
+        await db.record_observation(replace(watch, seen_at=clock.now(), promotion_ends_at=expiry), clock.now())
+        assert await total() == 14300
+        clock.advance(expiry - clock.now())
+        assert await total() is None
+        clock.advance(timedelta(seconds=1))
+        await db.record_observation(replace(watch, seen_at=clock.now()), clock.now())
+        assert await total() == 14300
+        clock.advance(timedelta(seconds=1))
+        await db.mark_not_found(ref["product_key"], branch, clock.now())
+        assert await total() is None
+        assert transport.requests == before and not replay.requests
 
 
 async def test_selected_branch_cart_revision_and_explicit_packaging(open_client, postgres_dsn, clock, tmp_path):

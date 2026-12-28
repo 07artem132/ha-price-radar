@@ -81,6 +81,18 @@ async def remember_public_display_keys(conn: Connection, rows: Iterable[tuple[st
             """, keys, cards, units, groups, families, titles)
 
 
+# owner_rows: публічні спостереження. Нова перевірка без кількості скасовує попередню кількість.
+OBSERVED_ROWS_SQL = """
+    SELECT r.*, greatest(r.not_found_since, a.observed_at) AS absence_at,
+        CASE WHEN v.observed_at BETWEEN r.observed_at AND $1 THEN v.stock ELSE r.stock END AS current_stock,
+        CASE WHEN v.observed_at BETWEEN r.observed_at AND $1 THEN v.stock_qty ELSE r.stock_qty END AS current_qty,
+        v.observed_at AS stock_observed_at
+    FROM owner_rows r
+    LEFT JOIN catalog_offer_absences a ON (a.product_key,a.store_id) = (r.product_key,r.store_id)
+    LEFT JOIN catalog_offer_availability v ON (v.product_key,v.store_id) = (r.product_key,r.store_id)
+"""
+
+
 WATCHED_PRODUCT_SQL = """
     EXISTS (
         SELECT FROM watch_products wp JOIN watches w ON w.id = wp.watch_id

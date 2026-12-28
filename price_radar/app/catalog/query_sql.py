@@ -41,6 +41,34 @@ def page_sql(candidate_sql: str, *, priorities: bool) -> str:
     return f"WITH input_rows AS ({candidate_sql}),\n" + _FILTER + ordering + _PAGE
 
 
+# Спільний вибір для списку та точного читання: спочатку останнє свідчення,
+# тільки потім — придатність ціни. Прострочення не відроджує дешевший старий запис.
+RANKED_PRICES_SQL = """
+candidates AS (
+    SELECT DISTINCT ON (i.chain, i.store_id, i.product_key) i.*,
+        max(i.not_found_since) FILTER (WHERE i.source <> 'archive' AND i.not_found_since <= c.now)
+            OVER (PARTITION BY i.chain, i.store_id, i.product_key) AS latest_absence
+    FROM eligible i CROSS JOIN config c
+    WHERE i.observed_at <= c.now AND (i.source <> 'catalog' OR i.published_at <= c.now)
+    ORDER BY i.chain, i.store_id, i.product_key, (i.source = 'archive'), i.observed_at DESC,
+             CASE i.source WHEN 'offers' THEN 0 WHEN 'catalog' THEN 1 ELSE 2 END
+), ranked_prices AS (
+    SELECT i.*, LEAST(i.observed_at + interval '24 hours', i.promo_ends_at, i.publication_until) AS price_until,
+        CASE
+            WHEN i.source = 'archive' THEN 'archive'
+            WHEN i.latest_absence >= i.observed_at THEN 'not_found'
+            WHEN i.stock = 'out_of_stock' THEN 'out_of_stock'
+            WHEN i.stock NOT IN ('in_stock', 'running_out') THEN 'unknown_stock'
+            WHEN i.price IS NULL OR i.price <= 0 THEN 'missing_price'
+            WHEN i.promo_ends_at <= c.now THEN 'promotion_ended'
+            WHEN i.observed_at + interval '24 hours' <= c.now THEN 'stale_price'
+            ELSE 'live'
+        END AS visibility
+    FROM candidates i CROSS JOIN config c
+)
+"""
+
+
 _FILTER = """
 config AS (
     SELECT $1::timestamptz AS now, p, $7::text AS owner,
@@ -68,27 +96,8 @@ config AS (
             WHERE (l.chain,l.product_key) = (i.chain,i.product_key) AND l.source <> 'archive'
               AND l.observed_at <= c.now
               AND (l.source <> 'catalog' OR (l.published_at <= c.now AND l.publication_until > c.now))))
-), candidates AS (
-    SELECT DISTINCT ON (i.chain, i.store_id, i.product_key) i.*,
-        max(i.not_found_since) FILTER (WHERE i.source <> 'archive' AND i.not_found_since <= c.now)
-            OVER (PARTITION BY i.chain, i.store_id, i.product_key) AS latest_absence
-    FROM eligible i CROSS JOIN config c
-    WHERE i.observed_at <= c.now AND (i.source <> 'catalog' OR i.published_at <= c.now)
-    ORDER BY i.chain, i.store_id, i.product_key, (i.source = 'archive'), i.observed_at DESC,
-             CASE i.source WHEN 'offers' THEN 0 WHEN 'catalog' THEN 1 ELSE 2 END
-), selected AS (
-    SELECT i.*, LEAST(i.observed_at + interval '24 hours', i.promo_ends_at, i.publication_until) AS price_until,
-        CASE
-            WHEN i.source = 'archive' THEN 'archive'
-            WHEN i.latest_absence >= i.observed_at THEN 'not_found'
-            WHEN i.stock = 'out_of_stock' THEN 'out_of_stock'
-            WHEN i.stock NOT IN ('in_stock', 'running_out') THEN 'unknown_stock'
-            WHEN i.price IS NULL OR i.price <= 0 THEN 'missing_price'
-            WHEN i.promo_ends_at <= c.now THEN 'promotion_ended'
-            WHEN i.observed_at + interval '24 hours' <= c.now THEN 'stale_price'
-            ELSE 'live'
-        END AS visibility
-    FROM candidates i CROSS JOIN config c
+), """ + RANKED_PRICES_SQL + """, selected AS (
+    SELECT i.* FROM ranked_prices i CROSS JOIN config c
     WHERE NOT (i.category_keys && c.hidden_keys)
       AND NOT EXISTS (SELECT 1 FROM hidden_evidence h WHERE h.variant_key = i.variant_key)
       AND NOT EXISTS (SELECT 1 FROM hidden_evidence h WHERE (h.chain,h.product_key) = (i.chain,i.product_key))

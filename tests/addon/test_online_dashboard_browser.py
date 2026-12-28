@@ -455,6 +455,29 @@ async def test_online_portal_persists_selected_targets_and_keeps_stale_prices_se
 
 
 @pytest.mark.parametrize("width", [320, 1280])
+async def test_published_product_compares_local_price_without_refresh_or_watch(
+    open_panel, open_client, postgres_dsn, clock, tmp_path, width,
+):
+    from test_online_basket_route import _published_tin
+
+    api, transport, service, replay, _ = await _published_tin(open_client, postgres_dsn, clock, tmp_path)
+    before = list(transport.requests)
+    async with open_panel(postgres_dsn, None, width=width, api=api,
+                          panel_options=lambda app: {"online_service": service}) as (_, ingress, page):
+        await open_products(page, ingress, 1)
+        await page.click("#product-list button", "Шпроти в олії 190 г")
+        await page.focused("#product-detail-heading")
+        await page.click("#product-online-comparison > summary")
+        await page.click("#product-online-submit")
+        await page.until("document.querySelector('#product-online-status').innerText === 'Розрахунок завершено.'")
+        assert await page.js("""() => {
+            const local = document.querySelector('#product-online-result [data-mode=local]');
+            return /Повна сума: 149,00/.test(local.innerText) && document.documentElement.scrollWidth <= innerWidth;
+        }""")
+        assert transport.requests == before and not replay.requests
+
+
+@pytest.mark.parametrize("width", [320, 1280])
 async def test_product_and_saved_cart_compare_without_sending_purchase_or_inventing_delivery(
     open_panel, postgres_dsn, clock, width,
 ):
