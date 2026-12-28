@@ -5,6 +5,7 @@ import shutil
 import tracemalloc
 from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 import asyncpg
@@ -21,9 +22,12 @@ from price_radar.app.http import ReplayTransport
 from price_radar.app.providers.base import Offer
 from price_radar.app.server import DATABASE, create_app
 
+from test_catalog_worker import enable, page, product, route, setup, until
 from test_online_service import PROM, _budget, _online, _response, _target
 from test_price_collection import METRO, Catalogue, request, wait_for_scan
 from test_product_panel import ready
+from test_providers import replay_json
+from test_silpo import LOCAL, detail_route
 from test_storage import DatabaseProxy, expect_database
 
 
@@ -200,12 +204,79 @@ async def test_archive_rejects_bad_container_without_partial_import(open_client,
     output = await request(api, "POST", _EXPORT)
     assert (output["products"], output["prices"]) == (0, 0)
     name = _archive(share, "rows.jsonl.gz", [header, card, *[{**point, "package": {"size_value": "bad"}}] * 25])
-    rejected = await _import(api, name)
-    assert (rejected["products"], rejected["prices"]) == (1, 0)
-    assert [error["line"] for error in rejected["errors"]] == list(range(3, 23))
+    restored = await _import(api, name)
+    assert (restored["products"], restored["prices"]) == (1, 1)
+    assert restored["errors"] == [{"line": line, "reason": "invalid_package"} for line in range(3, 23)]
     no_product = _archive(share, "orphan.jsonl.gz", [header, {**point, "product_key": "silpo:missing"}])
     response = await _import(api, no_product)
     assert response["errors"] == [{"line": 2, "reason": "product_missing"}]
+
+
+async def test_archive_keeps_valid_prices_without_invalid_packages(open_client, postgres_dsn, clock, tmp_path, sample):
+    api, share, _ = await _client(open_client, postgres_dsn, tmp_path)
+    clock.advance(datetime.fromisoformat("2026-12-20T08:00:00+00:00") - clock.now())
+    header, card, _, other, reference = sample["archive_rows"]
+    catalog = sample["observations"]["catalog"]
+    watch = sample["observations"]["watch_public_tie"]
+    changes = ({"size_unit": "oz"}, {"size_value": "0"}, {"size_value": "-1"}, {"gtin": "4820000195462"})
+    broken = [{**watch, "scope_id": f"scope-{i}", "package": {**watch["package"], **change}}
+              for i, change in enumerate(changes)]
+    # Ані поточна картка, ані програшне спостереження чи довідка не доповнюють переможця.
+    broken[0]["scope_id"] = watch["scope_id"]
+    invalid_price = {**broken[1], "scope_id": "invalid", "price": "0"}
+    name = _archive(share, "damaged.jsonl.gz", [header, card, *broken, invalid_price, catalog, other, reference])
+    expected = [{"line": line, "reason": "invalid_package"} for line in range(3, 7)]
+    expected.append({"line": 7, "reason": "invalid_number"})
+    for _ in range(2):
+        result = await _import(api, name)
+        assert (result["prices"], result["errors"]) == (5, expected)
+        output = await request(api, "POST", _EXPORT)
+        prices = {row["scope_id"]: row for row in _rows(share, output["file"]) if row.get("type") == "price"}
+        assert set(prices) == {row["scope_id"] for row in [*broken, other]}
+        for row in broken:
+            restored = prices[row["scope_id"]]
+            assert restored["package"] is None and restored["price"] == watch["price"]
+            assert restored["watch_seen"] and not restored["from_mcp"] and restored["winner_source"] == "watch"
+            assert restored["catalog_seen"] == (row["scope_id"] == catalog["scope_id"])
+        assert prices[other["scope_id"]]["package"] == other["package"]
+    assert (await _import(api, output["file"]))["errors"] == []
+    assert _rows(share, (await request(api, "POST", _EXPORT))["file"]) == _rows(share, output["file"])
+
+
+async def test_catalog_and_watch_archive_restore_one_observation_per_store(open_client, postgres_dsn, clock, tmp_path):
+    share = tmp_path / "share"
+    share.mkdir()
+    shop = product(1201, title="Мед липовий 500 г", displayRatio="500 г", ratio="шт", weighted=False,
+                   price=99, oldPrice=None, stock=5, barcodes=["4820000195461"])
+    smaller = {**shop, "title": "Мед липовий 450 г", "displayRatio": "450 г", "price": 95}
+    api, _, _ = await setup(partial(open_client, archive_dir=share), postgres_dsn, clock, tmp_path, {
+        route(): page(shop), detail_route(LOCAL, 1201): replay_json(200, smaller),
+    })
+    await enable(api, package_history_enabled=True)
+    await until(api, clock, lambda s: s["state"] == "complete")
+    first_file = (await request(api, "POST", _EXPORT))["file"]
+    _, _, first = _rows(share, first_file)
+    assert (first["price"], first["package"]["size_value"], first["winner_source"]) == ("99.00", "500", "catalog")
+    await request(api, "POST", "/api/watchlist", json={"kind": "product", "product_key": first["product_key"]})
+    prior = (await request(api, "GET", "/api/scan"))["last_scan"]
+    clock.advance(timedelta(minutes=5))
+    assert await request(api, "POST", "/api/scan") == {"started": True}
+    await wait_for_scan(api, since=prior, clock=clock, timeout=10)
+    latest_file = (await request(api, "POST", _EXPORT))["file"]
+    header, card, latest = _rows(share, latest_file)
+    assert (latest["price"], latest["package"]["size_value"], latest["winner_source"]) == ("95.00", "450", "watch")
+    assert latest["watch_seen"] and latest["catalog_seen"] and not latest["from_mcp"]
+
+    destination = await open_client(postgres_dsn, instance="restored", transport=ReplayTransport({}),
+                                    data_dir=tmp_path / "restored", archive_dir=share, scan_times=("01:00",))
+    await ready(destination)
+    for name in (latest_file, first_file, latest_file):
+        result = await _import(destination, name)
+        assert result["prices"] == 1 and result["errors"] == []
+    assert _rows(share, (await request(destination, "POST", _EXPORT))["file"]) == [header, card, latest]
+    assert await request(destination, "GET", "/api/watchlist") == []
+    async with destination.app[DATABASE].acquire() as conn:
+        assert await conn.fetchval("SELECT NOT EXISTS (SELECT FROM catalog_runs UNION ALL SELECT FROM package_decisions)")
 
 
 async def test_archive_batch_preserves_duplicate_memberships_and_atomic_visibility(
