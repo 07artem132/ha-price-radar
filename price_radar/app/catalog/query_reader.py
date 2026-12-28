@@ -150,6 +150,6 @@ class CatalogQueries:
             )
             page = await catalog_query(query, snapshot, self._clock, now=now)
             if selection.value('catalog_enrichment_enabled') and self._db.schema_version >= ENRICHMENT_SCHEMA:
-                await annotate_page(conn, selection, page['items'], now)
+                await annotate_page(conn, selection, page['items'], now, labels=query.mode == 'recommendations')
             return {**page, 'enabled': enabled, 'stores': stores,
                     'categories': [{'key': c.key, 'title': c.title, 'parent': c.parent} for c in categories]}
