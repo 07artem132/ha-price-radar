@@ -30,16 +30,22 @@ _STRING = r'"(?:[^"\\]|\\.)*"'
 _ARG = rf"(?:{_STRING}|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|null|true|false|void 0|\{{\}}|Array\(\d+\))"
 _VALUE = rf"(?:{_ARG}|{_VAR})"
 _ARG_SLOT = re.compile(rf"({_ARG})(?:,|$)")
-_PRODUCTS = re.compile(rf"\bproducts:\{{page:{_VALUE},products:({_VAR}),loadedProducts:\1(?=[,}}])")
+_PRODUCTS = re.compile(
+    rf"\bproducts:\{{page:{_VALUE},products:({_VAR}),(?:loadedProducts:\1(?=[,}}])|advertisementProduct:{_VALUE},advProducts:\{{\}},)"
+)
+_PICTURE = rf"\{{url:{_VALUE},bigImageUrl:{_VALUE},alt:{_VALUE}\}}"
+_GALLERY = rf"\[(?:{_PICTURE}(?:,{_PICTURE})*)?\]"
+_STATUS = rf"\{{code:{_VALUE},name:{_VALUE}\}}"
 _HEAD = re.compile(
     rf"id:{_VALUE},productId:({_VALUE}),name:({_VALUE}),categoryId:({_VALUE}),seller:({_VALUE}),"
     rf"url:({_VALUE}),price:({_VALUE}),"
 )
 _IDENTITY = re.compile(
-    rf",isParametrized:({_VALUE}),parameters:{_VALUE},img:{_VALUE},colorHex:{_VALUE},images:{_VALUE},"
-    rf"availabilityStatus:{_VALUE},merchantId:({_VALUE}),modelsCount:({_VALUE}),modelColors:{_VALUE},modelColorsCount:({_VALUE}),"
+    rf",isParametrized:({_VALUE}),parameters:{_VALUE},img:(?:{_VALUE}|{_PICTURE}),colorHex:{_VALUE},"
+    rf"images:(?:{_VALUE}|{_GALLERY}),availabilityStatus:(?:{_VALUE}|{_STATUS}),"
+    rf"merchantId:({_VALUE}),modelsCount:({_VALUE}),modelColors:(?:{_VALUE}|\[\]),modelColorsCount:({_VALUE}),"
 )
-_AVAILABILITY = re.compile(rf"[,{{]available:({_VALUE}),avail:({_VALUE})(?=[,}}])")
+_AVAILABILITY = re.compile(rf"[,{{]available:({_VALUE}),avail:({_VALUE})(?=[,}}]|$)")
 _UNPARSED = object()
 
 

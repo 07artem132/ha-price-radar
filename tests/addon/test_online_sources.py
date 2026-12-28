@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 from pathlib import Path
 
@@ -25,6 +26,48 @@ def _source(cls, clock, url=None, body=b"", status=200, headers=None):
     responses = {("GET", url): HttpResponse(status, body, headers or {})} if url else {}
     transport = ReplayTransport(responses)
     return cls(HttpClient(transport, clock, MemoryPauseStore()), clock), transport
+
+
+async def test_epicentr_current_grid_joins_sellers_and_ignores_ads_and_hidden_listings(clock):
+    key = "rybnye-konservy/fs/vyd-ryby-shprota"
+    url = f"https://epicentrk.ua/ua/shop/{key}/"
+    data = _fixture("epicentr_online/sprats.html")
+    source, transport = _source(EpicentrOnlineSource, clock, url, data)
+    section = OnlineTarget("category", key)
+    listing = OnlineTarget("listing", "37694048", category=key)
+    result, selected = await source.observe_page((section, listing))
+    assert (result.status, result.inspected, result.unresolved) == ("observed", 2, 0)
+    assert [(o.listing_id, o.seller_id, o.price_kop, o.category) for o in result.observations] == [
+        ("1723141", "epicentrk", 17520, "6280"),
+        ("37694048", "4d5f803a-128e-4419-9737-cc710657e967", 14800, "6280"),
+    ]
+    assert selected.observations == result.observations[1:]
+    assert transport.requests == [("GET", url)]
+
+    # У стані сторінки лишається прихована позиція, яку не опубліковано в ItemList.
+    start, raw = data.split(b'<script type="application/ld+json">')
+    listing_json, rest = raw.split(b"</script>", 1)
+    document = json.loads(listing_json)
+    document["itemListElement"].pop()
+    hidden = start + b'<script type="application/ld+json">' + json.dumps(document).encode() + b"</script>" + rest
+    source, _ = _source(EpicentrOnlineSource, clock, url, hidden)
+    absent = await source.observe(listing)
+    assert absent.status == "not_seen" and not absent.observations
+
+
+@pytest.mark.parametrize("change", [
+    (b"merchantId:s", b"merchantId:a"),
+    (b"merchantId:s,modelsCount:c", b"merchantId:s,modelsCount:l"),
+    (b'"price":148', b'"price":149'),
+])
+async def test_epicentr_nested_images_do_not_replace_offer_identity_or_price(clock, change):
+    key = "rybnye-konservy/fs/vyd-ryby-shprota"
+    url = f"https://epicentrk.ua/ua/shop/{key}/"
+    data = _fixture("epicentr_online/sprats.html").replace(*change)
+    source, _ = _source(EpicentrOnlineSource, clock, url, data)
+    result = await source.observe(OnlineTarget("category", key))
+    assert (result.status, result.unresolved) == ("partial", 1)
+    assert [o.listing_id for o in result.observations] == ["1723141"]
 
 
 async def test_epicentr_category_joins_visible_prices_to_proven_sellers(clock):
