@@ -34,6 +34,8 @@ SILPO_SECTIONS = {
     'syry-plavleni-5007': _Section('processed_cheese'),
     'vershky-257': _Section('cream'),
     'maslo-4980': _Section('butter'),
+    'rybna-4912': _Section('canned_fish'),
+    'slabosolena-ryba-4441': _Section('lightly_salted_fish', neighbours=('preservy-rybni-4444',)),
     'med-4922': _Section('honey'),
     'grechka-4872': _Section('buckwheat'),
     'rys-4873': _Section('rice'),

@@ -23,7 +23,7 @@ from .catalog.offer_projection import (
     clear_public_absences, record_public_absence, record_public_availability, remember_public_display_keys,
 )
 from .catalog.scope import CollectionScope
-from .catalog.taxonomy import category_for
+from .catalog.taxonomy import TAXONOMY_V2_ADDITIONS, TAXONOMY_V3_ADDITIONS, category_for
 from .catalog_registry import seed_catalog_registry, upgrade_catalog_taxonomy, validate_collection_keys
 from .clock import KYIV, Clock
 from .history import reader as history_reader, retention as history_retention, storage as history_storage
@@ -299,12 +299,15 @@ class Database:
                         continue
                     if version == 1:
                         await connection.execute(f"CREATE SCHEMA IF NOT EXISTS {self._quoted_schema}")
-                    await connection.execute(path.read_text(encoding="utf-8"))
                     applied_at = self._clock.now()
-                    if path.name == "0038_catalog_registry.sql":
-                        await seed_catalog_registry(connection, applied_at)
-                    if path.name == "0054_catalog_taxonomy.sql":
-                        await upgrade_catalog_taxonomy(connection, applied_at)
+                    if path.name == "0056_catalog_canned_fish.sql":
+                        await upgrade_catalog_taxonomy(connection, applied_at, TAXONOMY_V3_ADDITIONS)
+                    else:
+                        await connection.execute(path.read_text(encoding="utf-8"))
+                        if path.name == "0038_catalog_registry.sql":
+                            await seed_catalog_registry(connection, applied_at)
+                        if path.name == "0054_catalog_taxonomy.sql":
+                            await upgrade_catalog_taxonomy(connection, applied_at, TAXONOMY_V2_ADDITIONS)
                     if version == history_timescale.MIGRATION:
                         try:
                             api, reason = await history_timescale.eligibility(connection)

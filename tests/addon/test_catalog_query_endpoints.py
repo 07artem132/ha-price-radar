@@ -14,7 +14,8 @@ from test_bootstrap_consumer import _release as bootstrap_release
 from test_catalog_access import ADMIN, MEMBER, ROLE, _panel
 from test_catalog_worker import choose, enable, page, product, route, setup, until
 from test_product_panel import PREFIX
-from test_silpo import LOCAL
+from test_silpo import LOCAL, fixture
+from test_silpo_catalog import selected_route
 from test_store_discovery import body
 
 
@@ -34,6 +35,30 @@ async def published(open_client, postgres_dsn, clock, tmp_path):
     await enable(api)
     await until(api, clock, lambda state: state['state'] == 'complete')
     return api, transport
+
+
+async def test_selected_sprats_publish_variant_price_and_votes_without_product_requests(
+        open_client, postgres_dsn, clock, tmp_path):
+    request = selected_route('rybna-4912', 0, 100)
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        request: page(*fixture('catalog-fish')['canned']),
+    })
+    await choose(api, clock, tmp_path, ['canned_fish'])
+    start = len(transport.requests)
+    await enable(api, catalog_host_budget=1)
+    await until(api, clock, lambda state: state['state'] == 'complete')
+    result = await body(api, 'POST', API, json={'mode': 'search', 'text': 'шпроти', 'category': 'canned_fish'})
+    found = offers(result)
+    assert {key: (entry['price'], entry['review']['mean'], entry['review']['count'])
+            for key, entry in found.items()} == {
+        'silpo:329571': (269, 3.7, 78), 'silpo:635344': (199, 4.8, 12),
+        'silpo:221171': (299, 4.6, 22), 'silpo:888767': (159, 4.6, 21),
+    }
+    premium = found['silpo:888767']
+    assert (premium['unit_price'], premium['unit_price_unit']) == (993.75, 'kg')
+    assert premium['old_price'] is None and premium['promo_until'] is None
+    assert not offers(await body(api, 'POST', API, json={'category': 'lightly_salted_fish'}))
+    assert transport.requests[start:] == [request]
 
 
 async def test_live_publication_search_owned_offer_and_absence_invalidate_cursor(

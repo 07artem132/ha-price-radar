@@ -440,6 +440,19 @@ async def test_selected_silpo_families_skip_pets_and_do_not_request_children_twi
     ]
 
 
+async def test_fish_exclusion_skips_cans_and_never_relabels_preserves(open_client, postgres_dsn, clock, tmp_path):
+    request = selected_route('slabosolena-ryba-4441', 0, 100)
+    salted, neighbour = fixture('catalog-fish')['salted']
+    api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {request: page(salted, neighbour)})
+    await choose(api, clock, tmp_path, ['fish'], ['canned_fish'])
+    start = len(transport.requests)
+    await enable(api, catalog_host_budget=1)
+    state = await until(api, clock, lambda result: result['state'] == 'incomplete')
+    assert (state['accepted'], state['unclassified']) == (1, 1)
+    assert await rows(api, 'SELECT product_key FROM prices') == [('silpo:549775',)]
+    assert transport.requests[start:] == [request]
+
+
 async def test_silpo_cheese_selection_does_not_treat_sauces_as_cheese(open_client, postgres_dsn, clock, tmp_path):
     mixed = page(*fixture('catalog-staples')['syry-1468'])
     api, transport, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): mixed})

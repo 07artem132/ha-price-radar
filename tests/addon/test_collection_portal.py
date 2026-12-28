@@ -151,6 +151,12 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
         assert limited['varus']['groups'] == ['milk']
         assert limited['silpo']['direct_groups'] and not every['silpo']['direct_groups']
         assert set(limited['silpo']['groups']) == {'milk', 'hard_cheese'}
+        cans = await impacts(collection_mode='selected', included_categories=['canned_fish'])
+        assert cans['silpo']['direct_groups'] and cans['silpo']['groups'] == ['canned_fish']
+        assert not cans['atb']['groups'] and cans['atb']['reason'] == 'selected_roots_unverified'
+        none = await impacts(collection_mode='selected', included_categories=['canned_fish', 'lightly_salted_fish'],
+                             excluded_categories=['fish'])
+        assert all(row['reason'] == 'empty_scope' and not row['groups'] for row in none.values())
         families = await impacts(collection_mode='selected', included_categories=['sausage', 'eggs', 'cat_food'])
         assert families['silpo']['direct_groups'] and set(families['silpo']['groups']) == {'sausage', 'eggs'}
         wide = await impacts(collection_mode='selected', included_categories=['honey', 'coffee'])
