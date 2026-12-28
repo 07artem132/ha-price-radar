@@ -1,7 +1,7 @@
 import asyncio
 import json
 from dataclasses import asdict, replace
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -275,6 +275,26 @@ async def test_varus_uses_only_the_selected_branch_fields(archive_dsn, clock):
     assert (report['remaining'], report['accepted']) == (0, 1)
     point, = await facts(archive_dsn, clock)
     assert_public_b(point, store['chain'], 107766, store['store_id'], clock, '465')
+
+
+async def test_varus_canned_fish_records_only_real_prices_from_one_branch_list(archive_dsn, clock):
+    clock.advance(timedelta(days=(date(2026, 12, 28) - clock.today()).days))
+    method, url = varus.page_route(500, group='59442')
+    hits = varus.document('catalog-canned-fish')
+    body = {'hits': {'total': {'value': 4, 'relation': 'eq'}, 'hits': hits}}
+    store = asdict(varus.STORE)
+    data = raw(reply(url, body, method=method), stores=[store], catalog_collection_mode='selected',
+               catalog_included_categories=['canned_fish'])
+    report = await collect_to(archive_dsn, clock, data, complete)
+    assert (report['coverage'], report['pages'], report['received'], report['accepted']) == ('selected', 1, 4, 3)
+    points = {point.key[0]: point for point in await facts(archive_dsn, clock)}
+    assert set(points) == {'varus:11116', 'varus:16189', 'varus:93952'}
+    assert_public_b(points['varus:11116'], 'varus', 11116, store['store_id'], clock, '79.90')
+    assert points['varus:11116'].facts.old_price == Decimal('106.90')
+    assert_public_b(points['varus:16189'], 'varus', 16189, store['store_id'], clock, '179.90')
+    # Недоступна банка має публічну ціну, але нульова базова не є перекресленою.
+    assert_public_b(points['varus:93952'], 'varus', 93952, store['store_id'], clock, '90.00')
+    assert points['varus:93952'].facts.old_price is None
 
 
 async def test_varus_selected_archive_does_not_request_other_departments(archive_dsn, clock):

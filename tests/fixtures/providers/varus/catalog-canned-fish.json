@@ -1,0 +1,45 @@
+[
+  {"_source": {
+    "id": 596, "name": "Тунець Iberica в соняшниковій олії 160 г",
+    "url_path": "iberika-tunec-v-o-zh-b-160g", "sku": "2541276",
+    "category": [
+      {"category_id": 2, "level": 1, "is_product_category": true},
+      {"category_id": 58295, "level": 2, "is_product_category": true},
+      {"category_id": 59442, "level": 3, "is_product_category": true}
+    ],
+    "sqpp_data_130723": {"qty": 0, "in_stock": false, "price": 0}
+  }},
+  {"_source": {
+    "id": 11116, "name": "Шпроти Varto в олії 150 г",
+    "url_path": "shproti-v-o-varto-150g-z-k", "sku": "2510054",
+    "category": [
+      {"category_id": 2, "level": 1, "is_product_category": true},
+      {"category_id": 60523, "level": 2, "is_product_category": false},
+      {"category_id": 58295, "level": 2, "is_product_category": true},
+      {"category_id": 59597, "level": 2, "is_product_category": false},
+      {"category_id": 59442, "level": 3, "is_product_category": true},
+      {"category_id": 59602, "level": 3, "is_product_category": false}
+    ],
+    "sqpp_data_130723": {"qty": 72, "in_stock": true, "price": 106.9, "special_price": 79.9, "special_price_to_date": "2027-01-04", "special_price_from_date": "2026-12-22"}
+  }},
+  {"_source": {
+    "id": 16189, "name": "Шпроти Gold of Latvia в томатному соку 280 г",
+    "url_path": "shproti-gold-of-latviya-ts-sb-280g", "sku": "2606321",
+    "category": [
+      {"category_id": 2, "level": 1, "is_product_category": true},
+      {"category_id": 58295, "level": 2, "is_product_category": true},
+      {"category_id": 59442, "level": 3, "is_product_category": true}
+    ],
+    "sqpp_data_130723": {"qty": 24, "in_stock": true, "price": 267.4, "special_price": 179.9, "special_price_to_date": "2027-01-04", "special_price_from_date": "2026-12-22"}
+  }},
+  {"_source": {
+    "id": 93952, "name": "Шпроти Amberfish в олії 160 г",
+    "url_path": "shproti-amberfish-v-oliyi-160-g", "sku": "2655855",
+    "category": [
+      {"category_id": 2, "level": 1, "is_product_category": true},
+      {"category_id": 58295, "level": 2, "is_product_category": true},
+      {"category_id": 59442, "level": 3, "is_product_category": true}
+    ],
+    "sqpp_data_130723": {"qty": 0, "in_stock": false, "price": 0, "special_price_from_date": "2025-12-16", "special_price": 90, "special_price_to_date": "2026-12-31"}
+  }}
+]

@@ -74,6 +74,15 @@ def test_provider_category_evidence_is_exact_and_namespaced():
     assert 'molocni-produkti-ta-ajca' not in scope('eggs').excluded_roots('atb')
 
 
+def test_varus_canned_fish_is_not_all_preserves_or_a_promotion():
+    fish = scope('fish')
+    assert fish.includes_native('varus', '59442')
+    assert not fish.includes_native('varus', '58295')
+    assert not fish.includes_native('varus', '59602')
+    assert scope('canned_fish', excluded=['fish']).selected_codes('varus') == frozenset()
+    assert scope('fish', 'rice', excluded=['canned_fish']).selected_codes('varus') == {'52902'}
+
+
 def test_varus_product_groups_are_exact_and_mixed_cheeses_do_not_bypass_exclusions():
     selected = scope('milk', 'cheese', 'cat_food', 'rice', excluded=['cream_cheese', 'pets'])
     categories = ['53047', '59280', '59282', '59283', '53246', '59505', '52902', None]
