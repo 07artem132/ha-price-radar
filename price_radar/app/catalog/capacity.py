@@ -21,6 +21,11 @@ _DATABASE_SIZE = """CASE WHEN has_database_privilege(current_database(), 'CONNEC
     OR pg_has_role('pg_read_all_stats', 'USAGE') THEN pg_database_size(current_database()) END"""
 
 
+def storage_reserve(peak_growth_bytes: int, backup_bytes: int) -> int:
+    """Подвійний пік приросту без копії та місце для самої копії."""
+    return 2 * peak_growth_bytes + backup_bytes
+
+
 async def configure_storage(conn: asyncpg.Connection, *, quota_bytes: int | None, reserve_bytes: int | None) -> None:
     """Запас адміністратора включає пік наступного запису, WAL та резервну копію."""
     if quota_bytes is None or reserve_bytes is None:

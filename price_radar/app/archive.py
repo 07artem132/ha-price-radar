@@ -17,8 +17,8 @@ from aiohttp import web
 from asyncpg import Connection
 
 from .archive_format import (
-    ROW_BYTES, ArchiveInputError, ArchiveRowError, check_header, dump_row, export_card, export_price,
-    header, read_card, read_price, read_row,
+    ROW_BYTES, ArchiveInputError, ArchivePackageError, ArchiveRowError, check_header, dump_row,
+    export_card, export_price, header, read_card, read_price, read_row,
 )
 from .archive_jobs import ArchiveJob, ArchiveJobs
 from .clock import KYIV, Clock
@@ -203,7 +203,12 @@ def _read_page(stream: gzip.GzipFile, first_line: int, result: _ImportResult, re
                     card = read_card(row)
                     records.append(("product", line, card["product_key"], None, None, card["last_seen"], dump_row(card)))
                 case "price":
-                    point = read_price(row)
+                    try:
+                        point = read_price(row)
+                    except ArchivePackageError as exc:
+                        del row["package"]
+                        point = read_price(row)
+                        result.reject(line, str(exc))
                     records.append(("price", line, *point.key, None, dump_row(export_price(point))))
                 case "reference":
                     entry = reference.prepare(row) if reference is not None else None
