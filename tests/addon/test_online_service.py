@@ -262,6 +262,91 @@ async def test_budget_and_policy_revision_are_checked_before_io_and_commit(open_
         assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM prices)")
 
 
+async def test_maudau_mixed_feed_preserves_only_the_allowed_species(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    cats = "sukhyi-korm-dlia-kotiv"
+    request = ("GET", f"https://maudau.com.ua/category/{cats}")
+    service, replay = _online(api, clock, {request: _response("maudau/pet-food.html")})
+    await service.save_selection({"revision": 0, "targets": [
+        _target("maudau", key, kind="category") for key in (
+            cats, "sukhyi-korm-dlia-sobak", "moloko", "chai-2", "tualetnyi-papir/kilkist_rulonivupakovok=32-sht-9")
+    ]})
+    async with api.app[DATABASE].acquire() as conn:
+        await conn.execute("""
+            INSERT INTO settings (key,value) VALUES ('policy_revision','1'),
+                ('policy.catalog_collection_mode','"selected"'),
+                ('policy.catalog_included_categories','["pet_food","pasta"]'),
+                ('policy.catalog_excluded_categories','["pets"]')
+        """)
+    assert await service.jobs(clock.today()) == ()
+    async with api.app[DATABASE].acquire() as conn:
+        await conn.execute("""
+            UPDATE settings SET value = '2' WHERE key = 'policy_revision';
+            UPDATE settings SET value = '["dog_food"]' WHERE key = 'policy.catalog_excluded_categories'
+        """)
+    job, = await service.jobs(clock.today())
+    assert job.selection.target.key == cats
+    result = await service.run(job, budget=_budget)
+    assert (result["inspected"], result["accepted"], result["excluded"], result["requests"]) == (2, 1, 1, 1)
+    offer, = (await service.read())["offers"]
+    assert (offer["category"], offer["listing_id"], offer["price_kop"]) == ("cat_food", "2585586", 72000)
+    async with api.app[DATABASE].acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM online_observations") == 1
+        assert await conn.fetchval("SELECT count(*) FROM prices WHERE product_key LIKE 'maudau:%'") == 1
+    assert replay.requests == [request]
+
+
+async def test_maudau_grid_and_card_share_historical_bulk_terms(open_client, postgres_dsn, clock):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    slug = "sukhe-moloko-zhyrnist-12-1-kh"
+    replies = {("GET", "https://maudau.com.ua/category/moloko"): _response("maudau/milk.html"),
+               ("GET", f"https://maudau.com.ua/product/{slug}"): _response("maudau/wholesale.html")}
+    service, replay = _online(api, clock, replies)
+    await service.save_selection({"revision": 0, "targets": [
+        _target("maudau", "moloko", kind="category"), _target("maudau", slug)]})
+    for job in await service.jobs(clock.today()):
+        assert (await service.run(job, budget=_budget))["accepted"] == 1
+        clock.advance(timedelta(seconds=1))
+    offer, = (await service.read())["offers"]
+    assert (offer["price_kop"], offer["seller_id"], offer["listing_id"]) == (34900, "1075", "6541512")
+    assert (offer["category"], offer["category_title"]) == ("dairy", "Молочні продукти")
+    assert replay.requests == list(replies)
+    for qty, expected in ((1, 349), (2, 698), (3, 1017)):
+        async with service.history(offer["product_key"], None, quantity=Decimal(qty)) as history:
+            assert history.current_price == expected
+            assert [point["price"] async for point in history.points] == [expected]
+
+
+@pytest.mark.parametrize("detail_first, elapsed", [(True, 1), (False, 1), (False, 0)])
+async def test_maudau_category_and_card_keep_known_pack_and_isolate_real_change(
+    open_client, postgres_dsn, clock, detail_first, elapsed,
+):
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    section = "tualetnyi-papir/kilkist_rulonivupakovok=32-sht-9"
+    replies = {("GET", MAU_URL): _response("maudau/product.html"),
+               ("GET", f"https://maudau.com.ua/category/{section}"): _response("maudau/category.html")}
+    service, _ = _online(api, clock, replies)
+    targets = [_target("maudau", MAU), _target("maudau", MAU, category=section)]
+    await service.save_selection({"revision": 0, "targets": targets if detail_first else targets[::-1]})
+    for job in await service.jobs(clock.today()):
+        reader, _ = _online(api, clock, replies)
+        assert (await reader.run(job, budget=_budget))["accepted"] == 1
+        clock.advance(timedelta(seconds=elapsed))
+    offer, = (await service.read())["offers"]
+    assert (offer["package_count"], offer["state"], offer["price_kop"]) == (32, "fresh", 79000)
+    clock.advance(timedelta(days=1))
+    body = replies["GET", MAU_URL].body
+    body = body.replace('32 шт\\"'.encode(), '16 шт\\"'.encode())
+    replies["GET", MAU_URL] = HttpResponse(200, body, {})
+    job = next(job for job in await service.jobs(clock.today()) if job.selection.target.category is None)
+    assert (await service.run(job, budget=_budget))["reason"] == "identity_conflict"
+    offer, = (await service.read())["offers"]
+    assert offer["price_kop"] is None and offer["reason"] == "identity_conflict"
+
+
 async def test_selected_online_groups_skip_known_shelves_and_qualify_one_prom_listing(open_client, postgres_dsn, clock):
     api = await open_client(postgres_dsn)
     await ready(api)

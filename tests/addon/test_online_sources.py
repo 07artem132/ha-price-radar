@@ -77,6 +77,68 @@ async def test_epicentr_availability_is_unknown_without_provider_status(clock):
     assert (result.status, item.availability) == ("unknown_availability", "unknown")
 
 
+MAU_SECTION = "tualetnyi-papir/kilkist_rulonivupakovok=32-sht-9"
+MAU_LIST = f"https://maudau.com.ua/category/{MAU_SECTION}"
+MAU_POWDER = "sukhe-moloko-zhyrnist-12-1-kh"
+
+
+async def test_maudau_one_page_does_not_follow_redirects_or_recommendations(clock):
+    data = _fixture("maudau/category.html")
+    source, replay = _source(MaudauSource, clock, MAU_LIST, data)
+    result = await source.observe(OnlineTarget("category", MAU_SECTION))
+    assert (result.status, result.inspected, result.unresolved) == ("partial", 3, 1)
+    assert [(item.seller_id, item.listing_id, item.price_kop, item.availability) for item in result.observations] == [
+        ("600", "3526272", 79000, "in_stock"), ("824", "4960472", 76800, "out_of_stock")]
+    first = result.observations[0]
+    assert first.url == MAU_URL and first.category == "tualetnyi-papir" and first.package_count is None
+    assert first.image == "https://image.maudau.com.ua/webp/size/md/products/a9/b9/5a/a9b95a4ffc36faa6dbd48f507feb32f5.jpg"
+    assert replay.requests == [("GET", MAU_LIST)]
+
+
+@pytest.mark.parametrize("fragment, replacement, expected", [
+    (b'"UAH"', b'"EUR"', "format_changed"),
+    (rb'item_list\":\"tualetnyi-papir', rb'item_list\":\"other', "format_changed"),
+    (b'kilkist_rulonivupakovok=32-sht-9', b'other', "format_changed"),
+    (b'/product/tualetnyi-papir-smarahd', b'/product/other', "partial"),
+    (rb'\"merchant\":{\"id\":600', rb'\"merchant\":{\"id\":null', "partial"),
+    (rb'\"variations\":null', rb'\"variations\":[{}]', "partial"),
+    (rb'\"redirect_url\":null', rb'\"redirect_url\":\"https://other.test\"', "partial"),
+    (rb'\"price\":79000', rb'\"price\":0', "partial"),
+    (rb'\"li\",\"3526272\"', rb'\"li\",\"99\"', "partial"),
+    (b'$L6a', b'$L0', "partial"),
+])
+async def test_maudau_missing_or_ambiguous_grid_evidence_never_becomes_an_offer(clock, fragment, replacement, expected):
+    body = _fixture("maudau/category.html").replace(fragment, replacement)
+    reader, replay = _source(MaudauSource, clock, MAU_LIST, body)
+    result = await reader.observe(OnlineTarget("listing", MAU_SLUG, category=MAU_SECTION))
+    assert (result.status, result.observations) == (expected, ())
+    assert replay.requests == [("GET", MAU_LIST)]
+
+
+@pytest.mark.parametrize("slug, status", [(MAU_SLUG, "observed"), ("other", "not_seen")])
+async def test_maudau_slug_selection_only_considers_the_requested_product_in_the_list(clock, slug, status):
+    reader, replay = _source(MaudauSource, clock, MAU_LIST, _fixture("maudau/category.html"))
+    result = await reader.observe(OnlineTarget("product", slug, category=MAU_SECTION))
+    assert result.status == status
+    assert [item.listing_id for item in result.observations] == (["3526272"] if slug == MAU_SLUG else [])
+    assert replay.requests == [("GET", MAU_LIST)]
+
+
+@pytest.mark.parametrize("status", [404, 410])
+async def test_maudau_gone_section_is_not_a_closed_listing(clock, status):
+    reader, _ = _source(MaudauSource, clock, MAU_LIST, status=status)
+    result = await reader.observe(OnlineTarget("listing", MAU_SLUG, category=MAU_SECTION))
+    assert result.status == "unavailable" and result.closed_key is None
+
+
+@pytest.mark.parametrize("threshold", ["0", "1", "true", "3.5"])
+async def test_maudau_drops_unproved_bulk_thresholds(clock, threshold):
+    data = _fixture("maudau/wholesale.html").replace(rb'\"min_order_quantity\":3', rb'\"min_order_quantity\":' + threshold.encode())
+    reader, _ = _source(MaudauSource, clock, f"https://maudau.com.ua/product/{MAU_POWDER}", data)
+    result = await reader.observe(OnlineTarget("product", MAU_POWDER))
+    assert result.status == "partial" and not result.observations
+
+
 async def test_maudau_exact_card_has_merchant_package_and_public_price(clock):
     source, transport = _source(MaudauSource, clock, MAU_URL, _fixture("maudau/product.html"))
     result = await source.observe(OnlineTarget("product", MAU_SLUG))
@@ -122,7 +184,9 @@ async def test_maudau_redirect_and_missing_page_are_not_explicit_closure(clock, 
     (EpicentrOnlineSource, OnlineTarget("category", "cat/fs/%2e%2e")),
     (EpicentrOnlineSource, OnlineTarget("product", "39340748")),
     (MaudauSource, OnlineTarget("product", "x?redirect=https://other.test")),
-    (MaudauSource, OnlineTarget("category", "tualetnyi-papir")),
+    (MaudauSource, OnlineTarget("category", "tualetnyi-papir/../other")),
+    (MaudauSource, OnlineTarget("category", "moloko", category="other")),
+    (MaudauSource, OnlineTarget("listing", MAU_SLUG, category="moloko?next=external")),
 ])
 async def test_online_sources_never_fetch_unsupported_target(clock, cls, target):
     source, transport = _source(cls, clock)
@@ -133,6 +197,7 @@ async def test_online_sources_never_fetch_unsupported_target(clock, cls, target)
 @pytest.mark.parametrize("cls,target,url,http_status", [
     (EpicentrOnlineSource, OnlineTarget("category", CATEGORY), EPIC_URL, 403),
     (MaudauSource, OnlineTarget("product", MAU_SLUG), MAU_URL, 429),
+    (MaudauSource, OnlineTarget("category", MAU_SECTION), MAU_LIST, 403),
 ])
 async def test_online_sources_use_host_pause_without_network_retries(clock, cls, target, url, http_status):
     source, transport = _source(cls, clock, url, status=http_status)

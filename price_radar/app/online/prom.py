@@ -3,7 +3,6 @@
 import json
 import re
 from collections.abc import Callable
-from decimal import Decimal
 from html.parser import HTMLParser
 
 from ..catalog.scope import Decision
@@ -11,7 +10,7 @@ from ..clock import Clock
 from ..history.contract import QuantityTier
 from .sources import (
     Availability, OnlineHttp, OnlineObservation, OnlineSelection, OnlineTarget, SelectionStatus, _fetch, _object,
-    _price_kop,
+    _piece_tiers, _price_kop,
 )
 
 _HOST = "https://prom.ua"
@@ -24,7 +23,6 @@ _STATE = re.compile(r"(?m)^\s*window\.ApolloCacheState = ")
 _MAX_DETAILS = 3
 _SCHEMA: dict[str, Availability] = {"InStock": "in_stock", "OutOfStock": "out_of_stock"}
 _UNITS = ("C62", "NMP")  # Штука або ціла упаковка, не кількість вмісту упаковки.
-_ONE = Decimal(1)
 
 
 def _number(value: object) -> str | None:
@@ -140,11 +138,7 @@ def _tiers(product: dict, state: dict, offers: list[dict], base: int) -> tuple[Q
     if public != set(expected.items()):
         return None
 
-    levels = sorted(expected.items())
-    return tuple(QuantityTier(
-        minimum=Decimal(start), maximum=Decimal(levels[index + 1][0] - 1) if index + 1 < len(levels) else None,
-        step=_ONE, unit="piece", pack_size=_ONE, price=Decimal(price) / 100, mode="all",
-    ) for index, (start, price) in enumerate(levels))
+    return _piece_tiers(expected)
 
 
 def _detail(

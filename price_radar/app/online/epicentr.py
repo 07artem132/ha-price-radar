@@ -3,6 +3,8 @@
 import json
 import re
 from collections import defaultdict
+from collections.abc import Iterator
+from datetime import datetime
 
 from ..clock import Clock
 from .sources import (
@@ -14,6 +16,7 @@ from .sources import (
     _fetch,
     _id,
     _image,
+    _list_selection,
     _object,
     _Page,
     _price_kop,
@@ -140,48 +143,29 @@ class EpicentrOnlineSource:
         if not rows and lists[0]:
             return OnlineSelection(target, "format_changed", inspected=len(lists[0]), unresolved=len(lists[0]))
 
-        inspected = unresolved = 0
-        observations = {}
-        conflicts = set()
-        for entry in lists[0]:
+        return _list_selection(target, self._offers(target, lists[0], rows, seen_at))
+
+    def _offers(self, target: OnlineTarget, entries: list, rows: dict,
+                seen_at: datetime) -> Iterator[OnlineObservation | None]:
+        for entry in entries:
             item = _object(_object(entry).get("item"))
             item_url = item.get("url")
             matches = rows.get(item_url, ()) if isinstance(item_url, str) else ()
-            if not by_category and not any(row[0] == target.key for row in matches):
+            if target.kind != "category" and not any(row[0] == target.key for row in matches):
                 continue
-            inspected += 1
             if len(matches) != 1 or item.get("@type") != "Product":
-                unresolved += 1
+                yield None
                 continue
             (listing_id, seller, category, title, price, availability), = matches
             if not listing_id or not seller or not title or title != item.get("name") or price is None or (
                 price != _price_kop(_object(item.get("offers")))
             ):
-                unresolved += 1
+                yield None
                 continue
             images = item.get("image")
             image = _image(images[0], "cdn.27.ua") if isinstance(images, list) and images else None
-            observation = OnlineObservation(
+            yield OnlineObservation(
                 source=self.source, seller_id=seller, listing_id=listing_id, variant_id=None,
                 category=category, title=title, url=item_url, price_kop=price, availability=availability,
                 observed_at=seen_at, image=image,
             )
-            identity = seller, listing_id
-            if identity in conflicts:
-                unresolved += 1
-            elif (previous := observations.get(identity)) is None:
-                observations[identity] = observation
-            elif previous != observation:
-                conflicts.add(identity)
-                del observations[identity]
-                unresolved += 2
-        result = tuple(observations.values())
-        if unresolved:
-            status = "partial"
-        elif not result:
-            status = "not_seen"
-        elif any(offer.availability == "unknown" for offer in result):
-            status = "unknown_availability"
-        else:
-            status = "observed"
-        return OnlineSelection(target, status, result, inspected, unresolved)

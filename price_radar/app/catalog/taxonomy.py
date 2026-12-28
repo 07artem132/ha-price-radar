@@ -81,7 +81,7 @@ def provider_category_keys(parents: Mapping[str, str | None]) -> set[str]:
 
 
 # Версію змінюємо разом із деревом або відповідностями: старі курсори несумісні.
-CLASSIFICATION_VERSION = 9
+CLASSIFICATION_VERSION = 10
 
 _PROVIDER_CATEGORIES = {
     **ZAKAZ_CATEGORIES,
@@ -189,7 +189,11 @@ _PROVIDER_CATEGORIES = {
     # Номер групи Prom належить конкретному продавцю, не всьому маркетплейсу.
     'prom': {'3325549:94856908': 'tea'},
     'epicentr_online': {'3125': 'toilet_paper'},
-    'maudau': {'tualetnyi-papir': 'toilet_paper'},
+    'maudau': {
+        # У moloko є сухі вершки й молочні напої: це не доказ питного молока.
+        'moloko': 'dairy', 'chai-2': 'tea', 'tualetnyi-papir': 'toilet_paper',
+        'sukhyi-korm-dlia-kotiv': 'cat_food', 'sukhyi-korm-dlia-sobak': 'dog_food',
+    },
 }
 
 PROVIDER_GROUPS = {chain: frozenset(codes.values()) for chain, codes in _PROVIDER_CATEGORIES.items()}
@@ -199,6 +203,11 @@ ROOT_COVERAGE = {
     **ZAKAZ_ROOT_COVERAGE,
     'prom': {'https://welvart.prom.ua/ua/g94856908-chaj': ('tea',)},
     'epicentr_online': {'tualetnaya-bumaga/fs/kilkist-v-upakovtsi-32': ('toilet_paper',)},
+    'maudau': {
+        'moloko': ('dairy',), 'chai-2': ('tea',), 'tualetnyi-papir': ('toilet_paper',),
+        # У вітрині котів є і позиція з основним розділом корму для собак.
+        'sukhyi-korm-dlia-kotiv': ('cat_food', 'dog_food'), 'sukhyi-korm-dlia-sobak': ('dog_food',),
+    },
     'atb': {
         '436-tovari-dlya-tvarin': ('pets',),
         '415-yapons-ka-kukhnya': ('japanese_food',),
