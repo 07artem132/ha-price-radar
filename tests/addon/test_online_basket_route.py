@@ -49,6 +49,45 @@ async def _published_tin(open_client, postgres_dsn, clock, tmp_path, **policy):
     return api, transport, service, online, {"chain": "silpo", "store_id": LOCAL, "product_key": "silpo:41"}
 
 
+async def test_lasting_cart_sku_from_published_catalog_rechecked_without_copying_prices(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    from test_catalog_worker import choose, settings
+
+    api, transport, service, replay, ref = await _published_tin(open_client, postgres_dsn, clock, tmp_path)
+    db = api.app[DATABASE]
+    before = list(transport.requests)
+    async with _panel(api, clock, tmp_path, service) as panel:
+        sku = {**ref, "kind": "sku", "quantity": "2", "unit": "pack"}
+        await cart(panel, mutation(0, "add", **{**sku, "unit": "kg"}), status=400)
+        add = mutation(0, "add", **sku)
+        saved = await cart(panel, add)
+        row, = saved["lines"]
+        assert row == {**sku, "id": row["id"], "title": "Шпроти в олії 190 г", "available": True}
+        assert await cart(panel, add) == saved
+        assert _mode(await _basket(panel, cart_revision=1), "local")["best"]["total_cents"] == 29800
+        assert transport.requests == before and not replay.requests
+        hidden = {"cart_revision": 1, "lines": [{**row, "available": False}]}
+        await settings(api, catalog_show_enabled=False)
+        assert await cart(panel) == hidden
+        assert _mode(await _basket(panel, cart_revision=1), "local")["best"] is None
+        await cart(panel, mutation(1, "add", **sku), status=400)
+        await settings(api, catalog_show_enabled=True)
+        assert await cart(panel) == saved
+        clock.advance(timedelta(seconds=1))
+        await db.record_availability(ref["store_id"], {ref["product_key"]: ("out_of_stock", Decimal(0))}, clock.now())
+        assert await cart(panel, add) == hidden
+        await cart(panel, mutation(1, "add", **sku), status=400)
+        assert _mode(await _basket(panel, cart_revision=1), "local")["best"] is None
+        clock.advance(timedelta(seconds=1))
+        await db.record_availability(ref["store_id"], {ref["product_key"]: ("in_stock", Decimal(3))}, clock.now())
+        assert await cart(panel) == saved
+        await choose(api, clock, tmp_path, ["milk"])
+        assert await cart(panel) == hidden
+        await cart(panel, mutation(1, "add", **sku), status=400)
+        assert _mode(await _basket(panel, cart_revision=1), "local")["best"] is None
+
+
 async def test_published_article_and_matched_cart_use_exact_live_branch_without_another_search(
     open_client, postgres_dsn, clock, tmp_path,
 ):

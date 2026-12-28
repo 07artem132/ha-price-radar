@@ -8,10 +8,11 @@ from decimal import Decimal, ROUND_HALF_UP
 from unicodedata import normalize
 
 from ..catalog.exact_offers import exact_offers
+from ..catalog.runs import Runs
 from ..clock import Clock
 from ..db import Database
 from ..discovery import Discovery
-from ..local_cart import CartNeed, CartSku, CartSkuRequest
+from ..local_cart import CART_UNITS, CartNeed, CartSku, CartSkuRequest
 from ..normalize import package_family_title, package_multiplicity, package_size
 from ..package_history import checked_gtin
 from ..product_discounts import price_valid_until, store_locations
@@ -23,7 +24,7 @@ from .basket import BasketNeed, BasketOffer, BasketOrder, BasketPrice, OrderKey,
 from .checkout_input import BasketRequest, OnlineMatch, ProductRef
 from .service import OnlineService, as_basket_offer
 
-_SALE_UNITS = {"piece": "piece", "packaged": "pack", "weighted": "kg"}
+
 _CONVERT = {"g": ("kg", Decimal("0.001")), "ml": ("l", Decimal("0.001")), "kg": ("kg", Decimal(1)),
             "l": ("l", Decimal(1))}
 
@@ -64,7 +65,7 @@ def positions(request: BasketRequest, lines: tuple[CartNeed | CartSku, ...], loc
         raise InvalidSettings("invalid_basket_product", status=404)
     if request.product is not None:
         offer = local[request.product]
-        unit = _SALE_UNITS[offer.sale_kind]
+        unit = CART_UNITS[offer.sale_kind]
         if unit != "kg" and request.quantity != request.quantity.to_integral_value():
             raise InvalidSettings("invalid_basket_quantity")
         return [Position(BasketNeed("product", request.quantity, "kg" if unit == "kg" else "piece"),
@@ -120,7 +121,10 @@ async def local_evidence(database: Database, discovery: Discovery, search: Produ
     scopes = {(chain, store): scope for chain, store, scope in locations}
     requested = {(*ref.location, scopes[ref.chain, ref.store_id]) for ref in refs
                  if (ref.chain, ref.store_id) in scopes}
-    cached = await exact_offers(database, discovery.policy, clock, now, requested)
+    if not requested:
+        return {}, {}
+    async with database.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        cached = await exact_offers(conn, Runs(database, discovery.policy, clock), now, requested)
     identities = {}
     prices = {}
     for ref in refs:
@@ -133,7 +137,7 @@ async def local_evidence(database: Database, discovery: Discovery, search: Produ
         if ref.token is not None:
             live = None if search is None else search.basket_offer(
                 CartSkuRequest(ref.chain, ref.store_id, ref.key, Decimal(1), "piece", ref.token), locations, now)
-            if live is None:
+            if live is None or fact is None or not fact.accepts_search(live.seen_at):
                 continue
             metadata = await database.search_review_metadata(live)
             if (metadata is None or metadata["ean"] != live.ean
@@ -146,15 +150,15 @@ async def local_evidence(database: Database, discovery: Discovery, search: Produ
                 offer = live
                 until = price_valid_until(live)
         identity = offer or known
-        if identity is not None and identity.sale_kind in _SALE_UNITS:
+        if identity is not None and identity.sale_kind in CART_UNITS:
             identities[ref] = identity
-        if offer is not None and offer.sale_kind in _SALE_UNITS and until is not None and until > now:
+        if offer is not None and offer.sale_kind in CART_UNITS and until is not None and until > now:
             prices[ref] = offer, until
     return identities, prices
 
 
 def _local_price(position: Position, offer: Offer) -> tuple[BasketPrice, Decimal | None, bool] | None:
-    sale_unit = _SALE_UNITS[offer.sale_kind]
+    sale_unit = CART_UNITS[offer.sale_kind]
     need = position.need
     stock = offer.stock_qty
     if stock is None and sale_unit != "kg" and offer.stock in ("in_stock", "running_out"):

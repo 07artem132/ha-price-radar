@@ -10,7 +10,7 @@ from .catalog_registry import active_catalog_tree
 from .clock import Clock
 from .db import Database
 from .discovery import Discovery
-from .local_cart import CartSearchEvidence, CartSkuRequest, SkuUnit
+from .local_cart import CART_UNITS, CartSearchEvidence, CartSkuRequest
 from .matching import Matching
 from .product_discounts import (
     DiscountPolicy,
@@ -30,7 +30,7 @@ from .settings import PRODUCTS_ENABLED, InvalidSettings
 
 _SNAPSHOT_LIMIT = 32
 _SNAPSHOT_AGE = timedelta(hours=24)
-_CART_UNIT: dict[str, SkuUnit] = {"piece": "piece", "packaged": "pack", "weighted": "kg"}
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,7 +131,7 @@ class ProductSearch:
                     return None
                 offer = newer
                 break
-        if (offer.stock not in ("in_stock", "running_out") or offer.sale_kind not in _CART_UNIT
+        if (offer.stock not in ("in_stock", "running_out") or offer.sale_kind not in CART_UNITS
                 or not offer.seen_at <= now < price_valid_until(offer)):
             return None
         return offer
@@ -141,7 +141,7 @@ class ProductSearch:
         if offer is None:
             return None
         snapshot = self._snapshots[item.search_token]
-        return CartSearchEvidence(offer.title, _CART_UNIT[offer.sale_kind], offer.seen_at,
+        return CartSearchEvidence(offer.title, CART_UNITS[offer.sale_kind], offer.seen_at,
                                   min(snapshot.expires_at, price_valid_until(offer)))
 
     def review_offer(

@@ -116,6 +116,30 @@ async def test_exact_cart_draft_survives_restart_and_rejects_lost_updates(open_c
         assert await cart(panel, mutation(3, "remove", line_id=row["id"])) == {"cart_revision": 4, "lines": [need]}
 
 
+async def test_branch_refusal_invalidates_search_only_cart_evidence(open_client, postgres_dsn, clock, tmp_path):
+    catalog = Catalogue()
+    catalog.responses[catalog.search_route(METRO)] = replay_json(200, {"results": [
+        {**catalog.product, "unit": "kg", "in_stock": True, "available_for_cart": True},
+    ]})
+    api = await open_client(postgres_dsn, transport=catalog.transport, scan_times=("01:00",), data_dir=tmp_path)
+    await ready(api)
+    await drive(clock, catalog.settings(api, store_overrides={"metro": METRO}))
+    await wait_for_scan(api, timeout=15)
+    async with ingress(api, clock, tmp_path) as panel:
+        result = await drive(clock, request(panel, "POST", "/products/search", headers=PREFIX, json={"query": "гречка"}))
+        sku = dict(kind="sku", chain="metro", store_id=METRO, product_key=f"metro:{catalog.ean}",
+                   unit="kg", quantity="1.5", search_token=result["refresh_token"])
+        before = list(catalog.transport.requests)
+        first = await cart(panel, mutation(0, "add", **sku))
+        row, = first["lines"]
+        assert row["available"]
+        clock.advance(timedelta(seconds=1))
+        await api.app[DATABASE].mark_not_found(sku["product_key"], METRO, clock.now())
+        await cart(panel, mutation(1, "add", **sku), status=400)
+        assert await cart(panel) == {"cart_revision": 1, "lines": [{**row, "available": False}]}
+        assert catalog.transport.requests == before
+
+
 async def test_live_search_token_proves_exact_weighted_sku_and_stales_without_writes(
     open_client, postgres_dsn, clock, tmp_path,
 ):

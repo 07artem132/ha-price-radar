@@ -6,19 +6,15 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import ClassVar, Literal
 from uuid import UUID, uuid4
 
 from .needs import NeedQuery
 from .recipe_measures import UNIT_ALIASES
 from .settings import InvalidSettings
 
-if TYPE_CHECKING:
-    from .db import Database
-    from .discovery import Discovery
-    from .product_search import ProductSearch
-
 SkuUnit = Literal["piece", "pack", "kg"]
+CART_UNITS: dict[str, SkuUnit] = {"piece": "piece", "packaged": "pack", "weighted": "kg"}
 _NEED_UNITS = frozenset(UNIT_ALIASES.values())
 _DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 
@@ -114,7 +110,7 @@ def require_cart_quantity(quantity: Decimal, unit: str) -> None:
         raise InvalidSettings("invalid_cart_quantity")
 
 
-def _parse(body: dict) -> CartMutation:
+def parse_mutation(body: dict) -> CartMutation:
     common = {"mutation_id", "expected_revision", "action"}
     identifier = _uuid(body.get("mutation_id"))
     revision = body.get("expected_revision")
@@ -151,28 +147,4 @@ def _parse(body: dict) -> CartMutation:
     return CartMutation(identifier, revision, change, fingerprint)
 
 
-def _amount_text(quantity: Decimal) -> str:
-    text = format(quantity, "f")
-    return text.rstrip("0").rstrip(".") if "." in text else text
 
-
-class LocalCart:
-    def __init__(self, database: "Database", discovery: "Discovery", search: "ProductSearch | None") -> None:
-        self._db = database
-        self._policy = discovery.policy
-        self._scopes = {chain: provider.price_scope for chain, provider in discovery.registry.items()}
-        self._search = search.cart_evidence if search is not None else None
-
-    async def respond(self, body: dict | None) -> tuple[dict, int]:
-        mutation = _parse(body) if body is not None else None
-        snapshot, available, status = await self._db.local_cart_view(self._policy, self._scopes, mutation, self._search)
-        lines = []
-        for line in snapshot.lines:
-            row = {"id": line.id, "kind": line.kind, "quantity": _amount_text(line.quantity), "unit": line.unit}
-            if isinstance(line, CartNeed):
-                row.update(query=line.query.title, title=line.query.title)
-            else:
-                row.update(chain=line.chain, store_id=line.store_id, product_key=line.product_key,
-                           title=line.title, available=line.id in available)
-            lines.append(row)
-        return {"cart_revision": snapshot.cart_revision, "lines": lines}, status

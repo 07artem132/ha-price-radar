@@ -14,7 +14,7 @@ from test_media import png
 from test_price_collection import Catalogue
 from test_store_discovery import drive
 from test_product_panel_browser import (
-    cart_count, fill_cart_input, local_offer, open_cart, open_panel, open_products, select_search_stores,
+    cart_count, fill_cart_input, local_offer, open_cart, open_panel, open_products, reload_cart, select_search_stores,
 )
 
 pytestmark = pytest.mark.browser
@@ -474,6 +474,17 @@ async def test_published_product_compares_local_price_without_refresh_or_watch(
             const local = document.querySelector('#product-online-result [data-mode=local]');
             return /Повна сума: 149,00/.test(local.innerText) && document.documentElement.scrollWidth <= innerWidth;
         }""")
+        await fill_cart_input(page, "#cart-product-quantity", "2")
+        await page.click("#cart-add-product")
+        await page.until("document.querySelector('#cart-count')?.innerText === '1'")
+        await open_cart(page)
+        await cart_count(page, 1)
+        await reload_cart(page)
+        await cart_count(page, 1)
+        await page.click("#cart-online-comparison > summary")
+        await page.click("#cart-online-submit")
+        await page.until("/298,00/.test(document.querySelector('#cart-online-result [data-mode=local]')?.innerText)")
+        assert await page.js("() => document.documentElement.scrollWidth <= innerWidth")
         assert transport.requests == before and not replay.requests
 
 

@@ -26,6 +26,7 @@ from .catalog.enrichment import CatalogEnrichment
 from .catalog.preview import SETTINGS as CATALOG_SETTINGS, preview as preview_scope, scope_patch
 from .catalog.food_panel import food_routes, is_food_path
 from .catalog.calendar import coverage
+from .cart_service import LocalCart
 from .catalog.runs import Runs
 from .catalog.storage_admin import storage_settings
 from . import bootstrap_api, catalog_query_panel
@@ -44,7 +45,7 @@ from .http import HttpClient
 from .db import Database, DatabaseUnavailable
 from .discovery import Discovery
 from .listex import Listex, ListexUnavailable
-from .local_cart import LocalCart
+
 from .matching import Matching
 from .media import ImageCache
 from .needs import NeedQuery
@@ -151,7 +152,7 @@ def create_panel(
 ) -> web.Application:
     sockets: set[web.WebSocketResponse] = set()
     pantry = RecipePantry(database)
-    pantry_clock = clock if clock is not None else Clock()
+    panel_clock = clock if clock is not None else Clock()
     if recipe_suggestions is None and all(dep is not None for dep in (discovery, clock, recipe_search, recipe_policies)):
         recipe_suggestions = RecipeSuggestions(database, discovery, clock, recipe_search, recipe_policies)
     photos = ProductPhotos(
@@ -163,7 +164,7 @@ def create_panel(
         discovery is not None and matching is not None and clock is not None
     ) else None
     watchlist = Watchlist(database, discovery, clock) if discovery is not None and clock is not None else None
-    cart = LocalCart(database, discovery, product_search) if discovery is not None else None
+    cart = LocalCart(database, discovery, panel_clock, product_search) if discovery is not None else None
 
     @web.middleware
     async def ingress_only(request: web.Request, handler):
@@ -807,7 +808,7 @@ def create_panel(
                     raise RecipeLibraryError(409, "Налаштування рецептів змінилися. Перевірте запас ще раз")
 
             check_enabled()
-            today = pantry_clock.today() if policy.pantry_lots_enabled else None
+            today = panel_clock.today() if policy.pantry_lots_enabled else None
             if request.method in {"GET", "HEAD"}:
                 result = await pantry.view(today=today, reminder_days=policy.pantry_reminder_days)
                 check_enabled()
@@ -1211,7 +1212,7 @@ def create_panel(
     add_package_routes(app, database)
     if catalog_access is not None and account_sync is not None and receipt_http is not None:
         add_receipt_routes(
-            app, database, pantry_clock, receipt_http, account_sync, check_ingress=check_product_ingress,
+            app, database, panel_clock, receipt_http, account_sync, check_ingress=check_product_ingress,
             read_body=partial(json_object, message="Некоректний запит чека", loads=_load_unique_json),
         )
     if online_service is not None:

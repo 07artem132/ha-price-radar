@@ -30,9 +30,7 @@ from .history import reader as history_reader, retention as history_retention, s
 from .history.reader import PriceClass, ScopeKey
 from .history.storage import PACKAGE_HISTORY_SQL as _PACKAGE_HISTORY_SQL
 from .http import HostPause
-from .local_cart import (
-    CartEdit, CartMutation, CartNeed, CartSearchEvidence, CartSku, CartSkuRequest, CartSnapshot, require_cart_quantity,
-)
+from .local_cart import CartNeed, CartSku, CartSnapshot
 from .media import is_provider_cdn
 from .needs import NeedQuery
 from .package_history import package_view
@@ -47,7 +45,7 @@ from .purchases import LEARNING_DAYS, Purchase, purchase_name, title_key
 from .receipts import AccountItem, AccountReceipt, Receipt, ReceiptItem, checkbox_receipt_id
 from .settings import (
     CATALOG_COMPRESSION_AFTER, CATALOG_COMPRESSION_ENABLED, CATALOG_RETENTION,
-    DEAL_RETENTION, HISTORY_RETENTION, PLAN_RETENTION, PRODUCTS_ENABLED,
+    DEAL_RETENTION, HISTORY_RETENTION, PLAN_RETENTION,
     InvalidSettings, PolicyField, PolicyRegistry,
 )
 from .target_evaluation import References, TargetResult, advance, candidate_payload, cell_specs, current_evaluation
@@ -94,20 +92,7 @@ _PANEL_AVAILABLE = """
     AND (o.promotion_ends_at IS NULL OR o.promotion_ends_at > $4)
 """
 
-_CART_SALE_UNIT = """
-    CASE o.sale_kind WHEN 'packaged' THEN 'pack' WHEN 'piece' THEN 'piece' WHEN 'weighted' THEN 'kg' END
-"""
-_CART_OFFER_JOINS = f"""
-    JOIN {_PANEL_STORES} ON (s.chain, s.store_id) = (c.chain, c.store_id)
-    JOIN store_selection sel ON (sel.chain, sel.store_id) = (s.chain, s.store_id)
-    JOIN stores ref ON (ref.chain, ref.store_id) = (s.chain, s.store_id)
-    JOIN products p ON p.product_key = c.product_key AND p.chain = c.chain
-    LEFT JOIN offers o ON o.product_key = p.product_key AND o.store_id = c.store_id
-"""
-_CART_SNAPSHOT = """
-    SELECT cart.revision, line.*
-    FROM local_cart cart LEFT JOIN local_cart_lines line ON true
-"""
+
 
 _PERSONAL_UPSERT = """
     INSERT INTO personal_offers (chain, product_key, kind, price, auto_applied, conditions, valid_until, fetched_at, store_id)
@@ -859,128 +844,18 @@ class Database:
     async def local_cart_snapshot(self) -> CartSnapshot:
         """Один атомарний знімок чернетки для сумісного розрахунку."""
         async with self._connection() as connection:
-            rows = await connection.fetch(f"{_CART_SNAPSHOT} ORDER BY line.added_revision")
-        return self._cart_snapshot(rows)
+            return self._cart_snapshot(await self.local_cart_rows(connection))
 
     async def local_cart_revision(self) -> int:
         async with self._connection() as connection:
             return await connection.fetchval("SELECT revision FROM local_cart")
 
-    async def local_cart_view(
-        self, policy: PolicyRegistry, scopes: Mapping[str, PriceScope], mutation: CartMutation | None,
-        search: Callable[[CartSkuRequest, Sequence[tuple[str, str, PriceScope]], datetime],
-                         CartSearchEvidence | None] | None,
-    ) -> tuple[CartSnapshot, set[str], int]:
-        async with self._connection() as connection, connection.transaction():
-            revision = None
-            if mutation is not None:
-                # Блокування одного рядка серіалізує і записи, і перевірку квитанцій.
-                revision = await connection.fetchval("SELECT revision FROM local_cart FOR UPDATE")
-            settings, state = await self._settings_state(connection)
-            if not policy.resolve(PRODUCTS_ENABLED.key, state["values"], settings)["value"]:
-                raise InvalidSettings("products_disabled", status=403)
-            locations = []
-            if settings:
-                selected = await connection.fetch("""
-                    SELECT sel.chain, sel.store_id
-                    FROM store_selection sel JOIN stores ref USING (chain, store_id)
-                    WHERE ref.gone_at IS NULL AND sel.chain = ANY($1::text[]) ORDER BY sel.chain
-                    """, [chain for chain in (settings["chains"] or scopes) if chain in scopes])
-                locations = [(row["chain"], row["store_id"], scopes[row["chain"]]) for row in selected]
-            now = self._clock.now()
-            status = 200
-            if mutation is not None:
-                saved = await connection.fetchval(
-                    "SELECT fingerprint FROM local_cart_receipts WHERE mutation_id = $1", mutation.id)
-                if saved is not None:
-                    if saved != mutation.fingerprint:
-                        raise InvalidSettings("invalid_cart_mutation")
-                elif revision != mutation.revision:
-                    status = 409
-                else:
-                    await self._change_local_cart(connection, mutation, locations, now, search)
-
-            chains, store_ids, price_scopes = zip(*locations) if locations else ((), (), ())
-            rows = await connection.fetch(f"""
-                WITH available AS (
-                    SELECT c.id
-                    FROM local_cart_lines c {_CART_OFFER_JOINS}
-                    WHERE ref.gone_at IS NULL AND (
-                        ({_PANEL_AVAILABLE} AND ({_CART_SALE_UNIT}) = c.unit)
-                        OR (c.search_expires_at > $4 AND c.search_seen_at <= $4
-                            AND (o.seen_at IS NULL OR o.seen_at < c.search_seen_at)
-                            AND (o.not_found_since IS NULL OR o.not_found_since < c.search_seen_at))
-                    )
-                )
-                SELECT snapshot.*, available.id IS NOT NULL AS available
-                FROM ({_CART_SNAPSHOT}) snapshot LEFT JOIN available USING (id)
-                ORDER BY snapshot.added_revision
-                """, chains, store_ids, price_scopes, self._clock.now())
-        return self._cart_snapshot(rows), {str(row["id"]) for row in rows if row["available"]}, status
-
     @staticmethod
-    async def _change_local_cart(
-        connection: asyncpg.Connection, mutation: CartMutation, locations: Sequence[tuple[str, str, PriceScope]],
-        now: datetime, search: Callable[[CartSkuRequest, Sequence[tuple[str, str, PriceScope]], datetime],
-                                        CartSearchEvidence | None] | None,
-    ) -> None:
-        change = mutation.change
-        revision = mutation.revision + 1
-        if isinstance(change, CartNeed):
-            await connection.execute("""
-                INSERT INTO local_cart_lines (id, added_revision, kind, title, quantity, unit)
-                VALUES ($1, $2, 'need', $3, $4, $5)
-                """, UUID(change.id), revision, change.query.title, change.quantity, change.unit)
-        elif isinstance(change, CartSkuRequest):
-            location = next((location for location in locations if location[:2] == (change.chain, change.store_id)), None)
-            if location is None:
-                raise InvalidSettings("invalid_cart_product")
-            local = await connection.fetchrow(f"""
-                SELECT COALESCE(card.title, p.title) AS title,
-                       ({_CART_SALE_UNIT}) AS unit, ({_PANEL_AVAILABLE}) AS available, o.seen_at, o.not_found_since
-                FROM (VALUES ($5::text, $6::text, $7::text)) AS c(chain, store_id, product_key)
-                {_CART_OFFER_JOINS}
-                LEFT JOIN {_OFFER_CARD_JOIN}
-                WHERE ref.gone_at IS NULL
-                FOR KEY SHARE OF p
-                """, *((value,) for value in location), now, change.chain, change.store_id, change.product_key)
-            if local is None:
-                raise InvalidSettings("invalid_cart_product")
-            proof = None
-            if change.search_token is not None:
-                proof = search(change, locations, now) if search is not None else None
-                if proof is None or (local["not_found_since"] is not None
-                                     and local["not_found_since"] >= proof.seen_at):
-                    raise InvalidSettings("invalid_cart_product")
-                if local["seen_at"] is not None and local["seen_at"] >= proof.seen_at:
-                    if local["unit"] != proof.unit:
-                        raise InvalidSettings("invalid_cart_product")
-                    proof = None
-            if proof is None and (not local["available"] or local["unit"] is None):
-                raise InvalidSettings("invalid_cart_product")
-            title, unit = (proof.title, proof.unit) if proof is not None else (local["title"], local["unit"])
-            if unit != change.unit:
-                raise InvalidSettings("invalid_cart_product")
-            require_cart_quantity(change.quantity, unit)
-            await connection.execute("""
-                INSERT INTO local_cart_lines (id, added_revision, kind, title, quantity, unit, chain, store_id,
-                                              product_key, search_seen_at, search_expires_at)
-                VALUES ($1, $2, 'sku', $3, $4, $5, $6, $7, $8, $9, $10)
-                """, uuid4(), revision, title, change.quantity, unit, change.chain, change.store_id, change.product_key,
-                proof.seen_at if proof is not None else None, proof.expires_at if proof is not None else None)
-        elif isinstance(change, CartEdit):
-            line = await connection.fetchrow("SELECT kind, unit FROM local_cart_lines WHERE id = $1", change.line_id)
-            if line is None:
-                raise InvalidSettings("invalid_cart_line", status=404)
-            if line["kind"] == "sku":
-                require_cart_quantity(change.quantity, line["unit"])
-            await connection.execute("UPDATE local_cart_lines SET quantity = $2 WHERE id = $1",
-                                     change.line_id, change.quantity)
-        elif not await connection.fetchval("DELETE FROM local_cart_lines WHERE id = $1 RETURNING true", change):
-            raise InvalidSettings("invalid_cart_line", status=404)
-        await connection.execute("UPDATE local_cart SET revision = $1", revision)
-        await connection.execute("INSERT INTO local_cart_receipts (mutation_id, fingerprint) VALUES ($1, $2)",
-                                 mutation.id, mutation.fingerprint)
+    async def local_cart_rows(connection: asyncpg.Connection) -> Sequence[asyncpg.Record]:
+        return await connection.fetch("""
+            SELECT cart.revision, line.* FROM local_cart cart LEFT JOIN local_cart_lines line ON true
+            ORDER BY line.added_revision
+            """)
 
     async def known_product_categories(
         self, locations: Sequence[tuple[str, str, PriceScope]], now: datetime,
