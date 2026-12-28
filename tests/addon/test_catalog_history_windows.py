@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from tools.catalog_history_windows import bounds, mixed_summary
+from tools.catalog_history_windows import bounds, d4_evidence, logical_read_blocks, mixed_summary
 
 
 @pytest.mark.parametrize('span', (30, 90))
@@ -38,3 +38,39 @@ def test_no_points_in_short_or_exactly_one_week_window():
         Decimal('1.50'), Decimal('1.50'), 1)
     assert mixed_summary(points, start, start + timedelta(days=7), (Decimal('1.50'), Decimal('1.50'), 1)) == (
         Decimal('1.50'), Decimal('1.50'), 1)
+
+
+def test_partial_weeks_cannot_supply_window_interior():
+    monday = date(2025, 1, 6)
+    start, end = monday + timedelta(days=6), monday + timedelta(days=8)
+    points = [{'day': monday + timedelta(days=i), 'price': Decimal(price)}
+              for i, price in ((5, '1.01'), (6, '20.20'), (7, '30.31'), (8, '99.99'))]
+    assert mixed_summary(points, start, end, (None, None, 0)) == (Decimal('20.20'), Decimal('30.31'), 2)
+
+
+def test_logical_reads_count_cache_hits_without_double_counting_plan_children():
+    child = {'Shared Hit Blocks': 5, 'Shared Read Blocks': 3, 'Local Hit Blocks': 0, 'Local Read Blocks': 0}
+    root = {**child, 'Shared Hit Blocks': 25, 'Local Read Blocks': 2, 'Temp Read Blocks': 10, 'Plans': [child]}
+    assert logical_read_blocks([root, child], 2) == 38
+    assert logical_read_blocks([root], 2) is None
+    assert logical_read_blocks([{'Shared Read Blocks': 3}], 1) is None
+
+
+@pytest.mark.parametrize(('pairs', 'weekly_bytes', 'weekly_ms', 'weekly_reads', 'parity', 'status'), (
+    (60_000, 15, 80, None, True, 'pass'),
+    (60_000, 15, 101, 800, True, 'pass'),
+    (60_000, 15, 81, 801, True, 'fail'),
+    (60_000, 15, 81, None, True, 'not_evaluated'),
+    (60_000, 16, 10, 100, True, 'fail'),
+    (59_999, 15, 10, 100, True, 'not_evaluated'),
+    (60_000, 15, 10, 100, False, 'not_evaluated'),
+))
+def test_synthetic_d4_requires_parity_and_storage_but_only_one_gain(
+    pairs, weekly_bytes, weekly_ms, weekly_reads, parity, status
+):
+    evidence = d4_evidence(pairs, 100, weekly_bytes, 100, weekly_ms, 1000, weekly_reads, parity=parity)
+    assert evidence['status'] == status
+    if not parity:
+        assert evidence['time_gain_pct'] is None and evidence['read_gain_pct'] is None
+    elif status == 'pass' and weekly_reads is not None:
+        assert evidence['read_gain_pct'] == 20 and evidence['time_gain_pct'] == -1
