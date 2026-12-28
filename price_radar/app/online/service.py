@@ -175,9 +175,13 @@ async def selection_diagnostics(conn: Connection, *, now: datetime, today: date,
     coverage = []
     freshness = []
     windows = []
+    proof_scope = {"selection_revision": state.revision, "policy_revision": state.policy_revision,
+                   "classification_version": CLASSIFICATION_VERSION, "registry_revision": state.registry_revision}
+    active = {target.id: target.source for target in state.targets if state.allows(target)}
+    ids = list(active)
     if state.targets:
         oldest = today - timedelta(days=29)
-        token = (state.revision, state.policy_revision, CLASSIFICATION_VERSION, state.registry_revision)
+        token = tuple(proof_scope.values())
         projection = "" if include_windows else "DISTINCT ON (target_id)"
         rows = await conn.fetch(f"""
             SELECT {projection} target_id, source, window_day, finished_at, status, reason,
@@ -191,18 +195,24 @@ async def selection_diagnostics(conn: Connection, *, now: datetime, today: date,
             if row["target_id"] not in reports:
                 reports[row["target_id"]] = {key: value.isoformat() if isinstance(value, date) else value
                                              for key, value in dict(row).items() if key not in {"target_id", "source"}}
-        coverage = [dict(row, mode="selection") for row in await conn.fetch("""
+        # Публічне зведення показує історію джерела; локальний доказ — лише чинні цілі цієї редакції.
+        current_runs = """
+            AND r.target_id = ANY($3::text[]) AND r.selection_revision = $4 AND r.policy_revision = $5
+            AND r.classification_version = $6 AND r.registry_revision = $7
+        """ if include_windows else ""
+        summary_scope = proof_scope if include_windows else {}
+        coverage = [dict(row, mode="selection", **summary_scope) for row in await conn.fetch(f"""
             SELECT r.source, v.days, r.status, r.reason, count(*) AS completed_runs,
                    sum(r.requests) AS requests, sum(r.inspected) AS inspected, sum(r.accepted) AS accepted,
                    sum(r.excluded) AS excluded, sum(r.unselected) AS unselected,
                    sum(r.unclassified) AS unclassified, sum(r.unresolved) AS unresolved
             FROM online_runs r CROSS JOIN (VALUES (7), (30)) v(days)
-            WHERE r.window_day BETWEEN $1::date - (v.days - 1) AND $1::date AND r.finished_at <= $2
+            WHERE r.window_day BETWEEN $1::date - (v.days - 1) AND $1::date AND r.finished_at <= $2 {current_runs}
             GROUP BY r.source, v.days, r.status, r.reason
             ORDER BY r.source, v.days, r.status, r.reason
-        """, today, now)]
-        ids = [target.id for target in state.targets if state.allows(target)]
-        counts = {}
+        """, today, now, *((ids, *token) if include_windows else ()))]
+        counts = ({source: dict.fromkeys(("fresh", "stale", "unavailable", "closed"), 0)
+                   for source in set(active.values())} if include_windows else {})
         async for row in conn.cursor("""
             SELECT source, native_category, closed_at, expires_at, quarantined, facts->>'availability' AS stock
             FROM online_observations o WHERE EXISTS (
@@ -212,19 +222,21 @@ async def selection_diagnostics(conn: Connection, *, now: datetime, today: date,
         """, ids):
             if state.scope.decide((state.scope.provider_category(row["source"], row["native_category"]),)) != "accepted":
                 continue
-            counts_row = counts.setdefault(row["source"], {"fresh": 0, "stale": 0, "unavailable": 0, "closed": 0})
+            source = row["source"]
+            if (counts_row := counts.get(source)) is None:
+                counts[source] = counts_row = dict.fromkeys(("fresh", "stale", "unavailable", "closed"), 0)
             status, _ = _offer_state(row, row["stock"], now)
             counts_row[status] += 1
-        freshness = [dict(counts[source], source=source, mode="selection") for source in sorted(counts)]
+        freshness = [dict(counts[source], source=source, mode="selection", **summary_scope)
+                     for source in sorted(counts)]
         if include_windows:
-            active = set(ids)
-            windows = [dict(row) for row in rows if row["target_id"] in active]
+            windows = [dict(row, mode="selection", **proof_scope) for row in rows if row["target_id"] in active]
     result = {"revision": state.revision, "enabled": enabled, "sources": source_status(),
               "targets": await _target_reports(conn, state.targets, state.scope, state.tree, reports, now,
                                                labels=not include_windows),
               "coverage": coverage, "freshness": freshness}
     if include_windows:
-        result.update(windows=windows, active_targets=ids if state.targets else [])
+        result.update(windows=windows, active_targets=ids, proof_scope=proof_scope)
     return result
 
 

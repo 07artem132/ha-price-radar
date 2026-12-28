@@ -5,6 +5,7 @@ from urllib.parse import urlsplit, urlunsplit
 import asyncpg
 import pytest
 
+from price_radar.app.online.selection import parse_targets, source_status
 from tools.catalog_pilot_report import InputError, main, measured_capacity, read_database
 from test_storage import expect_database
 
@@ -138,6 +139,205 @@ def test_online_aggregate_is_not_seven_bound_selection_windows(tmp_path, capsys)
     assert 'OLX: вибірка не підтримується; повний обхід не підтверджено' in out
     assert '7 діб, вибірка: записів 7, успішних 7' in out and 'застарілі 3' in out
     assert '0 з потрібних 7' in out and PRIVATE not in out
+
+
+def online_pilot():
+    targets = [
+        dict(source='maudau', zone='pilot-private', kind='category', key='tualetnyi-papir'),
+        dict(source='maudau', zone='pilot-private', kind='product', key='private-item', category='tualetnyi-papir'),
+        dict(source='epicentr_online', zone='pilot-private', kind='category', key='tualetnaya-bumaga'),
+        dict(source='prom', zone='pilot-private', kind='listing',
+             key='https://prom.ua/ua/p1357829570-kontsentrirovannyj-fruktovyj-chaj.html'),
+    ]
+    selected = parse_targets(targets)
+    revisions = dict(selection_revision=4, policy_revision=8, classification_version=1, registry_revision=2)
+    diagnostics = dict(enabled=True, revision=4, proof_scope=revisions, sources=source_status(),
+                       active_targets=[t.id for t in selected[:3]], targets=[
+                           dict(target, scope_reason=None if i < 3 else 'missing_category')
+                           for i, target in enumerate(targets)
+                       ], windows=[], coverage=[], freshness=[
+                           dict(revisions, source='maudau', mode='selection', fresh=3, stale=2, unavailable=0, closed=0),
+                           dict(revisions, source='epicentr_online', mode='selection',
+                                fresh=0, stale=0, unavailable=0, closed=0),
+                       ])
+    catalog = [catalog_window(day) for day in range(17, 24)]
+    nights = {w['window_start'][:10]: night(w) for w in catalog}
+    online_nights = {day: dict(value, attempts=2, attempt_limit=3, scan_delay_seconds=1, online_scope=revisions)
+                     for day, value in nights.items()}
+    measurements = dict(version=1, nights=nights, online_nights=online_nights)
+    for day in nights:
+        for target, requests, accepted in zip(selected[:3], (1, 0, 1), (3, 1, 0), strict=True):
+            diagnostics['windows'].append(dict(
+                revisions, window_day=day, target_id=target.id, source=target.source, mode='selection',
+                finished_at=f'{day}T02:00:00+02:00', status='observed' if accepted else 'not_seen',
+                reason=None if accepted else 'not_in_selected_slice', requests=requests, inspected=accepted,
+                accepted=accepted, excluded=0, unselected=0, unclassified=0, unresolved=0))
+    for days in (7, 30):
+        diagnostics['coverage'].extend([
+            dict(revisions, source='maudau', days=days, mode='selection', status='observed', reason=None,
+                 completed_runs=14, requests=7, inspected=28, accepted=28,
+                 excluded=0, unselected=0, unclassified=0, unresolved=0),
+            dict(revisions, source='epicentr_online', days=days, mode='selection', status='not_seen',
+                 reason='not_in_selected_slice',
+                 completed_runs=7, requests=7, inspected=0, accepted=0,
+                 excluded=0, unselected=0, unclassified=0, unresolved=0),
+        ])
+    return catalog, diagnostics, measurements
+
+
+def run_online_pilot(tmp_path, catalog, diagnostics, measurements):
+    return main(['--stage', 'O.4', '--at', NOW,
+                 '--coverage', save(tmp_path, 'coverage.json', coverage_snapshot(catalog, days=30)),
+                 '--diagnostics', save(tmp_path, 'diagnostic.json', diagnostics),
+                 '--measurements', save(tmp_path, 'measurements.json', measurements)])
+
+
+def test_online_cli_accepts_shared_page_and_measured_empty_selection_without_permission(tmp_path, capsys):
+    catalog, diagnostics, measurements = online_pilot()
+    diagnostics['windows'].append(dict(diagnostics['windows'][0], window_day='2025-01-16',
+                                      finished_at='2025-01-16T02:00:00+02:00'))
+    diagnostics['coverage'][2].update(completed_runs=15, requests=8, inspected=31, accepted=31)
+    assert run_online_pilot(tmp_path, catalog, diagnostics, measurements) == 0
+    out = capsys.readouterr().out
+    assert '7 з потрібних 7' in out
+    assert 'Повні вікна магазинів окремо від онлайн-вибірки: 7' in out
+    assert 'Повний обхід, 2025-01-23:' in out and 'спроби 5 / 10' in out
+    assert 'Онлайн-вибірка, 2025-01-23:' in out and 'спроби 2 / 3' in out
+    assert 'дефіцит спроб 0' in out and 'застарілі 2' in out
+    assert '7 діб, вибірка: записів 14' in out and '30 діб, вибірка: записів 15' in out
+    assert 'Рішення й приймання — лише вручну' in out
+    assert PRIVATE not in out and 'pilot-private' not in out and 'private-item' not in out
+    assert not any(ident in out for ident in diagnostics['active_targets'])
+
+
+@pytest.mark.parametrize('damage', [
+    'duplicate', 'ambiguous_day', 'incomplete_target', 'missing_target', 'changed_target', 'changed_revision',
+    'wrong_run_mode',
+    'wrong_source', 'wrong_coverage_mode', 'wrong_coverage_revision', 'duplicate_coverage', 'missing_total',
+    'mismatched_total', 'wrong_freshness_mode', 'wrong_freshness_revision', 'missing_freshness_count', 'disabled',
+    'missing_online_measurement', 'changed_measurement_revision', 'online_attempts', 'online_budget', 'scan_delay',
+    'full_scan_delay', 'replay',
+])
+def test_online_cli_does_not_accept_unbound_or_incomplete_evidence(damage, tmp_path, capsys):
+    catalog, diagnostics, measurements = online_pilot()
+    diagnostics['targets'].pop()  # Приховану політикою ціль покриває окремий позитивний сценарій.
+    runs = diagnostics['windows']
+    for row in (*runs, *diagnostics['coverage']):
+        if row['source'] == 'epicentr_online':
+            row.update(status='observed', reason=None, inspected=row.get('completed_runs', 1),
+                       accepted=row.get('completed_runs', 1))
+    diagnostics['freshness'][-1]['fresh'] = 1
+    latest = measurements['online_nights']['2025-01-23']
+    last = runs[-1]
+    if damage == 'duplicate':
+        runs.insert(-1, dict(last, status='partial', reason='incomplete_source_evidence'))
+    elif damage == 'ambiguous_day':
+        catalog.append(dict(catalog[-1], window_start='2025-01-23T02:00:00+02:00'))
+    elif damage == 'incomplete_target':
+        for row in (*runs, *diagnostics['coverage']):
+            if row['source'] == 'epicentr_online':
+                row.update(status='partial', reason='incomplete_source_evidence', unresolved=1)
+    elif damage == 'missing_target':
+        runs.pop()
+    elif damage == 'changed_target':
+        diagnostics['targets'][0]['zone'] = 'another-private-zone'
+    elif damage == 'changed_revision':
+        last['policy_revision'] -= 1
+    elif damage == 'wrong_run_mode':
+        last['mode'] = 'full'
+    elif damage == 'wrong_source':
+        last['source'] = 'maudau'
+    elif damage == 'wrong_coverage_mode':
+        diagnostics['coverage'][-1]['mode'] = 'full'
+    elif damage == 'wrong_coverage_revision':
+        diagnostics['coverage'][-1]['selection_revision'] -= 1
+    elif damage == 'duplicate_coverage':
+        diagnostics['coverage'].append(diagnostics['coverage'][-1].copy())
+    elif damage == 'missing_total':
+        del diagnostics['coverage'][-1]['requests']
+    elif damage == 'mismatched_total':
+        diagnostics['coverage'][-1]['completed_runs'] += 1
+    elif damage == 'wrong_freshness_mode':
+        diagnostics['freshness'][-1]['mode'] = 'full'
+    elif damage == 'wrong_freshness_revision':
+        diagnostics['freshness'][-1]['registry_revision'] -= 1
+    elif damage == 'missing_freshness_count':
+        del diagnostics['freshness'][-1]['closed']
+    elif damage == 'disabled':
+        diagnostics['enabled'] = False
+    elif damage == 'missing_online_measurement':
+        del measurements['online_nights']
+    elif damage == 'changed_measurement_revision':
+        latest['online_scope'] = dict(latest['online_scope'], registry_revision=3)
+    elif damage == 'online_attempts':
+        latest['attempts'] = 1
+    elif damage == 'online_budget':
+        latest['attempt_limit'] = 1
+    elif damage == 'scan_delay':
+        latest['scan_delay_seconds'] = 4
+    elif damage == 'full_scan_delay':
+        measurements['nights']['2025-01-23']['scan_delay_seconds'] = 4
+    elif damage == 'replay':
+        diagnostics['mode'] = 'replay'
+    assert run_online_pilot(tmp_path, catalog, diagnostics, measurements) == (2 if damage == 'replay' else 1)
+    out = capsys.readouterr().out
+    assert ('Результат не зараховано' if damage == 'replay' else 'Технічні умови не підтверджено') in out
+    assert 'pilot-private' not in out and 'another-private-zone' not in out and 'private-item' not in out
+
+
+def test_online_cli_does_not_merge_identical_targets_from_other_scopes_or_modes(tmp_path, capsys):
+    catalog, diagnostics, measurements = online_pilot()
+    last = diagnostics['windows'][-1]
+    diagnostics['windows'].extend([
+        dict(last, mode='full', status='unavailable'),
+        dict(last, selection_revision=3, status='unavailable'),
+    ])
+    diagnostics['coverage'].extend([
+        dict(diagnostics['coverage'][-1], mode='full', completed_runs=999),
+        dict(diagnostics['coverage'][-1], selection_revision=3, completed_runs=999),
+    ])
+    diagnostics['freshness'].append(dict(diagnostics['freshness'][-1], selection_revision=3, fresh=999))
+    assert run_online_pilot(tmp_path, catalog, diagnostics, measurements) == 0
+    assert '7 з потрібних 7' in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_readonly_online_proof_uses_only_current_selection_and_counts_empty_source(
+        open_client, postgres_dsn, clock, schema):
+    from price_radar.app.server import DATABASE
+    from test_online_service import MAU, MAU_URL, _budget, _online, _response, _target
+    from test_product_panel import ready
+
+    api = await open_client(postgres_dsn)
+    await ready(api)
+    service, _ = _online(api, clock, {('GET', MAU_URL): _response('maudau/product.html')})
+    target = _target('maudau', MAU)
+    for revision in (0, 1):
+        # Однакова ціль і день, але дві окремі редакції вибору.
+        await service.save_selection({'revision': revision, 'targets': [target]})
+        job, = await service.jobs(clock.today())
+        assert (await service.run(job, budget=_budget))['status'] == 'observed'
+        clock.advance(timedelta(seconds=3))
+    public = await service.selection()
+    assert public['coverage'][0]['completed_runs'] == 2
+    parts = urlsplit(postgres_dsn)
+    dsn = urlunsplit(parts._replace(netloc=parts.netloc.replace('localhost', '127.0.0.1')))
+    _, proof, _, _ = await read_database(dsn, schema, clock.now())
+    item, = proof['windows']
+    assert item['mode'] == 'selection' and item['selection_revision'] == proof['proof_scope']['selection_revision'] == 2
+    assert [(row['days'], row['completed_runs'], row['requests']) for row in proof['coverage']] == [(7, 1, 1), (30, 1, 1)]
+
+    # Нова ціль іще не давала пропозицій. Це виміряні нулі, а не підстава зарахувати старі ночі.
+    await service.save_selection({'revision': 2, 'targets': [_target('maudau', 'empty-listing')]})
+    async with api.app[DATABASE].acquire() as conn:
+        await conn.execute("""
+            INSERT INTO settings (key, value) VALUES ('policy.catalog_enabled', 'false')
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """)
+    _, proof, _, _ = await read_database(dsn, schema, clock.now())
+    assert proof['enabled'] is False and not proof['windows'] and not proof['coverage']
+    assert proof['freshness'] == [dict(proof['proof_scope'], source='maudau', mode='selection',
+                                      fresh=0, stale=0, unavailable=0, closed=0)]
 
 
 def test_cli_rejects_external_database_and_does_not_print_secret(capsys, monkeypatch):
