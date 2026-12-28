@@ -11,7 +11,9 @@ from time import perf_counter
 
 import asyncpg
 
-from price_radar.app.catalog.capacity import HostLimit, Root, Target, configure_storage, plan_window, storage_gate
+from price_radar.app.catalog.capacity import (
+    HostLimit, Root, Target, configure_storage, plan_window, storage_gate, storage_reserve,
+)
 from price_radar.app.catalog.publication import publication_rows_sql, read_publication
 from price_radar.app.history.reader import iter_archive
 from price_radar.app.history.storage import write_page
@@ -248,7 +250,7 @@ async def test_catalog_storage_peak(open_client, postgres_dsn, clock, schema):
     baseline = footprint.stages['baseline']['disk']
     dump_bytes = footprint.dump.stat().st_size
     dump_allocated = footprint.dump.stat().st_blocks * 512
-    reserve = 2 * (footprint.peak_without_dump - baseline) + dump_allocated
+    reserve = storage_reserve(footprint.peak_without_dump - baseline, dump_allocated)
     reference_quota = None
     if trial != 'control':
         control = json.loads((directory.parent / 'control' / 'report.json').read_text())
