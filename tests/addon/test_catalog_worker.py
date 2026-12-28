@@ -14,6 +14,7 @@ from test_eva import STORE as EVA_STORE, locations as eva_locations
 from test_price_collection import wait_for_scan
 from test_providers import replay_json
 from test_silpo import BRANCHES, LOCAL, OTHER, catalog, catalog_ready, control, detail_route, fixture, search_route
+from test_silpo_catalog import HONEY, selected_route
 from test_store_discovery import CENTER, body, drive, health, open_ready
 
 
@@ -329,6 +330,8 @@ async def test_inflight_page_yields_and_cannot_write_to_a_changed_scope(
     await enable(api, scan_times=['08:05'], catalog_host_budget=2)
     await until(api, clock, lambda entry: route() in transport.requests)
     replies[route()] = page(product(302), product(303, 'maslo-4980'))
+    direct = selected_route(HONEY, 0, 100)
+    replies[direct] = page(product(302))
     if trigger == 'manual':
         assert (await body(api, 'POST', '/api/scan'))['started']
     elif trigger == 'scheduled':
@@ -341,7 +344,8 @@ async def test_inflight_page_yields_and_cannot_write_to_a_changed_scope(
     else:
         await choose(api, clock, tmp_path, ['honey'])
     status = await until(api, clock, lambda entry: entry['state'] == 'complete')
-    assert blocked.cancelled() and transport.requests.count(route()) == 2
+    requests = [request for request in transport.requests if request in (route(), direct)]
+    assert blocked.cancelled() and requests == [route(), direct if trigger == 'selection' else route()]
     assert status['remaining'] == 0 and status['pages'] == 1
     if trigger in {'manual', 'scheduled'}:
         assert (await health(api))['last_scan'] != last_scan
@@ -450,7 +454,8 @@ async def test_duplicate_filtered_sku_cannot_prove_completeness(open_client, pos
     first = page(product(1, 'maslo-4980'), *(product(i) for i in range(2, 101)), total=102)
     last = page(product(1, 'maslo-4980'), product(102), offset=100, total=102)
     api, _, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {route(): first, route(offset=100): last})
-    await choose(api, clock, tmp_path, ['honey'])
+    # Рис не має прямої вибірки; SKU поза вибором теж входять до звірки спільного списку.
+    await choose(api, clock, tmp_path, ['honey', 'rice'])
     await enable(api)
     report = await until(api, clock, lambda state: state['state'] == 'incomplete')
     assert report['reason'] == 'duplicate_sku' and report['last_complete'] is None

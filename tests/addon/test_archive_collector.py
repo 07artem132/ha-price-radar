@@ -17,6 +17,7 @@ from price_radar.app.history.reader import iter_archive
 from tools.collect_archive import main
 
 import test_atb_catalog as atb
+import test_silpo_catalog as sections
 import test_varus_catalog as varus
 import test_zakaz_catalog as zakaz
 
@@ -150,6 +151,24 @@ async def test_interruption_and_restart_preserve_scope_budget_and_public_facts(a
     repeated = await collect_to(archive_dsn, clock, raw(first, changed_last, **options), complete)
     assert repeated == after
     assert await facts(archive_dsn, clock) == inserted
+
+
+async def test_silpo_collector_never_relabels_neighbours_as_milk(archive_dsn, clock):
+    source = sections.fixture('catalog-selected')
+    responses = []
+    for code, page in ((sections.HONEY, 'honeyLast'), (sections.MILK, 'milkFirst')):
+        rows = source[page]['items']
+        method, url = sections.selected_route(code, 0, 100)
+        responses.append(reply(url, sections.compact(0, 100, len(rows), *rows), method=method))
+    data = raw(*responses, catalog_host_budget=2, catalog_collection_mode='selected',
+               catalog_included_categories=['milk', 'honey', 'pets'], catalog_excluded_categories=['pets'])
+    report = await collect_to(archive_dsn, clock, data, lambda status: status['state'] == 'incomplete')
+    assert (report['reason'], report['coverage'], report['remaining']) == ('unclassified', 'selected', 0)
+    assert (report['pages'], report['received'], report['accepted'], report['unclassified']) == (2, 4, 2, 2)
+    points = {point.key[0]: point for point in await facts(archive_dsn, clock)}
+    assert set(points) == {'silpo:1019589', 'silpo:837449'}
+    assert_public_b(points['silpo:1019589'], 'silpo', 1019589, BRANCH, clock, '199')
+    assert_public_b(points['silpo:837449'], 'silpo', 837449, BRANCH, clock, '56.90')
 
 
 async def test_host_pause_persists_and_does_not_spend_budget_again(archive_dsn, clock):

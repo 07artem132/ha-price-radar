@@ -10,6 +10,7 @@ from test_price_collection import Catalogue, METRO, wait_for_scan
 from test_product_panel import ready
 from test_product_panel_browser import open_panel, open_products
 from test_providers import replay_json
+from test_silpo import LOCAL, catalog as silpo_catalog, catalog_ready, control
 from test_store_discovery import body, drive, health
 from test_varus import STORE as VARUS, catalog_route, document
 
@@ -65,7 +66,9 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
 ):
     catalog = Catalogue()
     catalog.responses.update(atb_replay(clock)[2])
+    catalog.responses.update(silpo_catalog())
     catalog.responses.update({
+        control(LOCAL): catalog_ready(LOCAL),
         catalog_route('tms_city', size=100, _source_include='id,name,lat,long'): replay_json(200, document('cities')),
         catalog_route('tms_shop', q='city_id:8', size=100,
                       _source_include='id,city_id,lat,long,delivery_methods.key,is_darkhub,short_name,address'):
@@ -73,7 +76,7 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
     })
     api = await open_client(postgres_dsn, data_dir=tmp_path, transport=catalog.transport)
     await ready(api)
-    stores = {'atb': '1262', 'metro': METRO, 'masterzoo': '482917587', 'varus': VARUS.store_id}
+    stores = {'atb': '1262', 'metro': METRO, 'masterzoo': '482917587', 'varus': VARUS.store_id, 'silpo': LOCAL}
     await drive(clock, catalog.settings(api, chains=list(stores), store_overrides=stores))
     await wait_for_scan(api, clock=clock, timeout=15)
     await settings(api, catalog_enabled_overrides={'atb': True})
@@ -101,6 +104,9 @@ async def test_preview_uses_effective_switch_and_atb_evidence_without_store_requ
         assert limited['metro']['direct_groups'] and not every['metro']['direct_groups']
         assert limited['varus']['direct_groups'] and not every['varus']['direct_groups']
         assert limited['varus']['groups'] == ['milk']
+        assert not limited['silpo']['direct_groups'] and not every['silpo']['direct_groups']
+        narrow = await impacts(collection_mode='selected', included_categories=['milk', 'honey', 'dog_food'])
+        assert narrow['silpo']['direct_groups'] and set(narrow['silpo']['groups']) == {'milk', 'honey'}
         # АТБ не розрізняє вид тварини; розширення до всього корму без згоди неприпустиме.
         only_cats = await impacts(collection_mode='selected', included_categories=['cat_food'], excluded_categories=[])
         assert only_cats['atb']['reason'] == 'selected_roots_unverified' and not only_cats['atb']['groups']

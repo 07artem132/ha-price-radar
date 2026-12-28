@@ -33,7 +33,10 @@ def _chain_impact(discovery, chains, view, scope, tree):
             'chain': chain, 'name': provider.name,
             'enabled': view['chains'][chain]['catalog_enabled']['value'],
             'reason': reason, 'groups': groups, 'showcase': provider.catalog == 'atb',
-            'direct_groups': not reason and scope.selected_only and provider.catalog in ('zakaz', 'varus'),
+            'direct_groups': not reason and scope.selected_only and (
+                provider.catalog in ('zakaz', 'varus')
+                or provider.catalog == 'silpo' and provider.provider.catalog_selects(scope.selected_codes(chain))
+            ),
         })
     return result
 
