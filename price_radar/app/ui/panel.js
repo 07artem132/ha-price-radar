@@ -3010,8 +3010,9 @@ async function renderRoute(entry, { restore = false, initial = false, focus, cal
   if (entry.route === "products") {
     target = products.select(entry.detail ?? null);
     if (entry.detail == null && (previous?.detail || previous?.route !== "products")) {
-      const loading = products.load();
-      if (restore && previous?.detail) {
+      const returning = restore && previous?.detail != null;
+      const loading = products.load({ reorder: returning });
+      if (returning) {
         await loading;
         if (currentEntry !== entry) return;
       }

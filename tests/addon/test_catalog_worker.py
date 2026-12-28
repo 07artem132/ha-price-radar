@@ -394,6 +394,37 @@ async def test_obsolete_paid_response_is_not_published_after_handoff(
         assert night['window_start'] == (await rows(api, 'SELECT starts_at FROM catalog_windows'))[0][0].isoformat()
 
 
+async def test_interrupted_catalog_shows_shared_host_pause_until_it_can_resume(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    blocked = asyncio.get_running_loop().create_future()
+    search = search_route(LOCAL, 'гречка', 20)
+    api, transport, replies = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): blocked, search: HttpResponse(429, b'', {}),
+    })
+    await enable(api, catalog_host_budget=2)
+    await until(api, clock, lambda entry: route() in transport.requests)
+    await settings(api, catalog_enabled=False)
+    await until(api, clock, lambda entry: entry['state'] == 'disabled' and blocked.cancelled())
+    # Пауза записана для хоста, але перерваний обхід не отримував цієї відповіді.
+    await drive(clock, body(api, 'GET', '/api/search?q=гречка&chain=silpo&limit=20'))
+    assert 'sf-ecom-api.silpo.ua' in (await health(api))['host_pauses']
+    await api.close()
+
+    replies[route()] = page(product(71))
+    restarted = await open_ready(open_client, postgres_dsn, transport, data_dir=tmp_path, scan_times=('01:00',),
+                                 reference_sources=())
+    clock.advance(timedelta(minutes=1))
+    await enable(restarted, catalog_host_budget=2)
+    current = (await health(restarted))['catalog']['chains']['silpo']
+    assert (current['state'], current['reason'], current['remaining']) == ('paused', 'paused', 1)
+    assert transport.requests.count(route()) == 1
+    clock.advance(timedelta(hours=1))
+    resumed = await until(restarted, clock, lambda entry: entry['state'] == 'complete')
+    assert (resumed['remaining'], resumed['pages'], resumed['accepted']) == (0, 1, 1)
+    assert transport.requests.count(route()) == 2
+
+
 async def test_host_pause_preserves_last_complete_and_budget_across_restart(
     open_client, postgres_dsn, clock, tmp_path,
 ):

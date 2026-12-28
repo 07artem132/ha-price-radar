@@ -11,9 +11,8 @@ from price_radar.app.server import DATABASE
 
 from test_bootstrap_consumer import _card, _consumer, _price
 from test_bootstrap_consumer import _release as bootstrap_release
-from test_bootstrap_consumer import _setup as bootstrap_setup
 from test_catalog_access import ADMIN, MEMBER, ROLE, _panel
-from test_catalog_worker import enable, page, product, route, setup, until
+from test_catalog_worker import choose, enable, page, product, route, setup, until
 from test_product_panel import PREFIX
 from test_silpo import LOCAL
 from test_store_discovery import body
@@ -104,6 +103,7 @@ async def test_catalog_http_never_accepts_body_or_service_identity_and_binds_pri
         assert denied.status == 403
         personal = await body(panel, 'POST', PANEL, headers=ADMIN, json=request)
         assert personal['total'] == 0
+        assert (await body(panel, 'POST', PANEL, headers=ADMIN, json={'text': 'мед'}))['total'] == 0
         key = public['items'][0]['variant_key']
         entry = {'ingredients': 'мед', 'composition': 4, 'experience': 5}
         assert await save_priorities(api.app[DATABASE], ADMIN['X-Remote-User-Id'], {'key': key, 'entry': entry})
@@ -189,9 +189,13 @@ async def test_incomplete_next_night_cannot_replace_snapshot_and_time_expires_it
 async def test_real_archive_card_can_be_found_without_promoting_history_to_live_price(
     open_client, postgres_dsn, clock, tmp_path,
 ):
-    api, _ = await bootstrap_setup(open_client, postgres_dsn, clock, tmp_path)
+    api, _, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): page(product(41, title='Мед акацієвий 300 г', stock=7)),
+    })
+    await choose(api, clock, tmp_path, ['pantry'], ['buckwheat'])
     key, repo = Ed25519PrivateKey.generate(), tmp_path / 'archive'
-    bootstrap_release(repo, key, [_card('honey', 'honey'), _price('honey', 'honey')])
+    bootstrap_release(repo, key, [_card('honey', 'honey'), _price('honey', 'honey'),
+                                  _card('41', 'honey'), _price('41', 'honey')])
     service = _consumer(api, clock, repo, key, tmp_path / 'archive-staging')
     try:
         await service.start()
@@ -208,6 +212,67 @@ async def test_real_archive_card_can_be_found_without_promoting_history_to_live_
     assert (entry['price'], entry['reference_price'], entry['review']) == (None, None, None)
     history = await body(api, 'GET', '/api/history', params={'product_key': entry['product_key']})
     assert [(point['day'], point['price']) for point in history['points']] == [('2025-01-18', 100)]
+
+    number = {'text': '41', 'include_archive': True}
+    assert offers(await body(api, 'POST', API, json=number))['silpo:41']['source'] == 'archive'
+    await enable(api)
+    await until(api, clock, lambda state: state['state'] == 'complete')
+    assert (await body(api, 'POST', API, json=number))['total'] == 0
+    match = await body(api, 'POST', API, json={'text': 'акац', 'include_archive': True})
+    assert offers(match)['silpo:41']['source'] == 'catalog'
+
+    await api.app[DATABASE].record_observation(Offer(
+        'silpo', LOCAL, 'store', 'honey', 'Мед гречаний', Decimal(84),
+        'https://silpo.ua/product/honey', 'in_stock', clock.now(), category='med-4922',
+    ), clock.now())
+    assert (await body(api, 'POST', API, json={**request, 'include_archive': True}))['total'] == 0
+    updated = await body(api, 'POST', API, json={'text': 'греч', 'include_archive': True})
+    assert offers(updated)['silpo:honey']['price'] == 84
+
+
+async def test_search_never_revives_superseded_titles(open_client, postgres_dsn, clock, tmp_path):
+    api, transport = await published(open_client, postgres_dsn, clock, tmp_path)
+    before = list(transport.requests)
+    clock.advance(timedelta(seconds=1))
+    await api.app[DATABASE].record_observation(Offer(
+        'silpo', LOCAL, 'store', '41', 'Мед травневий', Decimal(170),
+        'https://silpo.ua/product/med-41', 'in_stock', clock.now(), category='med-4922',
+    ), clock.now())
+    older = clock.now() - timedelta(minutes=1)
+    await api.app[DATABASE].record_observation(Offer(
+        'silpo', LOCAL, 'store', '42', 'Мед соняшниковий', Decimal(132),
+        'https://silpo.ua/product/med-42', 'in_stock', older, category='med-4922',
+    ), older)
+    for text, keys in [('акац', set()), ('соняш', set()), ('трав', {'silpo:41'}), ('мед', {'silpo:41', 'silpo:42'})]:
+        result = await body(api, 'POST', API, json={'text': text, 'mode': 'search', 'include_archive': True})
+        assert set(offers(result)) == keys
+    assert transport.requests == before
+
+
+async def test_text_filter_keeps_other_titles_as_gtin_family_and_hidden_evidence(
+    open_client, postgres_dsn, clock, tmp_path,
+):
+    package = dict(barcodes=['4820000195461'], displayRatio='250 г', ratio='шт', weighted=False, stock=7)
+    api, _, _ = await setup(open_client, postgres_dsn, clock, tmp_path, {
+        route(): page(product(91, 'med-4922', title='Квітковий мед 250 г', **package),
+                      product(92, 'grechka-4872', title='Десерт гречаний 250 г', **package)),
+    })
+    await enable(api)
+    await until(api, clock, lambda state: state['state'] == 'complete')
+    full = await body(api, 'POST', API, json={})
+    assert full['total'] == 1 and full['offer_total'] == 2
+    for text, sku in [('квіт', 'silpo:91'), ('десерт', 'silpo:92')]:
+        result = await body(api, 'POST', API, json={'text': text})
+        assert set(offers(result)) == {sku}
+        assert result['items'][0]['family_key'] == full['items'][0]['family_key']
+    assert await save_priorities(api.app[DATABASE], ADMIN['X-Remote-User-Id'], {'category': 'honey', 'hidden': True})
+    roles = ReplayTransport({ROLE: HttpResponse(204, b'', {})})
+    async with _panel(api, clock, tmp_path, roles) as panel:
+        request = {'text': 'десерт'}
+        hidden = await body(panel, 'POST', PANEL, headers=ADMIN, json=request)
+        assert hidden['total'] == 0
+        shown = await body(panel, 'POST', PANEL, headers=ADMIN, json={**request, 'show_hidden': True})
+        assert set(offers(shown)) == {'silpo:92'}
 
 
 async def test_assistant_recommendations_keep_only_current_sprat_offers_and_verified_votes(

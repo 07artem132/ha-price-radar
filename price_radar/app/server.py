@@ -179,7 +179,7 @@ async def _health(request: web.Request) -> web.Response:
             pauses = await database.active_host_pauses()
             browser_hosts = await database.browser_hosts()
             last_scan = await database.last_scan()
-            catalog = await request.app[SCHEDULER].catalog.health()
+            catalog = await request.app[SCHEDULER].catalog.health(pauses)
         if database.schema_version >= bootstrap_api.SCHEMA_VERSION:
             with suppress(DatabaseUnavailable):
                 bootstrap = bootstrap_api.health_fields(await request.app[BOOTSTRAP].status())

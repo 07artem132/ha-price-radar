@@ -4,6 +4,11 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export PYTHONDONTWRITEBYTECODE=1
 python=${PYTHON:-python3}
+case ${1:-storage} in
+    storage) trials=(control doubled no-package); probe=catalog_storage_peak_probe.py ;;
+    search|search-small) trials=("$1"); probe=catalog_search_probe.py ;;
+    *) echo 'Використання: catalog-storage-peak.sh [storage|search|search-small]' >&2; exit 2 ;;
+esac
 bin=$(uv run --no-project -q -p 3.12 --with pgserver==0.1.4 python -c \
     'from pathlib import Path; import pgserver; print(Path(pgserver.__file__).parent / "pginstall" / "bin")')
 export PATH="$bin:$PATH"
@@ -23,7 +28,7 @@ trap 'exit 143' TERM
 
 # The shared test fixture permits only IPv4 loopback. Require an ephemeral
 # password even there; keep the server socket in the private mktemp directory.
-for trial in control doubled no-package; do
+for trial in "${trials[@]}"; do
     export CATALOG_PEAK_TRIAL=$trial CATALOG_PEAK_RUN="$work/$trial"
     export PGDATA="$CATALOG_PEAK_RUN/pgdata" PGHOST=127.0.0.1 PGPORT=$port PGUSER=postgres
     socket="$CATALOG_PEAK_RUN/socket"
@@ -37,7 +42,7 @@ for trial in control doubled no-package; do
     createdb catalog_peak_source
     export PRICE_RADAR_TEST_DSN="postgresql://postgres@$PGHOST:$port/catalog_peak_source"
     "$python" -m pytest -q --tb=short --show-capture=no -p no:cacheprovider \
-        tests/addon/catalog_storage_peak_probe.py >&2
+        "tests/addon/$probe" >&2
     cat -- "$CATALOG_PEAK_RUN/report.json"
     pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null
     # Keep only the report (the next trial uses the control quota).
